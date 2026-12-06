@@ -1,9 +1,9 @@
 //! Read-only GNOME catalog, session and installed-file diagnostics.
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -389,6 +389,95 @@ pub fn offline_session_candidate() -> Result<bool, DiagnosticError> {
     }
     // Check again after process inspection; this cannot lock out new logins.
     Ok(session_types()? == types && !shell_services_present()?)
+}
+
+/// Establish the supported host environment before any offline write.
+/// Diagnostic calls on an isolated bus are not sufficient authorization.
+pub fn offline_major() -> Result<u32, DiagnosticError> {
+    let uid = nix::unistd::geteuid().as_raw();
+    let runtime = format!("/run/user/{uid}");
+    let address = format!("unix:path={runtime}/bus");
+    if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(OsStr::new(&runtime))
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            .is_some_and(|value| value != OsStr::new(&address))
+        || std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some()
+    {
+        return Err(DiagnosticError("Use the normal host user and system buses"));
+    }
+    if !offline_session_candidate()? {
+        return Err(DiagnosticError(
+            "Log out of GNOME, close preferences and use a local tty session",
+        ));
+    }
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &["ss", "org.freedesktop.systemd1.Manager", "Environment"],
+    )?;
+    let environment = variant(single_reply(&reply, "v")?, "as")?
+        .as_array()
+        .ok_or_else(invalid_reply)?;
+    for key in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_STATE_HOME"] {
+        let mut value = None;
+        for entry in environment {
+            let entry = entry.as_str().ok_or_else(invalid_reply)?;
+            if let Some((name, data)) = entry.split_once('=') {
+                if name == key {
+                    if value.replace(OsStr::new(data)).is_some() {
+                        return Err(invalid_reply());
+                    }
+                }
+            } else {
+                return Err(invalid_reply());
+            }
+        }
+        let local = std::env::var_os(key);
+        if local.as_deref() != value {
+            return Err(DiagnosticError(
+                "TTY and systemd user manager XDG/HOME environments differ",
+            ));
+        }
+    }
+    let mut child = Command::new("/usr/bin/timeout")
+        .args(["--kill-after=1s", "5s", "/usr/bin/gnome-shell", "--version"])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| DiagnosticError("Cannot query installed host GNOME version"))?;
+    let mut bytes = Vec::new();
+    let result = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(1025)
+        .read_to_end(&mut bytes);
+    if result.is_err() || bytes.len() > 1024 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(DiagnosticError("Invalid host GNOME version output"));
+    }
+    if !child
+        .wait()
+        .map_err(|_| DiagnosticError("Cannot wait for host GNOME version"))?
+        .success()
+    {
+        return Err(DiagnosticError("Cannot establish installed host GNOME version"));
+    }
+    let version = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|version| version.trim().strip_prefix("GNOME Shell "))
+        .and_then(stable_major)
+        .ok_or(DiagnosticError("Stable host GNOME major not established"))?;
+    if !offline_session_candidate()? {
+        return Err(DiagnosticError("GNOME session changed during authorization"));
+    }
+    Ok(version)
 }
 
 fn parse_shell_version(reply: &Value) -> Result<String, DiagnosticError> {
@@ -782,6 +871,38 @@ impl InstallationLayout {
                 _ => return Err(DiagnosticError("Workspace must be private and user-owned")),
             }
         }
+        Ok(())
+    }
+
+    /// Create only the checked user extension parent and private workspace.
+    /// Caller holds the registry lock and has established offline eligibility.
+    pub fn allocate(&self, uuid: &ExtensionUuid) -> Result<(), Box<dyn std::error::Error>> {
+        self.check_workspace(uuid)?;
+        let extensions = self.destination.parent().ok_or("Missing extension parent")?;
+        let shell = extensions.parent().ok_or("Missing Shell directory")?;
+        for (path, private) in [
+            (shell.to_owned(), false),
+            (extensions.to_owned(), false),
+            (self.workspace_parent.clone(), true),
+            (self.workspace(uuid), true),
+        ] {
+            checked_directory(&path, false)?;
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if !trusted_directory(&meta)
+                || meta.uid() != nix::unistd::geteuid().as_raw()
+                || (private && meta.mode() & 0o077 != 0)
+            {
+                return Err("Untrusted allocated directory".into());
+            }
+            File::open(&path)?.sync_all()?;
+            File::open(path.parent().ok_or("Missing directory parent")?)?.sync_all()?;
+        }
+        self.check_workspace(uuid)?;
         Ok(())
     }
 

@@ -61,12 +61,14 @@ fn verify_package_rejects_fifo_without_waiting_for_writer() {
 }
 
 #[test]
-fn install_and_update_without_dry_run_are_not_enabled() {
+fn mutation_refuses_unestablished_host_bus() {
     for command in ["install", "update", "rollback"] {
         let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
             .args([command, "test@example.org"])
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .output()
             .unwrap();
-        assert_eq!(result.status.code(), Some(2));
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("normal host user and system buses"));
     }
 }

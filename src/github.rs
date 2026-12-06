@@ -601,6 +601,22 @@ pub fn download_registered(
     Ok((verified, bytes))
 }
 
+/// Recheck the exact approved remote identity after interactive consent.
+pub fn recheck_registered(source: &Source) -> Result<(), DiscoveryError> {
+    let agent = crate::https_agent();
+    let path = repository_path(&source.repository.url);
+    check_repository(&agent, &path, &source.repository)?;
+    let release = parse_release(&get(
+        &agent,
+        &format!("{path}/releases/{}", source.accepted_asset.release_id),
+    )?)?;
+    let selected = selected_asset(&release, source.accepted_asset)?;
+    if release.tag != source.release_tag || selected.name != source.asset_name {
+        return Err(DiscoveryError::Invalid("Approved release identity changed"));
+    }
+    check_repository(&agent, &path, &source.repository)
+}
+
 /// Select a proposed update without changing the registered baseline.
 /// The existing version policy also permits restoring the accepted pin after
 /// rollback or explicit adoption, but never silently selects an older tag.

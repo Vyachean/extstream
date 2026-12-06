@@ -282,9 +282,7 @@ impl Registry {
             {
                 return Err(StateError::Invalid("Recorded backup destination differs"));
             }
-            if crate::gnome::presence(&layout.previous(uuid))?
-                != crate::gnome::Presence::Missing
-            {
+            if crate::gnome::presence(&layout.previous(uuid))? != crate::gnome::Presence::Missing {
                 return Err(StateError::Invalid("Backup remains at its managed path"));
             }
             match fs::read_dir(layout.staging(uuid)) {
