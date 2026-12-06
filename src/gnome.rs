@@ -200,6 +200,55 @@ fn single_reply<'a>(value: &'a Value, kind: &str) -> Result<&'a Value, Diagnosti
     }
 }
 
+/// Submit a single aggregate candidate notification to the already-running
+/// desktop notification service. No markup from upstream metadata, activation
+/// of a service, actions, or installed-file changes.
+pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
+    if count == 0 || count > 20 {
+        return Err(DiagnosticError("Invalid notification candidate count"));
+    }
+    let runtime = format!("/run/user/{}", nix::unistd::geteuid().as_raw());
+    let address = format!("unix:path={runtime}/bus");
+    if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(OsStr::new(&runtime))
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            .is_some_and(|value| value != OsStr::new(&address))
+    {
+        return Err(DiagnosticError(
+            "Use the normal host user bus for notifications",
+        ));
+    }
+    let message = format!(
+        "{count} source(s) have new release candidates. Run extstream check to review. Packages not verified or installed."
+    );
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        &[
+            "susssasa{sv}i",
+            "Extstream",
+            "0",
+            "software-update-available",
+            "Extension release candidates",
+            &message,
+            "0",
+            "0",
+            "5000",
+        ],
+    )?;
+    if single_reply(&reply, "u")?
+        .as_u64()
+        .is_none_or(|id| id == 0 || id > u64::from(u32::MAX))
+    {
+        return Err(DiagnosticError(
+            "Invalid desktop notification acknowledgement",
+        ));
+    }
+    Ok(())
+}
+
 pub fn shell_version() -> Result<String, DiagnosticError> {
     let reply = shell_call(
         "org.freedesktop.DBus.Properties",
@@ -697,29 +746,7 @@ impl ExtensionPaths {
         home: Option<&OsStr>,
         system: Option<&OsStr>,
     ) -> Result<Self, DiagnosticError> {
-        let base = user
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                home.map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|home| home.join(".local/share"))
-            })
-            .ok_or(DiagnosticError("No absolute XDG_DATA_HOME or HOME"))?;
-        let system = system
-            .filter(|value| !value.is_empty())
-            .unwrap_or(OsStr::new("/usr/local/share:/usr/share"));
-        let mut system_dirs = Vec::new();
-        for dir in std::env::split_paths(system) {
-            if !dir.is_absolute() {
-                return Err(DiagnosticError(
-                    "XDG_DATA_DIRS contains a nonabsolute directory",
-                ));
-            }
-            if !system_dirs.contains(&dir) {
-                system_dirs.push(dir);
-            }
-        }
+        let (base, system_dirs) = data_directories(user, home, system)?;
         let extensions = |base: &Path| base.join("gnome-shell/extensions").join(uuid.as_str());
         let pending = |base: &Path| {
             base.join("gnome-shell/extension-updates")
@@ -738,6 +765,66 @@ impl ExtensionPaths {
             pending: pending_dirs,
         })
     }
+}
+
+fn data_directories(
+    user: Option<&OsStr>,
+    home: Option<&OsStr>,
+    system: Option<&OsStr>,
+) -> Result<(PathBuf, Vec<PathBuf>), DiagnosticError> {
+    let base = user
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/share"))
+        })
+        .ok_or(DiagnosticError("No absolute XDG_DATA_HOME or HOME"))?;
+    let system = system
+        .filter(|value| !value.is_empty())
+        .unwrap_or(OsStr::new("/usr/local/share:/usr/share"));
+    let mut system_dirs = Vec::new();
+    for dir in std::env::split_paths(system) {
+        if !dir.is_absolute() {
+            return Err(DiagnosticError(
+                "XDG_DATA_DIRS contains a nonabsolute directory",
+            ));
+        }
+        if !system_dirs.contains(&dir) {
+            system_dirs.push(dir);
+        }
+    }
+    Ok((base, system_dirs))
+}
+
+/// Check that scheduled state writes cannot land inside an extension scan
+/// directory or package workspace. Resolve trusted XDG aliases without
+/// creating any directories; no Shell/session authorization is needed.
+pub(crate) fn check_background_directory(directory: &Path) -> Result<(), DiagnosticError> {
+    let (base, system) = data_directories(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+    )?;
+    let base = checked_directory(&base, true)?;
+    let workspace = checked_directory(&base.join("extstream"), false)?;
+    if overlap(directory, &workspace) {
+        return Err(DiagnosticError(
+            "Background state overlaps package workspace",
+        ));
+    }
+    for root in std::iter::once(&base).chain(system.iter()) {
+        // A system data root may be read-only or managed by the distribution.
+        // Resolve existing aliases without requiring ownership of system roots.
+        let shell = checked_directory(&root.join("gnome-shell"), true)?;
+        if overlap(directory, &shell) {
+            return Err(DiagnosticError(
+                "Background state overlaps GNOME scan paths",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Proposed locations only. The directories need not exist yet. Callers must

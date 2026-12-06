@@ -109,6 +109,10 @@ Public sources work without an account or token. GitHub's anonymous quota is sha
 
 The experimental `verify-release` command takes the repository URL, numeric repository/owner/release/asset IDs, expected SHA-256, UUID and GNOME major (see `--help`). It downloads and validates the selected asset in memory; it does not save or install it. IDs and digest must be explicitly selected from trusted source information, not guessed.
 
+### Background check (unreleased development)
+
+`extstream background-check` checks up to 20 registered sources using the existing 60-request budget, resumes at a persistent UUID cursor, and submits one desktop notification for newly observed newer-tag candidates. These are compared with accepted source baselines, not installed versions; packages are neither downloaded nor verified. It never installs, updates, activates, or changes extension settings. Private `background.json` and `background.lock` are separate from the source registry and transaction lock. Unchecked, failed or temporarily blocked candidates retain notification history. A notification service acknowledgement is not proof that the user saw the message; if delivery fails or state cannot be saved after delivery, a later run may repeat it. A concurrent source change detected before delivery aborts that batch; the remaining same-user race is harmless notification staleness, not installation permission. The systemd timer is not yet implemented.
+
 ### Inspect GNOME without modifying extensions
 
 ```sh

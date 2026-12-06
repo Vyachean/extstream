@@ -205,6 +205,14 @@ impl Registry {
         Self::new(directory)
     }
 
+    /// Scheduled writes are limited to private, non-overlapping state paths.
+    pub fn open_background() -> Result<Self, StateError> {
+        let registry = Self::open_default_write()?;
+        crate::gnome::check_background_directory(&registry.directory)
+            .map_err(|_| StateError::Invalid("Untrusted or overlapping background directory"))?;
+        Ok(registry)
+    }
+
     /// Production mutation path: bind the lock and state to trusted,
     /// resolved ancestors, not a mutable logical path or managed symlink.
     pub fn open_for_mutation(
@@ -474,7 +482,7 @@ impl Registry {
         self.write_private("state.json", &data.encode()?)
     }
 
-    // The registry lock serializes all writers. Only known private temporary
+    // The appropriate state or background lock serializes each file. Only known private temporary
     // files can be removed; the intent target must be absent before creation.
     fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), StateError> {
         if bytes.len() as u64 >= MAX_BYTES {

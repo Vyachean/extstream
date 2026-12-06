@@ -11,7 +11,7 @@ use extstream::source::{
 };
 use extstream::state::{Registry, RegistryTransaction, Source};
 use extstream::transaction::{self, Intent, Recovery};
-use extstream::{github, gnome, package};
+use extstream::{background, github, gnome, package};
 
 const USAGE: &str = "\
 Usage:
@@ -27,6 +27,7 @@ Usage:
   extstream recover [--dry-run]
   extstream list
   extstream check [UUID]
+  extstream background-check
   extstream catalog-status <UUID>
   extstream doctor [UUID]
   extstream remove <UUID> [--backup-moved]
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
         [arg] if arg == "check" => run(check_sources(None)),
+        [arg] if arg == "background-check" => run(background_check()),
         [command, uuid] if command == "check" => run(check_sources(Some(uuid))),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),
@@ -854,6 +856,52 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
     );
     if failures != 0 || skipped != 0 {
         return Err("Check incomplete; inspect the reported errors".into());
+    }
+    Ok(())
+}
+
+fn background_check() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_background()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    let sources = registry.list()?;
+    let mut checker = github::Checker::new();
+    let batch = background::check_batch(&sources, state.cursor(), |source| checker.check(source));
+    let failures = batch
+        .results
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .count();
+    for (uuid, result) in &batch.results {
+        match result {
+            Ok(result) => println!("{uuid}: {}", result.status),
+            Err(error) => eprintln!("{uuid}: {error}"),
+        }
+    }
+    println!(
+        "Background check: {} attempted; {failures} failed; {} deferred.",
+        batch.results.len(),
+        batch.skipped
+    );
+    // The background lock does not block manual source changes. Do not
+    // deliver candidates from a snapshot already known to be obsolete.
+    if registry.list()? != sources {
+        return Err("Source registry changed during background check; retry later".into());
+    }
+    let pending = state.observe(&sources, &batch)?;
+    // Advance the cursor even if the desktop service is unavailable. Never
+    // record a notification as delivered before the service acknowledges it.
+    session.save(&state)?;
+    if !pending.is_empty() {
+        for candidate in &pending {
+            println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
+        }
+        gnome::notify_candidates(pending.len())?;
+        state.acknowledge(&pending);
+        session.save(&state)?;
+    }
+    if failures != 0 {
+        return Err("Background check incomplete; inspect the reported errors".into());
     }
     Ok(())
 }

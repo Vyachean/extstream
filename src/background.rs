@@ -133,7 +133,8 @@ impl BackgroundState {
                 return Err(StateError::Invalid("Background result has no source"));
             };
             if result.status != CheckStatus::NewerTag {
-                self.notified.retain(|entry| &entry.uuid != uuid);
+                // A temporarily blocked or unavailable release must not
+                // cause another notification when the same candidate returns.
                 continue;
             }
             let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {

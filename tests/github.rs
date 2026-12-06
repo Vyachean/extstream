@@ -387,6 +387,16 @@ fn notification_history_tracks_exact_identity_not_rotating_batches() {
     assert!(state.observe(&sources, &failed).unwrap().is_empty());
     assert!(state.observe(&sources, &batch).unwrap().is_empty());
 
+    let blocked = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::AssetUnavailable,
+            latest_tag: Some("v1.3".into()),
+            candidate_asset: None,
+        })
+    });
+    assert!(state.observe(&sources, &blocked).unwrap().is_empty());
+    assert!(state.observe(&sources, &batch).unwrap().is_empty());
+
     // Same tag but a changed asset digest is not the same notification.
     let changed = check_batch(&sources, None, |_| {
         let mut result = newer(&a).unwrap();
