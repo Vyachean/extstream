@@ -707,7 +707,9 @@ fn retrieve_release(
 
 fn release_notes(data: &[u8]) -> Result<Option<String>, DiscoveryError> {
     if data.len() as u64 > MAX_RESPONSE {
-        return Err(DiscoveryError::Invalid("Release notes response exceeds limit"));
+        return Err(DiscoveryError::Invalid(
+            "Release notes response exceeds limit",
+        ));
     }
     #[derive(Deserialize)]
     struct Notes {

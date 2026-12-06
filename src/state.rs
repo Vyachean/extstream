@@ -357,7 +357,9 @@ impl Registry {
             for path in self.directory.ancestors() {
                 match fs::metadata(path) {
                     Ok(meta) if meta.is_dir() => break,
-                    Ok(_) => return Err(StateError::Invalid("Registry ancestor is not a directory")),
+                    Ok(_) => {
+                        return Err(StateError::Invalid("Registry ancestor is not a directory"));
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
                     Err(error) => return Err(error.into()),
                 }
@@ -373,8 +375,11 @@ impl Registry {
                     return Err(StateError::Invalid("Unexpected created registry ancestor"));
                 }
                 File::open(path)?.sync_all()?;
-                File::open(path.parent().ok_or(StateError::Invalid("Missing registry parent"))?)?
-                    .sync_all()?;
+                File::open(
+                    path.parent()
+                        .ok_or(StateError::Invalid("Missing registry parent"))?,
+                )?
+                .sync_all()?;
             }
         }
         if !self.check_directory()? {
