@@ -15,7 +15,8 @@ permissions:
 # Only obsolete PR runs are cancelled. Push CI authorizes releases, so
 # manual/scheduled runs must not cancel a main push or a full manual check.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # New group preserves the in-flight diagnostic VM run during this migration.
+  group: ci-v2-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -141,6 +142,7 @@ jobs:
 
   gnome_51:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: rust
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -167,6 +169,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+      - name: Enable KVM if exposed by the hosted runner
+        run: |
+          if [[ -c /dev/kvm ]]; then
+            # This is a disposable hosted runner. Grant access only to the
+            # current runner user rather than making the device world-writable.
+            sudo chown "$(id -u)" /dev/kvm
+            sudo chmod u+rw /dev/kvm
+            ls -l /dev/kvm
+          else
+            echo "KVM device unavailable; the VM script will use TCG."
+          fi
       - name: Run GNOME 51 on a Fedora 45 VM
         run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$(cat "$RUNNER_TEMP/host-test-build.json.executable")"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

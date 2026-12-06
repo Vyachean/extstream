@@ -506,7 +506,11 @@ fn refuses_transaction_if_final_registry_would_exceed_size_limit() {
     };
     let guard = registry.transaction().unwrap();
     let error = begin(&guard, &intent).unwrap_err();
-    assert!(error.to_string().contains("Registry record exceeds size limit"));
+    assert!(
+        error
+            .to_string()
+            .contains("Registry record exceeds size limit")
+    );
     assert!(guard.pending().unwrap().is_none());
     assert!(!destination.exists());
     assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
