@@ -25,7 +25,7 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 - Persist versioned state using XDG directories; write atomically and lock concurrent mutations.
 - Bind tracking to repository identity, extension UUID and an unambiguous asset selection rule. Never guess source ownership from metadata alone.
 - Treat version labels and tags as opaque unless an ordering rule is established. Do not silently downgrade or accept prereleases by default.
-- Use conditional HTTP requests, bounded timeouts, download size limits and controlled redirects. No account or token required for normal public-source use.
+- Use bounded timeouts, download size limits and controlled redirects. Consider conditional HTTP requests if measured quota or traffic warrants them; do not weaken identity checks. No account or token required for normal public-source use.
 - Schedule checks via an opt-in user systemd timer. Evaluate due sources locally at startup and half-hour ticks; the default per-source interval is seven days, configurable in positive whole hours, with independent error backoff and quota-aware bounded batches. No persistent daemon, network service, telemetry or root access.
 - Use GNOME interfaces for status and diagnostics. Do not use `gnome-extensions install --force` as the update transaction: it removes the old files before replacement and compiles schemas afterward. Stage and validate independently, then use a recoverable same-filesystem transaction as specified in [GNOME integration](gnome-integration.md).
 - A future GTK4/libadwaita UI should reuse the same core, not duplicate update logic. Additional providers are deferred until needed.
@@ -48,7 +48,7 @@ Implement GitHub release discovery, source registration and archive validation f
 
 ### 0.2 — Background checks
 
-Add user timer integration, aggregated notifications, diagnostics and portable source configuration. Test on a mutable GNOME distribution and Bluefin or a comparable atomic desktop.
+Add user timer integration, aggregated notifications, diagnostics and portable source configuration. Test the real supported GNOME session and standard Linux host prerequisites. Target mutable and atomic desktops through user-owned XDG paths, without distribution-specific package management. Distribution-specific runtime checks are required when a concrete compatibility risk warrants them, not solely because of a distribution name.
 
 ### 1.0 — Stable product
 

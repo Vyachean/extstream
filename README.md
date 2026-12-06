@@ -8,7 +8,7 @@ Extstream is an independent extension updater for GNOME, designed to track and i
 
 ## Supported GNOME versions
 
-Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. The published preview and unreleased mutation CLI have different verification status.
+Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. The published preview and unreleased mutation CLI have different verification status. Compatibility is defined by Linux host prerequisites, trusted user-owned XDG paths, GNOME session interfaces and filesystem capabilities; background checks additionally require systemd user units and a running notification service. Mutable and atomic desktops are design targets, not a claim that every distribution has been tested.
 
 ## Quick start
 

@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -852,9 +852,25 @@ fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf
     if depth > 16 {
         return Err(DiagnosticError("Too many directory aliases"));
     }
-    let path = normalized_absolute(path).map_err(|_| DiagnosticError("Invalid directory path"))?;
+    // Caller-supplied paths still reject parent traversal. A trusted
+    // symlink may legitimately use a relative target such as ../var/share.
+    // Walk that target in order, never lexically cancel an unchecked path.
+    let path = if depth == 0 {
+        normalized_absolute(path).map_err(|_| DiagnosticError("Invalid directory path"))?
+    } else {
+        path.to_path_buf()
+    };
     let mut resolved = PathBuf::from("/");
     for part in path.components().skip(1) {
+        if part == Component::ParentDir {
+            if !fs::symlink_metadata(&resolved).is_ok_and(|meta| trusted_directory(&meta)) {
+                return Err(DiagnosticError(
+                    "Untrusted directory before parent component",
+                ));
+            }
+            resolved.pop();
+            continue;
+        }
         resolved.push(part.as_os_str());
         match fs::symlink_metadata(&resolved) {
             Ok(meta) if trusted_directory(&meta) => {}
@@ -1515,6 +1531,19 @@ mod tests {
         let indirect = base.join("indirect");
         std::os::unix::fs::symlink(unsafe_dir.join("link"), &indirect).unwrap();
         assert!(checked_directory(&indirect, true).is_err());
+        let system = base.join("system");
+        fs::create_dir(&system).unwrap();
+        let relative = system.join("share");
+        std::os::unix::fs::symlink("../data", &relative).unwrap();
+        assert_eq!(checked_directory(&relative, true).unwrap(), data);
+        assert!(checked_directory(&relative, false).is_err());
+        assert!(checked_directory(&system.join("../data"), true).is_err());
+        let unsafe_parent = system.join("unsafe-parent");
+        std::os::unix::fs::symlink("../unsafe/../data", &unsafe_parent).unwrap();
+        assert!(checked_directory(&unsafe_parent, true).is_err());
+        let missing_parent = system.join("missing-parent");
+        std::os::unix::fs::symlink("../missing/../data", &missing_parent).unwrap();
+        assert!(checked_directory(&missing_parent, true).is_err());
         let cycle = base.join("cycle");
         std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
         assert!(checked_directory(&cycle, true).is_err());

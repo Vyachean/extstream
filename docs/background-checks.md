@@ -2,6 +2,10 @@
 
 Available in the unreleased development build, not the published v0.1.0 preview. A periodic check compares registered sources with their accepted release baselines. Newer tags are **unverified candidates**, not necessarily compatible updates. No package downloads, activation or automatic installation. The existing manual `extstream check` remains independent of the cursor and notification history.
 
+## Host prerequisites
+
+A Linux host with the supported GNOME release, a systemd user manager, the normal user bus, `/usr/bin/busctl`, a running notification service and trusted user-owned XDG state paths outside extension directories and package workspaces. No distribution-specific package manager or privileged writes are used. Real GNOME timer and notification tests passed in a Fedora VM; other distributions are not individually certified. The regular manual CLI does not require enabling the timer.
+
 ## Enable explicitly
 
 The [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) are ordinary user units. Install the development executable first and identify its stable absolute path with `command -v extstream`. For Homebrew on Linux this is commonly `/home/linuxbrew/.linuxbrew/bin/extstream`; use the actual path on your host. Prefer a stable launcher path that survives upgrades, not a version-specific Cellar path.
