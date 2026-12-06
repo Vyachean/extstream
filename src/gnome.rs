@@ -474,7 +474,9 @@ impl ExtensionPaths {
         if !fs::symlink_metadata(&base).is_ok_and(|meta| {
             trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw()
         }) {
-            return Err(DiagnosticError("Expected existing user-owned XDG data home"));
+            return Err(DiagnosticError(
+                "Expected existing user-owned XDG data home",
+            ));
         }
         let shell = checked_directory(&base.join("gnome-shell"), false)?;
         let extensions = checked_directory(&shell.join("extensions"), false)?;
@@ -512,15 +514,23 @@ impl ExtensionPaths {
                 .map_err(|_| DiagnosticError("Cannot inspect GNOME conflict path"))?
                 != Presence::Missing
             {
-                return Err(DiagnosticError("System extension or official pending update exists"));
+                return Err(DiagnosticError(
+                    "System extension or official pending update exists",
+                ));
             }
         }
         // Existing directories can be on different filesystems. Preparation
         // must additionally check actual rename support after creation.
-        if let (Ok(work), Ok(dest)) = (fs::metadata(&workspace), fs::metadata(&extensions)) {
-            if work.dev() != dest.dev() {
-                return Err(DiagnosticError("Workspace and destination filesystems differ"));
+        match (fs::metadata(&workspace), fs::metadata(&extensions)) {
+            (Ok(work), Ok(dest)) if work.dev() != dest.dev() => {
+                return Err(DiagnosticError(
+                    "Workspace and destination filesystems differ",
+                ));
             }
+            (Err(error), _) | (_, Err(error)) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(DiagnosticError("Cannot inspect workspace or destination device"));
+            }
+            _ => {}
         }
         Ok(InstallationLayout {
             destination,
@@ -831,10 +841,9 @@ mod tests {
     #[test]
     fn installation_layout_checks_aliases_and_does_not_create_directories() {
         let home = PathBuf::from(std::env::var_os("HOME").expect("test HOME"));
-        let base = fs::canonicalize(home).unwrap().join(format!(
-            "extstream-layout-test-{}",
-            std::process::id()
-        ));
+        let base = fs::canonicalize(home)
+            .unwrap()
+            .join(format!("extstream-layout-test-{}", std::process::id()));
         fs::create_dir(&base).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
@@ -856,7 +865,10 @@ mod tests {
         )
         .unwrap();
         let layout = paths.installation_layout(&uuid).unwrap();
-        assert_eq!(layout.destination, data.join("gnome-shell/extensions/test@example.org"));
+        assert_eq!(
+            layout.destination,
+            data.join("gnome-shell/extensions/test@example.org")
+        );
         assert_eq!(layout.workspace_parent, data.join("extstream"));
         assert!(!layout.workspace_parent.exists());
         assert!(!data.join("gnome-shell").exists());
@@ -870,7 +882,9 @@ mod tests {
         fs::create_dir(&pending).unwrap();
         assert!(paths.installation_layout(&uuid).is_err());
         fs::remove_dir(&pending).unwrap();
-        paths.system.push(data.join("gnome-shell/extensions/test@example.org"));
+        paths
+            .system
+            .push(data.join("gnome-shell/extensions/test@example.org"));
         assert!(paths.installation_layout(&uuid).is_err());
         paths.system.pop();
         paths.system.push(data.join("extstream/test@example.org"));
