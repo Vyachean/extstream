@@ -27,7 +27,9 @@ fn invalid(message: &'static str) -> PackageError {
 // reinterpret a parent component through a potentially linked ancestor.
 fn normalized_absolute(path: &Path) -> Result<PathBuf, PackageError> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-        return Err(invalid("Expected an absolute path without parent components"));
+        return Err(invalid(
+            "Expected an absolute path without parent components",
+        ));
     }
     Ok(path.components().collect())
 }
