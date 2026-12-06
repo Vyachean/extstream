@@ -35,7 +35,7 @@ env:
   SOURCE_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_run' && github.event.workflow_run.event != 'push' && github.run_id || github.ref }}
+  group: release-${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.head_repository.id != github.event.repository.id) && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -52,6 +52,7 @@ jobs:
     outputs:
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,11 +82,19 @@ jobs:
           status=$(printf '%s\n' "$tags" | python3 -c 'import sys; sys.path.insert(0,"scripts"); from release import version_status; print(version_status(sys.argv[1], sys.stdin.read()))' "$version")
           if [[ "$status" = existing ]]; then
             # A tag without a published release is a partial failure, not success.
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq 'if .draft == false then .tag_name else empty end' | grep -Fx "v$version"
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" > "$RUNNER_TEMP/release.json"
+            python3 - "$version" "$RUNNER_TEMP/release.json" <<'PY'
+            import json, sys
+            from pathlib import Path
+            sys.path.insert(0, "scripts")
+            from release import validate_published_release
+            validate_published_release(sys.argv[1], json.loads(Path(sys.argv[2]).read_text()))
+            PY
             echo "Version $version already published; no changes."
             exit 0
           fi
           test "$status" = new
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=true" >> "$GITHUB_OUTPUT"
           echo "publish=true" >> "$GITHUB_OUTPUT"
 
@@ -196,7 +205,6 @@ jobs:
     permissions:
       contents: write
       actions: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -220,23 +228,65 @@ jobs:
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
           python3 scripts/release.py "$version" dist --commit "$SOURCE_SHA"
           tag="v$version"
-          existing=$(git ls-remote origin "refs/tags/$tag")
-          test -z "$existing"
+          tags=$(git ls-remote --tags --refs origin 'refs/tags/v*')
+          status=$(printf '%s\n' "$tags" | python3 -c 'import sys; sys.path.insert(0,"scripts"); from release import version_status; print(version_status(sys.argv[1], sys.stdin.read()))' "$version")
+          test "$status" = new
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
           git tag "$tag" "$SOURCE_SHA"
           git push origin "refs/tags/$tag"
-          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS --verify-tag --draft --prerelease --title "Extstream $version (preview)" --notes "Read-only CLI preview. Extension installation and rollback are not supported. Source commit: $SOURCE_SHA. Linux GNU x86-64 and ARM64; verify SHA256SUMS before manual use."
+          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft --prerelease --title "Extstream $version (preview)" --notes "Read-only CLI preview. Extension installation and rollback are not supported. Source commit: $SOURCE_SHA. Linux GNU x86-64 and ARM64; verify SHA256SUMS before manual use."
           gh release edit "$tag" --draft=false
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Propose generated Homebrew formula
+
+  homebrew:
+    needs: [plan, publish]
+    if: needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Propose formula from published release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          branch="release/homebrew-v$VERSION"
-          git switch -c "$branch"
-          mkdir -p Formula
-          cp dist/extstream.rb Formula/extstream.rb
-          git add Formula/extstream.rb
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "release: Homebrew formula for v$VERSION"
-          git push origin "HEAD:refs/heads/$branch"
-          gh pr create --base main --head "$branch" --title "release: Homebrew formula for v$VERSION" --body "Generated from the exact published archives. Verify both asset hashes and run Homebrew installation/upgrade smoke tests before squash merge. Preview only; no extension installation support."
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          tag="v$VERSION"
+          branch="release/homebrew-$tag"
+          remote=$(git ls-remote origin "refs/tags/$tag")
+          test "$remote" = "$(printf '%s\trefs/tags/%s' "$SOURCE_SHA" "$tag")"
+          mkdir -p dist
+          gh release download "$tag" --dir dist --pattern 'extstream.rb' --pattern 'SHA256SUMS' --pattern '*.tar.gz'
+          cp dist/extstream.rb "$RUNNER_TEMP/published.rb"
+          cp dist/SHA256SUMS "$RUNNER_TEMP/published-sums"
+          python3 scripts/release.py "$VERSION" dist --commit "$SOURCE_SHA"
+          cmp "$RUNNER_TEMP/published.rb" dist/extstream.rb
+          cmp "$RUNNER_TEMP/published-sums" dist/SHA256SUMS
+          ruby -c dist/extstream.rb
+          existing_pr=$(gh pr list --state all --base main --head "$branch" --json number,state --jq '.[0].state // ""')
+          case "$existing_pr" in
+            MERGED) echo "Formula PR already merged."; exit 0 ;;
+            CLOSED) echo "Previous formula PR was closed; inspect manually." >&2; exit 1 ;;
+            OPEN|"") ;;
+            *) exit 1 ;;
+          esac
+          existing=$(git ls-remote origin "refs/heads/$branch")
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags origin "refs/heads/$branch"
+            git show FETCH_HEAD:Formula/extstream.rb | cmp - dist/extstream.rb
+          else
+            test -z "$existing_pr"
+            git switch -c "$branch"
+            mkdir -p Formula
+            cp dist/extstream.rb Formula/extstream.rb
+            git add Formula/extstream.rb
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "release: Homebrew formula for v$VERSION"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          if [[ -z "$existing_pr" ]]; then
+            gh pr create --base main --head "$branch" --title "release: Homebrew formula for v$VERSION" --body "Generated from the exact published archives. Verify both asset hashes and run Homebrew installation/upgrade smoke tests before squash merge. Preview only; no extension installation support."
+          fi

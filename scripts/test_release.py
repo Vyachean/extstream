@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release import ARCHES, asset_name, prepare, version_number, version_status
+from release import ARCHES, asset_name, prepare, validate_published_release, version_number, version_status
 
 COMMIT = "a" * 40
 VERSION = "0.1.0"
@@ -51,6 +51,22 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             version_status("0.10.0", "malformed")
         self.assertEqual(version_status("0.1.0", f"{COMMIT}\trefs/tags/v0.1.0-rc.1\n"), "new")
+
+    def test_published_release_must_be_complete(self):
+        names = [asset_name(VERSION, arch) for arch in ARCHES] + ["SHA256SUMS", "extstream.rb"]
+        assets = [{"name": name, "state": "uploaded", "size": 1, "digest": "sha256:" + "a" * 64} for name in names]
+        release = {"tag_name": f"v{VERSION}", "draft": False, "assets": assets}
+        validate_published_release(VERSION, release)
+        for invalid in (
+            dict(release, draft=True),
+            dict(release, tag_name="v0.2.0"),
+            dict(release, assets=assets[:-1]),
+            dict(release, assets=assets + [assets[0]]),
+            dict(release, assets=[dict(assets[0], digest=None)] + assets[1:]),
+            dict(release, assets=[dict(assets[0], state="starter")] + assets[1:]),
+        ):
+            with self.assertRaises(ValueError):
+                validate_published_release(VERSION, invalid)
 
     def test_formula_and_checksums_match_exact_archives(self):
         with tempfile.TemporaryDirectory() as directory:

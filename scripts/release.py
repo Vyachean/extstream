@@ -42,6 +42,23 @@ def asset_name(version, arch):
     return f"extstream-{version}-linux-{arch}.tar.gz"
 
 
+def validate_published_release(version, release):
+    """Distinguish a complete published release from a partial or foreign one."""
+    version_number(version)
+    if release.get("tag_name") != f"v{version}" or release.get("draft") is not False:
+        raise ValueError("Expected a published release with the exact tag")
+    expected = {asset_name(version, arch) for arch in ARCHES} | {"SHA256SUMS", "extstream.rb"}
+    assets = release.get("assets", [])
+    names = [asset.get("name") for asset in assets]
+    if len(names) != len(expected) or set(names) != expected:
+        raise ValueError("Published release has missing or unexpected assets")
+    for asset in assets:
+        if asset.get("state") != "uploaded" or not isinstance(asset.get("size"), int) or asset["size"] <= 0:
+            raise ValueError("Published release has an incomplete asset")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or ""):
+            raise ValueError("Published release asset digest is missing or invalid")
+
+
 def digest(path):
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
