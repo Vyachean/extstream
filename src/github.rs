@@ -3,15 +3,13 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::time::Duration;
 
 use serde::Deserialize;
 use ureq::http::Uri;
-use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::package::{self, MAX_ARCHIVE_BYTES, PackageError, PackageInfo};
 use crate::source::{
-    AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
+    AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest, valid_asset_name,
 };
 
 const API: &str = "https://api.github.com";
@@ -22,6 +20,7 @@ pub enum DiscoveryError {
     Network(Box<ureq::Error>),
     AssetTransport,
     Http(u16),
+    RateLimited,
     Json(serde_json::Error),
     Package(PackageError),
     Invalid(&'static str),
@@ -33,7 +32,12 @@ impl fmt::Display for DiscoveryError {
             Self::Network(_) => f.write_str("GitHub request failed (network or TLS error)"),
             Self::AssetTransport => f.write_str("Asset download failed or exceeded its size limit"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
-            Self::Http(403 | 429) => f.write_str("GitHub request forbidden or rate limited"),
+            Self::RateLimited => {
+                f.write_str("GitHub API rate limit reached; stop checking and retry later")
+            }
+            Self::Http(403) => {
+                f.write_str("GitHub request forbidden (possibly a secondary rate limit)")
+            }
             Self::Http(300..=399) => {
                 f.write_str("GitHub redirected the request; check the source URL")
             }
@@ -56,7 +60,7 @@ impl std::error::Error for DiscoveryError {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Release {
     pub id: NonZeroU64,
     pub tag: String,
@@ -64,7 +68,7 @@ pub struct Release {
     pub assets: Vec<ZipCandidate>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipCandidate {
     pub id: NonZeroU64,
     pub name: String,
@@ -159,7 +163,12 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
         ));
     }
     let raw: ReleaseResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
-    if raw.draft || raw.prerelease || raw.tag_name.is_empty() {
+    if raw.draft
+        || raw.prerelease
+        || raw.tag_name.is_empty()
+        || raw.tag_name.len() > 1024
+        || raw.tag_name.chars().any(char::is_control)
+    {
         return Err(DiscoveryError::Invalid(
             "Expected a published stable release with a tag",
         ));
@@ -167,6 +176,7 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
 
     let mut seen = HashSet::new();
     let mut assets = Vec::new();
+    let mut names = HashSet::new();
     for asset in raw.assets {
         if !seen.insert(asset.id) {
             return Err(DiscoveryError::Invalid("Duplicate release asset ID"));
@@ -179,8 +189,11 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
             continue;
         }
         // Display labels are never filesystem paths or URL components.
-        if asset.name.contains(['/', '\\']) || asset.name.chars().any(char::is_control) {
+        if !valid_asset_name(&asset.name) {
             return Err(DiscoveryError::Invalid("Invalid ZIP asset name"));
+        }
+        if !names.insert(asset.name.clone()) {
+            return Err(DiscoveryError::Invalid("Duplicate ZIP asset name"));
         }
         let digest = asset
             .digest
@@ -206,27 +219,12 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
 /// Query only fixed GitHub API endpoints, with bounded responses and no
 /// automatic redirects. Never trust URLs embedded in API responses.
 pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
-    let agent = agent();
+    let agent = crate::https_agent();
     let path = repository_path(source);
     let repository = parse_repository(source, &get(&agent, &path)?)?;
     let release = parse_release(&get(&agent, &format!("{path}/releases/latest"))?)?;
     check_repository(&agent, &path, &repository)?;
     Ok((repository, release))
-}
-
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .new_agent()
 }
 
 fn repository_path(source: &RepositoryUrl) -> String {
@@ -257,7 +255,7 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     if response.status().as_u16() != 200 {
-        return Err(DiscoveryError::Http(response.status().as_u16()));
+        return Err(api_error(response.status().as_u16(), response.headers()));
     }
     response
         .body_mut()
@@ -267,9 +265,28 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         .map_err(|error| DiscoveryError::Network(Box::new(error)))
 }
 
+fn api_error(code: u16, headers: &ureq::http::HeaderMap) -> DiscoveryError {
+    // A successful request with remaining=0 is still a valid response.
+    // A caller performing a batch must stop on RateLimited (or 403).
+    if code == 429
+        || (code == 403
+            && (headers
+                .get("x-ratelimit-remaining")
+                .is_some_and(|value| value == "0")
+                || headers.contains_key("retry-after")))
+    {
+        DiscoveryError::RateLimited
+    } else {
+        DiscoveryError::Http(code)
+    }
+}
+
 /// Check an explicitly selected release and asset against a fresh API response.
 /// Neither a different release nor a changed digest is silently accepted.
-fn selected_size(release: &Release, expected: AssetIdentity) -> Result<u64, DiscoveryError> {
+fn selected_asset(
+    release: &Release,
+    expected: AssetIdentity,
+) -> Result<&ZipCandidate, DiscoveryError> {
     if release.id != expected.release_id {
         return Err(DiscoveryError::Invalid("Release identity mismatch"));
     }
@@ -283,7 +300,7 @@ fn selected_size(release: &Release, expected: AssetIdentity) -> Result<u64, Disc
             "Selected asset digest changed or is absent",
         ));
     }
-    Ok(asset.size)
+    Ok(asset)
 }
 
 /// Retrieve and validate the exact approved package in memory. No local file
@@ -295,27 +312,67 @@ pub fn verify_release(
     uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, DiscoveryError> {
+    Ok(retrieve_release(repository, asset, Some(uuid), gnome_major)?.package)
+}
+
+/// Registration may discover a UUID from the verified archive. The user must
+/// explicitly confirm the resulting identity before it becomes a local pin.
+pub fn inspect_release(
+    repository: &RepositoryIdentity,
+    asset: AssetIdentity,
+    gnome_major: u32,
+) -> Result<VerifiedRelease, DiscoveryError> {
+    retrieve_release(repository, asset, None, gnome_major)
+}
+
+pub struct VerifiedRelease {
+    pub package: PackageInfo,
+    pub release_tag: String,
+    pub asset_name: String,
+}
+
+fn retrieve_release(
+    repository: &RepositoryIdentity,
+    asset: AssetIdentity,
+    uuid: Option<&ExtensionUuid>,
+    gnome_major: u32,
+) -> Result<VerifiedRelease, DiscoveryError> {
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
-    let agent = agent();
+    let agent = crate::https_agent();
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
     check_repository(&agent, &path, repository)?;
-    let size = selected_size(&parse_release(&get(&agent, &release_path)?)?, asset)?;
+    let before = parse_release(&get(&agent, &release_path)?)?;
+    let selected = selected_asset(&before, asset)?;
     let bytes = download(
         &agent,
         &format!("{path}/releases/assets/{}", asset.asset_id),
-        size,
+        selected.size,
     )?;
-    let info = package::validate(&bytes, asset.digest, uuid, gnome_major)
+    let info = package::inspect(&bytes, asset.digest, uuid, gnome_major)
         .map_err(DiscoveryError::Package)?;
-    let observed = selected_size(&parse_release(&get(&agent, &release_path)?)?, asset)?;
-    if observed != size {
-        return Err(DiscoveryError::Invalid("Selected asset size changed"));
+    let after = parse_release(&get(&agent, &release_path)?)?;
+    if !same_selection(&before, &after, asset)? {
+        return Err(DiscoveryError::Invalid(
+            "Selected release or asset metadata changed",
+        ));
     }
     check_repository(&agent, &path, repository)?;
-    Ok(info)
+    Ok(VerifiedRelease {
+        package: info,
+        asset_name: selected.name.clone(),
+        release_tag: before.tag,
+    })
+}
+
+fn same_selection(
+    before: &Release,
+    after: &Release,
+    asset: AssetIdentity,
+) -> Result<bool, DiscoveryError> {
+    Ok(before.tag == after.tag && selected_asset(before, asset)? == selected_asset(after, asset)?)
 }
 
 /// Allow one explicit redirect to GitHub's known release-asset CDN. Reject
@@ -392,6 +449,31 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rate_limit_is_distinguished_from_forbidden() {
+        let mut headers = ureq::http::HeaderMap::new();
+        assert!(matches!(
+            api_error(403, &headers),
+            DiscoveryError::Http(403)
+        ));
+        assert!(matches!(
+            api_error(429, &headers),
+            DiscoveryError::RateLimited
+        ));
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert!(matches!(
+            api_error(403, &headers),
+            DiscoveryError::RateLimited
+        ));
+        headers.clear();
+        headers.insert("retry-after", "60".parse().unwrap());
+        assert!(matches!(
+            api_error(403, &headers),
+            DiscoveryError::RateLimited
+        ));
+    }
 
     #[test]
     fn redirects_are_exact_https_cdn_authorities_only() {
@@ -434,17 +516,23 @@ mod tests {
                 digest: Some(digest),
             }],
         };
-        assert_eq!(selected_size(&release, expected).unwrap(), 100);
+        assert_eq!(selected_asset(&release, expected).unwrap().size, 100);
+        let mut renamed = release.clone();
+        renamed.assets[0].name = "renamed.zip".into();
+        assert!(!same_selection(&release, &renamed, expected).unwrap());
+        renamed = release.clone();
+        renamed.tag = "v2".into();
+        assert!(!same_selection(&release, &renamed, expected).unwrap());
         release.assets[0].digest = None;
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
         release.assets[0].digest = Some(format!("sha256:{}", "cd".repeat(32)).parse().unwrap());
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
         release.assets[0].digest = Some(digest);
         release.assets[0].id = id(3);
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
         release.assets[0].id = id(2);
         release.id = id(4);
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
     }
 
     // Only this test agent permits cleartext loopback. Production calls use

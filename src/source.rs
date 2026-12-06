@@ -6,6 +6,8 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputError {
     RepositoryUrl,
@@ -27,7 +29,8 @@ impl std::error::Error for InputError {}
 
 /// A deliberately restricted GitHub repository URL, not a general URL parser.
 /// Only a canonical HTTPS origin and two plain path components are accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct RepositoryUrl {
     owner: String,
     repository: String,
@@ -89,7 +92,8 @@ impl fmt::Display for RepositoryUrl {
 
 /// Conservative initial UUID policy: one @, ASCII, no path separators.
 /// Preserve case because GNOME extension directory names are case-sensitive.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct ExtensionUuid(String);
 
 impl ExtensionUuid {
@@ -125,7 +129,8 @@ impl fmt::Display for ExtensionUuid {
 }
 
 /// Numeric IDs returned by GitHub, not names or mutable URLs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepositoryIdentity {
     pub repository_id: NonZeroU64,
     pub owner_id: NonZeroU64,
@@ -157,7 +162,8 @@ impl RepositoryIdentity {
 }
 
 /// A parsed SHA-256 claim. Parsing a claim does not verify the archive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Sha256Digest([u8; 32]);
 
 impl Sha256Digest {
@@ -193,7 +199,8 @@ impl fmt::Display for Sha256Digest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssetIdentity {
     pub release_id: NonZeroU64,
     pub asset_id: NonZeroU64,
@@ -218,4 +225,54 @@ impl AssetIdentity {
             AssetChange::Unchanged
         }
     }
+}
+
+impl TryFrom<String> for RepositoryUrl {
+    type Error = InputError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<RepositoryUrl> for String {
+    fn from(value: RepositoryUrl) -> Self {
+        value.to_string()
+    }
+}
+
+impl TryFrom<String> for ExtensionUuid {
+    type Error = InputError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<ExtensionUuid> for String {
+    fn from(value: ExtensionUuid) -> Self {
+        value.to_string()
+    }
+}
+
+impl TryFrom<String> for Sha256Digest {
+    type Error = InputError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<Sha256Digest> for String {
+    fn from(value: Sha256Digest) -> Self {
+        value.to_string()
+    }
+}
+
+pub(crate) fn valid_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.to_ascii_lowercase().ends_with(".zip")
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
 }

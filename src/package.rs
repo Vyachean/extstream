@@ -6,6 +6,8 @@ use std::io::{Cursor, Read};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use zip::read::Config;
+use zip::unstable::read::ZipIterable;
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::source::{ExtensionUuid, Sha256Digest};
@@ -84,6 +86,17 @@ pub fn validate(
     expected_uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, PackageError> {
+    inspect(bytes, expected_digest, Some(expected_uuid), gnome_major)
+}
+
+/// The registration workflow obtains the UUID from the validated archive,
+/// then displays it for explicit confirmation. Updates must pin the UUID.
+pub(crate) fn inspect(
+    bytes: &[u8],
+    expected_digest: Sha256Digest,
+    expected_uuid: Option<&ExtensionUuid>,
+    gnome_major: u32,
+) -> Result<PackageInfo, PackageError> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(PackageError::Invalid(
             "Package exceeds compressed size limit or is empty",
@@ -99,7 +112,30 @@ pub fn validate(
         return Err(PackageError::Invalid("SHA-256 mismatch"));
     }
 
+    // Both readers search for an end-of-central-directory record within the
+    // last 22 + 65536 bytes. Reject multiple signatures conservatively so the
+    // indexed reader cannot fall back to a different EOCD after preflight.
+    // This can reject otherwise valid archives containing the magic in data.
+    let tail = &bytes[bytes.len().saturating_sub(22 + 65536)..];
+    if tail
+        .windows(4)
+        .filter(|window| *window == b"PK\x05\x06")
+        .take(2)
+        .count()
+        != 1
+    {
+        return Err(PackageError::Invalid("Ambiguous or missing ZIP end record"));
+    }
+    let preflight = ZipIterable::try_new(Cursor::new(bytes), Config::default())?;
+    if preflight.is_empty() || preflight.len() > MAX_ENTRIES {
+        return Err(PackageError::Invalid(
+            "Invalid ZIP entry count before indexing",
+        ));
+    }
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    if archive.len() != preflight.len() {
+        return Err(PackageError::Invalid("ZIP preflight entry count mismatch"));
+    }
     if archive.is_empty() || archive.len() > MAX_ENTRIES {
         return Err(PackageError::Invalid("Invalid ZIP entry count"));
     }
@@ -207,7 +243,7 @@ pub fn validate(
         .uuid
         .parse()
         .map_err(|_| PackageError::Invalid("Invalid extension UUID"))?;
-    if &uuid != expected_uuid {
+    if expected_uuid.is_some_and(|expected| expected != &uuid) {
         return Err(PackageError::Invalid("Extension UUID mismatch"));
     }
     if meta.name.trim().is_empty()

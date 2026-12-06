@@ -4,7 +4,7 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata, retrieve explicitly selected assets, and validate ZIP bundles, but cannot install or update extensions.
+> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata, retrieve explicitly selected assets, validate ZIP bundles and register sources, but cannot install or update extensions.
 
 ## Why Extstream?
 
@@ -33,7 +33,7 @@ Extstream is not an extension store, source-code build system, or replacement fo
 
 ## Development
 
-The current read-only prototype supports local URL validation and GitHub release discovery:
+The current prototype supports local URL validation and GitHub release discovery:
 
 ```sh
 cargo run --locked -- inspect-source https://github.com/owner/repository
@@ -50,13 +50,22 @@ cargo run --locked -- verify-package extension.zip sha256:YOUR_64_HEX_DIGEST ext
 
 Validation reads the archive without extracting files or running extension code. It checks SHA-256, ZIP structure, paths and entry types, bounded decompression (32 MiB archive, 128 MiB expanded, 4096 entries), root metadata and extension.js, UUID and exact stable GNOME major compatibility. A matching digest does not prove publisher authenticity or safe extension behavior. Rust 1.89 is the declared minimum and is tested with the locked Linux dependency graph in CI.
 
-
 See the [design and roadmap](docs/design.md), [contribution guidelines](CONTRIBUTING.md) and [security policy](SECURITY.md).
+
+### Track a source
+
+```sh
+cargo run --locked -- add https://github.com/owner/repository 51
+cargo run --locked -- list
+cargo run --locked -- remove extension@example.org
+```
+
+Omit the GNOME major to enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). It records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Exact asset name matching is the initial tracking policy; version ordering, catalog ownership checks and installation are not implemented yet.
+
+The experimental `verify-release` command takes the repository URL, numeric repository/owner/release/asset IDs, expected SHA-256, UUID and GNOME major (see `--help`). It downloads and validates the selected asset in memory; it does not save or install it. IDs and digest must be explicitly selected from trusted source information, not guessed.
 
 ## License
 
 [MIT](LICENSE).
 
 Extstream is an independent project and is not affiliated with the GNOME project or GitHub.
-
-The experimental `verify-release` command takes the repository URL, numeric repository/owner/release/asset IDs, expected SHA-256, UUID and GNOME major (see `--help`). It downloads and validates the selected asset in memory; it does not save or install it. IDs and digest must be explicitly selected from trusted source information, not guessed.

@@ -19,3 +19,43 @@ fn inspect_source_rejects_untrusted_origin() {
     assert_eq!(result.status.code(), Some(2));
     assert!(result.stdout.is_empty());
 }
+
+#[test]
+fn verify_package_rejects_fifo_without_waiting_for_writer() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let directory =
+        std::env::temp_dir().join(format!("extstream-fifo-test-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let path = directory.join("fifo");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("verify-package")
+        .arg(&path)
+        .arg(format!("sha256:{}", "ab".repeat(32)))
+        .args(["test@example.org", "51"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    fs::remove_dir_all(directory).unwrap();
+    assert_eq!(status.expect("FIFO open blocked").code(), Some(1));
+}
