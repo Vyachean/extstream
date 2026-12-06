@@ -22,7 +22,10 @@ fn canonical_repository_url() {
     let source = url("https://github.com/Example/Extension.Name/");
     assert_eq!(source.owner(), "example");
     assert_eq!(source.repository(), "extension.name");
-    assert_eq!(source.to_string(), "https://github.com/example/extension.name");
+    assert_eq!(
+        source.to_string(),
+        "https://github.com/example/extension.name"
+    );
 }
 
 #[test]
@@ -55,18 +58,8 @@ fn uuid_is_case_sensitive_and_path_safe() {
     assert_eq!(uuid.as_str(), "Example@owner.example");
     assert_ne!(uuid, "example@owner.example".parse().unwrap());
     for value in [
-        "",
-        "no-at",
-        "@owner",
-        "name@",
-        "a@b@c",
-        "../x@y",
-        "/x@y",
-        "x@a/b",
-        "x@a\\b",
-        "x@..",
-        "x@y\0",
-        "x@é",
+        "", "no-at", "@owner", "name@", "a@b@c", "../x@y", "/x@y", "x@a/b", "x@a\\b", "x@..",
+        "x@y\0", "x@é",
     ] {
         assert!(value.parse::<ExtensionUuid>().is_err(), "{value:?}");
     }
@@ -86,7 +79,10 @@ fn repository_pin_distinguishes_rename_transfer_and_replacement() {
     assert_eq!(pinned.compare(&observed), RepositoryChange::Renamed);
 
     observed.owner_id = id(3);
-    assert_eq!(pinned.compare(&observed), RepositoryChange::OwnershipChanged);
+    assert_eq!(
+        pinned.compare(&observed),
+        RepositoryChange::OwnershipChanged
+    );
 
     observed.repository_id = id(4);
     assert_eq!(

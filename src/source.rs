@@ -58,7 +58,9 @@ impl FromStr for RepositoryUrl {
             && !owner.starts_with('-')
             && !owner.ends_with('-')
             && !owner.contains("--")
-            && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
         let valid_repository = !repository.is_empty()
             && repository.len() <= 100
             && repository != "."
@@ -174,7 +176,8 @@ impl FromStr for Sha256Digest {
         }
         let mut bytes = [0; 32];
         for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| InputError::Digest)?;
+            *byte =
+                u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| InputError::Digest)?;
         }
         Ok(Self(bytes))
     }
