@@ -399,3 +399,43 @@ fn stage_bounds_implicit_directories_before_creating_candidate() {
     assert_eq!(error.to_string(), "Too many staged filesystem entries");
     assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);
 }
+
+#[test]
+fn rejects_malformed_zip64_counts_offsets_and_locator_without_staging() {
+    let original = basic(META);
+    let end = original.len() - 22;
+    assert_eq!(&original[end..end + 4], b"PK\x05\x06");
+    // Insert a ZIP64 EOCD and locator ahead of the original EOCD. The small
+    // ordinary archive lets the malformed 64-bit claims be tested without
+    // allocating a huge input. Each claim must fail before candidate creation.
+    for (count, size, offset, locator) in [
+        (u64::MAX, 0, 0, end as u64),
+        (4097, 0, 0, end as u64),
+        (2, u64::MAX, 0, end as u64),
+        (2, 0, u64::MAX, end as u64),
+        (2, 0, 0, u64::MAX),
+    ] {
+        let mut bytes = original[..end].to_vec();
+        bytes.extend_from_slice(b"PK\x06\x06");
+        bytes.extend_from_slice(&44_u64.to_le_bytes());
+        bytes.extend_from_slice(&45_u16.to_le_bytes());
+        bytes.extend_from_slice(&45_u16.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        bytes.extend_from_slice(b"PK\x06\x07");
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&locator.to_le_bytes());
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        let mut eocd = original[end..].to_vec();
+        eocd[8..20].fill(0xff);
+        bytes.extend_from_slice(&eocd);
+        assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
+        let workspace = Workspace::new();
+        assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &workspace.0).is_err());
+        assert!(!workspace.0.join("candidate").exists());
+    }
+}

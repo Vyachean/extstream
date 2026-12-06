@@ -5,7 +5,7 @@ seed=/mnt/extstream-ci
 finish() {
     status=$?
     trap - EXIT
-    for file in /var/tmp/extstream-ci/gnome/extstream-gnome-logs/*.log /var/tmp/extstream-ci/gnome/extstream-gnome-logs/*.txt; do
+    for file in /var/tmp/extstream-ci/gnome/extstream-gnome-logs/*.log /var/tmp/extstream-ci/gnome/extstream-gnome-logs/*.txt /var/tmp/extstream-ci/extstream-gnome-logs/*.txt; do
         if [[ -f "$file" ]]; then
             printf '\n--- %s ---\n' "$file"
             cat "$file"

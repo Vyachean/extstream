@@ -265,7 +265,6 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     if major < 45 {
         return Err("Unsupported GNOME major".into());
     }
-    let registry = Registry::open_default()?;
     let (repository, release) = github::discover(&url)?;
     println!(
         "Source: {} (repository {}, owner {})",

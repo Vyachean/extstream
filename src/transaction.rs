@@ -740,6 +740,7 @@ mod tests {
             "state-rename",
             "state-dir-sync",
             "superseded-remove",
+            "partial-superseded",
             "superseded-sync",
             "intent-remove",
             "intent-final-sync",
@@ -777,7 +778,7 @@ mod tests {
                     candidate: candidate.clone(),
                     previous: previous.clone(),
                 };
-                if version == 3 {
+                if version == 3 && point != "partial-superseded" {
                     crate::faults::arm(point);
                 }
                 {
@@ -798,6 +799,34 @@ mod tests {
                     let guard = reopened.transaction().unwrap();
                     if guard.pending().unwrap().is_none() {
                         break;
+                    }
+                    if version == 3
+                        && point == "partial-superseded"
+                        && inspect_recovery(&reopened, &intent).unwrap()
+                            == Recovery::DiscardSuperseded
+                    {
+                        // Simulate a real partial removal, not just a returned
+                        // error before remove_dir_all. Keep an unknown remnant.
+                        fs::remove_file(candidate.join("version")).unwrap();
+                        fs::write(candidate.join("remnant"), b"preserve").unwrap();
+                        assert_eq!(
+                            inspect_recovery(&reopened, &intent).unwrap(),
+                            Recovery::Conflict
+                        );
+                        assert!(advance(&guard, true).is_err());
+                        assert_eq!(fs::read(destination.join("version")).unwrap(), [3]);
+                        assert_eq!(fs::read(previous.join("version")).unwrap(), [2]);
+                        assert_eq!(fs::read(candidate.join("remnant")).unwrap(), b"preserve");
+                        assert_eq!(guard.pending().unwrap(), Some(intent.clone()));
+                        // Explicit manual quarantine of the unknown staging
+                        // remnant; the recognized live and previous stay put.
+                        let quarantine = root.join("quarantine");
+                        fs::rename(&candidate, &quarantine).unwrap();
+                        assert_eq!(
+                            inspect_recovery(&reopened, &intent).unwrap(),
+                            Recovery::Finish
+                        );
+                        assert_eq!(fs::read(quarantine.join("remnant")).unwrap(), b"preserve");
                     }
                     match advance(&guard, true) {
                         Ok(_) => {}

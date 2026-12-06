@@ -654,8 +654,8 @@ mod tests {
 
     #[test]
     fn retry_flushes_existing_registry_ancestors() {
-        let root = std::env::temp_dir()
-            .join(format!("extstream-registry-retry-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("extstream-registry-retry-{}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {

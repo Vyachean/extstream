@@ -56,6 +56,7 @@ dbus-run-session -- bash -euo pipefail <<'SESSION'
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell enabled-extensions "['$uuid']"
 before="$(gsettings get org.gnome.shell enabled-extensions)"
+printf '%s\n' "$before" > "$logs/enabled-before.txt"
 dbus-update-activation-environment HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR XDG_DATA_DIRS XDG_SESSION_TYPE WAYLAND_DISPLAY GDK_BACKEND
 gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY" > "$logs/shell.log" 2>&1 &
 shell_pid=$!
@@ -124,5 +125,9 @@ test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
 cleanup
 "$binary" doctor "$uuid" > "$logs/stopped.txt" 2>&1 || true
 grep -F 'Running GNOME Shell: unknown' "$logs/stopped.txt"
-test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
 SESSION
+# A Shell shutdown can close or disrupt the private session bus. Check the
+# same persisted settings under a fresh bus, with the identical XDG config.
+dbus-run-session -- gsettings get org.gnome.shell enabled-extensions > "$logs/enabled-after.txt"
+cmp "$logs/enabled-before.txt" "$logs/enabled-after.txt"
+echo 'Wayland diagnostics and settings preservation passed'
