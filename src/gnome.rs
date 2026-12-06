@@ -128,17 +128,28 @@ fn invalid_reply() -> DiagnosticError {
 /// systemd tool is a host prerequisite, not a dependency embedded in Extstream.
 /// Its own D-Bus timeout bounds the normal request path.
 fn shell_call(interface: &str, method: &str, args: &[&str]) -> Result<Value, DiagnosticError> {
+    bus_call("--user", SHELL, SHELL_PATH, interface, method, args)
+}
+
+fn bus_call(
+    scope: &str,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    args: &[&str],
+) -> Result<Value, DiagnosticError> {
     let mut child = Command::new("/usr/bin/busctl")
         .args([
-            "--user",
+            scope,
             "--json=short",
             "--no-pager",
             "--timeout=5s",
             "--auto-start=no",
             "--allow-interactive-authorization=no",
             "call",
-            SHELL,
-            SHELL_PATH,
+            destination,
+            path,
             interface,
             method,
         ])
@@ -159,7 +170,7 @@ fn shell_call(interface: &str, method: &str, args: &[&str]) -> Result<Value, Dia
         let _ = child.kill();
         let _ = child.wait();
         return Err(DiagnosticError(
-            "GNOME D-Bus response unreadable or too large",
+            "Host D-Bus response unreadable or too large",
         ));
     }
     if !child
@@ -168,7 +179,7 @@ fn shell_call(interface: &str, method: &str, args: &[&str]) -> Result<Value, Dia
         .success()
     {
         return Err(DiagnosticError(
-            "Running GNOME Shell unavailable or D-Bus request failed",
+            "Requested D-Bus service unavailable or call failed",
         ));
     }
     serde_json::from_slice(&bytes).map_err(|_| invalid_reply())
@@ -196,6 +207,82 @@ pub fn shell_version() -> Result<String, DiagnosticError> {
         &["ss", EXTENSIONS, "ShellVersion"],
     )?;
     parse_shell_version(&reply)
+}
+
+/// Observe all logind sessions of the current user. Only explicitly
+/// recognized terminal sessions count as non-graphical. This does not prove
+/// that Shell or preferences processes are absent.
+pub fn session_types() -> Result<Vec<String>, DiagnosticError> {
+    const LOGIN: &str = "org.freedesktop.login1";
+    let reply = bus_call(
+        "--system",
+        LOGIN,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "ListSessions",
+        &[],
+    )?;
+    let sessions = user_sessions(&reply, nix::unistd::geteuid().as_raw())?;
+    let mut types = Vec::new();
+    for path in &sessions {
+        let reply = bus_call(
+            "--system",
+            LOGIN,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &["ss", "org.freedesktop.login1.Session", "Type"],
+        )?;
+        let kind = variant(single_reply(&reply, "v")?, "s")?
+            .as_str()
+            .ok_or_else(invalid_reply)?;
+        if kind.is_empty() || kind.len() > 32 || kind.chars().any(char::is_control) {
+            return Err(invalid_reply());
+        }
+        types.push(kind.to_owned());
+    }
+    // Refuse a changing session list, rather than accepting a stale snapshot.
+    let reply = bus_call(
+        "--system",
+        LOGIN,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "ListSessions",
+        &[],
+    )?;
+    if sessions != user_sessions(&reply, nix::unistd::geteuid().as_raw())? {
+        return Err(DiagnosticError("Logind session list changed"));
+    }
+    Ok(types)
+}
+
+fn user_sessions(reply: &Value, uid: u32) -> Result<Vec<String>, DiagnosticError> {
+    let entries = single_reply(reply, "a(susso)")?
+        .as_array()
+        .ok_or_else(invalid_reply)?;
+    let mut sessions = Vec::new();
+    for entry in entries {
+        let fields = entry.as_array().ok_or_else(invalid_reply)?;
+        let [_, owner, _, _, path] = fields.as_slice() else {
+            return Err(invalid_reply());
+        };
+        let owner = owner.as_u64().ok_or_else(invalid_reply)?;
+        if owner == u64::from(uid) {
+            let path = path.as_str().ok_or_else(invalid_reply)?;
+            if !path.starts_with("/org/freedesktop/login1/session/")
+                || path.len() > 256
+                || sessions.len() >= 16
+            {
+                return Err(invalid_reply());
+            }
+            sessions.push(path.to_owned());
+        }
+    }
+    sessions.sort();
+    if sessions.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid_reply());
+    }
+    Ok(sessions)
 }
 
 fn parse_shell_version(reply: &Value) -> Result<String, DiagnosticError> {
@@ -853,6 +940,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn logind_sessions_filter_uid_and_reject_duplicates() {
+        let reply = serde_json::json!({
+            "type": "a(susso)",
+            "data": [[
+                ["1", 1000, "test", "seat0", "/org/freedesktop/login1/session/_31"],
+                ["2", 1001, "other", "", "/org/freedesktop/login1/session/_32"]
+            ]]
+        });
+        assert_eq!(
+            user_sessions(&reply, 1000).unwrap(),
+            vec!["/org/freedesktop/login1/session/_31"]
+        );
+        assert!(user_sessions(&reply, 1002).unwrap().is_empty());
+        let mut invalid = reply.clone();
+        invalid["data"][0][1] = invalid["data"][0][0].clone();
+        assert!(user_sessions(&invalid, 1000).is_err());
+        assert!(user_sessions(&serde_json::json!({}), 1000).is_err());
     }
 
     #[test]

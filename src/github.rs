@@ -558,7 +558,11 @@ pub fn verify_release(
     uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, DiscoveryError> {
-    Ok(retrieve_release(repository, asset, Some(uuid), gnome_major)?.0.package)
+    Ok(
+        retrieve_release(repository, asset, Some(uuid), gnome_major)?
+            .0
+            .package,
+    )
 }
 
 /// Registration may discover a UUID from the verified archive. The user must
@@ -590,7 +594,9 @@ pub fn download_registered(
         gnome_major,
     )?;
     if verified.release_tag != source.release_tag || verified.asset_name != source.asset_name {
-        return Err(DiscoveryError::Invalid("Registered release identity changed"));
+        return Err(DiscoveryError::Invalid(
+            "Registered release identity changed",
+        ));
     }
     Ok((verified, bytes))
 }
@@ -603,10 +609,9 @@ pub fn update_target(
     repository: &RepositoryIdentity,
     release: &Release,
 ) -> Result<Source, DiscoveryError> {
-    let installed = source
-        .installed
-        .as_ref()
-        .ok_or(DiscoveryError::Invalid("No recorded installation; install or adopt first"))?;
+    let installed = source.installed.as_ref().ok_or(DiscoveryError::Invalid(
+        "No recorded installation; install or adopt first",
+    ))?;
     match classify_check(source, repository, release) {
         CheckStatus::Unchanged if installed.asset != Some(source.accepted_asset) => {
             return Ok(source.clone());
@@ -615,7 +620,11 @@ pub fn update_target(
         CheckStatus::Unchanged => {
             return Err(DiscoveryError::Invalid("No newer release available"));
         }
-        _ => return Err(DiscoveryError::Invalid("Update candidate blocked; inspect check")),
+        _ => {
+            return Err(DiscoveryError::Invalid(
+                "Update candidate blocked; inspect check",
+            ));
+        }
     }
     let asset = release
         .assets

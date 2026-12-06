@@ -319,3 +319,57 @@ fn fingerprint_rejects_oversized_candidate_without_reading_payload() {
         "Candidate byte limit exceeded"
     );
 }
+
+#[test]
+fn prepared_zip_becomes_installed_only_through_transaction() {
+    use extstream::source::{AssetIdentity, RepositoryIdentity};
+    use extstream::state::{Registry, Source};
+    use extstream::transaction::{Recovery, advance, begin, prepare_replacement};
+
+    let temp = Temp::new();
+    let destination = temp.destination().join(uuid().as_str());
+    let bytes = bundle(&[]);
+    let source = Source {
+        uuid: uuid(),
+        repository: RepositoryIdentity {
+            repository_id: 1.try_into().unwrap(),
+            owner_id: 2.try_into().unwrap(),
+            url: "https://github.com/test/example".parse().unwrap(),
+        },
+        asset_name: "extension.zip".into(),
+        release_tag: "v1".into(),
+        accepted_asset: AssetIdentity {
+            release_id: 3.try_into().unwrap(),
+            asset_id: 4.try_into().unwrap(),
+            digest: digest(&bytes),
+        },
+        installed: None,
+        previous: None,
+    };
+    let registry = Registry::new(temp.0.join("state")).unwrap();
+    registry.add(source.clone()).unwrap();
+    let guard = registry.transaction().unwrap();
+    let intent = prepare_replacement(
+        &source,
+        &source,
+        &bytes,
+        51,
+        &destination,
+        &temp.0.join("staging"),
+        &temp.0.join("previous"),
+    )
+    .unwrap();
+    assert!(!destination.exists());
+    assert!(guard.pending().unwrap().is_none());
+    begin(&guard, &intent).unwrap();
+    for expected in [
+        Recovery::NotApplied,
+        Recovery::CommitRegistry,
+        Recovery::Finish,
+    ] {
+        assert_eq!(advance(&guard, true).unwrap(), expected);
+    }
+    assert!(guard.pending().unwrap().is_none());
+    assert_eq!(registry.list().unwrap(), vec![intent.after]);
+    assert_eq!(fs::read(destination.join("extension.js")).unwrap(), b"x");
+}

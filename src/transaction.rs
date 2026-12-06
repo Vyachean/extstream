@@ -11,9 +11,9 @@ use nix::fcntl::{RenameFlags, renameat2};
 use serde::{Deserialize, Serialize};
 
 use crate::package::{PackageError, normalized_absolute};
-use crate::prepare::{fingerprint_installed, sync_installed};
+use crate::prepare::{fingerprint_installed, prepare, sync_installed};
 use crate::source::Sha256Digest;
-use crate::state::{RegistryTransaction, Source};
+use crate::state::{InstalledIdentity, RegistryTransaction, Source};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,6 +281,56 @@ fn observe_intent(intent: &Intent, sync: bool) -> Result<Trees, PackageError> {
         candidate: inspect_tree(&intent.candidate, sync)?,
         previous: inspect_tree(&intent.previous, sync)?,
     })
+}
+
+/// Prepare the approved ZIP in an already authorized private workspace,
+/// then build the exact transaction intent. No live files are changed.
+/// The production caller must still establish layout/session authorization,
+/// hold the registry lock, and explicitly approve the source and target.
+pub fn prepare_replacement(
+    before: &Source,
+    target: &Source,
+    bytes: &[u8],
+    gnome_major: u32,
+    destination: &Path,
+    workspace: &Path,
+    previous: &Path,
+) -> Result<Intent, Box<dyn std::error::Error>> {
+    if before.uuid != target.uuid
+        || before.repository != target.repository
+        || before.asset_name != target.asset_name
+        || before.installed != target.installed
+        || before.previous != target.previous
+        || before.installed.as_ref().is_some_and(|old| old.path != destination)
+    {
+        return Err("Approved source or destination changed".into());
+    }
+    let prepared = prepare(
+        bytes,
+        target.accepted_asset.digest,
+        &target.uuid,
+        gnome_major,
+        workspace,
+        destination.parent().ok_or("Missing destination parent")?,
+    )?;
+    let mut after = target.clone();
+    after.previous = before.installed.clone();
+    after.installed = Some(InstalledIdentity {
+        path: destination.to_owned(),
+        fingerprint: Sha256Digest::from_bytes(prepared.fingerprint),
+        asset: Some(target.accepted_asset),
+    });
+    let intent = Intent {
+        operation: Operation::Replace,
+        before: before.clone(),
+        after,
+        candidate: prepared.candidate,
+        previous: previous.to_owned(),
+    };
+    if intent.classify(before, observe_intent(&intent, false)?) != Recovery::NotApplied {
+        return Err("Prepared transaction conflicts with local files; preserve workspace".into());
+    }
+    Ok(intent)
 }
 
 /// Sync all initial trees before publishing an intent. The caller must

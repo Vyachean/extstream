@@ -399,8 +399,14 @@ fn preview_install(uuid: &OsStr, update: bool) -> Result<(), Box<dyn std::error:
     println!("Source: {}", target.repository.url);
     println!("Accepted baseline: {:?}", source.release_tag);
     println!("Verified candidate: {:?}", verified.release_tag);
-    println!("Asset: {:?}; SHA-256: {}", verified.asset_name, target.accepted_asset.digest);
-    println!("GNOME major: {major}; destination: {:?}", layout.destination);
+    println!(
+        "Asset: {:?}; SHA-256: {}",
+        verified.asset_name, target.accepted_asset.digest
+    );
+    println!(
+        "GNOME major: {major}; destination: {:?}",
+        layout.destination
+    );
     report_package(&verified.package);
     println!("Dry run only; no extension files or tracking state changed.");
     println!("Session safety and transaction authorization are not established.");
@@ -546,12 +552,22 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
     let mut incomplete = false;
     match Registry::open_default().and_then(|registry| registry.pending_intent()) {
         Ok(Some(intent)) => {
-            println!("Pending transaction: {} ({:?})", intent.before.uuid, intent.operation);
+            println!(
+                "Pending transaction: {} ({:?})",
+                intent.before.uuid, intent.operation
+            );
             incomplete = true;
         }
         Ok(None) => {}
         Err(error) => {
             println!("Transaction state: unknown ({error})");
+            incomplete = true;
+        }
+    }
+    match gnome::session_types() {
+        Ok(types) => println!("Logind session types: {types:?} (diagnostic only)"),
+        Err(error) => {
+            println!("Logind session types: unknown ({error})");
             incomplete = true;
         }
     }
