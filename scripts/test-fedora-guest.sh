@@ -11,6 +11,10 @@ finish() {
             cat "$file"
         fi
     done
+    if ((status != 0)); then
+        journalctl -b --no-pager -n 150 -u dbus-broker -u systemd-logind || true
+        journalctl -b --no-pager -n 100 -t audit || true
+    fi
     printf '\nEXTSTREAM_GUEST_RESULT=%s\n' "$status" | tee /dev/ttyS0
     sync
     systemctl poweroff

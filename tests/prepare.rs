@@ -539,7 +539,8 @@ export default class Fixture extends Extension {
     }
     disable() {}
 }
-"#.as_slice(),
+"#
+                .as_slice(),
             ),
             ("version.txt", &[version]),
         ] {
