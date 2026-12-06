@@ -4,7 +4,7 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata and validate local ZIP bundles, but cannot install or update extensions.
+> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata, retrieve explicitly selected assets, and validate ZIP bundles, but cannot install or update extensions.
 
 ## Why Extstream?
 
@@ -58,3 +58,5 @@ See the [design and roadmap](docs/design.md), [contribution guidelines](CONTRIBU
 [MIT](LICENSE).
 
 Extstream is an independent project and is not affiliated with the GNOME project or GitHub.
+
+The experimental `verify-release` command takes the repository URL, numeric repository/owner/release/asset IDs, expected SHA-256, UUID and GNOME major (see `--help`). It downloads and validates the selected asset in memory; it does not save or install it. IDs and digest must be explicitly selected from trusted source information, not guessed.
