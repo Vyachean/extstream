@@ -165,6 +165,135 @@ impl Data {
     }
 }
 
+/// Portable proposals are deliberately distinct from trusted local state.
+pub const MAX_PORTABLE_BYTES: u64 = MAX_BYTES;
+const PORTABLE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableSource {
+    pub uuid: ExtensionUuid,
+    pub repository: RepositoryIdentity,
+    pub asset_name: String,
+    pub release_tag: String,
+    pub accepted_asset: AssetIdentity,
+}
+
+impl From<&Source> for PortableSource {
+    fn from(source: &Source) -> Self {
+        Self {
+            uuid: source.uuid.clone(),
+            repository: source.repository.clone(),
+            asset_name: source.asset_name.clone(),
+            release_tag: source.release_tag.clone(),
+            accepted_asset: source.accepted_asset,
+        }
+    }
+}
+
+impl PortableSource {
+    /// A proposal, not an approved registration. Callers must verify upstream
+    /// metadata and package bytes and obtain explicit source trust first.
+    pub fn proposal(&self) -> Source {
+        Source {
+            uuid: self.uuid.clone(),
+            repository: self.repository.clone(),
+            asset_name: self.asset_name.clone(),
+            release_tag: self.release_tag.clone(),
+            accepted_asset: self.accepted_asset,
+            installed: None,
+            previous: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableConfig {
+    format: String,
+    version: u32,
+    sources: Vec<PortableSource>,
+}
+
+impl PortableConfig {
+    pub fn from_sources(sources: &[Source]) -> Self {
+        let mut sources: Vec<_> = sources.iter().map(PortableSource::from).collect();
+        sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
+        Self {
+            format: "extstream-sources".into(),
+            version: PORTABLE_VERSION,
+            sources,
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, StateError> {
+        if bytes.len() as u64 > MAX_PORTABLE_BYTES {
+            return Err(StateError::Invalid(
+                "Portable configuration exceeds size limit",
+            ));
+        }
+        let config: Self = serde_json::from_slice(bytes)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, StateError> {
+        self.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_PORTABLE_BYTES {
+            return Err(StateError::Invalid(
+                "Portable configuration exceeds size limit",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn validate(&self) -> Result<(), StateError> {
+        if self.format != "extstream-sources" || self.version != PORTABLE_VERSION {
+            return Err(StateError::Invalid(
+                "Unsupported portable configuration format",
+            ));
+        }
+        if self.sources.len() > MAX_SOURCES {
+            return Err(StateError::Invalid("Too many portable sources"));
+        }
+        // Reuse the registry's identity and duplicate checks without carrying
+        // any local provenance, path or transaction fields into the format.
+        Data {
+            version: SCHEMA,
+            sources: self.sources.iter().map(PortableSource::proposal).collect(),
+        }
+        .validate()
+    }
+
+    /// Exact portable identity match is a no-op, even for a locally adopted
+    /// or installed source. A different pin for the same UUID blocks import.
+    pub fn new_sources(&self, current: &[Source]) -> Result<Vec<Source>, StateError> {
+        self.validate()?;
+        let mut additions = Vec::new();
+        for entry in &self.sources {
+            if let Some(existing) = current.iter().find(|source| source.uuid == entry.uuid) {
+                if PortableSource::from(existing) != *entry {
+                    return Err(StateError::Invalid(
+                        "Portable source conflicts with local UUID",
+                    ));
+                }
+            } else {
+                additions.push(entry.proposal());
+            }
+        }
+        let mut combined = current.to_vec();
+        combined.extend(additions.iter().cloned());
+        Data {
+            version: SCHEMA,
+            sources: combined,
+        }
+        .encode()?;
+        Ok(additions)
+    }
+}
+
 /// A single versioned JSON file under XDG_STATE_HOME/extstream. No daemon,
 /// database or persistent lock owner. Linux file locks release on process exit.
 pub struct Registry {

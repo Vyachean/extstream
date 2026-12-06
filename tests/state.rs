@@ -572,3 +572,69 @@ fn background_state_is_private_atomic_and_independently_locked() {
     assert!(registry.background().unwrap().load().is_err());
     assert_eq!(fs::read(temp.state()).unwrap(), original);
 }
+
+
+#[test]
+fn portable_roundtrip_excludes_local_identity_and_preserves_existing_state() {
+    use extstream::state::PortableConfig;
+
+    let mut first = source("one@example.org");
+    first.installed = Some(InstalledIdentity {
+        path: "/home/local/private/one@example.org".into(),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(first.accepted_asset),
+    });
+    let second = source("two@example.org");
+    let config = PortableConfig::from_sources(&[second.clone(), first.clone()]);
+    let bytes = config.encode().unwrap();
+    assert_eq!(
+        bytes,
+        PortableConfig::from_sources(&[first.clone(), second.clone()])
+            .encode()
+            .unwrap()
+    );
+    let json = String::from_utf8(bytes.clone()).unwrap();
+    for excluded in ["installed", "previous", "/home/local/private", "fingerprint"] {
+        assert!(!json.contains(excluded));
+    }
+    let decoded = PortableConfig::decode(&bytes).unwrap();
+    assert_eq!(decoded, config);
+    assert_eq!(
+        decoded.new_sources(std::slice::from_ref(&first)).unwrap(),
+        vec![second]
+    );
+    assert_eq!(decoded.new_sources(&[]).unwrap()[0].installed, None);
+    first.repository.owner_id = 99.try_into().unwrap();
+    assert!(decoded.new_sources(&[first]).is_err());
+}
+
+#[test]
+fn portable_rejects_untrusted_fields_duplicates_and_oversized_input() {
+    use extstream::state::{MAX_PORTABLE_BYTES, PortableConfig};
+
+    let config = PortableConfig::from_sources(&[source("one@example.org")]);
+    let bytes = config.encode().unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for (key, value) in [
+        ("version", serde_json::json!(2)),
+        ("format", serde_json::json!("registry")),
+        ("token", serde_json::json!("secret")),
+    ] {
+        let mut modified = original.clone();
+        modified[key] = value;
+        assert!(PortableConfig::decode(&serde_json::to_vec(&modified).unwrap()).is_err());
+    }
+    for key in ["installed", "previous", "trusted", "path"] {
+        let mut modified = original.clone();
+        modified["sources"][0][key] = serde_json::Value::Null;
+        assert!(PortableConfig::decode(&serde_json::to_vec(&modified).unwrap()).is_err());
+    }
+    let mut duplicate = original.clone();
+    duplicate["sources"] = serde_json::json!([
+        original["sources"][0].clone(),
+        original["sources"][0].clone()
+    ]);
+    assert!(PortableConfig::decode(&serde_json::to_vec(&duplicate).unwrap()).is_err());
+    assert!(PortableConfig::decode(&vec![b' '; MAX_PORTABLE_BYTES as usize + 1]).is_err());
+    assert!(PortableConfig::decode(b"{invalid").is_err());
+}
