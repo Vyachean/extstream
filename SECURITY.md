@@ -2,7 +2,7 @@
 
 ## Status
 
-Extstream is under design and has no supported releases yet. Do not treat the proposed safeguards as implemented or audited.
+Extstream v0.1.0 is a published read-only preview, not a supported extension installer. Do not treat proposed installation and recovery safeguards as implemented or audited.
 
 ## Reporting vulnerabilities
 

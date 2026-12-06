@@ -1,8 +1,11 @@
-//! Read-only validation of an extension bundle. No extraction or installation.
+//! Validation and private staging of extension bundles. No live installation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Cursor, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -30,7 +33,7 @@ impl fmt::Display for PackageError {
         match self {
             Self::Invalid(message) => f.write_str(message),
             Self::Zip(_) => f.write_str("Invalid or unsupported ZIP archive"),
-            Self::Io(_) => f.write_str("Failed to read package data"),
+            Self::Io(_) => f.write_str("Package I/O failed"),
             Self::Metadata(_) => f.write_str("Invalid extension metadata JSON"),
         }
     }
@@ -97,6 +100,15 @@ pub(crate) fn inspect(
     expected_uuid: Option<&ExtensionUuid>,
     gnome_major: u32,
 ) -> Result<PackageInfo, PackageError> {
+    inspect_with_layout(bytes, expected_digest, expected_uuid, gnome_major).map(|(info, _)| info)
+}
+
+fn inspect_with_layout(
+    bytes: &[u8],
+    expected_digest: Sha256Digest,
+    expected_uuid: Option<&ExtensionUuid>,
+    gnome_major: u32,
+) -> Result<(PackageInfo, BTreeSet<PathBuf>), PackageError> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(PackageError::Invalid(
             "Package exceeds compressed size limit or is empty",
@@ -223,14 +235,25 @@ pub(crate) fn inspect(
         expanded += read;
     }
 
-    // Check every ancestor; a regular file must not also be a directory.
-    for path in paths.keys() {
-        let mut ancestor = path.as_str();
-        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+    // Use the same bounded filesystem layout for validation and staging.
+    // Include implicit parents and reject file/directory conflicts.
+    let files = paths.values().filter(|directory| !**directory).count();
+    let mut directories = BTreeSet::new();
+    for (path, is_directory) in &paths {
+        let mut directory = if *is_directory {
+            Some(path.as_str())
+        } else {
+            path.rsplit_once('/').map(|(parent, _)| parent)
+        };
+        while let Some(parent) = directory {
             if paths.get(parent) == Some(&false) {
                 return Err(PackageError::Invalid("ZIP file/directory conflict"));
             }
-            ancestor = parent;
+            directories.insert(PathBuf::from(parent));
+            if files + directories.len() > MAX_ENTRIES {
+                return Err(PackageError::Invalid("Too many staged filesystem entries"));
+            }
+            directory = parent.rsplit_once('/').map(|(parent, _)| parent);
         }
     }
 
@@ -260,13 +283,103 @@ pub(crate) fn inspect(
         ));
     }
 
-    Ok(PackageInfo {
-        uuid,
-        name: meta.name,
-        shell_versions: meta.shell_versions,
-        entries: count,
-        expanded_bytes: expanded,
-    })
+    Ok((
+        PackageInfo {
+            uuid,
+            name: meta.name,
+            shell_versions: meta.shell_versions,
+            entries: count,
+            expanded_bytes: expanded,
+        },
+        directories,
+    ))
+}
+
+/// Validate the exact bytes and extract only into a new private candidate.
+/// The caller must allocate an owner-only workspace on the intended filesystem,
+/// outside all GNOME-scanned directories, with trusted ancestors and no other
+/// same-user writers. This is not an installation or an authorization check.
+/// An existing candidate is never reused or overwritten. On I/O failure a
+/// partial candidate may remain; the caller must not treat it as ready.
+pub fn stage(
+    bytes: &[u8],
+    digest: Sha256Digest,
+    uuid: &ExtensionUuid,
+    gnome_major: u32,
+    workspace: &Path,
+) -> Result<PackageInfo, PackageError> {
+    if nix::unistd::geteuid().is_root() || !workspace.is_absolute() {
+        return Err(PackageError::Invalid(
+            "Expected a non-root private staging workspace",
+        ));
+    }
+    let meta = fs::symlink_metadata(workspace)?;
+    if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(PackageError::Invalid(
+            "Staging workspace must be private and owned by this user",
+        ));
+    }
+    // No filesystem changes until full validation, including the digest,
+    // CRCs, header consistency, metadata and all expanded bytes, has passed.
+    let (info, directories) = inspect_with_layout(bytes, digest, Some(uuid), gnome_major)?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let candidate = workspace.join("candidate");
+    create_private_directory(&candidate)?;
+    for directory in &directories {
+        create_private_directory(&candidate.join(directory))?;
+    }
+    let mut expanded = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = std::str::from_utf8(entry.name_raw())
+            .map_err(|_| PackageError::Invalid("ZIP paths must be UTF-8"))?;
+        let path = PathBuf::from(safe_path(name, false)?);
+        let size = entry.size();
+        let limit = (MAX_EXPANDED_BYTES - expanded).min(size);
+        if size > limit {
+            return Err(PackageError::Invalid("Staged size limit exceeded"));
+        }
+        // Owner-only files; preserve whether an ordinary file is executable,
+        // never preserve setuid/setgid, ownership or untrusted permissions.
+        let mode = if entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0) {
+            0o700
+        } else {
+            0o600
+        };
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(candidate.join(path))?;
+        let written = std::io::copy(&mut (&mut entry).take(limit + 1), &mut output)?;
+        if written != size {
+            return Err(PackageError::Invalid("Staged entry size mismatch"));
+        }
+        expanded += written;
+        output.set_permissions(fs::Permissions::from_mode(mode))?;
+        output.sync_all()?;
+    }
+    if expanded != info.expanded_bytes {
+        return Err(PackageError::Invalid("Staged expanded size mismatch"));
+    }
+    // A descendant sorts after its parent. Flush descendants before parents.
+    for directory in directories.iter().rev() {
+        File::open(candidate.join(directory))?.sync_all()?;
+    }
+    File::open(&candidate)?.sync_all()?;
+    File::open(workspace)?.sync_all()?;
+    Ok(info)
+}
+
+// New paths only, inside the trusted workspace. Normalize inherited setgid
+// and restrictive umasks without ever granting group or other access.
+fn create_private_directory(path: &Path) -> Result<(), PackageError> {
+    DirBuilder::new().mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 fn safe_path(name: &str, directory: bool) -> Result<&str, PackageError> {

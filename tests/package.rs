@@ -1,6 +1,10 @@
+use std::fs;
 use std::io::{Cursor, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use extstream::package::validate;
+use extstream::package::{stage, validate};
 use extstream::source::{ExtensionUuid, Sha256Digest};
 use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -253,4 +257,140 @@ fn rejects_ambiguous_end_record_before_indexing() {
     bytes.extend_from_slice(b"PK\x05\x06");
     let error = validate(&bytes, digest(&bytes), &uuid(), 51).unwrap_err();
     assert_eq!(error.to_string(), "Ambiguous or missing ZIP end record");
+}
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "extstream-stage-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn stage_preserves_validated_bytes_and_normalizes_permissions() {
+    let workspace = Workspace::new();
+    // Linux directories can inherit setgid even when mkdir requests 0700.
+    fs::set_permissions(&workspace.0, fs::Permissions::from_mode(0o2700)).unwrap();
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().unix_permissions(0o644);
+    writer.start_file("nested/data", options).unwrap();
+    writer.write_all(b"resource").unwrap();
+    writer.add_directory("nested/", options).unwrap();
+    writer.start_file("metadata.json", options).unwrap();
+    writer.write_all(META.as_bytes()).unwrap();
+    writer.start_file("extension.js", options).unwrap();
+    writer.write_all(b"export default class {}").unwrap();
+    writer
+        .start_file("bin/helper", options.unix_permissions(0o755))
+        .unwrap();
+    writer.write_all(b"not executed").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let info = stage(&bytes, digest(&bytes), &uuid(), 51, &workspace.0).unwrap();
+    let root = workspace.0.join("candidate");
+    assert_eq!(info.uuid, uuid());
+    assert_eq!(
+        fs::read(root.join("metadata.json")).unwrap(),
+        META.as_bytes()
+    );
+    assert_eq!(fs::read(root.join("nested/data")).unwrap(), b"resource");
+    assert_eq!(fs::read(root.join("bin/helper")).unwrap(), b"not executed");
+    for (path, mode) in [
+        ("", 0o700),
+        ("nested", 0o700),
+        ("nested/data", 0o600),
+        ("metadata.json", 0o600),
+        ("bin/helper", 0o700),
+    ] {
+        assert_eq!(
+            fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
+    }
+    assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &workspace.0).is_err());
+    assert_eq!(fs::read(root.join("nested/data")).unwrap(), b"resource");
+}
+
+#[test]
+fn stage_rejects_invalid_package_before_creating_candidate() {
+    let workspace = Workspace::new();
+    let bytes = basic(META);
+    assert!(stage(&bytes, digest(b"wrong"), &uuid(), 51, &workspace.0).is_err());
+    assert!(stage(&bytes, digest(&bytes), &uuid(), 50, &workspace.0).is_err());
+    assert!(
+        stage(
+            &bytes,
+            digest(&bytes),
+            &"other@example.org".parse().unwrap(),
+            51,
+            &workspace.0,
+        )
+        .is_err()
+    );
+    let mut hostile = bundle(&[
+        ("metadata.json", META.as_bytes()),
+        ("extension.js", b"x"),
+        ("abcdef", b"x"),
+    ]);
+    replace_name(&mut hostile, b"abcdef", b"../bad");
+    assert!(stage(&hostile, digest(&hostile), &uuid(), 51, &workspace.0).is_err());
+    assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);
+}
+
+#[test]
+fn stage_refuses_existing_symlink_and_insecure_workspace() {
+    let workspace = Workspace::new();
+    let outside = Workspace::new();
+    fs::write(outside.0.join("sentinel"), b"unchanged").unwrap();
+    symlink(&outside.0, workspace.0.join("candidate")).unwrap();
+    let bytes = basic(META);
+    assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &workspace.0).is_err());
+    assert_eq!(fs::read(outside.0.join("sentinel")).unwrap(), b"unchanged");
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
+    let link = workspace.0.join("link");
+    symlink(&outside.0, &link).unwrap();
+    assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &link).is_err());
+    fs::set_permissions(&outside.0, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &outside.0).is_err());
+}
+
+#[test]
+fn stage_bounds_implicit_directories_before_creating_candidate() {
+    let workspace = Workspace::new();
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer.start_file("metadata.json", options).unwrap();
+    writer.write_all(META.as_bytes()).unwrap();
+    writer.start_file("extension.js", options).unwrap();
+    writer.write_all(b"x").unwrap();
+    for index in 0..2048 {
+        writer
+            .start_file(format!("dir-{index}/data"), options)
+            .unwrap();
+        writer.write_all(b"x").unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    let error = validate(&bytes, digest(&bytes), &uuid(), 51).unwrap_err();
+    assert_eq!(error.to_string(), "Too many staged filesystem entries");
+    let error = stage(&bytes, digest(&bytes), &uuid(), 51, &workspace.0).unwrap_err();
+    assert_eq!(error.to_string(), "Too many staged filesystem entries");
+    assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);
 }
