@@ -409,18 +409,22 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
     let mut after = current.clone();
     after.installed = current.previous.clone();
     after.previous = current.installed.clone();
-    let intent = Intent {
-        operation: Operation::Rollback,
-        before: current.clone(),
-        after: after.clone(),
-        candidate: candidate.clone(),
-        previous: previous.clone(),
-    };
+    let intent = extstream::transaction::rollback_intent(&current, &candidate, &previous)
+        .unwrap();
+    assert_eq!(intent.after, after);
     {
         let guard = registry.transaction().unwrap();
         begin(&guard, &intent).unwrap();
     }
+    assert_eq!(
+        extstream::transaction::inspect_recovery(&registry, &intent).unwrap(),
+        Recovery::NotApplied
+    );
     fs::write(previous.join("extension.js"), b"external edit").unwrap();
+    assert_eq!(
+        extstream::transaction::inspect_recovery(&registry, &intent).unwrap(),
+        Recovery::Conflict
+    );
     {
         let guard = registry.transaction().unwrap();
         assert!(advance(&guard, true).is_err());

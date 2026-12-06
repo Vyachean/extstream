@@ -62,7 +62,7 @@ fn verify_package_rejects_fifo_without_waiting_for_writer() {
 
 #[test]
 fn install_and_update_without_dry_run_are_not_enabled() {
-    for command in ["install", "update"] {
+    for command in ["install", "update", "rollback"] {
         let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
             .args([command, "test@example.org"])
             .output()

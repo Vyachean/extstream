@@ -22,6 +22,8 @@ Usage:
   extstream adopt <UUID>
   extstream install <UUID> --dry-run
   extstream update <UUID> --dry-run
+  extstream rollback <UUID> --dry-run
+  extstream recover --dry-run
   extstream list
   extstream check [UUID]
   extstream catalog-status <UUID>
@@ -53,6 +55,12 @@ fn main() -> ExitCode {
             if (command == "install" || command == "update") && option == "--dry-run" =>
         {
             run(preview_install(uuid, command == "update"))
+        }
+        [command, uuid, option] if command == "rollback" && option == "--dry-run" => {
+            run(preview_rollback(uuid))
+        }
+        [command, option] if command == "recover" && option == "--dry-run" => {
+            run(preview_recovery())
         }
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
@@ -372,7 +380,9 @@ fn preview_install(uuid: &OsStr, update: bool) -> Result<(), Box<dyn std::error:
         .ok_or("UUID is not registered; add its upstream source first")?;
     let paths = gnome::ExtensionPaths::resolve(&uuid)?;
     let layout = paths.installation_layout(&uuid)?;
-    let status = gnome::installed_status(&paths.user, &uuid, source.installed.as_ref())?;
+    layout.check_workspace(&uuid)?;
+    let status =
+        gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?;
     println!("Installed identity: {status}");
     let expected = if update {
         gnome::InstalledStatus::Matches
@@ -413,6 +423,67 @@ fn preview_install(uuid: &OsStr, update: bool) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+fn preview_rollback(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let registry = Registry::open_default()?;
+    if registry.pending_intent()?.is_some() {
+        return Err("Pending transaction; inspect recover --dry-run".into());
+    }
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered")?;
+    let paths = gnome::ExtensionPaths::resolve(&uuid)?;
+    let layout = paths.installation_layout(&uuid)?;
+    layout.check_workspace(&uuid)?;
+    if !source
+        .installed
+        .as_ref()
+        .is_some_and(|installed| installed.path == layout.destination)
+    {
+        return Err("Recorded destination differs from authorized layout".into());
+    }
+    let intent = extstream::transaction::rollback_intent(
+        &source,
+        &layout.staging(&uuid).join("candidate"),
+        &layout.previous(&uuid),
+    )?;
+    let installed = intent.after.installed.ok_or("No previous identity")?;
+    println!("Rollback target fingerprint: {}", installed.fingerprint);
+    println!("Rollback target provenance: {:?}", installed.asset);
+    println!("Dry run only; no extension files or tracking state changed.");
+    println!("Session safety and transaction authorization are not established.");
+    Ok(())
+}
+
+fn preview_recovery() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_default()?;
+    let Some(intent) = registry.pending_intent()? else {
+        println!("No pending transaction.");
+        return Ok(());
+    };
+    let uuid = &intent.before.uuid;
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    let layout = paths.installation_layout(uuid)?;
+    layout.check_workspace(uuid)?;
+    if intent.after.installed.as_ref().is_none_or(|installed| {
+        installed.path != layout.destination
+    }) || intent.candidate != layout.staging(uuid).join("candidate")
+        || intent.previous != layout.previous(uuid)
+    {
+        return Err("Recorded transaction paths conflict with current layout".into());
+    }
+    let action = extstream::transaction::inspect_recovery(&registry, &intent)?;
+    println!("Pending transaction: {uuid} ({:?})", intent.operation);
+    println!("Observed recovery state: {action:?}");
+    println!("Dry run only; no extension files or tracking state changed.");
+    if action == extstream::transaction::Recovery::Conflict {
+        return Err("Transaction identity conflict; preserve all trees".into());
+    }
+    Ok(())
+}
+
 fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::open_default()?;
     let sources = registry.list()?;
@@ -433,6 +504,9 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
             if installed.asset.is_none() {
                 println!("  Adopted local files; release provenance unverified");
             }
+        }
+        if let Some(previous) = &source.previous {
+            println!("  Previous fingerprint: {}", previous.fingerprint);
         }
     }
     Ok(())

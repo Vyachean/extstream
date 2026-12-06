@@ -301,7 +301,10 @@ pub fn prepare_replacement(
         || before.asset_name != target.asset_name
         || before.installed != target.installed
         || before.previous != target.previous
-        || before.installed.as_ref().is_some_and(|old| old.path != destination)
+        || before
+            .installed
+            .as_ref()
+            .is_some_and(|old| old.path != destination)
     {
         return Err("Approved source or destination changed".into());
     }
@@ -331,6 +334,43 @@ pub fn prepare_replacement(
         return Err("Prepared transaction conflicts with local files; preserve workspace".into());
     }
     Ok(intent)
+}
+
+/// Build an offline rollback intent from the recorded identities, without
+/// changing the accepted upstream baseline or touching the filesystem.
+pub fn rollback_intent(
+    before: &Source,
+    candidate: &Path,
+    previous: &Path,
+) -> Result<Intent, Box<dyn std::error::Error>> {
+    let mut after = before.clone();
+    after.installed = Some(before.previous.clone().ok_or("No recorded previous tree")?);
+    after.previous = Some(before.installed.clone().ok_or("No recorded installation")?);
+    let intent = Intent {
+        operation: Operation::Rollback,
+        before: before.clone(),
+        after,
+        candidate: candidate.to_owned(),
+        previous: previous.to_owned(),
+    };
+    if intent.classify(before, observe_intent(&intent, false)?) != Recovery::NotApplied {
+        return Err("Rollback tree identity conflict; preserve all trees".into());
+    }
+    Ok(intent)
+}
+
+/// Diagnose a pending intent without taking a write lock, syncing or changing
+/// files. The snapshot can become stale; advance always rechecks under lock.
+pub fn inspect_recovery(
+    registry: &crate::state::Registry,
+    intent: &Intent,
+) -> Result<Recovery, Box<dyn std::error::Error>> {
+    let current = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == intent.before.uuid)
+        .ok_or("Transaction source missing")?;
+    Ok(intent.classify(&current, observe_intent(intent, false)?))
 }
 
 /// Sync all initial trees before publishing an intent. The caller must

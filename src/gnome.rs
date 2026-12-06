@@ -484,7 +484,7 @@ impl ExtensionPaths {
 
 /// Proposed locations only. The directories need not exist yet. Callers must
 /// recheck immediately before mutation and separately establish session safety.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct InstallationLayout {
     pub destination: PathBuf,
     pub workspace_parent: PathBuf,
@@ -643,6 +643,52 @@ impl ExtensionPaths {
     }
 }
 
+impl InstallationLayout {
+    /// Fixed per-extension private paths; staging is created exclusively by
+    /// prepare. Previous is a sibling, never inside the staging tree.
+    pub fn workspace(&self, uuid: &ExtensionUuid) -> PathBuf {
+        self.workspace_parent.join(uuid.as_str())
+    }
+
+    pub fn staging(&self, uuid: &ExtensionUuid) -> PathBuf {
+        self.workspace(uuid).join("staging")
+    }
+
+    pub fn previous(&self, uuid: &ExtensionUuid) -> PathBuf {
+        self.workspace(uuid).join("previous")
+    }
+
+    /// Read-only check of all existing private workspace components. Missing
+    /// components remain missing; creation is a separate authorized step.
+    pub fn check_workspace(&self, uuid: &ExtensionUuid) -> Result<(), DiagnosticError> {
+        for path in [
+            self.workspace_parent.clone(),
+            self.workspace(uuid),
+            self.staging(uuid),
+        ] {
+            checked_directory(&path, false)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta)
+                    if trusted_directory(&meta)
+                        && meta.uid() == nix::unistd::geteuid().as_raw()
+                        && meta.mode() & 0o077 == 0 => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(DiagnosticError("Workspace must be private and user-owned")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare recorded logical paths against the same checked XDG base.
+    /// Do not canonicalize arbitrary untrusted installed-tree symlinks.
+    pub fn matches_destination(&self, path: &Path) -> bool {
+        checked_directory(path, true).is_ok_and(|resolved| resolved == self.destination)
+            && fs::symlink_metadata(path).is_ok_and(|meta| {
+                trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw()
+            })
+    }
+}
+
 /// This is a diagnostic snapshot, not a race-free filesystem authorization.
 /// Even a broken symlink at the final component is reported as unexpected.
 pub fn presence(path: &Path) -> io::Result<Presence> {
@@ -701,8 +747,7 @@ fn check_entrypoint(path: &Path) -> Result<(), DiagnosticError> {
 pub fn adoption_snapshot(uuid: &ExtensionUuid) -> Result<InstalledIdentity, DiagnosticError> {
     let paths = ExtensionPaths::resolve(uuid)?;
     check_ownership(&paths, catalog_status(uuid), running_extension(uuid))?;
-    let path =
-        normalized_absolute(&paths.user).map_err(|_| DiagnosticError("Invalid installed path"))?;
+    let path = paths.installation_layout(uuid)?.destination;
     installed_metadata(&path, uuid)?;
     check_entrypoint(&path)?;
     let fingerprint = fingerprint_installed(&path)
@@ -747,8 +792,16 @@ pub fn installed_status(
     if path.file_name() != Some(OsStr::new(uuid.as_str())) {
         return Err(DiagnosticError("Installed path does not match UUID"));
     }
-    if recorded.is_some_and(|record| record.path.as_os_str() != path.as_os_str()) {
-        return Ok(InstalledStatus::PathMismatch);
+    if let Some(record) = recorded {
+        if record.path != path
+            && !checked_directory(&path, true)
+                .and_then(|resolved| {
+                    checked_directory(&record.path, true).map(|recorded| resolved == recorded)
+                })
+                .unwrap_or(false)
+        {
+            return Ok(InstalledStatus::PathMismatch);
+        }
     }
     match presence(&path).map_err(|_| DiagnosticError("Cannot inspect installed path"))? {
         Presence::Missing => Ok(if recorded.is_some() {
