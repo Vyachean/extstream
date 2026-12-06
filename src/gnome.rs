@@ -209,9 +209,9 @@ pub fn shell_version() -> Result<String, DiagnosticError> {
     parse_shell_version(&reply)
 }
 
-/// Observe all logind sessions of the current user. Only explicitly
-/// recognized terminal sessions count as non-graphical. This does not prove
-/// that Shell or preferences processes are absent.
+/// Observe logind login sessions of the current user. The systemd user
+/// manager's own non-login session is not a graphical login. This does not
+/// prove that Shell or preferences processes are absent.
 pub fn session_types() -> Result<Vec<String>, DiagnosticError> {
     const LOGIN: &str = "org.freedesktop.login1";
     let reply = bus_call(
@@ -225,21 +225,19 @@ pub fn session_types() -> Result<Vec<String>, DiagnosticError> {
     let sessions = user_sessions(&reply, nix::unistd::geteuid().as_raw())?;
     let mut types = Vec::new();
     for path in &sessions {
-        let reply = bus_call(
-            "--system",
-            LOGIN,
-            path,
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            &["ss", "org.freedesktop.login1.Session", "Type"],
-        )?;
-        let kind = variant(single_reply(&reply, "v")?, "s")?
-            .as_str()
-            .ok_or_else(invalid_reply)?;
-        if kind.is_empty() || kind.len() > 32 || kind.chars().any(char::is_control) {
-            return Err(invalid_reply());
+        let property = |name: &str| {
+            bus_call(
+                "--system",
+                LOGIN,
+                path,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                &["ss", "org.freedesktop.login1.Session", name],
+            )
+        };
+        if let Some(kind) = login_session_type(&property("Class")?, &property("Type")?)? {
+            types.push(kind);
         }
-        types.push(kind.to_owned());
     }
     // Refuse a changing session list, rather than accepting a stale snapshot.
     let reply = bus_call(
@@ -254,6 +252,28 @@ pub fn session_types() -> Result<Vec<String>, DiagnosticError> {
         return Err(DiagnosticError("Logind session list changed"));
     }
     Ok(types)
+}
+
+fn login_session_type(class: &Value, kind: &Value) -> Result<Option<String>, DiagnosticError> {
+    fn session_property(reply: &Value) -> Result<&str, DiagnosticError> {
+        let value = variant(single_reply(reply, "v")?, "s")?
+            .as_str()
+            .ok_or_else(invalid_reply)?;
+        if value.is_empty() || value.len() > 32 || value.chars().any(char::is_control) {
+            return Err(invalid_reply());
+        }
+        Ok(value)
+    }
+
+    let class = session_property(class)?;
+    let kind = session_property(kind)?;
+    // Fedora 45/systemd registers user@.service as a separate session
+    // (manager/unspecified). Exclude only this exact non-login observation.
+    // Unknown classes/types must not hide potentially graphical sessions.
+    if class == "manager" && kind == "unspecified" {
+        return Ok(None);
+    }
+    Ok(Some(kind.to_owned()))
 }
 
 fn user_sessions(reply: &Value, uid: u32) -> Result<Vec<String>, DiagnosticError> {
@@ -1315,6 +1335,32 @@ mod tests {
         assert!(!relevant_process(&status("bash", 1000), 1000).unwrap());
         assert!(relevant_process("Name: gjs\nUid: invalid", 1000).is_err());
         assert!(relevant_process("Name: gjs", 1000).is_err());
+    }
+
+    #[test]
+    fn manager_session_is_not_an_interactive_login() {
+        let property = |value: &str| {
+            serde_json::json!({"type":"v","data":[{"type":"s","data":value}]})
+        };
+        assert_eq!(
+            login_session_type(&property("manager"), &property("unspecified")).unwrap(),
+            None
+        );
+        for (class, kind) in [
+            ("user", "tty"),
+            ("user", "unspecified"),
+            ("user", "wayland"),
+            ("manager", "wayland"),
+            ("unknown", "unspecified"),
+            ("background", "unspecified"),
+        ] {
+            assert_eq!(
+                login_session_type(&property(class), &property(kind)).unwrap(),
+                Some(kind.to_owned())
+            );
+        }
+        assert!(login_session_type(&property(""), &property("tty")).is_err());
+        assert!(login_session_type(&property("manager"), &serde_json::json!({})).is_err());
     }
 
     #[test]

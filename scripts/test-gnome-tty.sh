@@ -89,6 +89,12 @@ export XDG_DATA_DIRS=/usr/share
 mkdir -p "$XDG_DATA_HOME"
 namei -l "$XDG_DATA_HOME" /usr/share/gnome-shell/extensions /usr/local/share/gnome-shell/extensions || true
 systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS
+# Print the exact session classes and gate observations before mutation.
+# The user manager is registered as manager/unspecified on current systemd.
+loginctl list-sessions --no-pager
+"$HOME/extstream" doctor > "$HOME/tty-doctor.txt" 2>&1 || true
+cat "$HOME/tty-doctor.txt"
+grep -F 'Offline session candidate: true' "$HOME/tty-doctor.txt"
 if XDG_DATA_HOME="$HOME/conflicting-data" "$HOME/extstream" rollback test@example.org > "$HOME/mismatch.txt" 2>&1; then
     echo "Unexpected authorization with mismatched XDG environment"
     exit 1
