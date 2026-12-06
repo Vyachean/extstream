@@ -3,6 +3,7 @@
 pub mod github;
 pub mod gnome;
 pub mod package;
+pub mod prepare;
 pub mod source;
 pub mod state;
 

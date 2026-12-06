@@ -1,0 +1,121 @@
+use std::fs::{self, DirBuilder, Permissions};
+use std::io::{Cursor, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use extstream::prepare::{fingerprint_candidate, prepare};
+use extstream::source::{ExtensionUuid, Sha256Digest};
+use sha2::{Digest, Sha256};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+const META: &str = r#"{"uuid":"test@example.org","name":"Test","description":"Test","shell-version":["51"]}"#;
+const XML: &str = r#"<schemalist><schema id="org.example.test" path="/org/example/test/"><key name="enabled" type="b"><default>true</default></key></schema></schemalist>"#;
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "extstream-prepare-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    fn destination(&self) -> PathBuf {
+        let path = self.0.join("extensions");
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        path
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bundle(extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [("metadata.json", META.as_bytes()), ("extension.js", b"x".as_slice())]
+        .into_iter()
+        .chain(extra.iter().copied())
+    {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn digest(bytes: &[u8]) -> Sha256Digest {
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256:{hex}").parse().unwrap()
+}
+
+fn uuid() -> ExtensionUuid {
+    "test@example.org".parse().unwrap()
+}
+
+#[test]
+fn prepares_without_touching_destination_and_detects_changes() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    let bytes = bundle(&[("assets/data", b"resource")]);
+    let first = prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("first"), &destination)
+        .unwrap();
+    let second = prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("second"), &destination)
+        .unwrap();
+    assert_eq!(first.fingerprint, second.fingerprint);
+    assert_eq!(first.fingerprint, fingerprint_candidate(&first.candidate).unwrap());
+    fs::write(first.candidate.join("assets/data"), b"modified").unwrap();
+    assert_ne!(first.fingerprint, fingerprint_candidate(&first.candidate).unwrap());
+    fs::set_permissions(first.candidate.join("assets/data"), Permissions::from_mode(0o644)).unwrap();
+    assert!(fingerprint_candidate(&first.candidate).is_err());
+    symlink(&destination, second.candidate.join("link")).unwrap();
+    assert!(fingerprint_candidate(&second.candidate).is_err());
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+fn refuses_existing_workspace_and_compiled_only_schemas() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    let bytes = bundle(&[]);
+    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0, &destination).is_err());
+    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &destination.join("inside"), &destination).is_err());
+    let bytes = bundle(&[("schemas/gschemas.compiled", b"untrusted")]);
+    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("compiled"), &destination).is_err());
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "requires host glib-compile-schemas and prlimit; exercised in integration CI"]
+fn real_schema_compilation_replaces_precompiled_data_and_rejects_invalid_xml() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    let bytes = bundle(&[
+        ("schemas/org.example.test.gschema.xml", XML.as_bytes()),
+        ("schemas/gschemas.compiled", b"untrusted"),
+    ]);
+    let result = prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("valid"), &destination)
+        .unwrap();
+    let compiled = fs::read(result.candidate.join("schemas/gschemas.compiled")).unwrap();
+    assert!(!compiled.is_empty());
+    assert_ne!(compiled, b"untrusted");
+    assert_eq!(result.fingerprint, fingerprint_candidate(&result.candidate).unwrap());
+    let bytes = bundle(&[("schemas/broken.gschema.xml", b"<broken")]);
+    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("invalid"), &destination).is_err());
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}

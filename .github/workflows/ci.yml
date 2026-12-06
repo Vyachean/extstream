@@ -72,6 +72,11 @@ jobs:
             grep -F "Running GNOME Shell: unknown" "$RUNNER_TEMP/doctor.txt"
             grep -F "Extensions reported by Shell: unknown" "$RUNNER_TEMP/doctor.txt"
           '
+      - name: Compile and validate real GSettings schema fixtures
+        run: |
+          test -x /usr/bin/prlimit
+          test -x /usr/bin/glib-compile-schemas
+          cargo +stable test --locked --test prepare real_schema_compilation -- --ignored
       - name: Reject privileged execution
         run: |
           if sudo -n target/debug/extstream list; then
