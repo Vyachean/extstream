@@ -8,7 +8,7 @@ Extstream is an independent extension updater for GNOME, designed to track and i
 
 ## Supported GNOME versions
 
-Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. The published preview and unreleased mutation CLI have different verification status.
+Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. The published preview and unreleased mutation CLI have different verification status. Compatibility is defined by Linux host prerequisites, trusted user-owned XDG paths, GNOME session interfaces and filesystem capabilities; background checks additionally require systemd user units and a running notification service. Mutable and atomic desktops are design targets, not a claim that every distribution has been tested.
 
 ## Quick start
 
@@ -108,6 +108,10 @@ Omit the GNOME major to detect it from a running stable GNOME Shell; otherwise e
 Public sources work without an account or token. GitHub's anonymous quota is shared by IP address. For CI or optional authenticated access, supply a least-privilege read-only token through `EXTSTREAM_GITHUB_TOKEN` in the process environment (not a command-line argument or registry setting). Extstream sends it only to the exact HTTPS GitHub API origin, never to the release CDN or GNOME catalog. It is not saved or printed; invalid credentials fail rather than silently falling back. The per-run 60-request safety budget remains even when authenticated. Do not use a broad personal token; unset it when no longer needed.
 
 The experimental `verify-release` command takes the repository URL, numeric repository/owner/release/asset IDs, expected SHA-256, UUID and GNOME major (see `--help`). It downloads and validates the selected asset in memory; it does not save or install it. IDs and digest must be explicitly selected from trusted source information, not guessed.
+
+### Background check (unreleased development)
+
+`extstream background-check` checks up to 10 due registered sources within a 30-request background budget, attempts to preserve six requests of observed shared quota, defaults to a seven-day per-source interval (configurable to any positive whole number of hours without an artificial maximum), resumes at a persistent UUID cursor, and submits one desktop notification for newly observed newer-tag candidates. These are compared with accepted source baselines, not installed versions; packages are neither downloaded nor verified. It never installs, updates, activates, or changes extension settings. Private `background.json` and `background.lock` are separate from the source registry and transaction lock. Unchecked, failed or temporarily blocked candidates retain notification history. A notification service acknowledgement is not proof that the user saw the message; if delivery fails or state cannot be saved after delivery, a later run may repeat it. A concurrent source change detected before delivery aborts that batch; the remaining same-user race is harmless notification staleness, not installation permission. For opt-in scheduling, status, stopping, reset and removal, see [background checks](docs/background-checks.md). The example units require explicit installation and enabling; the release and Homebrew installation do not enable a timer.
 
 ### Inspect GNOME without modifying extensions
 

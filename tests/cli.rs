@@ -74,3 +74,51 @@ fn mutation_refuses_unestablished_host_bus() {
         );
     }
 }
+
+#[test]
+fn background_check_empty_registry_only_writes_background_state() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    // HOME is a private real directory; /tmp itself is intentionally not a
+    // trusted production registry ancestor, so use the test runner's home.
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-background-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let run = |state: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .arg("background-check")
+            .env("XDG_STATE_HOME", state)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_DATA_DIRS", root.join("system-data"))
+            .output()
+            .unwrap()
+    };
+    let output = run(&root.join("state"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(root.join("state/extstream/background.json").is_file());
+    assert!(!root.join("state/extstream/state.json").exists());
+    assert!(!root.join("data").exists());
+
+    let reset = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("background-reset")
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_DATA_DIRS", root.join("system-data"))
+        .output()
+        .unwrap();
+    assert!(reset.status.success(), "{reset:?}");
+    assert!(!root.join("state/extstream/state.json").exists());
+
+    // Reject state paths inside Shell directories before making any writes.
+    let overlapping = root.join("data/gnome-shell/extensions/test@example.org");
+    assert!(!run(&overlapping).status.success());
+    assert!(!overlapping.exists());
+}

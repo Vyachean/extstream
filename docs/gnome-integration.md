@@ -1,6 +1,6 @@
 # GNOME integration and release safety
 
-Status: source review completed on 2026-12-06. The v0.1.0 read-only CLI was installed through Homebrew on Bluefin x86-64, and both general and per-UUID diagnostics worked on GNOME 51.1. Development mutation and filesystem fault-injection fixtures are implemented; the full registered lifecycle is not yet verified. The following requirements are not blanket runtime guarantees.
+Status: source review completed on 2026-12-06. The v0.1.0 read-only CLI was installed through Homebrew on Bluefin x86-64, and both general and per-UUID diagnostics worked on GNOME 51.1. Development mutation and filesystem fault-injection fixtures have passed the registered GNOME lifecycle in CI; the published preview remains read-only. The following requirements are not blanket runtime guarantees.
 
 ## Upstream evidence
 
@@ -62,10 +62,10 @@ The following are required before calling installation/recovery supported:
 | Hostile packages | Traversal, symlinks, duplicate names, decompression bombs, malformed metadata, UUID mismatch, schema failures; no writes outside staging and no installed changes. |
 | External writers | Pending EGO update, duplicate system UUID, external edit, conflicting process; fail without deleting user data. |
 | Source security | Repo replacement, ownership change, changed asset, invalid digest, untrusted redirect, network interruption and rate limit; no unauthorized mutation. |
-| Distribution | Test clean mutable GNOME and Bluefin host with user-local install, no root, no layering; test x86-64 and arm64 before advertising support. |
+| Host compatibility | Test a real supported GNOME Linux session, user-owned XDG paths, required host tools and filesystem semantics; no root or package layering. Require native x86-64/ARM64 builds and distinguish actual host tests from builds. Investigate concrete mutable/atomic compatibility risks rather than requiring a named distribution. |
 | UX | Show verification level, source conflicts and activation pending separately; no notification spam or surprise activation; remove tracking without uninstall. |
 
-Implementation can proceed with pure Rust domain types, fixture-driven GitHub discovery and validation independently of the unresolved runtime tests. Do not ship the mutation backend until the relevant gates pass. Read-only runtime evidence is available for GNOME 51.1 and Bluefin; filesystem fault-injection evidence exists, but the complete registered mutation/activation lifecycle and actual power-loss guarantees are not established.
+Implementation can proceed with pure Rust domain types, fixture-driven GitHub discovery and validation independently of the unresolved runtime tests. Do not ship the mutation backend until the relevant gates pass. Read-only runtime evidence is available for GNOME 51.1 on Bluefin; the registered mutation/activation lifecycle and filesystem fault injection have passed in CI. This does not establish physical power-loss guarantees or mutation compatibility on every host.
 
 ## 6. Implemented development backend
 
@@ -88,4 +88,4 @@ Strict Rust/MSRV, live upstream/catalog, hostile ZIP including malformed ZIP64, 
 
 Evidence before simplification: [CI 47672296978](https://github.com/Vyachean/extstream/actions/runs/47672296978) passed strict Rust, MSRV, filesystem, live and advisory/license checks and the registered graphical refusal on GNOME 51.1. Its TTY login failed before executing the fixture. [CI 47679487874](https://github.com/Vyachean/extstream/actions/runs/47679487874) established a real local tty2 PAM session but exposed a production gate defect: logind also registers the user manager as manager/unspecified, preventing the prior all-tty rule. The exact non-login class/type pair is now excluded, with parser regression coverage and explicit offline diagnostics before mutation. The correction still requires CI evidence. Earlier isolated Wayland preference and unchanged-settings checks passed, but the consolidated same-user lifecycle needs new evidence. Review findings and historical development details remain in PR #25 and Git history, rather than an accumulating log here.
 
-The mandatory release gate is still open: no merge or mutation-capable release until all applicable checks pass, final full review and native preparation succeed. Manual Bluefin-specific coverage is optional; disclose unsupported/untested hosts.
+Core mutation acceptance passed in [CI 47691715226](https://github.com/Vyachean/extstream/actions/runs/47691715226) and [native preparation 47691715223](https://github.com/Vyachean/extstream/actions/runs/47691715223) before the Core CLI merge. Background checks subsequently passed [CI 47699268728](https://github.com/Vyachean/extstream/actions/runs/47699268728) on 34fe02e: actual registered GNOME 51 user timer, real notification acknowledgement, offline backoff, due and dedup checks, unchanged files/settings/source registry and guest result 0. This is headless Wayland in a mutable Fedora VM, with an accelerated timer test; not a physical desktop, suspend/resume timing, or independent ARM64 runtime proof. Each final revision must pass applicable checks, full review and native preparation. No mutation-capable release is authorized yet. Manual Bluefin-specific coverage is optional; disclose unsupported/untested hosts.

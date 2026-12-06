@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod background;
 pub mod github;
 pub mod gnome;
 pub mod package;

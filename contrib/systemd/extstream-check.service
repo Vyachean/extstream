@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Extstream sources for release candidates
+
+[Service]
+Type=oneshot
+ExecStart=/home/linuxbrew/.linuxbrew/bin/extstream background-check
+TimeoutStartSec=25min
+NoNewPrivileges=yes
+UMask=0077

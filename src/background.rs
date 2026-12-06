@@ -1,0 +1,337 @@
+//! Bounded read-only batches and notification deduplication policy.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::github::{CheckResult, CheckStatus, DiscoveryError};
+use crate::source::{ExtensionUuid, Sha256Digest};
+use crate::state::{Source, StateError};
+
+/// A normal complete check needs three API requests. Keep the existing
+/// 30-request background budget and also bound the number of sources attempted.
+const MAX_BATCH_SOURCES: usize = 10;
+
+pub struct Batch {
+    pub cursor: Option<ExtensionUuid>,
+    pub results: Vec<(ExtensionUuid, Result<CheckResult, DiscoveryError>)>,
+    pub skipped: usize,
+}
+
+/// Resume strictly after the last attempted UUID in sorted order and wrap.
+/// A deleted cursor remains a useful ordering boundary. On a failed attempt
+/// advance past that source as well, so it cannot starve the rest forever.
+/// The production caller uses one fresh, bounded Checker for the whole batch.
+pub fn check_batch(
+    sources: &[Source],
+    cursor: Option<&ExtensionUuid>,
+    mut check: impl FnMut(&Source) -> Result<CheckResult, DiscoveryError>,
+) -> Batch {
+    let mut ordered: Vec<_> = sources.iter().collect();
+    ordered.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
+    let start = cursor.map_or(0, |uuid| {
+        ordered.partition_point(|source| source.uuid.as_str() <= uuid.as_str())
+    });
+    let mut batch = Batch {
+        cursor: None,
+        results: Vec::new(),
+        skipped: sources.len(),
+    };
+    for source in ordered
+        .iter()
+        .skip(start)
+        .chain(ordered.iter().take(start))
+        .take(MAX_BATCH_SOURCES)
+    {
+        let result = check(source);
+        let stop = result.as_ref().is_err_and(DiscoveryError::stops_batch);
+        batch.cursor = Some(source.uuid.clone());
+        batch.results.push((source.uuid.clone(), result));
+        batch.skipped -= 1;
+        if stop {
+            break;
+        }
+    }
+    batch
+}
+
+pub const DEFAULT_INTERVAL_HOURS: u64 = 7 * 24;
+const RETRY_MIN: u64 = 30 * 60;
+const RETRY_MAX: u64 = 6 * 60 * 60;
+const MAX_REMOTE_DELAY: u64 = 7 * 24 * 60 * 60;
+
+const STATE_VERSION: u32 = 1;
+const MAX_NOTIFIED: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Notified {
+    uuid: ExtensionUuid,
+    key: Sha256Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checked {
+    uuid: ExtensionUuid,
+    baseline: Sha256Digest,
+    at: u64,
+    failed: bool,
+}
+
+/// Separate from source pins and transaction intents. Only successful
+/// desktop deliveries are acknowledged. Errors and unchecked sources never
+/// erase notification history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackgroundState {
+    version: u32,
+    cursor: Option<ExtensionUuid>,
+    notified: Vec<Notified>,
+    #[serde(default)]
+    checked: Vec<Checked>,
+    #[serde(default)]
+    retry_at: u64,
+    #[serde(default)]
+    retry_from: u64,
+    #[serde(default)]
+    failures: u8,
+}
+
+impl Default for BackgroundState {
+    fn default() -> Self {
+        Self {
+            version: STATE_VERSION,
+            cursor: None,
+            notified: Vec::new(),
+            checked: Vec::new(),
+            retry_at: 0,
+            retry_from: 0,
+            failures: 0,
+        }
+    }
+}
+
+pub struct Notification {
+    pub uuid: ExtensionUuid,
+    pub tag: String,
+    key: Sha256Digest,
+}
+
+impl BackgroundState {
+    pub fn cursor(&self) -> Option<&ExtensionUuid> {
+        self.cursor.as_ref()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), StateError> {
+        if self.version != STATE_VERSION
+            || self.notified.len() > MAX_NOTIFIED
+            || self.checked.len() > MAX_NOTIFIED
+            || self.failures > 5
+            || self.retry_at < self.retry_from
+            || self.retry_at - self.retry_from > MAX_REMOTE_DELAY
+        {
+            return Err(StateError::Invalid(
+                "Unsupported or oversized background state",
+            ));
+        }
+        let mut uuids = HashSet::new();
+        if self.notified.iter().any(|entry| !uuids.insert(&entry.uuid)) {
+            return Err(StateError::Invalid(
+                "Duplicate background notification UUID",
+            ));
+        }
+        uuids.clear();
+        if self.checked.iter().any(|entry| !uuids.insert(&entry.uuid)) {
+            return Err(StateError::Invalid("Duplicate background check UUID"));
+        }
+        Ok(())
+    }
+
+    /// Prune forgotten sources even when no remaining source is due.
+    pub fn prune(&mut self, sources: &[Source]) -> bool {
+        let before = self.checked.len() + self.notified.len();
+        self.checked
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        self.notified
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        self.checked.len() + self.notified.len() != before
+    }
+
+    /// Choose only due sources. A new registration or changed accepted pin
+    /// is due immediately. Backwards clock steps must not defer indefinitely.
+    pub fn due(
+        &self,
+        sources: &[Source],
+        now: u64,
+        interval_hours: u64,
+    ) -> Result<Vec<Source>, StateError> {
+        if interval_hours == 0 {
+            return Err(StateError::Invalid("Background interval must be positive"));
+        }
+        if now >= self.retry_from && now < self.retry_at {
+            return Ok(Vec::new());
+        }
+        let mut due = Vec::new();
+        for source in sources {
+            let baseline = baseline_key(source)?;
+            let entry = self
+                .checked
+                .iter()
+                .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline);
+            let is_due = entry.is_none_or(|entry| {
+                let interval = if entry.failed {
+                    RETRY_MAX
+                } else {
+                    interval_hours.saturating_mul(3600)
+                };
+                now < entry.at || now - entry.at >= interval
+            });
+            if is_due {
+                due.push(source.clone());
+            }
+        }
+        Ok(due)
+    }
+
+    /// Persist completed observations; shared transport/quota failures
+    /// defer the whole batch but leave the failed source due for later.
+    pub fn record_attempts(
+        &mut self,
+        sources: &[Source],
+        batch: &Batch,
+        now: u64,
+        quota_retry_at: Option<u64>,
+    ) -> Result<(), StateError> {
+        self.checked
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        let mut stopped = false;
+        for (uuid, result) in &batch.results {
+            if result.as_ref().is_err_and(DiscoveryError::stops_batch) {
+                stopped = true;
+                break;
+            }
+            let source = sources
+                .iter()
+                .find(|source| &source.uuid == uuid)
+                .ok_or(StateError::Invalid("Background result has no source"))?;
+            self.checked.retain(|entry| &entry.uuid != uuid);
+            self.checked.push(Checked {
+                uuid: uuid.clone(),
+                baseline: baseline_key(source)?,
+                at: now,
+                failed: result.is_err(),
+            });
+        }
+        if stopped || quota_retry_at.is_some_and(|at| at > now) {
+            self.defer(now, quota_retry_at);
+        } else {
+            self.retry_at = 0;
+            self.retry_from = 0;
+            self.failures = 0;
+        }
+        Ok(())
+    }
+
+    fn defer(&mut self, now: u64, remote: Option<u64>) {
+        let delay = (RETRY_MIN << self.failures).min(RETRY_MAX);
+        self.failures = (self.failures + 1).min(5);
+        self.retry_from = now;
+        self.retry_at = now.saturating_add(delay).max(
+            remote
+                .unwrap_or(0)
+                .min(now.saturating_add(MAX_REMOTE_DELAY)),
+        );
+    }
+
+    /// An unavailable desktop service must not consume the full normal
+    /// interval. Recheck only undelivered candidates after bounded backoff.
+    pub fn defer_notification(&mut self, pending: &[Notification], now: u64) {
+        self.checked
+            .retain(|entry| !pending.iter().any(|item| item.uuid == entry.uuid));
+        if !(now >= self.retry_from && now < self.retry_at) {
+            self.defer(now, None);
+        }
+    }
+
+    /// Reconcile a batch with the registry snapshot used to check it. Keep
+    /// per-source history rather than a batch hash: rotating subsets must not
+    /// re-notify unchanged candidates. Missing or failed results are unknown.
+    pub fn observe(
+        &mut self,
+        sources: &[Source],
+        batch: &Batch,
+    ) -> Result<Vec<Notification>, StateError> {
+        self.cursor = batch.cursor.clone();
+        self.notified
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        let mut notifications = Vec::new();
+        for (uuid, result) in &batch.results {
+            let Ok(result) = result else {
+                continue;
+            };
+            let Some(source) = sources.iter().find(|source| &source.uuid == uuid) else {
+                return Err(StateError::Invalid("Background result has no source"));
+            };
+            if result.status != CheckStatus::NewerTag {
+                // A temporarily blocked or unavailable release must not
+                // cause another notification when the same candidate returns.
+                continue;
+            }
+            let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
+                return Err(StateError::Invalid(
+                    "Background candidate has no exact identity",
+                ));
+            };
+            // Include the accepted baseline and upstream identity, not the
+            // installed fingerprint. Reusing a UUID must not inherit consent
+            // or deduplication from an unrelated source or changed release.
+            let bytes = serde_json::to_vec(&(
+                &source.repository,
+                &source.asset_name,
+                &source.release_tag,
+                source.accepted_asset,
+                tag,
+                asset,
+            ))?;
+            let key = Sha256Digest::from_bytes(Sha256::digest(bytes).into());
+            if !self
+                .notified
+                .iter()
+                .any(|entry| &entry.uuid == uuid && entry.key == key)
+            {
+                notifications.push(Notification {
+                    uuid: uuid.clone(),
+                    tag: tag.clone(),
+                    key,
+                });
+            }
+        }
+        Ok(notifications)
+    }
+
+    /// Call only after the aggregate notification was successfully delivered.
+    /// If delivery fails, retain the old acknowledgement and retry on the
+    /// source's next successful check.
+    pub fn acknowledge(&mut self, delivered: &[Notification]) {
+        for notification in delivered {
+            self.notified
+                .retain(|entry| entry.uuid != notification.uuid);
+            self.notified.push(Notified {
+                uuid: notification.uuid.clone(),
+                key: notification.key,
+            });
+        }
+    }
+}
+
+fn baseline_key(source: &Source) -> Result<Sha256Digest, StateError> {
+    let bytes = serde_json::to_vec(&(
+        &source.repository,
+        &source.asset_name,
+        &source.release_tag,
+        source.accepted_asset,
+    ))?;
+    Ok(Sha256Digest::from_bytes(Sha256::digest(bytes).into()))
+}

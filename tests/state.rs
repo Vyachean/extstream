@@ -516,3 +516,59 @@ fn refuses_transaction_if_final_registry_would_exceed_size_limit() {
     assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
     assert_eq!(fs::read(temp.state()).unwrap(), original);
 }
+
+#[test]
+fn background_state_is_private_atomic_and_independently_locked() {
+    use extstream::background::check_batch;
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let tracked = source("one@example.org");
+    registry.add(tracked.clone()).unwrap();
+    let original = fs::read(temp.state()).unwrap();
+    let session = registry.background().unwrap();
+    assert!(matches!(registry.background(), Err(StateError::Busy)));
+    assert!(registry.transaction().is_ok());
+    let mut state = session.load().unwrap();
+    let sources = registry.list().unwrap();
+    let batch = check_batch(&sources, None, |source| {
+        let mut asset = source.accepted_asset;
+        asset.release_id = 10.try_into().unwrap();
+        asset.asset_id = 11.try_into().unwrap();
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v2".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    let pending = state.observe(&sources, &batch).unwrap();
+    assert_eq!(pending.len(), 1);
+    state.acknowledge(&pending);
+    session.save(&state).unwrap();
+    drop(session);
+    let session = registry.background().unwrap();
+    let mut restored = session.load().unwrap();
+    assert_eq!(restored, state);
+    assert_eq!(restored.cursor(), Some(&tracked.uuid));
+    assert!(restored.observe(&sources, &batch).unwrap().is_empty());
+    let path = temp.0.join("extstream/background.json");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
+    drop(session);
+
+    // Unknown schemas and symlinks must not be overwritten by a normal run.
+    let invalid = br#"{"version":2,"cursor":null,"notified":[]}"#;
+    private_write(&path, invalid);
+    let session = registry.background().unwrap();
+    assert!(session.load().is_err());
+    assert_eq!(fs::read(&path).unwrap(), invalid);
+    drop(session);
+    fs::remove_file(&path).unwrap();
+    symlink(temp.state(), &path).unwrap();
+    assert!(registry.background().unwrap().load().is_err());
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
+}

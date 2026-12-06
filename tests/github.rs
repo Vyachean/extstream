@@ -276,3 +276,287 @@ fn update_target_preserves_pin_on_refusal_and_supports_rollback_baseline() {
     latest.tag = "v1.1".into();
     assert!(update_target(&pinned, &pinned.repository, &latest).is_err());
 }
+
+#[test]
+fn background_batches_are_bounded_and_fair_across_registry_changes() {
+    use extstream::background::check_batch;
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let mut sources: Vec<_> = (0..25)
+        .rev()
+        .map(|i| {
+            let mut source = pinned_source();
+            source.uuid = format!("extension-{i:02}@example.org").parse().unwrap();
+            source
+        })
+        .collect();
+    let check = |_: &extstream::state::Source| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    };
+    let first = check_batch(&sources, None, check);
+    assert_eq!(first.results.len(), 10);
+    assert_eq!(first.skipped, 15);
+    assert_eq!(
+        first.cursor.as_ref().unwrap().as_str(),
+        "extension-09@example.org"
+    );
+    sources.retain(|source| Some(&source.uuid) != first.cursor.as_ref());
+    let second = check_batch(&sources, first.cursor.as_ref(), check);
+    assert_eq!(second.results.len(), 10);
+    assert_eq!(second.skipped, 14);
+    assert_eq!(second.results[0].0.as_str(), "extension-10@example.org");
+    assert_eq!(second.results[5].0.as_str(), "extension-15@example.org");
+    assert_eq!(
+        second.cursor.as_ref().unwrap().as_str(),
+        "extension-19@example.org"
+    );
+    let third = check_batch(&sources, second.cursor.as_ref(), check);
+    assert_eq!(third.results[0].0.as_str(), "extension-20@example.org");
+    assert_eq!(third.results[5].0.as_str(), "extension-00@example.org");
+    let empty = check_batch(&[], None, check);
+    assert!(empty.cursor.is_none());
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.skipped, 0);
+}
+
+#[test]
+fn background_batches_stop_on_shared_errors_and_advance_cursor() {
+    use extstream::background::check_batch;
+    use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
+
+    let mut a = pinned_source();
+    a.uuid = "a@example.org".parse().unwrap();
+    let mut b = pinned_source();
+    b.uuid = "b@example.org".parse().unwrap();
+    let sources = [b, a];
+    for error in [
+        DiscoveryError::RateLimited,
+        DiscoveryError::BudgetExhausted,
+        DiscoveryError::Http(401),
+        DiscoveryError::Http(403),
+        DiscoveryError::Http(503),
+    ] {
+        let mut error = Some(error);
+        let batch = check_batch(&sources, None, |_| Err(error.take().unwrap()));
+        assert_eq!(batch.results.len(), 1);
+        assert_eq!(batch.skipped, 1);
+        assert_eq!(batch.cursor.as_ref().unwrap().as_str(), "a@example.org");
+        let next = check_batch(&sources, batch.cursor.as_ref(), |_| {
+            Ok(CheckResult {
+                status: CheckStatus::Unchanged,
+                latest_tag: None,
+                candidate_asset: None,
+            })
+        });
+        assert_eq!(next.results[0].0.as_str(), "b@example.org");
+        assert_eq!(next.skipped, 0);
+    }
+    let batch = check_batch(&sources, None, |_| Err(DiscoveryError::Http(404)));
+    assert_eq!(batch.results.len(), 2);
+    assert_eq!(batch.skipped, 0);
+}
+
+#[test]
+fn notification_history_tracks_exact_identity_not_rotating_batches() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
+
+    let mut a = pinned_source();
+    a.uuid = "a@example.org".parse().unwrap();
+    let mut b = pinned_source();
+    b.uuid = "b@example.org".parse().unwrap();
+    let mut state = BackgroundState::default();
+    let mut candidate = a.accepted_asset;
+    candidate.release_id = 79.try_into().unwrap();
+    candidate.asset_id = 57.try_into().unwrap();
+    let newer = |_: &extstream::state::Source| {
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v1.3".into()),
+            candidate_asset: Some(candidate),
+        })
+    };
+    let sources = [a.clone(), b.clone()];
+    let batch = check_batch(&sources, None, newer);
+    let pending = state.observe(&sources, &batch).unwrap();
+    assert_eq!(pending.len(), 2);
+    // No acknowledgement on failure, so delivery is retryable.
+    assert_eq!(state.observe(&sources, &batch).unwrap().len(), 2);
+    state.acknowledge(&pending);
+    assert!(state.observe(&sources, &batch).unwrap().is_empty());
+
+    let failed = check_batch(&sources, None, |_| Err(DiscoveryError::RateLimited));
+    assert!(state.observe(&sources, &failed).unwrap().is_empty());
+    assert!(state.observe(&sources, &batch).unwrap().is_empty());
+
+    let blocked = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::AssetUnavailable,
+            latest_tag: Some("v1.3".into()),
+            candidate_asset: None,
+        })
+    });
+    assert!(state.observe(&sources, &blocked).unwrap().is_empty());
+    assert!(state.observe(&sources, &batch).unwrap().is_empty());
+
+    // Same tag but a changed asset digest is not the same notification.
+    let changed = check_batch(&sources, None, |_| {
+        let mut result = newer(&a).unwrap();
+        result.candidate_asset.as_mut().unwrap().digest =
+            extstream::source::Sha256Digest::from_bytes([5; 32]);
+        Ok(result)
+    });
+    assert_eq!(state.observe(&sources, &changed).unwrap().len(), 2);
+
+    // Removal prunes only that source; retaining/rechecking b is silent.
+    let remaining = [b];
+    let batch_b = check_batch(&remaining, None, newer);
+    assert!(state.observe(&remaining, &batch_b).unwrap().is_empty());
+    let batch = check_batch(&sources, None, newer);
+    let pending = state.observe(&sources, &batch).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].uuid, a.uuid);
+}
+
+#[test]
+fn scheduled_checks_use_weekly_source_age_and_bounded_backoff() {
+    use extstream::background::{BackgroundState, DEFAULT_INTERVAL_HOURS, check_batch};
+    use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
+
+    let a = pinned_source();
+    let mut b = a.clone();
+    b.uuid = "second@example.org".parse().unwrap();
+    let sources = [a.clone(), b.clone()];
+    let mut state = BackgroundState::default();
+    let now = 100_000;
+    let interval = DEFAULT_INTERVAL_HOURS;
+    assert_eq!(interval, 168);
+    let check = |_: &extstream::state::Source| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    };
+    assert_eq!(state.due(&sources, now, interval).unwrap().len(), 2);
+    let batch = check_batch(&sources, None, check);
+    state.record_attempts(&sources, &batch, now, None).unwrap();
+    assert!(
+        state
+            .due(&sources, now + 604_799, interval)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state.due(&sources, now + 604_800, interval).unwrap().len(),
+        2
+    );
+    assert_eq!(state.due(&sources, now + 3600, 1).unwrap().len(), 2);
+    assert!(state.due(&sources, now, 0).is_err());
+    assert!(state.due(&sources, now + 604_800, 169).unwrap().is_empty());
+    assert!(
+        state
+            .due(&sources, now + 604_800, u64::MAX)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.due(&sources, now - 1, interval).unwrap().len(), 2);
+
+    let mut changed = b;
+    changed.release_tag = "v1.1".into();
+    let changed_sources = [a, changed.clone()];
+    assert_eq!(
+        state.due(&changed_sources, now, interval).unwrap(),
+        vec![changed.clone()]
+    );
+    let batch = check_batch(&[changed], None, |_| Err(DiscoveryError::RateLimited));
+    state
+        .record_attempts(&changed_sources, &batch, now, Some(now + 4000))
+        .unwrap();
+    assert!(
+        state
+            .due(&changed_sources, now + 3999, interval)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .due(&changed_sources, now + 4000, interval)
+            .unwrap()
+            .len(),
+        1
+    );
+    state
+        .record_attempts(&changed_sources, &batch, now + 4000, None)
+        .unwrap();
+    assert!(
+        state
+            .due(&changed_sources, now + 7599, interval)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .due(&changed_sources, now + 7600, interval)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn interrupted_notification_remains_due_without_forgetting_other_sources() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let a = pinned_source();
+    let mut b = a.clone();
+    b.uuid = "other@example.org".parse().unwrap();
+    let sources = [a.clone(), b.clone()];
+    let now = 100_000;
+    let batch = check_batch(&sources, None, |source| {
+        let mut asset = source.accepted_asset;
+        asset.release_id = 79.try_into().unwrap();
+        asset.asset_id = 57.try_into().unwrap();
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v1.3".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    let mut completed = BackgroundState::default();
+    let pending = completed.observe(&sources, &batch).unwrap();
+    completed
+        .record_attempts(&sources, &batch, now, None)
+        .unwrap();
+    let mut retry = completed.clone();
+    retry.defer_notification(&pending[..1], now);
+    let mut restored: BackgroundState =
+        serde_json::from_slice(&serde_json::to_vec(&retry).unwrap()).unwrap();
+    assert!(restored.due(&sources, now + 1799, 168).unwrap().is_empty());
+    assert_eq!(
+        restored.due(&sources, now + 1800, 168).unwrap(),
+        vec![
+            sources
+                .iter()
+                .find(|source| source.uuid == pending[0].uuid)
+                .unwrap()
+                .clone()
+        ]
+    );
+    completed.acknowledge(&pending);
+    assert!(completed.due(&sources, now + 1800, 168).unwrap().is_empty());
+    // The interrupted source was already made due by removing its check
+    // entry. Remove the OTHER source, whose completed check still exists.
+    let remaining: Vec<_> = sources
+        .iter()
+        .filter(|source| source.uuid == pending[0].uuid)
+        .cloned()
+        .collect();
+    assert!(restored.prune(&remaining));
+    assert!(!restored.prune(&remaining));
+}

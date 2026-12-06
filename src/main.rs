@@ -11,7 +11,7 @@ use extstream::source::{
 };
 use extstream::state::{Registry, RegistryTransaction, Source};
 use extstream::transaction::{self, Intent, Recovery};
-use extstream::{github, gnome, package};
+use extstream::{background, github, gnome, package};
 
 const USAGE: &str = "\
 Usage:
@@ -27,6 +27,8 @@ Usage:
   extstream recover [--dry-run]
   extstream list
   extstream check [UUID]
+  extstream background-check [--interval-hours HOURS]
+  extstream background-reset
   extstream catalog-status <UUID>
   extstream doctor [UUID]
   extstream remove <UUID> [--backup-moved]
@@ -46,6 +48,18 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
         [arg] if arg == "check" => run(check_sources(None)),
+        [arg] if arg == "background-check" => {
+            run(background_check(background::DEFAULT_INTERVAL_HOURS))
+        }
+        [command, option, hours]
+            if command == "background-check" && option == "--interval-hours" =>
+        {
+            match parse(hours) {
+                Some(hours) => run(background_check(hours)),
+                None => run(Err("Invalid background interval".into())),
+            }
+        }
+        [arg] if arg == "background-reset" => run(background_reset()),
         [command, uuid] if command == "check" => run(check_sources(Some(uuid))),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),
@@ -839,13 +853,7 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
                 failures += 1;
                 // A forbidden response may indicate a secondary rate limit.
                 // Stop rather than repeatedly requesting more resources.
-                if matches!(
-                    error,
-                    github::DiscoveryError::RateLimited
-                        | github::DiscoveryError::BudgetExhausted
-                        | github::DiscoveryError::Http(403 | 500..=599)
-                        | github::DiscoveryError::Network(_)
-                ) {
+                if error.stops_batch() {
                     break;
                 }
             }
@@ -861,6 +869,86 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
     if failures != 0 || skipped != 0 {
         return Err("Check incomplete; inspect the reported errors".into());
     }
+    Ok(())
+}
+
+fn unix_now() -> Result<u64, std::time::SystemTimeError> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
+fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_background()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    let sources = registry.list()?;
+    let pruned = state.prune(&sources);
+    let due = state.due(&sources, unix_now()?, interval_hours)?;
+    if due.is_empty() && !sources.is_empty() {
+        if pruned {
+            session.save(&state)?;
+        }
+        println!("No background checks due or checks deferred; no network requests.");
+        return Ok(());
+    }
+    let mut checker = github::Checker::background();
+    let batch = background::check_batch(&due, state.cursor(), |source| checker.check(source));
+    let failures = batch
+        .results
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .count();
+    for (uuid, result) in &batch.results {
+        match result {
+            Ok(result) => println!("{uuid}: {}", result.status),
+            Err(error) => eprintln!("{uuid}: {error}"),
+        }
+    }
+    println!(
+        "Background check: {} attempted; {failures} failed; {} deferred.",
+        batch.results.len(),
+        batch.skipped
+    );
+    // The background lock does not block manual source changes. Do not
+    // deliver candidates from a snapshot already known to be obsolete.
+    if registry.list()? != sources {
+        return Err("Source registry changed during background check; retry later".into());
+    }
+    let now = unix_now()?;
+    let pending = state.observe(&sources, &batch)?;
+    state.record_attempts(&sources, &batch, now, checker.retry_at())?;
+    // Persist a retryable state BEFORE delivery. A killed process or failed
+    // acknowledgement save must not postpone an undelivered candidate for a
+    // full normal interval. Success replaces it with the completed state.
+    if pending.is_empty() {
+        session.save(&state)?;
+    } else {
+        let mut retry = state.clone();
+        retry.defer_notification(&pending, now);
+        session.save(&retry)?;
+        for candidate in &pending {
+            println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
+        }
+        gnome::notify_candidates(pending.len())?;
+        println!("Desktop notification service acknowledged the candidate summary.");
+        state.acknowledge(&pending);
+        session.save(&state)?;
+    }
+    if failures != 0 {
+        return Err("Background check incomplete; inspect the reported errors".into());
+    }
+    Ok(())
+}
+
+fn background_reset() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_background()?;
+    let session = registry.background()?;
+    // Preserve unknown or unsafe files; this explicit reset applies only
+    // to recognized background state and never touches source pins.
+    session.load()?;
+    session.save(&background::BackgroundState::default())?;
+    println!("Background cursor and notification history reset; source registry unchanged.");
     Ok(())
 }
 

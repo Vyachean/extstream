@@ -29,6 +29,8 @@ install -m 0755 "$1" /home/extstream-ci/extstream
 install -m 0755 "$2" /home/extstream-ci/host-test
 # Test a PAM-registered compositor of the same account as the tty.
 install -m 0755 "$(dirname "$0")/test-gnome-registered.sh" /home/extstream-ci/graphical-test
+install -m 0755 "$(dirname "$0")/test-background-host.sh" /home/extstream-ci/background-host-test
+install -m 0644 "$(dirname "$0")/extstream-check.service" "$(dirname "$0")/extstream-check.timer" /home/extstream-ci/
 stop_user() {
     loginctl terminate-user extstream-ci || true
     for attempt in {1..30}; do
