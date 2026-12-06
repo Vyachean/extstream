@@ -413,7 +413,7 @@ impl RegistryTransaction<'_> {
 
     /// Publish an intent only from an observed initial state. The caller must
     /// have verified, flushed and authorized all input trees before this call.
-    pub fn record(&self, intent: &Intent, trees: Trees) -> Result<(), StateError> {
+    pub(crate) fn record(&self, intent: &Intent, trees: Trees) -> Result<(), StateError> {
         self.registry.require_no_intent()?;
         let mut data = self.registry.load()?;
         let source = Self::source(&mut data, intent)?;
@@ -428,7 +428,7 @@ impl RegistryTransaction<'_> {
 
     /// Commit only after the coordinator has synced both rename parents and
     /// verified the resulting fingerprints. The intent is deliberately retained.
-    pub fn commit(&self, trees: Trees) -> Result<(), StateError> {
+    pub(crate) fn commit(&self, trees: Trees) -> Result<(), StateError> {
         let intent = self
             .pending()?
             .ok_or(StateError::Invalid("No pending transaction"))?;
@@ -442,7 +442,7 @@ impl RegistryTransaction<'_> {
     }
 
     /// Only a fully committed and finalized filesystem state may clear intent.
-    pub fn finish(&self, trees: Trees) -> Result<(), StateError> {
+    pub(crate) fn finish(&self, trees: Trees) -> Result<(), StateError> {
         let intent = self
             .pending()?
             .ok_or(StateError::Invalid("No pending transaction"))?;

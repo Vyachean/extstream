@@ -35,7 +35,7 @@ pub struct Intent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Trees {
+pub(crate) struct Trees {
     pub destination: Option<Sha256Digest>,
     pub candidate: Option<Sha256Digest>,
     pub previous: Option<Sha256Digest>,
@@ -53,21 +53,26 @@ pub enum Recovery {
 
 impl Intent {
     fn paths_valid(&self, destination: &Path) -> bool {
-        let paths = [destination, self.candidate.as_path(), self.previous.as_path()];
+        let paths = [
+            destination,
+            self.candidate.as_path(),
+            self.previous.as_path(),
+        ];
         paths.iter().all(|path| {
             normalized_absolute(path)
                 .is_ok_and(|normalized| normalized.as_os_str() == path.as_os_str())
                 && path.file_name().is_some()
         }) && !paths.iter().enumerate().any(|(i, first)| {
-            paths.iter().skip(i + 1).any(|second| {
-                first.starts_with(second) || second.starts_with(first)
-            })
+            paths
+                .iter()
+                .skip(i + 1)
+                .any(|second| first.starts_with(second) || second.starts_with(first))
         })
     }
 
     /// Decide from complete observed registry identity and tree fingerprints,
     /// not a persisted phase flag. Conflict means preserve all existing trees.
-    pub fn classify(&self, current: &Source, trees: Trees) -> Recovery {
+    pub(crate) fn classify(&self, current: &Source, trees: Trees) -> Recovery {
         let Some(new) = self.after.installed.as_ref() else {
             return Recovery::Conflict;
         };
@@ -76,8 +81,6 @@ impl Intent {
             || self.before.uuid != self.after.uuid
             || self.before.repository != self.after.repository
             || self.before.asset_name != self.after.asset_name
-            || !normalized_absolute(&new.path)
-                .is_ok_and(|path| path.as_os_str() == new.path.as_os_str())
             || new.path.file_name() != Some(std::ffi::OsStr::new(self.after.uuid.as_str()))
             || old.is_some_and(|old| old.path != new.path || old.fingerprint == new.fingerprint)
         {
@@ -115,9 +118,6 @@ impl Intent {
 
         match self.operation {
             Operation::Replace => {
-                if old.is_none() && previous_before.is_some() {
-                    return Recovery::Conflict;
-                }
                 if before
                     && trees
                         == (Trees {
@@ -178,14 +178,28 @@ impl Intent {
 /// Observe the complete local tree. Unreadable, unexpected or modified
 /// directory types are errors; only a missing final entry means absence.
 pub fn observe_tree(path: &Path) -> Result<Option<Sha256Digest>, PackageError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fingerprint_installed(path)
-            .map(Sha256Digest::from_bytes)
-            .map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-        Ok(_) => Err(PackageError::Invalid("Unexpected transaction tree type")),
+    inspect_tree(path, false)
+}
+
+fn inspect_tree(path: &Path, sync: bool) -> Result<Option<Sha256Digest>, PackageError> {
+    let parent = open_parent(path)?;
+    let digest = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let digest = if sync {
+                sync_installed(path)?
+            } else {
+                fingerprint_installed(path)?
+            };
+            Some(Sha256Digest::from_bytes(digest))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err(PackageError::Invalid("Unexpected transaction tree type")),
+    };
+    if sync {
+        parent.sync_all()?;
     }
+    Ok(digest)
 }
 
 fn open_parent(path: &Path) -> Result<File, PackageError> {
@@ -208,7 +222,7 @@ fn open_parent(path: &Path) -> Result<File, PackageError> {
 /// are synced after the syscall; an error then means recover from the journal.
 /// Caller must hold the registry lock, have a durable intent, sync tree
 /// contents and authorize actual paths/session; not a production entrypoint.
-pub fn move_tree(
+fn move_tree(
     from: &Path,
     to: &Path,
     expected_from: Sha256Digest,
@@ -252,7 +266,7 @@ pub fn move_tree(
     Ok(())
 }
 
-fn observe_intent(intent: &Intent) -> Result<Trees, PackageError> {
+fn observe_intent(intent: &Intent, sync: bool) -> Result<Trees, PackageError> {
     let destination = &intent
         .after
         .installed
@@ -262,14 +276,10 @@ fn observe_intent(intent: &Intent) -> Result<Trees, PackageError> {
     if !intent.paths_valid(destination) {
         return Err(PackageError::Invalid("Transaction paths conflict"));
     }
-    // Verify that every parent exists, including for absent trees.
-    for path in [destination, &intent.candidate, &intent.previous] {
-        open_parent(path)?;
-    }
     Ok(Trees {
-        destination: observe_tree(destination)?,
-        candidate: observe_tree(&intent.candidate)?,
-        previous: observe_tree(&intent.previous)?,
+        destination: inspect_tree(destination, sync)?,
+        candidate: inspect_tree(&intent.candidate, sync)?,
+        previous: inspect_tree(&intent.previous, sync)?,
     })
 }
 
@@ -282,26 +292,9 @@ pub fn begin(
     if guard.pending()?.is_some() {
         return Err("Pending transaction; recover first".into());
     }
-    let observed = observe_intent(intent)?;
-    if intent.classify(&guard.current(intent)?, observed) != Recovery::NotApplied {
-        return Err("Transaction initial identity conflict".into());
-    }
-    let destination = &intent.after.installed.as_ref().ok_or("Missing target")?.path;
-    for (path, expected) in [
-        (destination, observed.destination),
-        (&intent.candidate, observed.candidate),
-        (&intent.previous, observed.previous),
-    ] {
-        if let Some(expected) = expected {
-            if Sha256Digest::from_bytes(sync_installed(path)?) != expected {
-                return Err("Transaction tree changed during sync".into());
-            }
-        }
-        open_parent(path)?.sync_all()?;
-    }
-    if observe_intent(intent)? != observed {
-        return Err("Transaction tree changed before recording intent".into());
-    }
+    // Hash and flush in one traversal. The registry compares the complete
+    // expected source under its lock before publishing the journal.
+    let observed = observe_intent(intent, true)?;
     guard.record(intent, observed)?;
     Ok(())
 }
@@ -323,37 +316,31 @@ pub fn advance(
     let destination = installed.path.as_path();
     let candidate = intent.candidate.as_path();
     let previous = intent.previous.as_path();
-    if !intent.paths_valid(destination) {
-        return Err("Transaction paths conflict".into());
-    }
-    let observe = || observe_intent(&intent);
     let current = guard.current(&intent)?;
-    let observed = observe()?;
+    // A non-resuming inspection must not apply a pending fresh operation.
+    // Recheck the observed state if a second, synced traversal is needed.
+    let inspected = if resume {
+        None
+    } else {
+        let trees = observe_intent(&intent, false)?;
+        match intent.classify(&current, trees) {
+            Recovery::NotApplied => return Ok(Recovery::NotApplied),
+            Recovery::Conflict => return Err("Transaction identity conflict; preserve all trees".into()),
+            _ => Some(trees),
+        }
+    };
+    let observed = observe_intent(&intent, true)?;
+    if inspected.is_some_and(|trees| trees != observed) {
+        return Err("Transaction tree changed during recovery".into());
+    }
     let action = intent.classify(&current, observed);
     if action == Recovery::Conflict {
         return Err("Transaction identity conflict; preserve all trees".into());
     }
-    if action == Recovery::NotApplied && !resume {
-        return Ok(action);
-    }
-
-    // Re-establish durability after a process interruption or failed fsync.
-    // Refuse to proceed if any recognized tree changes during flushing.
-    for (path, expected) in [
-        (destination, observed.destination),
-        (candidate, observed.candidate),
-        (previous, observed.previous),
-    ] {
-        if let Some(expected) = expected {
-            if Sha256Digest::from_bytes(sync_installed(path)?) != expected {
-                return Err("Transaction tree changed during sync".into());
-            }
-        }
-        open_parent(path)?.sync_all()?;
-    }
-    guard.sync()?;
-    if observe()? != observed {
-        return Err("Transaction tree changed before recovery step".into());
+    // Ensure any earlier registry rename is durable before backup cleanup or
+    // filesystem replacement. finish performs its own directory sync.
+    if action != Recovery::Finish {
+        guard.sync()?;
     }
 
     match action {
@@ -369,7 +356,7 @@ pub fn advance(
                 observed.destination,
             )?;
         }
-        Recovery::CommitRegistry => guard.commit(observe()?)?,
+        Recovery::CommitRegistry => guard.commit(observed)?,
         Recovery::RotateBackup => {
             let old = observed.candidate.ok_or("Missing old tree")?;
             move_tree(candidate, previous, old, observed.previous)?;
@@ -384,7 +371,7 @@ pub fn advance(
             fs::remove_dir_all(candidate)?;
             open_parent(candidate)?.sync_all()?;
         }
-        Recovery::Finish => guard.finish(observe()?)?,
+        Recovery::Finish => guard.finish(observed)?,
         Recovery::Conflict => unreachable!(),
     }
     Ok(action)
@@ -560,4 +547,32 @@ mod tests {
         let encoded = serde_json::to_vec(&intent).unwrap();
         assert_eq!(serde_json::from_slice::<Intent>(&encoded).unwrap(), intent);
     }
+    #[test]
+    fn atomic_exchange_refuses_unrecognized_or_existing_target() {
+        let root = std::env::temp_dir().join(format!("extstream-exchange-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(first.join("extension.js"), b"first").unwrap();
+        fs::write(second.join("extension.js"), b"second").unwrap();
+        let old = observe_tree(&first).unwrap().unwrap();
+        let new = observe_tree(&second).unwrap().unwrap();
+        assert!(move_tree(&first, &second, old, None).is_err());
+        assert!(move_tree(&first, &second, old, Some(old)).is_err());
+        assert_eq!(observe_tree(&first).unwrap(), Some(old));
+        assert_eq!(observe_tree(&second).unwrap(), Some(new));
+        move_tree(&first, &second, old, Some(new)).unwrap();
+        assert_eq!(observe_tree(&first).unwrap(), Some(new));
+        assert_eq!(observe_tree(&second).unwrap(), Some(old));
+    }
+
 }

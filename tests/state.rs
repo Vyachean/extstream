@@ -273,7 +273,7 @@ fn adoption_preserves_baseline_and_refuses_stale_or_already_managed_source() {
 
 #[test]
 fn durable_intent_serializes_tracking_and_survives_reopening() {
-    use extstream::transaction::{Intent, Operation, Trees, move_tree, observe_tree};
+    use extstream::transaction::{Intent, Operation, Recovery, advance, begin, observe_tree};
 
     let temp = Temp::new();
     let registry = temp.registry();
@@ -297,16 +297,10 @@ fn durable_intent_serializes_tracking_and_survives_reopening() {
         candidate: candidate.clone(),
         previous: temp.0.join("previous"),
     };
-    let observe = || Trees {
-        destination: observe_tree(&destination).unwrap(),
-        candidate: observe_tree(&candidate).unwrap(),
-        previous: None,
-    };
     let guard = registry.transaction().unwrap();
-    guard.record(&intent, observe()).unwrap();
-    assert!(guard.record(&intent, observe()).is_err());
-    assert!(guard.commit(observe()).is_err());
-    assert!(guard.finish(observe()).is_err());
+    begin(&guard, &intent).unwrap();
+    assert!(begin(&guard, &intent).is_err());
+    assert_eq!(advance(&guard, false).unwrap(), Recovery::NotApplied);
     assert!(matches!(
         registry.remove(&before.uuid),
         Err(StateError::Busy)
@@ -320,53 +314,30 @@ fn durable_intent_serializes_tracking_and_survives_reopening() {
     assert!(registry.add(source("two@example.org")).is_err());
     assert_eq!(registry.list().unwrap(), vec![before.clone()]);
     let guard = registry.transaction().unwrap();
-    assert!(
-        move_tree(
-            &candidate,
-            &destination,
-            Sha256Digest::from_bytes([0; 32]),
-            None
-        )
-        .is_err()
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("extension.js"), b"unrecognized").unwrap();
+    assert!(advance(&guard, true).is_err());
+    assert_eq!(
+        fs::read(destination.join("extension.js")).unwrap(),
+        b"unrecognized"
     );
-    assert!(!destination.exists());
-    move_tree(&candidate, &destination, fingerprint, None).unwrap();
+    assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
+    fs::remove_dir_all(&destination).unwrap();
+    assert_eq!(advance(&guard, true).unwrap(), Recovery::NotApplied);
     drop(guard);
     // Process interruption after the durable rename, before registry commit.
     let reopened = temp.registry();
     let guard = reopened.transaction().unwrap();
     assert_eq!(guard.pending().unwrap(), Some(intent));
-    guard.commit(observe()).unwrap();
+    assert_eq!(advance(&guard, true).unwrap(), Recovery::CommitRegistry);
     drop(guard);
     assert_eq!(reopened.list().unwrap(), vec![after.clone()]);
     assert!(reopened.pending_intent().unwrap().is_some());
     let guard = reopened.transaction().unwrap();
-    guard.finish(observe()).unwrap();
+    assert_eq!(advance(&guard, true).unwrap(), Recovery::Finish);
     drop(guard);
     assert!(reopened.pending_intent().unwrap().is_none());
     assert_eq!(reopened.list().unwrap(), vec![after]);
-}
-
-#[test]
-fn atomic_exchange_refuses_unrecognized_or_existing_target() {
-    use extstream::transaction::{move_tree, observe_tree};
-
-    let temp = Temp::new();
-    let first = temp.0.join("first");
-    let second = temp.0.join("second");
-    fs::create_dir(&first).unwrap();
-    fs::create_dir(&second).unwrap();
-    fs::write(first.join("extension.js"), b"first").unwrap();
-    fs::write(second.join("extension.js"), b"second").unwrap();
-    let old = observe_tree(&first).unwrap().unwrap();
-    let new = observe_tree(&second).unwrap().unwrap();
-    assert!(move_tree(&first, &second, old, None).is_err());
-    assert!(move_tree(&first, &second, old, Some(old)).is_err());
-    assert_eq!(observe_tree(&first).unwrap(), Some(old));
-    assert_eq!(observe_tree(&second).unwrap(), Some(new));
-    move_tree(&first, &second, old, Some(new)).unwrap();
-    assert_eq!(observe_tree(&first).unwrap(), Some(new));
-    assert_eq!(observe_tree(&second).unwrap(), Some(old));
 }
 
 #[test]
@@ -421,7 +392,10 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
         }
         assert!(registry.pending_intent().unwrap().is_none());
         assert_eq!(registry.list().unwrap(), vec![after.clone()]);
-        assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [version]);
+        assert_eq!(
+            fs::read(destination.join("extension.js")).unwrap(),
+            [version]
+        );
         assert!(!candidate.exists());
         if version > 1 {
             assert_eq!(
@@ -454,10 +428,17 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
     }
     assert_eq!(registry.list().unwrap(), vec![current]);
     assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [3]);
-    assert_eq!(fs::read(previous.join("extension.js")).unwrap(), b"external edit");
+    assert_eq!(
+        fs::read(previous.join("extension.js")).unwrap(),
+        b"external edit"
+    );
     // Restore the known fingerprint; recovery must be repeatable.
     fs::write(previous.join("extension.js"), [2]).unwrap();
-    for expected in [Recovery::NotApplied, Recovery::CommitRegistry, Recovery::Finish] {
+    for expected in [
+        Recovery::NotApplied,
+        Recovery::CommitRegistry,
+        Recovery::Finish,
+    ] {
         let reopened = temp.registry();
         let guard = reopened.transaction().unwrap();
         assert_eq!(advance(&guard, true).unwrap(), expected);
