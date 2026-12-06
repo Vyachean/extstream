@@ -181,6 +181,8 @@ jobs:
             echo "KVM device unavailable; the VM script will use TCG."
           fi
       - name: Run GNOME 51 on a Fedora 45 VM
+        env:
+          EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$(cat "$RUNNER_TEMP/host-test-build.json.executable")"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -23,6 +23,8 @@ cleanup() {
     userdel --remove extstream-ci || true
 }
 trap cleanup EXIT
+# Private file in the disposable user home; only live API commands load it.
+install -o extstream-ci -g extstream-ci -m 0600 "$3" /home/extstream-ci/.extstream-ci-token
 install -m 0755 "$1" /home/extstream-ci/extstream
 install -m 0755 "$2" /home/extstream-ci/host-test
 # Test a PAM-registered compositor of the same account as the tty.
@@ -120,7 +122,9 @@ export XDG_DATA_HOME="$HOME/live/share"
 export XDG_STATE_HOME="$HOME/live/state"
 mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 systemctl --user import-environment XDG_DATA_HOME XDG_STATE_HOME
-"$HOME/host-test" --ignored --exact host_tty_live_github --nocapture
+test -s "$HOME/.extstream-ci-token"
+EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+    "$HOME/host-test" --ignored --exact host_tty_live_github --nocapture
 touch "$HOME/host-test-passed"
 exit 0
 PROFILE

@@ -2,10 +2,16 @@
 # Run the production CLI in a real Fedora VM, not a mock host or container.
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
+umask 077
+# The workflow grants contents:read only. Never put the credential in
+# cloud-init metadata, command-line arguments, or the diagnostic directory.
+test -n "${EXTSTREAM_GITHUB_TOKEN:-}"
 root="$(mktemp -d "${RUNNER_TEMP:?}/extstream-fedora.XXXXXX")"
 logs="$RUNNER_TEMP/extstream-fedora-logs"
 mkdir -p "$logs" "$root/seed"
 trap 'rm -rf -- "$root"' EXIT
+printf '%s' "$EXTSTREAM_GITHUB_TOKEN" > "$root/seed/github-token"
+unset EXTSTREAM_GITHUB_TOKEN
 image=Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
 base=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images
 # Pinned official Fedora download: https://fedoraproject.org/cloud/download/
@@ -39,5 +45,19 @@ timeout --kill-after=15s 38m qemu-system-x86_64 "${accel[@]}" \
     -drive "file=$root/$image,format=qcow2,if=virtio" \
     -drive "file=$root/seed.iso,format=raw,media=cdrom,readonly=on" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
-    </dev/null 2>&1 | tee "$logs/serial.txt"
+    </dev/null 2>&1 |
+    python3 -u -c '
+import pathlib, sys
+token = pathlib.Path(sys.argv[1]).read_bytes()
+assert token
+leaked = False
+for line in sys.stdin.buffer:
+    if token in line:
+        leaked = True
+        line = line.replace(token, b"[REDACTED CI TOKEN]")
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+if leaked:
+    raise SystemExit("Credential appeared in guest output; redacted, failing CI")
+' "$root/seed/github-token" | tee "$logs/serial.txt"
 tr -d '\r' < "$logs/serial.txt" | grep -Fx 'EXTSTREAM_GUEST_RESULT=0'
