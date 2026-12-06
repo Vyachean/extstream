@@ -172,3 +172,48 @@ fn accepts_deflated_bundle_and_rejects_inconsistent_local_header() {
     bytes[start] = b'X';
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
 }
+
+#[test]
+fn rejects_corrupt_entry_data_even_with_matching_archive_digest() {
+    let mut bytes = bundle(&[
+        ("metadata.json", META.as_bytes()),
+        ("extension.js", b"unique-entry-payload"),
+    ]);
+    let start = bytes
+        .windows(b"unique-entry-payload".len())
+        .position(|part| part == b"unique-entry-payload")
+        .unwrap();
+    bytes[start] ^= 1;
+    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
+}
+
+#[test]
+fn rejects_duplicate_required_metadata_fields() {
+    let meta = META.replace(
+        "\"uuid\":\"test@example.org\"",
+        "\"uuid\":\"test@example.org\",\"uuid\":\"other@example.org\"",
+    );
+    let bytes = basic(&meta);
+    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
+}
+
+#[test]
+fn rejects_too_many_entries() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..4097 {
+        writer
+            .start_file(
+                format!("entry-{index}"),
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
+}
+
+#[test]
+fn rejects_archive_over_compressed_limit() {
+    let bytes = vec![0; extstream::package::MAX_ARCHIVE_BYTES as usize + 1];
+    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
+}

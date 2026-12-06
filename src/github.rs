@@ -8,11 +8,11 @@ use std::time::Duration;
 use serde::Deserialize;
 use ureq::tls::{RootCerts, TlsConfig};
 
+use crate::package::MAX_ARCHIVE_BYTES;
 use crate::source::{AssetIdentity, RepositoryIdentity, RepositoryUrl, Sha256Digest};
 
 const API: &str = "https://api.github.com";
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
-const MAX_ZIP_SIZE: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum DiscoveryError {
@@ -116,6 +116,11 @@ pub fn parse_repository(
     requested: &RepositoryUrl,
     data: &[u8],
 ) -> Result<RepositoryIdentity, DiscoveryError> {
+    if data.len() as u64 > MAX_RESPONSE {
+        return Err(DiscoveryError::Invalid(
+            "GitHub API response exceeds size limit",
+        ));
+    }
     let raw: RepositoryResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
     let canonical: RepositoryUrl = format!("https://github.com/{}", raw.full_name)
         .parse()
@@ -140,6 +145,11 @@ pub fn parse_repository(
 /// Decode the latest stable release selected by GitHub, not necessarily the
 /// greatest semantic version. Return candidates, never choose an asset.
 pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
+    if data.len() as u64 > MAX_RESPONSE {
+        return Err(DiscoveryError::Invalid(
+            "GitHub API response exceeds size limit",
+        ));
+    }
     let raw: ReleaseResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
     if raw.draft || raw.prerelease || raw.tag_name.is_empty() {
         return Err(DiscoveryError::Invalid(
@@ -156,7 +166,7 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
         if asset.state != "uploaded"
             || !asset.name.to_ascii_lowercase().ends_with(".zip")
             || asset.size == 0
-            || asset.size > MAX_ZIP_SIZE
+            || asset.size > MAX_ARCHIVE_BYTES
         {
             continue;
         }

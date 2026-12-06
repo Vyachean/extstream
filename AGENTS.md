@@ -10,3 +10,9 @@ Read README.md, docs/design.md and SECURITY.md before making implementation chan
 - Once a Cargo project exists, use cargo fmt --check, cargo clippy --all-targets -- -D warnings and cargo test as baseline checks. Report checks that could not run.
 - Keep user-facing documentation accurate about implemented versus planned features. Record unresolved security and compatibility issues explicitly.
 - Keep changes focused and reviewable. Do not publish releases or change repository settings unless requested.
+
+## Mandatory review gate
+
+Before moving to the next implementation stage or merging a logical change, review the complete current codebase and the proposed diff, not just CI results. Examine architecture and unnecessary abstractions, correctness and error paths, security/trust boundaries, dependency and license changes, resource limits, regression risks, UX, documentation and test coverage. Record concrete findings with severity, fix material issues and add regression tests. Run the locked CI suite, declared minimum Rust version check and dependency advisory audit; do not merge while relevant checks fail or blocking findings remain. Distinguish confirmed defects from risks and untested assumptions. Do not claim a security audit or runtime guarantee from a source review alone.
+
+Use a focused PR per logical change and squash merge only after the review gate. Do not start a new stage on top of an unresolved blocking PR.

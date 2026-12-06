@@ -6,10 +6,15 @@ use std::process::ExitCode;
 use extstream::source::{ExtensionUuid, RepositoryUrl, Sha256Digest};
 use extstream::{github, package};
 
-const USAGE: &str = "Usage: extstream <inspect-source|discover> <https://github.com/OWNER/REPOSITORY>\n\
-                    inspect-source: validate URL locally\n\
-                    discover: inspect the latest stable GitHub release; no installation\n\
-                    verify-package <ZIP> <sha256:DIGEST> <UUID> <GNOME_MAJOR>: read-only validation";
+const USAGE: &str = "\
+Usage:
+  extstream inspect-source <GITHUB_URL>
+  extstream discover <GITHUB_URL>
+  extstream verify-package <ZIP> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
+  extstream --version
+
+All commands are read-only. GitHub URLs must be HTTPS repository URLs.
+verify-package validates a local archive against the supplied digest, UUID and major.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
