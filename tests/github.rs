@@ -1,0 +1,95 @@
+use extstream::github::{parse_release, parse_repository};
+use extstream::source::RepositoryUrl;
+use serde_json::json;
+
+fn source() -> RepositoryUrl {
+    "https://github.com/example/extension".parse().unwrap()
+}
+
+fn repository() -> serde_json::Value {
+    json!({"id": 12, "full_name": "Example/Extension", "private": false, "owner": {"id": 34, "login": "Example"}})
+}
+
+fn asset() -> serde_json::Value {
+    json!({"id": 56, "name": "extension.zip", "state": "uploaded", "size": 1024, "digest": format!("sha256:{}", "ab".repeat(32))})
+}
+
+fn release(assets: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({"id": 78, "tag_name": "v1.2", "draft": false, "prerelease": false, "immutable": true, "assets": assets})
+}
+
+fn bytes(value: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap()
+}
+
+#[test]
+fn repository_requires_matching_public_identity() {
+    let mut data = repository();
+    let result = parse_repository(&source(), &bytes(&data)).unwrap();
+    assert_eq!(result.repository_id.get(), 12);
+    assert_eq!(result.owner_id.get(), 34);
+    data["private"] = json!(true);
+    assert!(parse_repository(&source(), &bytes(&data)).is_err());
+    data = repository();
+    data["owner"]["login"] = json!("different");
+    assert!(parse_repository(&source(), &bytes(&data)).is_err());
+    data = repository();
+    data["full_name"] = json!("different/extension");
+    assert!(parse_repository(&source(), &bytes(&data)).is_err());
+    data = repository();
+    data["id"] = json!(0);
+    assert!(parse_repository(&source(), &bytes(&data)).is_err());
+}
+
+#[test]
+fn returns_multiple_candidates_without_guessing() {
+    let mut second = asset();
+    second["id"] = json!(57);
+    second["name"] = json!("another.ZIP");
+    second["digest"] = json!(null);
+    let result = parse_release(&bytes(&release(vec![asset(), second]))).unwrap();
+    assert_eq!(result.tag, "v1.2");
+    assert!(result.immutable);
+    assert_eq!(result.assets.len(), 2);
+    assert_eq!(result.assets[0].identity(result.id).unwrap().asset_id.get(), 56);
+    assert!(result.assets[1].identity(result.id).is_none());
+}
+
+#[test]
+fn excludes_non_zip_unfinished_empty_and_oversized_assets() {
+    let mut entries = Vec::new();
+    for (id, field, value) in [
+        (1, "name", json!("source.tar.gz")),
+        (2, "state", json!("starter")),
+        (3, "size", json!(0)),
+        (4, "size", json!(32 * 1024 * 1024 + 1)),
+    ] {
+        let mut entry = asset();
+        entry["id"] = json!(id);
+        entry[field] = value;
+        entries.push(entry);
+    }
+    assert!(parse_release(&bytes(&release(entries))).unwrap().assets.is_empty());
+}
+
+#[test]
+fn rejects_unsafe_or_inconsistent_release_data() {
+    for (field, value) in [
+        ("name", json!("../extension.zip")),
+        ("name", json!("bad\n.zip")),
+        ("digest", json!("sha256:bad")),
+        ("id", json!(0)),
+    ] {
+        let mut entry = asset();
+        entry[field] = value;
+        assert!(parse_release(&bytes(&release(vec![entry]))).is_err());
+    }
+    assert!(parse_release(&bytes(&release(vec![asset(), asset()]))).is_err());
+    let mut data = release(vec![]);
+    data["prerelease"] = json!(true);
+    assert!(parse_release(&bytes(&data)).is_err());
+    data["prerelease"] = json!(false);
+    data["draft"] = json!(true);
+    assert!(parse_release(&bytes(&data)).is_err());
+    assert!(parse_release(b"not json").is_err());
+}
