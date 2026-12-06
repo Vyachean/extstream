@@ -140,6 +140,7 @@ fn bus_call(
     args: &[&str],
 ) -> Result<Value, DiagnosticError> {
     let mut child = Command::new("/usr/bin/busctl")
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .args([
             scope,
             "--json=short",

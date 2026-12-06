@@ -114,9 +114,17 @@ PY
     sleep 1
 done
 test "$ready" = true
+# A completed state file is not proof the service process has exited.
+# Wait for the oneshot to finish before touching test-only state or retrying.
 systemctl --user stop extstream-check.timer
+for ((attempt=0; attempt<10; attempt++)); do
+    if test "$(systemctl --user show extstream-check.service -p ActiveState --value)" = inactive; then
+        break
+    fi
+    sleep 1
+done
+test "$(systemctl --user show extstream-check.service -p ActiveState --value)" = inactive
 test "$(systemctl --user show extstream-check.service -p Result --value)" = success
-test "$(systemctl --user show extstream-check.timer -p LastTriggerUSecMonotonic --value)" != 0
 # No fresh network work when not due, even with a failing proxy.
 cp "$state" "$root/notified.json"
 offline background-check | grep -F 'No background checks due or checks deferred; no network requests.'

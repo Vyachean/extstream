@@ -549,12 +549,14 @@ fn interrupted_notification_remains_due_without_forgetting_other_sources() {
         ]
     );
     completed.acknowledge(&pending);
-    assert!(
-        completed
-            .due(&sources, now + 1800, 168)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(restored.prune(&[a]));
-    assert!(!restored.prune(&sources[..1]));
+    assert!(completed.due(&sources, now + 1800, 168).unwrap().is_empty());
+    // The interrupted source was already made due by removing its check
+    // entry. Remove the OTHER source, whose completed check still exists.
+    let remaining: Vec<_> = sources
+        .iter()
+        .filter(|source| source.uuid == pending[0].uuid)
+        .cloned()
+        .collect();
+    assert!(restored.prune(&remaining));
+    assert!(!restored.prune(&remaining));
 }
