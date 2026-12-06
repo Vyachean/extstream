@@ -25,7 +25,7 @@ ExecStart=
 ExecStart=/home/linuxbrew/.linuxbrew/bin/extstream background-check --interval-hours 48
 ```
 
-Use `systemctl --user edit extstream-check.service` and your actual stable absolute executable path. Manual `extstream check` remains independent of the schedule. A batch uses at most 30 API requests and tries to leave six requests of the observed shared quota untouched. A large registry is checked incrementally; a target interval is not a guarantee. The oneshot service retains its 25-minute hard ceiling. No new daemon or root privileges are needed.
+Use `systemctl --user edit extstream-check.service` and your actual stable absolute executable path. Manual `extstream check` remains independent of the schedule. A batch checks up to ten due sources and uses at most 30 API requests and tries to leave six requests of the observed shared quota untouched. A large registry is checked incrementally; a target interval is not a guarantee. The oneshot service retains its 25-minute hard ceiling. No new daemon or root privileges are needed.
 
 ## Check, diagnose, stop
 

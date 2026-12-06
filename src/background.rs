@@ -10,8 +10,8 @@ use crate::source::{ExtensionUuid, Sha256Digest};
 use crate::state::{Source, StateError};
 
 /// A normal complete check needs three API requests. Keep the existing
-/// 60-request checker budget and also bound the number of sources attempted.
-const MAX_BATCH_SOURCES: usize = 20;
+/// 30-request background budget and also bound the number of sources attempted.
+const MAX_BATCH_SOURCES: usize = 10;
 
 pub struct Batch {
     pub cursor: Option<ExtensionUuid>,

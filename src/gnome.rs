@@ -204,7 +204,7 @@ fn single_reply<'a>(value: &'a Value, kind: &str) -> Result<&'a Value, Diagnosti
 /// desktop notification service. No markup from upstream metadata, activation
 /// of a service, actions, or installed-file changes.
 pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
-    if count == 0 || count > 20 {
+    if count == 0 || count > 10 {
         return Err(DiagnosticError("Invalid notification candidate count"));
     }
     let runtime = format!("/run/user/{}", nix::unistd::geteuid().as_raw());

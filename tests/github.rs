@@ -298,19 +298,25 @@ fn background_batches_are_bounded_and_fair_across_registry_changes() {
         })
     };
     let first = check_batch(&sources, None, check);
-    assert_eq!(first.results.len(), 20);
-    assert_eq!(first.skipped, 5);
+    assert_eq!(first.results.len(), 10);
+    assert_eq!(first.skipped, 15);
     assert_eq!(
         first.cursor.as_ref().unwrap().as_str(),
-        "extension-19@example.org"
+        "extension-09@example.org"
     );
     sources.retain(|source| Some(&source.uuid) != first.cursor.as_ref());
     let second = check_batch(&sources, first.cursor.as_ref(), check);
-    assert_eq!(second.results.len(), 20);
-    assert_eq!(second.skipped, 4);
-    assert_eq!(second.results[0].0.as_str(), "extension-20@example.org");
-    assert_eq!(second.results[5].0.as_str(), "extension-00@example.org");
-    assert_eq!(second.cursor.unwrap().as_str(), "extension-14@example.org");
+    assert_eq!(second.results.len(), 10);
+    assert_eq!(second.skipped, 14);
+    assert_eq!(second.results[0].0.as_str(), "extension-10@example.org");
+    assert_eq!(second.results[5].0.as_str(), "extension-15@example.org");
+    assert_eq!(
+        second.cursor.as_ref().unwrap().as_str(),
+        "extension-19@example.org"
+    );
+    let third = check_batch(&sources, second.cursor.as_ref(), check);
+    assert_eq!(third.results[0].0.as_str(), "extension-20@example.org");
+    assert_eq!(third.results[5].0.as_str(), "extension-00@example.org");
     let empty = check_batch(&[], None, check);
     assert!(empty.cursor.is_none());
     assert!(empty.results.is_empty());
