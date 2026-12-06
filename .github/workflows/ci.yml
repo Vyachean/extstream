@@ -118,7 +118,7 @@ jobs:
       - name: Test real ext4 and btrfs mounts
         run: bash scripts/test-filesystems.sh
 
-  gnome_wayland:
+  gnome_46_compatibility:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -126,12 +126,31 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo +stable build --locked
-      - name: Install real GNOME Shell and software renderer
+      - name: Install GNOME 46 and software renderer
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gnome-shell gnome-shell-extension-prefs gnome-session-bin dbus-x11 libgl1-mesa-dri gir1.2-adw-1
+          gnome-shell --version | grep -E '^GNOME Shell 46([.]|$)'
       - name: Exercise GNOME Wayland diagnostics
-        run: bash scripts/test-gnome-wayland.sh "$PWD/target/debug/extstream"
+        run: |
+          umask 077
+          bash scripts/test-gnome-wayland.sh "$PWD/target/debug/extstream"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gnome-46-diagnostics
+          path: ${{ runner.temp }}/extstream-gnome-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gnome_51:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --locked
       - name: Build host lifecycle fixture
         run: |
           cargo +stable test --locked --test prepare --no-run --message-format=json > "$RUNNER_TEMP/host-test-build.json"
@@ -147,13 +166,17 @@ jobs:
           else:
               raise SystemExit("Missing host fixture executable")
           PY
-      - name: Exercise CLI in registered local tty
-        run: bash scripts/test-gnome-tty.sh "$PWD/target/debug/extstream" "$(cat "$RUNNER_TEMP/host-test-build.json.executable")"
+      - name: Install VM tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+      - name: Run GNOME 51 on a Fedora 45 VM
+        run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$(cat "$RUNNER_TEMP/host-test-build.json.executable")"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: gnome-wayland-diagnostics
-          path: ${{ runner.temp }}/extstream-gnome-logs/
+          name: gnome-51-diagnostics
+          path: ${{ runner.temp }}/extstream-fedora-logs/
           if-no-files-found: ignore
           retention-days: 7
 

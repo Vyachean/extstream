@@ -623,3 +623,90 @@ fn host_tty_rollback_and_recover() {
     assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [1]);
     assert_eq!(enabled(), before_settings);
 }
+
+#[test]
+#[ignore = "requires GNOME 51 in disposable real host tty; exercised by Fedora CI"]
+fn host_tty_live_github() {
+    use extstream::gnome;
+    use extstream::state::{InstalledIdentity, Registry};
+    use std::process::{Command, Stdio};
+
+    let binary = std::env::var_os("EXTSTREAM_HOST_TEST_BINARY").expect("CI host binary");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    assert_eq!(gnome::offline_major().unwrap(), 51);
+    assert_eq!(
+        PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
+        home.join("live/share")
+    );
+    let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
+    let url = "https://github.com/Vyachean/gnome-extension-transcode-searchapp";
+    let run = |args: &[&str], answer: &[u8]| {
+        let mut child = Command::new(&binary)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        let output = child.wait_with_output().unwrap();
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{args:?}");
+    };
+    let registry = Registry::open_default().unwrap();
+    assert!(registry.list().unwrap().is_empty());
+    run(&["add", url, "51"], b"y\n");
+    let registered = registry.list().unwrap().pop().unwrap();
+    let layout = gnome::ExtensionPaths::resolve(&uuid)
+        .unwrap()
+        .installation_layout(&uuid)
+        .unwrap();
+    run(&["install", uuid.as_str()], b"n\n");
+    assert!(!layout.destination.exists());
+    run(&["install", uuid.as_str()], b"y\n");
+    let installed = registry.list().unwrap().pop().unwrap();
+    assert_eq!(installed.accepted_asset, registered.accepted_asset);
+    assert!(installed.installed.is_some());
+    let verified = fingerprint_installed(&layout.destination).unwrap();
+    assert_eq!(
+        installed.installed.as_ref().unwrap().fingerprint,
+        Sha256Digest::from_bytes(verified)
+    );
+    // The source has only one stable release today. Seed an explicitly
+    // adopted local tree to exercise update to the accepted real GitHub pin.
+    // Do not fabricate a second published stable version.
+    registry.remove(&uuid).unwrap();
+    let marker = layout.destination.join("extstream-ci-local-marker");
+    fs::write(&marker, b"local fixture").unwrap();
+    run(&["add", url, "51"], b"y\n");
+    let source = registry.list().unwrap().pop().unwrap();
+    assert_eq!(source.accepted_asset, installed.accepted_asset);
+    let local = Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
+    registry
+        .adopt(
+            &source,
+            InstalledIdentity {
+                path: layout.destination.clone(),
+                fingerprint: local,
+                asset: None,
+            },
+        )
+        .unwrap();
+    run(&["update", uuid.as_str()], b"y\n");
+    assert!(!marker.exists());
+    assert_eq!(fingerprint_installed(&layout.destination).unwrap(), verified);
+    assert_eq!(
+        registry.list().unwrap()[0]
+            .previous
+            .as_ref()
+            .unwrap()
+            .fingerprint,
+        local
+    );
+    run(&["rollback", uuid.as_str()], b"y\n");
+    assert_eq!(fs::read(marker).unwrap(), b"local fixture");
+    assert_eq!(fingerprint_installed(&layout.previous(&uuid)).unwrap(), verified);
+    assert!(registry.pending_intent().unwrap().is_none());
+}

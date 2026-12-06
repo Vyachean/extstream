@@ -26,6 +26,7 @@ sudo install -m 0755 "$2" /home/extstream-ci/host-test
 # A login shell executes the fixture after PAM creates the real session.
 sudo tee /home/extstream-ci/.bash_profile >/dev/null <<'PROFILE'
 set -euo pipefail
+umask 077
 export EXTSTREAM_HOST_TEST_BINARY="$HOME/extstream"
 loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p TTY
 systemctl --user is-system-running || true
@@ -46,6 +47,15 @@ fi
 cat "$HOME/mismatch.txt"
 grep -F 'TTY and systemd user manager XDG_DATA_HOME differ' "$HOME/mismatch.txt"
 "$HOME/host-test" --ignored --exact host_tty_rollback_and_recover --nocapture
+if gnome-shell --version | grep -Eq '^GNOME Shell 51([.]|$)'; then
+    # Fresh data and state for real upstream CLI tests. No mock transport,
+    # no GitHub credentials passed to the guest and no package code executed.
+    export XDG_DATA_HOME="$HOME/live/share"
+    export XDG_STATE_HOME="$HOME/live/state"
+    mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+    systemctl --user import-environment XDG_DATA_HOME XDG_STATE_HOME
+    "$HOME/host-test" --ignored --exact host_tty_live_github --nocapture
+fi
 touch "$HOME/host-test-passed"
 exit 0
 PROFILE
