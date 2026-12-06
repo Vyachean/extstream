@@ -1,5 +1,5 @@
-//! Local source registry. This records user-approved source pins, not installed
-//! extensions. The private state directory is trusted against same-user writers.
+//! Local source registry: approved source pins and optional installed identity.
+//! The private state directory is trusted against same-user writers.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, valid_asset_name};
+use crate::package::normalized_absolute;
+use crate::source::{
+    AssetIdentity, ExtensionUuid, RepositoryIdentity, Sha256Digest, valid_asset_name,
+};
 
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
@@ -78,6 +81,18 @@ pub struct Source {
     pub asset_name: String,
     pub release_tag: String,
     pub accepted_asset: AssetIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<InstalledIdentity>,
+}
+
+/// A recorded local tree, distinct from a checked release baseline. A missing
+/// asset means explicitly adopted files with unverified release provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledIdentity {
+    pub path: PathBuf,
+    pub fingerprint: Sha256Digest,
+    pub asset: Option<AssetIdentity>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +130,14 @@ impl Data {
                 return Err(StateError::Invalid(
                     "Invalid registered release or asset name",
                 ));
+            }
+            if source.installed.as_ref().is_some_and(|installed| {
+                !normalized_absolute(&installed.path)
+                    .is_ok_and(|path| path.as_os_str() == installed.path.as_os_str())
+                    || installed.path.file_name()
+                        != Some(std::ffi::OsStr::new(source.uuid.as_str()))
+            }) {
+                return Err(StateError::Invalid("Invalid recorded installed path"));
             }
         }
         Ok(())
@@ -161,6 +184,11 @@ impl Registry {
 
     /// Call only after the user explicitly approved the verified source.
     pub fn add(&self, source: Source) -> Result<(), StateError> {
+        if source.installed.is_some() {
+            return Err(StateError::Invalid(
+                "Registration cannot record installed files",
+            ));
+        }
         let _lock = self.lock()?;
         let mut data = self.load()?;
         if data.sources.iter().any(|item| item.uuid == source.uuid) {

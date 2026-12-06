@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use extstream::prepare::{fingerprint_candidate, prepare};
+use extstream::prepare::{fingerprint_candidate, fingerprint_installed, prepare};
 use extstream::source::{ExtensionUuid, Sha256Digest};
 use sha2::{Digest, Sha256};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -98,6 +98,10 @@ fn prepares_without_touching_destination_and_detects_changes() {
     assert_eq!(first.fingerprint, second.fingerprint);
     assert_eq!(
         first.fingerprint,
+        fingerprint_installed(&first.candidate).unwrap()
+    );
+    assert_eq!(
+        first.fingerprint,
         fingerprint_candidate(&first.candidate).unwrap()
     );
     fs::write(first.candidate.join("assets/data"), b"modified").unwrap();
@@ -105,12 +109,27 @@ fn prepares_without_touching_destination_and_detects_changes() {
         first.fingerprint,
         fingerprint_candidate(&first.candidate).unwrap()
     );
+    fs::write(first.candidate.join("assets/data"), b"resource").unwrap();
+    assert_eq!(
+        first.fingerprint,
+        fingerprint_installed(&first.candidate).unwrap()
+    );
     fs::set_permissions(
         first.candidate.join("assets/data"),
         Permissions::from_mode(0o644),
     )
     .unwrap();
     assert!(fingerprint_candidate(&first.candidate).is_err());
+    assert_ne!(
+        first.fingerprint,
+        fingerprint_installed(&first.candidate).unwrap()
+    );
+    fs::set_permissions(
+        first.candidate.join("assets/data"),
+        Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    assert!(fingerprint_installed(&first.candidate).is_err());
     symlink(&destination, second.candidate.join("link")).unwrap();
     assert!(fingerprint_candidate(&second.candidate).is_err());
     assert_eq!(fs::read_dir(destination).unwrap().count(), 0);

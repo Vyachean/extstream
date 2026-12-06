@@ -11,7 +11,10 @@ use serde_json::Value;
 
 use serde::Deserialize;
 
+use crate::package::normalized_absolute;
+use crate::prepare::fingerprint_installed;
 use crate::source::ExtensionUuid;
+use crate::state::InstalledIdentity;
 
 const CATALOG: &str = "https://extensions.gnome.org/api/v1/extensions";
 const MAX_RESPONSE: u64 = 256 * 1024;
@@ -400,6 +403,65 @@ pub fn presence(path: &Path) -> io::Result<Presence> {
         Ok(_) => Ok(Presence::Unexpected),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Presence::Missing),
         Err(error) => Err(error),
+    }
+}
+
+/// Installed ownership diagnostics; never grants mutation permission.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstalledStatus {
+    Absent,
+    Unmanaged,
+    Matches,
+    Changed,
+    MissingRecorded,
+    PathMismatch,
+}
+
+impl fmt::Display for InstalledStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "no installed files recorded or found",
+            Self::Unmanaged => "installed files not adopted or managed",
+            Self::Matches => "matches recorded local fingerprint",
+            Self::Changed => "conflict: installed files changed",
+            Self::MissingRecorded => "conflict: recorded installation missing",
+            Self::PathMismatch => "conflict: installed path differs from record",
+        })
+    }
+}
+
+pub fn installed_status(
+    path: &Path,
+    uuid: &ExtensionUuid,
+    recorded: Option<&InstalledIdentity>,
+) -> Result<InstalledStatus, DiagnosticError> {
+    let path = normalized_absolute(path).map_err(|_| DiagnosticError("Invalid installed path"))?;
+    if path.file_name() != Some(OsStr::new(uuid.as_str())) {
+        return Err(DiagnosticError("Installed path does not match UUID"));
+    }
+    if recorded.is_some_and(|record| record.path.as_os_str() != path.as_os_str()) {
+        return Ok(InstalledStatus::PathMismatch);
+    }
+    match presence(&path).map_err(|_| DiagnosticError("Cannot inspect installed path"))? {
+        Presence::Missing => Ok(if recorded.is_some() {
+            InstalledStatus::MissingRecorded
+        } else {
+            InstalledStatus::Absent
+        }),
+        Presence::Unexpected => Err(DiagnosticError("Unexpected installed path type")),
+        Presence::Directory => {
+            let Some(record) = recorded else {
+                return Ok(InstalledStatus::Unmanaged);
+            };
+            installed_metadata(&path, uuid)?;
+            let fingerprint = fingerprint_installed(&path)
+                .map_err(|_| DiagnosticError("Cannot fingerprint installed tree"))?;
+            Ok(if &fingerprint == record.fingerprint.as_bytes() {
+                InstalledStatus::Matches
+            } else {
+                InstalledStatus::Changed
+            })
+        }
     }
 }
 

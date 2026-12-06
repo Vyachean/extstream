@@ -175,19 +175,32 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
 
 /// Hash a private candidate's relative paths, file types, normalized modes,
 /// sizes and contents in deterministic order, including empty directories.
-/// Sync the same tree before returning. Not an installed-tree scanner or a
-/// race-free proof against writers with access to the workspace.
+/// Sync the same tree before returning. Not a race-free proof against writers.
 pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
+    fingerprint(root, true)
+}
+
+/// Read-only fingerprint for user-owned installed files. Accept ordinary
+/// non-writable-by-others modes; hash exact modes so permission edits differ.
+/// The same digest format is used for candidates and installed trees. This
+/// snapshot is not permission to replace files or proof of source provenance.
+pub fn fingerprint_installed(root: &Path) -> Result<[u8; 32], PackageError> {
+    fingerprint(root, false)
+}
+
+fn fingerprint(root: &Path, candidate: bool) -> Result<[u8; 32], PackageError> {
     if nix::unistd::geteuid().is_root() {
         return Err(invalid("Extstream must not run as root"));
     }
     let root = normalized_absolute(root)?;
-    owned_directory(&root, true)?;
+    let meta = owned_directory(&root, candidate)?;
     let mut hash = Sha256::new();
     hash.update(b"extstream-candidate-v1\0");
     let mut budget = Budget {
         entries: 0,
         bytes: 0,
+        device: meta.dev(),
+        candidate,
     };
     visit(&root, Path::new(""), &mut budget, &mut hash, 0)?;
     Ok(hash.finalize().into())
@@ -196,6 +209,8 @@ pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
 struct Budget {
     entries: usize,
     bytes: u64,
+    device: u64,
+    candidate: bool,
 }
 
 fn visit(
@@ -216,13 +231,23 @@ fn visit(
     }
     let meta = fs::symlink_metadata(&path)?;
     let mode = meta.mode() & 0o7777;
-    if meta.uid() != nix::unistd::geteuid().as_raw() {
-        return Err(invalid("Unexpected candidate owner"));
+    if meta.uid() != nix::unistd::geteuid().as_raw() || meta.dev() != budget.device {
+        return Err(invalid("Unexpected tree owner or filesystem"));
     }
+    let directory_mode = if budget.candidate {
+        mode == 0o700
+    } else {
+        mode & 0o7022 == 0 && mode & 0o500 == 0o500
+    };
+    let file_mode = if budget.candidate {
+        matches!(mode, 0o600 | 0o700)
+    } else {
+        mode & 0o7022 == 0 && mode & 0o400 != 0
+    };
     hash.update((name.len() as u64).to_be_bytes());
     hash.update(name);
     hash.update(mode.to_be_bytes());
-    if meta.is_dir() && mode == 0o700 {
+    if meta.is_dir() && directory_mode {
         hash.update(b"D");
         let mut children = Vec::new();
         for item in fs::read_dir(&path)? {
@@ -236,8 +261,10 @@ fn visit(
         for child in children {
             visit(root, &relative.join(child), budget, hash, depth + 1)?;
         }
-        File::open(path)?.sync_all()?;
-    } else if meta.is_file() && matches!(mode, 0o600 | 0o700) && meta.nlink() == 1 {
+        if budget.candidate {
+            File::open(path)?.sync_all()?;
+        }
+    } else if meta.is_file() && file_mode && meta.nlink() == 1 {
         let remaining = MAX_EXPANDED_BYTES - budget.bytes;
         if meta.len() > remaining {
             return Err(invalid("Candidate byte limit exceeded"));
@@ -272,11 +299,23 @@ fn visit(
             }
             hash.update(&buf[..count]);
         }
-        if read != meta.len() {
-            return Err(invalid("Candidate file size changed"));
+        let after = file.metadata()?;
+        if read != meta.len()
+            || after.len() != opened.len()
+            || after.mode() != opened.mode()
+            || after.nlink() != opened.nlink()
+            || after.uid() != opened.uid()
+            || after.mtime() != opened.mtime()
+            || after.mtime_nsec() != opened.mtime_nsec()
+            || after.ctime() != opened.ctime()
+            || after.ctime_nsec() != opened.ctime_nsec()
+        {
+            return Err(invalid("Tree file changed during fingerprint"));
         }
         budget.bytes += read;
-        file.sync_all()?;
+        if budget.candidate {
+            file.sync_all()?;
+        }
     } else {
         return Err(invalid("Unexpected candidate type or permissions"));
     }

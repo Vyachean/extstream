@@ -4,8 +4,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use extstream::source::{AssetIdentity, RepositoryIdentity};
-use extstream::state::{Registry, Source, StateError};
+use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
+use extstream::state::{InstalledIdentity, Registry, Source, StateError};
 
 struct Temp(PathBuf);
 
@@ -56,6 +56,7 @@ fn source(uuid: &str) -> Source {
             asset_id: 4.try_into().unwrap(),
             digest: format!("sha256:{}", "ab".repeat(32)).parse().unwrap(),
         },
+        installed: None,
     }
 }
 
@@ -203,4 +204,33 @@ fn remove_unknown_source_does_not_create_registry() {
         Err(StateError::NotRegistered)
     ));
     assert!(!temp.0.join("extstream").exists());
+}
+
+#[test]
+fn installed_identity_is_separate_and_registration_cannot_set_it() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut original = source("one@example.org");
+    let installed = InstalledIdentity {
+        path: temp.0.join("one@example.org"),
+        fingerprint: Sha256Digest::from_bytes([7; 32]),
+        asset: None,
+    };
+    original.installed = Some(installed.clone());
+    assert!(registry.add(original.clone()).is_err());
+    assert!(!temp.state().exists());
+    original.installed = None;
+    registry.add(original.clone()).unwrap();
+    let old: serde_json::Value = serde_json::from_slice(&fs::read(temp.state()).unwrap()).unwrap();
+    assert!(old["sources"][0].get("installed").is_none());
+    let mut new = old;
+    new["sources"][0]["installed"] = serde_json::to_value(installed.clone()).unwrap();
+    private_write(&temp.state(), &serde_json::to_vec(&new).unwrap());
+    original.installed = Some(installed);
+    assert_eq!(registry.list().unwrap(), vec![original]);
+    registry.add(source("two@example.org")).unwrap();
+    assert!(registry.list().unwrap()[0].installed.is_some());
+    new["sources"][0]["installed"]["path"] = serde_json::json!("/wrong@example.org");
+    private_write(&temp.state(), &serde_json::to_vec(&new).unwrap());
+    assert!(registry.list().is_err());
 }
