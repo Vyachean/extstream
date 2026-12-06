@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use extstream::source::{
     AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
 };
-use extstream::state::{Registry, RegistryTransaction, Source};
+use extstream::state::{MAX_PORTABLE_BYTES, PortableConfig, Registry, RegistryTransaction, Source};
 use extstream::transaction::{self, Intent, Recovery};
 use extstream::{background, github, gnome, package};
 
@@ -26,6 +26,8 @@ Usage:
   extstream rollback <UUID> [--dry-run]
   extstream recover [--dry-run]
   extstream list
+  extstream export
+  extstream import <JSON> [GNOME_MAJOR]
   extstream check [UUID]
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
@@ -47,6 +49,11 @@ fn main() -> ExitCode {
     }
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
+        [arg] if arg == "export" => run(export_sources()),
+        [command, path] if command == "import" => run(import_sources(Path::new(path), None)),
+        [command, path, major] if command == "import" => {
+            run(import_sources(Path::new(path), Some(major)))
+        }
         [arg] if arg == "check" => run(check_sources(None)),
         [arg] if arg == "background-check" => {
             run(background_check(background::DEFAULT_INTERVAL_HOURS))
@@ -261,8 +268,7 @@ fn prompt(message: &str) -> Result<String, io::Error> {
     Ok(answer.trim().to_owned())
 }
 
-fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
-    let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
+fn registration_major(major: Option<&OsStr>) -> Result<u32, Box<dyn std::error::Error>> {
     let major: u32 = match major {
         Some(value) => parse(value).ok_or("Invalid GNOME major")?,
         None => match gnome::shell_version()
@@ -279,6 +285,88 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     if major < 45 {
         return Err("Unsupported GNOME major".into());
     }
+    Ok(major)
+}
+
+fn export_sources() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_default()?;
+    let bytes = PortableConfig::from_sources(&registry.list()?).encode()?;
+    io::stdout().lock().write_all(&bytes)?;
+    Ok(())
+}
+
+fn import_sources(path: &Path, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
+    let config = PortableConfig::decode(&read_bounded_file(path, MAX_PORTABLE_BYTES)?)?;
+    let registry = Registry::open_background()?;
+    let current = registry.list()?;
+    let additions = config.new_sources(&current)?;
+    if additions.is_empty() {
+        println!("No new sources; registry unchanged.");
+        return Ok(());
+    }
+    let major = registration_major(major)?;
+    println!(
+        "Verifying {} new source(s). No extensions will be installed.",
+        additions.len()
+    );
+    for source in &additions {
+        println!(
+            "Source: {} ({}, repository {}, owner {})",
+            source.uuid,
+            source.repository.url,
+            source.repository.repository_id,
+            source.repository.owner_id
+        );
+        // Validate the exact historical pin, not whatever is latest today.
+        let (verified, _) = github::download_registered(source, major)?;
+        require_catalog_absence(&source.uuid)?;
+        println!(
+            "Verified: {:?}, asset {:?} (release {}, asset {}, SHA-256 {})",
+            verified.release_tag,
+            verified.asset_name,
+            source.accepted_asset.release_id,
+            source.accepted_asset.asset_id,
+            source.accepted_asset.digest
+        );
+    }
+    println!(
+        "Integrity checked; publisher authenticity and extension code safety are not established."
+    );
+    if !prompt("Trust and register all verified new sources for tracking? [y/N] ")?
+        .eq_ignore_ascii_case("y")
+    {
+        println!("Cancelled; no sources registered.");
+        return Ok(());
+    }
+    // The confirmation wait is unbounded. Recheck exact identity and
+    // catalog absence before the single registry commit, without retaining
+    // or downloading every archive again.
+    for source in &additions {
+        github::recheck_registered_identity(source)?;
+        require_catalog_absence(&source.uuid)?;
+    }
+    let writer = Registry::open_background()?;
+    writer.import_verified(&current, &additions)?;
+    println!(
+        "Registered {} source(s). No extensions were installed.",
+        additions.len()
+    );
+    Ok(())
+}
+
+fn require_catalog_absence(uuid: &ExtensionUuid) -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::catalog_status(uuid)? == gnome::CatalogStatus::Listed {
+        return Err(
+            "UUID is listed in the official GNOME catalog; use the official update mechanism"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
+    let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
+    let major = registration_major(major)?;
     let (repository, release) = github::discover(&url)?;
     println!(
         "Source: {} (repository {}, owner {})",
@@ -315,12 +403,7 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
         .ok_or("Selected ZIP has no published SHA-256")?;
     let verified = github::inspect_release(&repository, asset, major)?;
     let info = verified.package;
-    if gnome::catalog_status(&info.uuid)? == gnome::CatalogStatus::Listed {
-        return Err(
-            "UUID is listed in the official GNOME catalog; use the official update mechanism"
-                .into(),
-        );
-    }
+    require_catalog_absence(&info.uuid)?;
     println!("Verified release: {:?}", verified.release_tag);
     println!("Verified archive: {:?} ({})", info.name, info.uuid);
     println!(
@@ -965,12 +1048,16 @@ fn remove_source(uuid: &OsStr, backup_moved: bool) -> Result<(), Box<dyn std::er
 }
 
 fn read_package(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded_file(path, package::MAX_ARCHIVE_BYTES)
+}
+
+fn read_bounded_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     // Reject special files before opening; nonblocking/no-follow also protect
     // against a final-component replacement between metadata and open.
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Expected a regular ZIP file",
+            "Expected a regular input file",
         ));
     }
     let file = std::fs::OpenOptions::new()
@@ -978,15 +1065,20 @@ fn read_package(path: &Path) -> io::Result<Vec<u8>> {
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > package::MAX_ARCHIVE_BYTES {
+    if !metadata.is_file() || metadata.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Expected a regular ZIP file within the size limit",
+            "Expected a regular input file within the size limit",
         ));
     }
     let mut bytes = Vec::new();
-    file.take(package::MAX_ARCHIVE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Input file exceeds size limit",
+        ));
+    }
     Ok(bytes)
 }
 

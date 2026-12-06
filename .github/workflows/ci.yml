@@ -244,6 +244,26 @@ jobs:
           cmp "$XDG_STATE_HOME/before.json" "$XDG_STATE_HOME/extstream/state.json"
           target/debug/extstream remove transcode-appsearch@vyachean.github.io
           target/debug/extstream list | grep -F 'No registered sources.'
+      - name: Live portable configuration roundtrip
+        env:
+          EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          export XDG_STATE_HOME="$(mktemp -d "$HOME/.extstream-portable.XXXXXX")"
+          export XDG_DATA_HOME="$XDG_STATE_HOME/data"
+          export XDG_DATA_DIRS="$XDG_STATE_HOME/system-data"
+          trap 'rm -rf "$XDG_STATE_HOME"' EXIT
+          printf 'y\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
+          target/debug/extstream export > "$XDG_STATE_HOME/sources.json"
+          target/debug/extstream remove transcode-appsearch@vyachean.github.io
+          target/debug/extstream export > "$XDG_STATE_HOME/empty.json"
+          printf 'n\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
+          target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
+          printf 'y\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
+          target/debug/extstream export | cmp "$XDG_STATE_HOME/sources.json" -
+          cp "$XDG_STATE_HOME/extstream/state.json" "$XDG_STATE_HOME/before.json"
+          target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
+          cmp "$XDG_STATE_HOME/before.json" "$XDG_STATE_HOME/extstream/state.json"
+          test ! -e "$XDG_DATA_HOME"
 
   live_discovery:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

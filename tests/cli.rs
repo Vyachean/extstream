@@ -122,3 +122,57 @@ fn background_check_empty_registry_only_writes_background_state() {
     assert!(!run(&overlapping).status.success());
     assert!(!overlapping.exists());
 }
+
+#[test]
+fn portable_empty_import_and_malformed_file_do_not_write_registry() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-portable-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_extstream"));
+        command
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_DATA_DIRS", root.join("system-data"));
+        command
+    };
+    let output = command().arg("export").output().unwrap();
+    assert!(output.status.success());
+    let config = root.join("sources.json");
+    fs::write(&config, &output.stdout).unwrap();
+    let result = command().arg("import").arg(&config).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(!root.join("state").exists());
+    fs::write(&config, b"{invalid").unwrap();
+    assert!(
+        !command()
+            .arg("import")
+            .arg(&config)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let link = root.join("link.json");
+    std::os::unix::fs::symlink(&config, &link).unwrap();
+    assert!(
+        !command()
+            .arg("import")
+            .arg(&link)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!root.join("state").exists());
+}

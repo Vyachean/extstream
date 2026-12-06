@@ -376,6 +376,34 @@ impl Registry {
         self.save(&data)
     }
 
+    /// Atomically add explicitly approved and independently verified sources.
+    /// The caller must not pass unverified portable proposals.
+    pub fn import_verified(
+        &self,
+        expected: &[Source],
+        additions: &[Source],
+    ) -> Result<(), StateError> {
+        if additions
+            .iter()
+            .any(|source| source.installed.is_some() || source.previous.is_some())
+        {
+            return Err(StateError::Invalid("Import cannot record installed files"));
+        }
+        if additions.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        self.require_no_intent()?;
+        let mut data = self.load()?;
+        if data.sources != expected {
+            return Err(StateError::Invalid(
+                "Source registry changed; review import again",
+            ));
+        }
+        data.sources.extend_from_slice(additions);
+        self.save(&data)
+    }
+
     /// Record an explicitly approved local snapshot, not verified upstream
     /// provenance. Compare the complete source pin under the existing lock.
     /// The caller must confirm the snapshot and recheck local/catalog conflicts.

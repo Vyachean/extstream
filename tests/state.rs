@@ -573,7 +573,6 @@ fn background_state_is_private_atomic_and_independently_locked() {
     assert_eq!(fs::read(temp.state()).unwrap(), original);
 }
 
-
 #[test]
 fn portable_roundtrip_excludes_local_identity_and_preserves_existing_state() {
     use extstream::state::PortableConfig;
@@ -594,7 +593,12 @@ fn portable_roundtrip_excludes_local_identity_and_preserves_existing_state() {
             .unwrap()
     );
     let json = String::from_utf8(bytes.clone()).unwrap();
-    for excluded in ["installed", "previous", "/home/local/private", "fingerprint"] {
+    for excluded in [
+        "installed",
+        "previous",
+        "/home/local/private",
+        "fingerprint",
+    ] {
         assert!(!json.contains(excluded));
     }
     let decoded = PortableConfig::decode(&bytes).unwrap();
@@ -637,4 +641,51 @@ fn portable_rejects_untrusted_fields_duplicates_and_oversized_input() {
     assert!(PortableConfig::decode(&serde_json::to_vec(&duplicate).unwrap()).is_err());
     assert!(PortableConfig::decode(&vec![b' '; MAX_PORTABLE_BYTES as usize + 1]).is_err());
     assert!(PortableConfig::decode(b"{invalid").is_err());
+}
+
+#[test]
+fn portable_import_is_atomic_and_refuses_stale_snapshot_or_local_identity() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let first = source("one@example.org");
+    let second = source("two@example.org");
+    let third = source("three@example.org");
+    registry.add(first.clone()).unwrap();
+    let snapshot = registry.list().unwrap();
+    let original = fs::read(temp.state()).unwrap();
+    let guard = registry.transaction().unwrap();
+    assert!(matches!(
+        registry.import_verified(&snapshot, std::slice::from_ref(&second)),
+        Err(StateError::Busy)
+    ));
+    drop(guard);
+    let mut invalid = third.clone();
+    invalid.installed = Some(InstalledIdentity {
+        path: "/home/local/three@example.org".into(),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: None,
+    });
+    assert!(
+        registry
+            .import_verified(&snapshot, &[second.clone(), invalid])
+            .is_err()
+    );
+    assert!(
+        registry
+            .import_verified(&snapshot, &[second.clone(), first.clone()])
+            .is_err()
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
+    registry.add(third.clone()).unwrap();
+    let after = fs::read(temp.state()).unwrap();
+    assert!(
+        registry
+            .import_verified(&snapshot, std::slice::from_ref(&second))
+            .is_err()
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), after);
+    registry
+        .import_verified(&[first.clone(), third.clone()], std::slice::from_ref(&second))
+        .unwrap();
+    assert_eq!(registry.list().unwrap(), vec![first, third, second]);
 }
