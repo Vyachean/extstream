@@ -1103,8 +1103,15 @@ mod tests {
 
     #[test]
     fn process_status_checks_user_and_preferences() {
-        let status = |name: &str, uid: u32| format!("Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
-        for name in ["gnome-shell", "gnome-shell-ext", "gjs", "gjs-console", "gnome-extension"] {
+        let status =
+            |name: &str, uid: u32| format!("Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+        for name in [
+            "gnome-shell",
+            "gnome-shell-ext",
+            "gjs",
+            "gjs-console",
+            "gnome-extension",
+        ] {
             assert!(relevant_process(&status(name, 1000), 1000).unwrap());
             assert!(!relevant_process(&status(name, 1001), 1000).unwrap());
         }

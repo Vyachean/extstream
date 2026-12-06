@@ -31,6 +31,27 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable build --locked
+      # Reuse the already tested binary for real-host diagnostics. This is
+      # not a release build and must never be published as a release.
+      - name: Package host-test binary
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          out="$RUNNER_TEMP/extstream-host-test"
+          mkdir -p "$out"
+          install -m 0755 target/debug/extstream "$out/extstream"
+          git rev-parse HEAD > "$out/BUILD_COMMIT"
+          printf '%s\n' "$PR_HEAD" > "$out/PR_HEAD"
+          (cd "$out" && sha256sum extstream > SHA256SUMS)
+          tar -C "$out" -czf "$RUNNER_TEMP/extstream-host-test.tar.gz" extstream BUILD_COMMIT PR_HEAD SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+        with:
+          name: extstream-host-test-x86_64
+          path: ${{ runner.temp }}/extstream-host-test.tar.gz
+          if-no-files-found: error
+          retention-days: 7
 
   msrv:
     runs-on: ubuntu-latest
