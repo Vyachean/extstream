@@ -29,14 +29,18 @@ fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
         pending: vec![root.join("pending")],
     };
     let absent = Ok(CatalogStatus::NotFound);
-    assert!(check_ownership(&paths, absent, Ok(None)).is_ok());
-    assert!(check_ownership(&paths, Ok(CatalogStatus::Listed), Ok(None)).is_err());
-    assert!(check_ownership(&paths, Err(CatalogError), Ok(None)).is_err());
+    assert!(check_ownership(&paths, absent, Ok(None), false).is_ok());
+    assert!(check_ownership(&paths, Ok(CatalogStatus::Listed), Ok(None), false).is_err());
+    assert!(check_ownership(&paths, Err(CatalogError), Ok(None), false).is_err());
+    assert!(check_ownership(&paths, Err(CatalogError), Ok(None), true).is_ok());
+    assert!(check_ownership(&paths, Ok(CatalogStatus::Listed), Ok(None), true).is_err());
     symlink(root.join("missing"), &paths.pending[0]).unwrap();
-    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(None)).is_err());
+    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(None), false).is_err());
+    assert!(check_ownership(&paths, Err(CatalogError), Ok(None), true).is_err());
     fs::remove_file(&paths.pending[0]).unwrap();
     fs::create_dir(&paths.system[0]).unwrap();
-    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(None)).is_err());
+    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(None), false).is_err());
+    assert!(check_ownership(&paths, Err(CatalogError), Ok(None), true).is_err());
     fs::remove_dir(&paths.system[0]).unwrap();
     let info = RunningExtension {
         path: path.clone(),
@@ -47,7 +51,7 @@ fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
         version: None,
         version_name: None,
     };
-    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(Some(info))).is_err());
+    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(Some(info)), false).is_err());
     for (system, pending_update, path_matches, allowed) in [
         (false, Some(false), true, true),
         (true, Some(false), true, false),
@@ -68,7 +72,7 @@ fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
             version_name: None,
         };
         assert_eq!(
-            check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(Some(info))).is_ok(),
+            check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(Some(info)), false).is_ok(),
             allowed
         );
     }

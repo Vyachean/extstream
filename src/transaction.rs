@@ -1,4 +1,4 @@
-//! Transaction intent and recovery decisions. No production file mutation yet.
+//! Durable transaction intent, checked tree transitions and recovery decisions.
 //! An observation of absence is valid only after checking the actual path.
 //! Unreadable/unrecognized trees must never be mapped to absence.
 
@@ -23,7 +23,7 @@ pub enum Operation {
     Refresh,
 }
 
-/// One durable intent will identify both registry states and every tree.
+/// One durable intent identifies both registry states and every tree.
 /// The prior backup fingerprint must come from a verified local record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

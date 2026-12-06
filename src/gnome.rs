@@ -1026,17 +1026,20 @@ pub fn presence(path: &Path) -> io::Result<Presence> {
 
 /// Refuse observed catalog, system or official-update conflicts. This is a
 /// snapshot of the resolved paths, not proof of a safe session or authority
-/// to replace files. Unknown I/O or remote status is an error, not absence.
+/// to replace files. Unknown local observations always fail. Only explicit
+/// rollback of a recorded tree may tolerate unknown remote catalog status.
 pub fn check_ownership(
     paths: &ExtensionPaths,
     catalog: Result<CatalogStatus, CatalogError>,
     running: Result<Option<RunningExtension>, DiagnosticError>,
+    allow_unknown_catalog: bool,
 ) -> Result<(), DiagnosticError> {
     match catalog {
         Ok(CatalogStatus::NotFound) => {}
         Ok(CatalogStatus::Listed) => {
             return Err(DiagnosticError("UUID listed in official catalog"));
         }
+        Err(_) if allow_unknown_catalog => {}
         Err(_) => return Err(DiagnosticError("Official catalog status unknown")),
     }
     for path in paths.system.iter().chain(&paths.pending) {
@@ -1070,7 +1073,12 @@ fn check_entrypoint(path: &Path) -> Result<(), DiagnosticError> {
 /// Create a read-only snapshot for explicit adoption. Not a mutation gate.
 pub fn adoption_snapshot(uuid: &ExtensionUuid) -> Result<InstalledIdentity, DiagnosticError> {
     let paths = ExtensionPaths::resolve(uuid)?;
-    check_ownership(&paths, catalog_status(uuid), running_extension(uuid))?;
+    check_ownership(
+        &paths,
+        catalog_status(uuid),
+        running_extension(uuid),
+        false,
+    )?;
     let path = paths.installation_layout(uuid)?.destination;
     installed_metadata(&path, uuid)?;
     check_entrypoint(&path)?;

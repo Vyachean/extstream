@@ -409,7 +409,7 @@ fn install_source(
     if status != expected {
         return Err("Installed files conflict with requested operation; inspect doctor".into());
     }
-    check_operation_ownership(&paths, &uuid, dry_run)?;
+    check_operation_ownership(&paths, &uuid, dry_run, false)?;
     let target = if update {
         let (repository, release) = github::discover(&source.repository.url)?;
         github::update_target(&source, &repository, &release)?
@@ -449,9 +449,9 @@ fn install_source(
     guard.check_layout(&layout)?;
     ensure_current(&registry, &guard, &source)?;
     github::recheck_registered(&target, verified.notes.as_deref())?;
-    authorize_layout(&uuid, &layout, major)?;
+    authorize_layout(&uuid, &layout, major, false)?;
     layout.allocate(&uuid)?;
-    authorize_layout(&uuid, &layout, major)?;
+    authorize_layout(&uuid, &layout, major, false)?;
     let intent = transaction::prepare_replacement(
         &source,
         &target,
@@ -461,7 +461,7 @@ fn install_source(
         &layout.staging(&uuid),
         &layout.previous(&uuid),
     )?;
-    authorize_layout(&uuid, &layout, major)?;
+    authorize_layout(&uuid, &layout, major, false)?;
     transaction::begin(&guard, &intent)?;
     complete_transaction(&guard, &intent, &layout, major)
 }
@@ -504,7 +504,7 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
     {
         return Err("Recorded destination differs from authorized layout".into());
     }
-    check_operation_ownership(&paths, &uuid, dry_run)?;
+    check_operation_ownership(&paths, &uuid, dry_run, true)?;
     let previous = layout.previous(&uuid);
     check_compatible_tree(&previous, &uuid, major)?;
     let intent = extstream::transaction::rollback_intent(
@@ -524,6 +524,7 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
         println!("Dry run only; no extension files or tracking state changed.");
         return Ok(());
     }
+    println!("Rollback may proceed if remote catalog status is unknown; known listings still block it.");
     if !prompt("Exchange the installed and previous trees? [y/N] ")?.eq_ignore_ascii_case("y") {
         println!("Cancelled; no extension files changed.");
         return Ok(());
@@ -532,7 +533,7 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;
     ensure_current(&registry, &guard, &source)?;
-    authorize_layout(&uuid, &layout, major)?;
+    authorize_layout(&uuid, &layout, major, true)?;
     transaction::begin(&guard, &intent)?;
     complete_transaction(&guard, &intent, &layout, major)
 }
@@ -584,6 +585,9 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let major = operation_major(false)?;
+    if intent.operation == transaction::Operation::Rollback {
+        println!("Rollback may proceed if remote catalog status is unknown; known listings still block it.");
+    }
     if !prompt("Resume this recorded transaction? [y/N] ")?.eq_ignore_ascii_case("y") {
         println!("Cancelled; journal and all trees preserved.");
         return Ok(());
@@ -653,6 +657,7 @@ fn check_operation_ownership(
     paths: &gnome::ExtensionPaths,
     uuid: &ExtensionUuid,
     dry_run: bool,
+    allow_unknown_catalog: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let running = if dry_run && gnome::shell_version().is_ok() {
         gnome::running_extension(uuid)
@@ -663,7 +668,12 @@ fn check_operation_ownership(
         // This is used only after the separate offline authorization.
         Ok(None)
     };
-    gnome::check_ownership(paths, gnome::catalog_status(uuid), running)?;
+    let catalog = gnome::catalog_status(uuid);
+    let unknown = catalog.is_err();
+    gnome::check_ownership(paths, catalog, running, allow_unknown_catalog)?;
+    if unknown {
+        eprintln!("Official catalog status unknown; only the recorded local rollback is authorized.");
+    }
     Ok(())
 }
 
@@ -671,9 +681,10 @@ fn authorize_layout(
     uuid: &ExtensionUuid,
     layout: &gnome::InstallationLayout,
     major: u32,
+    allow_unknown_catalog: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = gnome::ExtensionPaths::resolve(uuid)?;
-    check_operation_ownership(&paths, uuid, false)?;
+    check_operation_ownership(&paths, uuid, false, allow_unknown_catalog)?;
     authorize_local_layout(uuid, layout, major)
 }
 
@@ -716,7 +727,8 @@ fn complete_transaction(
     let uuid = &intent.before.uuid;
     // Complete already-applied states without a network dependency. The
     // non-resuming path can never replace live files. Initial application
-    // still requires fresh catalog, session and compatibility authorization.
+    // still requires fresh session and compatibility authorization, plus
+    // catalog authorization (unknown remote status only for rollback).
     for _ in 0..6 {
         authorize_local_layout(uuid, layout, major)?;
         guard.check_layout(layout)?;
@@ -725,7 +737,12 @@ fn complete_transaction(
         }
         let action = transaction::advance(guard, false)?;
         let action = if action == Recovery::NotApplied {
-            authorize_layout(uuid, layout, major)?;
+            authorize_layout(
+                uuid,
+                layout,
+                major,
+                intent.operation == transaction::Operation::Rollback,
+            )?;
             guard.check_layout(layout)?;
             let target = match intent.operation {
                 transaction::Operation::Rollback => &intent.previous,
