@@ -430,12 +430,12 @@ pub fn check_ownership(
             ));
         }
     }
-    if let Some(info) = running? {
-        if info.system || info.path != paths.user || info.pending_update != Some(false) {
-            return Err(DiagnosticError(
-                "Shell ownership, path or update flag conflicts or is unknown",
-            ));
-        }
+    if running?.is_some_and(|info| {
+        info.system || info.path != paths.user || info.pending_update != Some(false)
+    }) {
+        return Err(DiagnosticError(
+            "Shell ownership, path or update flag conflicts or is unknown",
+        ));
     }
     Ok(())
 }
