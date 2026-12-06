@@ -20,6 +20,8 @@ Usage:
   extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream add <GITHUB_URL> [GNOME_MAJOR]
   extstream adopt <UUID>
+  extstream install <UUID> --dry-run
+  extstream update <UUID> --dry-run
   extstream list
   extstream check [UUID]
   extstream catalog-status <UUID>
@@ -47,6 +49,11 @@ fn main() -> ExitCode {
         [command, uuid] if command == "doctor" => run(doctor(Some(uuid))),
         [command, uuid] if command == "remove" => run(remove_source(uuid)),
         [command, uuid] if command == "adopt" => run(adopt_source(uuid)),
+        [command, uuid, option]
+            if (command == "install" || command == "update") && option == "--dry-run" =>
+        {
+            run(preview_install(uuid, command == "update"))
+        }
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
         [arg] if arg == "--version" => {
@@ -350,8 +357,62 @@ fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Read-only preview of the exact package that would be used. A successful
+/// preview is not permission to install; offline/session gates remain open.
+fn preview_install(uuid: &OsStr, update: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let registry = Registry::open_default()?;
+    if registry.pending_intent()?.is_some() {
+        return Err("Pending transaction; inspect doctor before proceeding".into());
+    }
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered; add its upstream source first")?;
+    let paths = gnome::ExtensionPaths::resolve(&uuid)?;
+    let layout = paths.installation_layout(&uuid)?;
+    let status = gnome::installed_status(&paths.user, &uuid, source.installed.as_ref())?;
+    println!("Installed identity: {status}");
+    let expected = if update {
+        gnome::InstalledStatus::Matches
+    } else {
+        gnome::InstalledStatus::Absent
+    };
+    if status != expected {
+        return Err("Installed files conflict with requested operation; inspect doctor".into());
+    }
+    let major = gnome::stable_major(&gnome::shell_version()?)
+        .ok_or("Stable GNOME major not established")?;
+    gnome::check_ownership(
+        &paths,
+        gnome::catalog_status(&uuid),
+        gnome::running_extension(&uuid),
+    )?;
+    let target = if update {
+        let (repository, release) = github::discover(&source.repository.url)?;
+        github::update_target(&source, &repository, &release)?
+    } else {
+        source.clone()
+    };
+    let (verified, _bytes) = github::download_registered(&target, major)?;
+    println!("Source: {}", target.repository.url);
+    println!("Accepted baseline: {:?}", source.release_tag);
+    println!("Verified candidate: {:?}", verified.release_tag);
+    println!("Asset: {:?}; SHA-256: {}", verified.asset_name, target.accepted_asset.digest);
+    println!("GNOME major: {major}; destination: {:?}", layout.destination);
+    report_package(&verified.package);
+    println!("Dry run only; no extension files or tracking state changed.");
+    println!("Session safety and transaction authorization are not established.");
+    Ok(())
+}
+
 fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
-    let sources = Registry::open_default()?.list()?;
+    let registry = Registry::open_default()?;
+    let sources = registry.list()?;
+    if registry.pending_intent()?.is_some() {
+        println!("Pending transaction; inspect doctor.");
+    }
     if sources.is_empty() {
         println!("No registered sources.");
     }
@@ -483,6 +544,17 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| parse::<ExtensionUuid>(value).ok_or("Invalid extension UUID"))
         .transpose()?;
     let mut incomplete = false;
+    match Registry::open_default().and_then(|registry| registry.pending_intent()) {
+        Ok(Some(intent)) => {
+            println!("Pending transaction: {} ({:?})", intent.before.uuid, intent.operation);
+            incomplete = true;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            println!("Transaction state: unknown ({error})");
+            incomplete = true;
+        }
+    }
     match gnome::shell_version() {
         Ok(version) => {
             println!("Running GNOME Shell: {version:?}");

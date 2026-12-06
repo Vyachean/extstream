@@ -558,7 +558,7 @@ pub fn verify_release(
     uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, DiscoveryError> {
-    Ok(retrieve_release(repository, asset, Some(uuid), gnome_major)?.package)
+    Ok(retrieve_release(repository, asset, Some(uuid), gnome_major)?.0.package)
 }
 
 /// Registration may discover a UUID from the verified archive. The user must
@@ -568,7 +568,7 @@ pub fn inspect_release(
     asset: AssetIdentity,
     gnome_major: u32,
 ) -> Result<VerifiedRelease, DiscoveryError> {
-    retrieve_release(repository, asset, None, gnome_major)
+    Ok(retrieve_release(repository, asset, None, gnome_major)?.0)
 }
 
 pub struct VerifiedRelease {
@@ -577,12 +577,64 @@ pub struct VerifiedRelease {
     pub asset_name: String,
 }
 
+/// Retrieve exactly the approved pin, retaining the verified bytes for staging.
+/// Do not select a different release or asset during download.
+pub fn download_registered(
+    source: &Source,
+    gnome_major: u32,
+) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
+    let (verified, bytes) = retrieve_release(
+        &source.repository,
+        source.accepted_asset,
+        Some(&source.uuid),
+        gnome_major,
+    )?;
+    if verified.release_tag != source.release_tag || verified.asset_name != source.asset_name {
+        return Err(DiscoveryError::Invalid("Registered release identity changed"));
+    }
+    Ok((verified, bytes))
+}
+
+/// Select a proposed update without changing the registered baseline.
+/// The existing version policy also permits restoring the accepted pin after
+/// rollback or explicit adoption, but never silently selects an older tag.
+pub fn update_target(
+    source: &Source,
+    repository: &RepositoryIdentity,
+    release: &Release,
+) -> Result<Source, DiscoveryError> {
+    let installed = source
+        .installed
+        .as_ref()
+        .ok_or(DiscoveryError::Invalid("No recorded installation; install or adopt first"))?;
+    match classify_check(source, repository, release) {
+        CheckStatus::Unchanged if installed.asset != Some(source.accepted_asset) => {
+            return Ok(source.clone());
+        }
+        CheckStatus::NewerTag => {}
+        CheckStatus::Unchanged => {
+            return Err(DiscoveryError::Invalid("No newer release available"));
+        }
+        _ => return Err(DiscoveryError::Invalid("Update candidate blocked; inspect check")),
+    }
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == source.asset_name)
+        .and_then(|asset| asset.identity(release.id))
+        .ok_or(DiscoveryError::Invalid("No verified asset identity"))?;
+    let mut target = source.clone();
+    target.release_tag = release.tag.clone();
+    target.accepted_asset = asset;
+    Ok(target)
+}
+
 fn retrieve_release(
     repository: &RepositoryIdentity,
     asset: AssetIdentity,
     uuid: Option<&ExtensionUuid>,
     gnome_major: u32,
-) -> Result<VerifiedRelease, DiscoveryError> {
+) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
@@ -606,11 +658,14 @@ fn retrieve_release(
         ));
     }
     check_repository(&agent, &path, repository)?;
-    Ok(VerifiedRelease {
-        package: info,
-        asset_name: selected.name.clone(),
-        release_tag: before.tag,
-    })
+    Ok((
+        VerifiedRelease {
+            package: info,
+            asset_name: selected.name.clone(),
+            release_tag: before.tag,
+        },
+        bytes,
+    ))
 }
 
 fn same_selection(

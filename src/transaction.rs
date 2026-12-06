@@ -325,7 +325,9 @@ pub fn advance(
         let trees = observe_intent(&intent, false)?;
         match intent.classify(&current, trees) {
             Recovery::NotApplied => return Ok(Recovery::NotApplied),
-            Recovery::Conflict => return Err("Transaction identity conflict; preserve all trees".into()),
+            Recovery::Conflict => {
+                return Err("Transaction identity conflict; preserve all trees".into());
+            }
             _ => Some(trees),
         }
     };
@@ -574,5 +576,4 @@ mod tests {
         assert_eq!(observe_tree(&first).unwrap(), Some(new));
         assert_eq!(observe_tree(&second).unwrap(), Some(old));
     }
-
 }

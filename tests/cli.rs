@@ -59,3 +59,14 @@ fn verify_package_rejects_fifo_without_waiting_for_writer() {
     fs::remove_dir_all(directory).unwrap();
     assert_eq!(status.expect("FIFO open blocked").code(), Some(1));
 }
+
+#[test]
+fn install_and_update_without_dry_run_are_not_enabled() {
+    for command in ["install", "update"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args([command, "test@example.org"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+    }
+}

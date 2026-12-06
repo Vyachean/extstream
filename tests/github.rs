@@ -246,3 +246,33 @@ fn check_rejects_reused_asset_identity_and_same_release_digest_change() {
         CheckStatus::ReleaseChanged
     );
 }
+
+#[test]
+fn update_target_preserves_pin_on_refusal_and_supports_rollback_baseline() {
+    use extstream::github::update_target;
+    use extstream::state::InstalledIdentity;
+
+    let mut pinned = pinned_source();
+    let mut latest = parse_release(&bytes(&release(vec![asset()]))).unwrap();
+    assert!(update_target(&pinned, &pinned.repository, &latest).is_err());
+    pinned.installed = Some(InstalledIdentity {
+        path: "/home/test/test@example.org".into(),
+        fingerprint: pinned.accepted_asset.digest,
+        asset: Some(pinned.accepted_asset),
+    });
+    assert!(update_target(&pinned, &pinned.repository, &latest).is_err());
+    pinned.installed.as_mut().unwrap().asset = None;
+    assert_eq!(
+        update_target(&pinned, &pinned.repository, &latest).unwrap(),
+        pinned
+    );
+    latest.tag = "v1.3".into();
+    latest.id = 79.try_into().unwrap();
+    latest.assets[0].id = 57.try_into().unwrap();
+    let target = update_target(&pinned, &pinned.repository, &latest).unwrap();
+    assert_eq!(target.release_tag, "v1.3");
+    assert_eq!(target.installed, pinned.installed);
+    assert_eq!(pinned.release_tag, "v1.2");
+    latest.tag = "v1.1".into();
+    assert!(update_target(&pinned, &pinned.repository, &latest).is_err());
+}
