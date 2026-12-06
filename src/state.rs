@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::package::normalized_absolute;
-use crate::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, Sha256Digest, valid_asset_name};
+use crate::source::{
+    AssetIdentity, ExtensionUuid, RepositoryIdentity, Sha256Digest, valid_asset_name,
+};
 
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
@@ -129,13 +131,13 @@ impl Data {
                     "Invalid registered release or asset name",
                 ));
             }
-            if let Some(installed) = &source.installed {
-                if !normalized_absolute(&installed.path)
+            if source.installed.as_ref().is_some_and(|installed| {
+                !normalized_absolute(&installed.path)
                     .is_ok_and(|path| path.as_os_str() == installed.path.as_os_str())
-                    || installed.path.file_name() != Some(std::ffi::OsStr::new(source.uuid.as_str()))
-                {
-                    return Err(StateError::Invalid("Invalid recorded installed path"));
-                }
+                    || installed.path.file_name()
+                        != Some(std::ffi::OsStr::new(source.uuid.as_str()))
+            }) {
+                return Err(StateError::Invalid("Invalid recorded installed path"));
             }
         }
         Ok(())
@@ -183,7 +185,9 @@ impl Registry {
     /// Call only after the user explicitly approved the verified source.
     pub fn add(&self, source: Source) -> Result<(), StateError> {
         if source.installed.is_some() {
-            return Err(StateError::Invalid("Registration cannot record installed files"));
+            return Err(StateError::Invalid(
+                "Registration cannot record installed files",
+            ));
         }
         let _lock = self.lock()?;
         let mut data = self.load()?;

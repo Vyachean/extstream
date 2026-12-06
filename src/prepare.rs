@@ -299,8 +299,18 @@ fn visit(
             }
             hash.update(&buf[..count]);
         }
-        if read != meta.len() {
-            return Err(invalid("Candidate file size changed"));
+        let after = file.metadata()?;
+        if read != meta.len()
+            || after.len() != opened.len()
+            || after.mode() != opened.mode()
+            || after.nlink() != opened.nlink()
+            || after.uid() != opened.uid()
+            || after.mtime() != opened.mtime()
+            || after.mtime_nsec() != opened.mtime_nsec()
+            || after.ctime() != opened.ctime()
+            || after.ctime_nsec() != opened.ctime_nsec()
+        {
+            return Err(invalid("Tree file changed during fingerprint"));
         }
         budget.bytes += read;
         if budget.candidate {

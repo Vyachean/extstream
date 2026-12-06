@@ -109,6 +109,11 @@ fn prepares_without_touching_destination_and_detects_changes() {
         first.fingerprint,
         fingerprint_candidate(&first.candidate).unwrap()
     );
+    fs::write(first.candidate.join("assets/data"), b"resource").unwrap();
+    assert_eq!(
+        first.fingerprint,
+        fingerprint_installed(&first.candidate).unwrap()
+    );
     fs::set_permissions(
         first.candidate.join("assets/data"),
         Permissions::from_mode(0o644),
