@@ -44,15 +44,29 @@ pub fn catalog_status(uuid: &ExtensionUuid) -> Result<CatalogStatus, CatalogErro
         .get(url)
         .header("Accept", "application/json")
         .header("Accept-Language", "en")
-        .header("User-Agent", concat!("extstream/", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            concat!("extstream/", env!("CARGO_PKG_VERSION")),
+        )
         .call()
         .map_err(|_| CatalogError)?;
     let code = response.status().as_u16();
-    let content_type = response.headers().get("content-type").and_then(|value| value.to_str().ok()).ok_or(CatalogError)?;
-    if !matches!(code, 200 | 404) || content_type.split(';').next().map(str::trim) != Some("application/json") {
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .ok_or(CatalogError)?;
+    if !matches!(code, 200 | 404)
+        || content_type.split(';').next().map(str::trim) != Some("application/json")
+    {
         return Err(CatalogError);
     }
-    let body = response.body_mut().with_config().limit(MAX_RESPONSE).read_to_vec().map_err(|_| CatalogError)?;
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE)
+        .read_to_vec()
+        .map_err(|_| CatalogError)?;
     classify(uuid, code, &body)
 }
 
@@ -67,7 +81,9 @@ fn classify(uuid: &ExtensionUuid, code: u16, body: &[u8]) -> Result<CatalogStatu
         }
         404 => {
             let missing: NotFound = serde_json::from_slice(body).map_err(|_| CatalogError)?;
-            if missing.detail != "Not found." && missing.detail != "No Extension matches the given query." {
+            if missing.detail != "Not found."
+                && missing.detail != "No Extension matches the given query."
+            {
                 return Err(CatalogError);
             }
             Ok(CatalogStatus::NotFound)
@@ -83,8 +99,14 @@ mod tests {
     #[test]
     fn catalog_requires_exact_uuid_and_recognizable_absence() {
         let uuid = "test@example.org".parse().unwrap();
-        assert_eq!(classify(&uuid, 200, br#"{"uuid":"test@example.org"}"#).unwrap(), CatalogStatus::Listed);
-        assert_eq!(classify(&uuid, 404, br#"{"detail":"Not found."}"#).unwrap(), CatalogStatus::NotFound);
+        assert_eq!(
+            classify(&uuid, 200, br#"{"uuid":"test@example.org"}"#).unwrap(),
+            CatalogStatus::Listed
+        );
+        assert_eq!(
+            classify(&uuid, 404, br#"{"detail":"Not found."}"#).unwrap(),
+            CatalogStatus::NotFound
+        );
         assert!(classify(&uuid, 200, br#"{"uuid":"other@example.org"}"#).is_err());
         assert!(classify(&uuid, 404, b"<html>Not found</html>").is_err());
         assert!(classify(&uuid, 404, br#"{"detail":"proxy unavailable"}"#).is_err());

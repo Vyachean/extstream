@@ -262,7 +262,10 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     let verified = github::inspect_release(&repository, asset, major)?;
     let info = verified.package;
     if gnome::catalog_status(&info.uuid)? == gnome::CatalogStatus::Listed {
-        return Err("UUID is listed in the official GNOME catalog; use the official update mechanism".into());
+        return Err(
+            "UUID is listed in the official GNOME catalog; use the official update mechanism"
+                .into(),
+        );
     }
     println!("Verified release: {:?}", verified.release_tag);
     println!("Verified archive: {:?} ({})", info.name, info.uuid);

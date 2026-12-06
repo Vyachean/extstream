@@ -23,12 +23,6 @@ jobs:
         run: |
           rustup update stable
           rustup component add --toolchain stable rustfmt clippy
-      - name: Formatting diagnostic
-        run: |
-          cargo +stable fmt
-          echo EXTSTREAM_FORMAT_BEGIN
-          git diff -- src tests
-          echo EXTSTREAM_FORMAT_END
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked

@@ -340,7 +340,7 @@ fn retrieve_release(
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
-    let agent = agent();
+    let agent = crate::https_agent();
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
     check_repository(&agent, &path, repository)?;
