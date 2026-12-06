@@ -69,6 +69,7 @@ jobs:
               echo "Unexpected complete GNOME diagnostics without Shell"
               exit 1
             fi
+            grep -F "Shell/preferences bus services present: false" "$RUNNER_TEMP/doctor.txt"
             grep -F "Running GNOME Shell: unknown" "$RUNNER_TEMP/doctor.txt"
             grep -F "Extensions reported by Shell: unknown" "$RUNNER_TEMP/doctor.txt"
           '

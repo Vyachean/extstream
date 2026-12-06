@@ -381,8 +381,7 @@ fn preview_install(uuid: &OsStr, update: bool) -> Result<(), Box<dyn std::error:
     let paths = gnome::ExtensionPaths::resolve(&uuid)?;
     let layout = paths.installation_layout(&uuid)?;
     layout.check_workspace(&uuid)?;
-    let status =
-        gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?;
+    let status = gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?;
     println!("Installed identity: {status}");
     let expected = if update {
         gnome::InstalledStatus::Matches
@@ -467,9 +466,12 @@ fn preview_recovery() -> Result<(), Box<dyn std::error::Error>> {
     let paths = gnome::ExtensionPaths::resolve(uuid)?;
     let layout = paths.installation_layout(uuid)?;
     layout.check_workspace(uuid)?;
-    if intent.after.installed.as_ref().is_none_or(|installed| {
-        installed.path != layout.destination
-    }) || intent.candidate != layout.staging(uuid).join("candidate")
+    if intent
+        .after
+        .installed
+        .as_ref()
+        .is_none_or(|installed| installed.path != layout.destination)
+        || intent.candidate != layout.staging(uuid).join("candidate")
         || intent.previous != layout.previous(uuid)
     {
         return Err("Recorded transaction paths conflict with current layout".into());
@@ -642,6 +644,27 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
         Ok(types) => println!("Logind session types: {types:?} (diagnostic only)"),
         Err(error) => {
             println!("Logind session types: unknown ({error})");
+            incomplete = true;
+        }
+    }
+    match gnome::shell_services_present() {
+        Ok(present) => println!("Shell/preferences bus services present: {present}"),
+        Err(error) => {
+            println!("Shell/preferences bus services: unknown ({error})");
+            incomplete = true;
+        }
+    }
+    match gnome::shell_processes_present() {
+        Ok(present) => println!("Shell/GJS processes present: {present}"),
+        Err(error) => {
+            println!("Shell/GJS processes: unknown ({error})");
+            incomplete = true;
+        }
+    }
+    match gnome::offline_session_candidate() {
+        Ok(candidate) => println!("Offline session candidate: {candidate} (diagnostic only)"),
+        Err(error) => {
+            println!("Offline session candidate: unknown ({error})");
             incomplete = true;
         }
     }

@@ -409,8 +409,7 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
     let mut after = current.clone();
     after.installed = current.previous.clone();
     after.previous = current.installed.clone();
-    let intent = extstream::transaction::rollback_intent(&current, &candidate, &previous)
-        .unwrap();
+    let intent = extstream::transaction::rollback_intent(&current, &candidate, &previous).unwrap();
     assert_eq!(intent.after, after);
     {
         let guard = registry.transaction().unwrap();

@@ -285,6 +285,112 @@ fn user_sessions(reply: &Value, uid: u32) -> Result<Vec<String>, DiagnosticError
     Ok(sessions)
 }
 
+/// Check the actual user bus for Shell and the separate preferences service.
+pub fn shell_services_present() -> Result<bool, DiagnosticError> {
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+        &[],
+    )?;
+    let names = single_reply(&reply, "as")?
+        .as_array()
+        .ok_or_else(invalid_reply)?;
+    let mut present = false;
+    for name in names {
+        let name = name.as_str().ok_or_else(invalid_reply)?;
+        present |= matches!(name, SHELL | EXTENSIONS);
+    }
+    Ok(present)
+}
+
+/// Check visible processes for Shell and GJS (including preferences).
+/// Deliberately also blocks unrelated GJS processes. This is a snapshot,
+/// not proof against hidden processes, other namespaces or new logins.
+pub fn shell_processes_present() -> Result<bool, DiagnosticError> {
+    let uid = nix::unistd::geteuid().as_raw();
+    let entries = fs::read_dir("/proc").map_err(|_| DiagnosticError("Cannot inspect procfs"))?;
+    for (index, entry) in entries.enumerate() {
+        if index >= 65536 {
+            return Err(DiagnosticError("Process inspection limit exceeded"));
+        }
+        let entry = entry.map_err(|_| DiagnosticError("Cannot inspect process entry"))?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(entry.path().join("status"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(DiagnosticError("Cannot read process status")),
+        };
+        let mut bytes = Vec::new();
+        if let Err(error) = file.take(65537).read_to_end(&mut bytes) {
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(nix::libc::ESRCH)
+            {
+                continue;
+            }
+            return Err(DiagnosticError("Cannot read process status"));
+        }
+        if bytes.len() > 65536 {
+            return Err(DiagnosticError("Process status exceeds limit"));
+        }
+        if relevant_process(&String::from_utf8_lossy(&bytes), uid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn relevant_process(status: &str, uid: u32) -> Result<bool, DiagnosticError> {
+    let name = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Name:"))
+        .ok_or_else(invalid_reply)?
+        .trim();
+    let owners = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .ok_or_else(invalid_reply)?;
+    let owners = owners
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid_reply())?;
+    if owners.len() != 4 || name.is_empty() {
+        return Err(invalid_reply());
+    }
+    Ok(owners.contains(&uid)
+        && (name.starts_with("gnome-shell")
+            || name.starts_with("gnome-extension")
+            || name == "gjs"
+            || name.starts_with("gjs-")))
+}
+
+/// Only positively identified terminal sessions qualify for the initial
+/// offline policy. Unknown/empty/graphical observations fail closed.
+pub fn offline_session_candidate() -> Result<bool, DiagnosticError> {
+    let types = session_types()?;
+    if types.is_empty() || types.iter().any(|kind| kind != "tty") {
+        return Ok(false);
+    }
+    if shell_services_present()? || shell_processes_present()? {
+        return Ok(false);
+    }
+    // Check again after process inspection; this cannot lock out new logins.
+    Ok(session_types()? == types && !shell_services_present()?)
+}
+
 fn parse_shell_version(reply: &Value) -> Result<String, DiagnosticError> {
     let version = variant(single_reply(reply, "v")?, "s")?
         .as_str()
@@ -993,6 +1099,18 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn process_status_checks_user_and_preferences() {
+        let status = |name: &str, uid: u32| format!("Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+        for name in ["gnome-shell", "gnome-shell-ext", "gjs", "gjs-console", "gnome-extension"] {
+            assert!(relevant_process(&status(name, 1000), 1000).unwrap());
+            assert!(!relevant_process(&status(name, 1001), 1000).unwrap());
+        }
+        assert!(!relevant_process(&status("bash", 1000), 1000).unwrap());
+        assert!(relevant_process("Name: gjs\nUid: invalid", 1000).is_err());
+        assert!(relevant_process("Name: gjs", 1000).is_err());
     }
 
     #[test]
