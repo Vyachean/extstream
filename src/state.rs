@@ -45,7 +45,7 @@ impl fmt::Display for StateError {
             Self::NotRegistered => f.write_str("UUID is not registered"),
             Self::Durability(error) => write!(
                 f,
-                "State was replaced but directory sync failed; inspect list before retrying: {error}"
+                "Registry or journal change may be durable; directory sync failed; inspect list and recover --dry-run before retrying: {error}"
             ),
         }
     }
@@ -246,6 +246,15 @@ impl Registry {
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;
+        if data
+            .sources
+            .iter()
+            .any(|source| &source.uuid == uuid && source.previous.is_some())
+        {
+            return Err(StateError::Invalid(
+                "Previous tree is recorded; refusing to forget its identity until backup retention is resolved",
+            ));
+        }
         let previous = data.sources.len();
         data.sources.retain(|source| &source.uuid != uuid);
         if previous == data.sources.len() {

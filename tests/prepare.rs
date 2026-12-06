@@ -324,7 +324,7 @@ fn fingerprint_rejects_oversized_candidate_without_reading_payload() {
 fn prepared_zip_becomes_installed_only_through_transaction() {
     use extstream::source::{AssetIdentity, RepositoryIdentity};
     use extstream::state::{Registry, Source};
-    use extstream::transaction::{Recovery, advance, begin, prepare_replacement};
+    use extstream::transaction::{Recovery, advance, begin, prepare_replacement, rollback_intent};
 
     let temp = Temp::new();
     let destination = temp.destination().join(uuid().as_str());
@@ -348,19 +348,60 @@ fn prepared_zip_becomes_installed_only_through_transaction() {
     };
     let registry = Registry::new(temp.0.join("state")).unwrap();
     registry.add(source.clone()).unwrap();
+    let staging = temp.0.join("staging");
+    let previous = temp.0.join("previous");
+    let candidate = staging.join("candidate");
+    let mut current = source;
+    for version in 1..=3_u8 {
+        let bytes = bundle(&[("release.txt", &[version])]);
+        let mut target = current.clone();
+        target.release_tag = format!("v{version}");
+        target.accepted_asset = AssetIdentity {
+            release_id: u64::from(version).try_into().unwrap(),
+            asset_id: u64::from(version).try_into().unwrap(),
+            digest: digest(&bytes),
+        };
+        // Keep the registered first pin; subsequent targets represent upgrades.
+        if version == 1 {
+            target = current.clone();
+        }
+        let bytes = if version == 1 { bundle(&[]) } else { bytes };
+        let guard = registry.transaction().unwrap();
+        let intent = prepare_replacement(
+            &current,
+            &target,
+            &bytes,
+            51,
+            &destination,
+            &staging,
+            &previous,
+        )
+        .unwrap();
+        assert_eq!(destination.exists(), version != 1);
+        assert!(guard.pending().unwrap().is_none());
+        begin(&guard, &intent).unwrap();
+        let mut steps = vec![Recovery::NotApplied, Recovery::CommitRegistry];
+        if version > 1 {
+            steps.push(Recovery::RotateBackup);
+        }
+        if version > 2 {
+            steps.push(Recovery::DiscardSuperseded);
+        }
+        steps.push(Recovery::Finish);
+        for expected in steps {
+            assert_eq!(advance(&guard, true).unwrap(), expected);
+        }
+        assert!(guard.pending().unwrap().is_none());
+        assert!(!candidate.exists());
+        assert!(staging.is_dir());
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        current = intent.after;
+        assert_eq!(registry.list().unwrap(), vec![current.clone()]);
+    }
+    assert_eq!(fs::read(destination.join("release.txt")).unwrap(), [3]);
+    assert_eq!(fs::read(previous.join("release.txt")).unwrap(), [2]);
+    let intent = rollback_intent(&current, &candidate, &previous).unwrap();
     let guard = registry.transaction().unwrap();
-    let intent = prepare_replacement(
-        &source,
-        &source,
-        &bytes,
-        51,
-        &destination,
-        &temp.0.join("staging"),
-        &temp.0.join("previous"),
-    )
-    .unwrap();
-    assert!(!destination.exists());
-    assert!(guard.pending().unwrap().is_none());
     begin(&guard, &intent).unwrap();
     for expected in [
         Recovery::NotApplied,
@@ -370,6 +411,26 @@ fn prepared_zip_becomes_installed_only_through_transaction() {
         assert_eq!(advance(&guard, true).unwrap(), expected);
     }
     assert!(guard.pending().unwrap().is_none());
+    assert_eq!(registry.list().unwrap(), vec![intent.after.clone()]);
+    assert_eq!(fs::read(destination.join("release.txt")).unwrap(), [2]);
+    assert_eq!(fs::read(previous.join("release.txt")).unwrap(), [3]);
+    drop(guard);
+    assert!(registry.remove(&current.uuid).is_err());
     assert_eq!(registry.list().unwrap(), vec![intent.after]);
-    assert_eq!(fs::read(destination.join("extension.js")).unwrap(), b"x");
+    assert!(previous.is_dir());
+}
+
+#[test]
+fn preparation_preserves_nonempty_staging_without_an_intent() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    let staging = temp.0.join("staging");
+    DirBuilder::new().mode(0o700).create(&staging).unwrap();
+    fs::write(staging.join("unrecognized"), b"preserve").unwrap();
+    let bytes = bundle(&[]);
+    assert!(
+        prepare(&bytes, digest(&bytes), &uuid(), 51, &staging, &destination).is_err()
+    );
+    assert_eq!(fs::read(staging.join("unrecognized")).unwrap(), b"preserve");
+    assert!(!staging.join("candidate").exists());
 }

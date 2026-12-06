@@ -37,11 +37,12 @@ fn owned_directory(path: &Path, private: bool) -> Result<Metadata, PackageError>
     Ok(meta)
 }
 
-/// Allocate a fresh workspace beneath a trusted private parent. The existing
+/// Allocate or reuse an empty private workspace beneath a trusted parent. The existing
 /// destination parent is inspected only; it must be on the same filesystem.
 /// The caller must choose paths outside all GNOME scan paths, with trusted
 /// ancestors and no concurrent writers. This is not an authorization boundary.
 /// On failure a workspace may remain; never infer readiness from its existence.
+/// Nonempty workspaces are preserved and require explicit inspection.
 pub fn prepare(
     bytes: &[u8],
     digest: Sha256Digest,
@@ -73,8 +74,18 @@ pub fn prepare(
             "Workspace must be separate and on the destination filesystem",
         ));
     }
-    DirBuilder::new().mode(0o700).create(&workspace)?;
-    fs::set_permissions(&workspace, Permissions::from_mode(0o700))?;
+    match DirBuilder::new().mode(0o700).create(&workspace) {
+        Ok(()) => fs::set_permissions(&workspace, Permissions::from_mode(0o700))?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            owned_directory(&workspace, true)?;
+            if fs::read_dir(&workspace)?.next().is_some() {
+                return Err(invalid(
+                    "Staging workspace is not empty; inspect and preserve it before retrying",
+                ));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
     let package = package::stage(bytes, digest, uuid, gnome_major, &workspace)?;
     let candidate = workspace.join("candidate");
     compile_schemas(&candidate)?;

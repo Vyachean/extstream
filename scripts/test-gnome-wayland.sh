@@ -40,10 +40,12 @@ export default class Fixture extends Extension {
 JS
 cat > "$fixture/prefs.js" <<'JS'
 import Adw from 'gi://Adw';
+import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 export default class FixturePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         window.add(new Adw.PreferencesPage({title: 'Extstream CI'}));
+        GLib.file_set_contents(GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-prefs-opened']), 'opened');
     }
 }
 JS
@@ -59,13 +61,13 @@ cleanup() {
     kill "$shell_pid" 2>/dev/null || true
     wait "$shell_pid" 2>/dev/null || true
 }
-trap cleanup EXIT
+trap 'status=$?; cleanup; if ((status != 0)); then cat "$logs/shell.log"; fi; exit "$status"' EXIT
 # Require the real Shell bus interface and an activated extension.
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
     kill -0 "$shell_pid"
-    if busctl --user --timeout=2s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$uuid" 2>/dev/null | grep -q "$uuid" &&
-       gnome-extensions info "$uuid" 2>/dev/null | grep -Eq 'State: (ACTIVE|ENABLED)'; then
+    if busctl --user --timeout=2s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$uuid" 2>/dev/null |
+       python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == sys.argv[1] and d["state"]["data"] == 1' "$uuid" 2>/dev/null; then
         ready=true
         break
     fi
@@ -83,7 +85,9 @@ test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
 gnome-extensions prefs "$uuid"
 ready=false
 for ((attempt=0; attempt<30; attempt++)); do
-    if busctl --user --no-pager list | grep -F 'org.gnome.Shell.Extensions' > /dev/null; then
+    if test -f "$XDG_CONFIG_HOME/extstream-prefs-opened" &&
+       busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.gnome.Shell.Extensions |
+       python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [True]'; then
         ready=true
         break
     fi
@@ -92,6 +96,7 @@ done
 test "$ready" = true
 "$binary" doctor "$uuid" > "$logs/preferences.txt" 2>&1 || true
 grep -F 'Offline session candidate: false' "$logs/preferences.txt"
+grep -Fx 'opened' "$XDG_CONFIG_HOME/extstream-prefs-opened"
 test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
 # Shutdown is not a logind logout. This checks actual Shell disappearance only.
 cleanup

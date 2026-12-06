@@ -33,7 +33,7 @@ impl fmt::Display for PackageError {
         match self {
             Self::Invalid(message) => f.write_str(message),
             Self::Zip(_) => f.write_str("Invalid or unsupported ZIP archive"),
-            Self::Io(_) => f.write_str("Package I/O failed"),
+            Self::Io(error) => write!(f, "Package I/O failed: {error}"),
             Self::Metadata(_) => f.write_str("Invalid extension metadata JSON"),
         }
     }

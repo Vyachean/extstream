@@ -443,10 +443,22 @@ fn preview_rollback(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Recorded destination differs from authorized layout".into());
     }
+    gnome::check_ownership(
+        &paths,
+        gnome::catalog_status(&uuid),
+        gnome::running_extension(&uuid),
+    )?;
+    let major = gnome::stable_major(&gnome::shell_version()?)
+        .ok_or("Stable GNOME major not established")?;
+    let previous = layout.previous(&uuid);
+    let metadata = gnome::installed_metadata(&previous, &uuid)?;
+    if !metadata.shell_versions.contains(&major.to_string()) {
+        return Err("Previous tree does not explicitly support the running GNOME major".into());
+    }
     let intent = extstream::transaction::rollback_intent(
         &source,
         &layout.staging(&uuid).join("candidate"),
-        &layout.previous(&uuid),
+        &previous,
     )?;
     let installed = intent.after.installed.ok_or("No previous identity")?;
     println!("Rollback target fingerprint: {}", installed.fingerprint);
