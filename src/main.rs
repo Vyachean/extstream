@@ -3,8 +3,8 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use extstream::{github, package};
 use extstream::source::{ExtensionUuid, RepositoryUrl, Sha256Digest};
+use extstream::{github, package};
 
 const USAGE: &str = "Usage: extstream <inspect-source|discover> <https://github.com/OWNER/REPOSITORY>\n\
                     inspect-source: validate URL locally\n\
@@ -77,7 +77,8 @@ fn main() -> ExitCode {
             };
             let mut bytes = Vec::new();
             let result = std::fs::File::open(path).and_then(|file| {
-                file.take(package::MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes)
+                file.take(package::MAX_ARCHIVE_BYTES + 1)
+                    .read_to_end(&mut bytes)
             });
             if let Err(error) = result {
                 eprintln!("Cannot read ZIP: {error}");
@@ -85,8 +86,13 @@ fn main() -> ExitCode {
             }
             match package::validate(&bytes, digest, &uuid, major) {
                 Ok(info) => {
-                    println!("Validated package {:?} ({}, {} entries, {} expanded bytes)", info.name, info.uuid, info.entries, info.expanded_bytes);
-                    println!("Digest matches; publisher authenticity and extension code safety are not established.");
+                    println!(
+                        "Validated package {:?} ({}, {} entries, {} expanded bytes)",
+                        info.name, info.uuid, info.entries, info.expanded_bytes
+                    );
+                    println!(
+                        "Digest matches; publisher authenticity and extension code safety are not established."
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(error) => {

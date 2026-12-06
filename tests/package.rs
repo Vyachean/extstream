@@ -10,14 +10,22 @@ const META: &str = r#"{"uuid":"test@example.org","name":"Test","description":"Te
 fn bundle(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in entries {
-        writer.start_file(*name, SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
+        writer
+            .start_file(
+                *name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
         writer.write_all(bytes).unwrap();
     }
     writer.finish().unwrap().into_inner()
 }
 
 fn basic(meta: &str) -> Vec<u8> {
-    bundle(&[("metadata.json", meta.as_bytes()), ("extension.js", b"export default class {}")])
+    bundle(&[
+        ("metadata.json", meta.as_bytes()),
+        ("extension.js", b"export default class {}"),
+    ])
 }
 
 fn digest(bytes: &[u8]) -> Sha256Digest {
@@ -43,7 +51,15 @@ fn accepts_root_bundle_with_matching_digest_uuid_and_major() {
 fn refuses_wrong_digest_uuid_or_version() {
     let bytes = basic(META);
     assert!(validate(&bytes, digest(b"other"), &uuid(), 51).is_err());
-    assert!(validate(&bytes, digest(&bytes), &"other@example.org".parse().unwrap(), 51).is_err());
+    assert!(
+        validate(
+            &bytes,
+            digest(&bytes),
+            &"other@example.org".parse().unwrap(),
+            51
+        )
+        .is_err()
+    );
     assert!(validate(&bytes, digest(&bytes), &uuid(), 50).is_err());
     let bytes = basic(&META.replace("51", "510"));
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
@@ -65,8 +81,11 @@ fn rejects_missing_metadata_or_entrypoint_and_invalid_metadata() {
 
 fn replace_name(bytes: &mut [u8], old: &[u8], new: &[u8]) {
     assert_eq!(old.len(), new.len());
-    let positions: Vec<_> = bytes.windows(old.len()).enumerate()
-        .filter_map(|(i, part)| (part == old).then_some(i)).collect();
+    let positions: Vec<_> = bytes
+        .windows(old.len())
+        .enumerate()
+        .filter_map(|(i, part)| (part == old).then_some(i))
+        .collect();
     assert_eq!(positions.len(), 2);
     for start in positions {
         bytes[start..start + old.len()].copy_from_slice(new);
@@ -76,11 +95,19 @@ fn replace_name(bytes: &mut [u8], old: &[u8], new: &[u8]) {
 #[test]
 fn refuses_traversal_absolute_path_and_duplicate_name() {
     for name in [b"../bad".as_slice(), b"/abcde", b"a\\bcde"] {
-        let mut bytes = bundle(&[("metadata.json", META.as_bytes()), ("extension.js", b"x"), ("abcdef", b"x")]);
+        let mut bytes = bundle(&[
+            ("metadata.json", META.as_bytes()),
+            ("extension.js", b"x"),
+            ("abcdef", b"x"),
+        ]);
         replace_name(&mut bytes, b"abcdef", name);
         assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
     }
-    let mut bytes = bundle(&[("metadata.json", META.as_bytes()), ("extension.js", b"x"), ("aaaaaaaaaaaa", b"x")]);
+    let mut bytes = bundle(&[
+        ("metadata.json", META.as_bytes()),
+        ("extension.js", b"x"),
+        ("aaaaaaaaaaaa", b"x"),
+    ]);
     replace_name(&mut bytes, b"aaaaaaaaaaaa", b"extension.js");
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
 }
@@ -88,15 +115,27 @@ fn refuses_traversal_absolute_path_and_duplicate_name() {
 #[test]
 fn refuses_symlinks_and_file_directory_conflicts() {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, data) in [("metadata.json", META.as_bytes()), ("extension.js", b"x".as_slice())] {
-        writer.start_file(name, SimpleFileOptions::default()).unwrap();
+    for (name, data) in [
+        ("metadata.json", META.as_bytes()),
+        ("extension.js", b"x".as_slice()),
+    ] {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
         writer.write_all(data).unwrap();
     }
-    writer.add_symlink("link", "../outside", SimpleFileOptions::default()).unwrap();
+    writer
+        .add_symlink("link", "../outside", SimpleFileOptions::default())
+        .unwrap();
     let bytes = writer.finish().unwrap().into_inner();
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
 
-    let bytes = bundle(&[("metadata.json", META.as_bytes()), ("extension.js", b"x"), ("a", b"x"), ("a/b", b"x")]);
+    let bytes = bundle(&[
+        ("metadata.json", META.as_bytes()),
+        ("extension.js", b"x"),
+        ("a", b"x"),
+        ("a/b", b"x"),
+    ]);
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
 }
 
@@ -106,5 +145,30 @@ fn rejects_oversized_metadata_and_corrupt_zip() {
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
     let mut bytes = basic(META);
     bytes.truncate(bytes.len() - 12);
+    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
+}
+
+#[test]
+fn accepts_deflated_bundle_and_rejects_inconsistent_local_header() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in [
+        ("metadata.json", META.as_bytes()),
+        ("extension.js", b"x".as_slice()),
+    ] {
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(data).unwrap();
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_ok());
+    let start = bytes
+        .windows(b"extension.js".len())
+        .position(|part| part == b"extension.js")
+        .unwrap();
+    bytes[start] = b'X';
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
 }

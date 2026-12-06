@@ -85,10 +85,14 @@ pub fn validate(
     gnome_major: u32,
 ) -> Result<PackageInfo, PackageError> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_ARCHIVE_BYTES {
-        return Err(PackageError::Invalid("Package exceeds compressed size limit or is empty"));
+        return Err(PackageError::Invalid(
+            "Package exceeds compressed size limit or is empty",
+        ));
     }
     if gnome_major < 45 {
-        return Err(PackageError::Invalid("Only GNOME 45 and later stable majors are accepted by this validator"));
+        return Err(PackageError::Invalid(
+            "Only GNOME 45 and later stable majors are accepted by this validator",
+        ));
     }
     let actual: [u8; 32] = Sha256::digest(bytes).into();
     if &actual != expected_digest.as_bytes() {
@@ -99,7 +103,10 @@ pub fn validate(
     if archive.is_empty() || archive.len() > MAX_ENTRIES {
         return Err(PackageError::Invalid("Invalid ZIP entry count"));
     }
-    if archive.offset() != 0 || archive.has_duplicate_names() || archive.has_overlapping_entries()? {
+    if archive.offset() != 0
+        || archive.has_duplicate_names()
+        || archive.has_overlapping_entries()?
+    {
         return Err(PackageError::Invalid("Ambiguous ZIP layout"));
     }
     archive.validate_header_consistency()?;
@@ -113,17 +120,25 @@ pub fn validate(
     for index in 0..count {
         let mut entry = archive.by_index(index)?;
         let directory = entry.is_dir();
-        if entry.encrypted() || entry.is_symlink()
-            || !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated)
+        if entry.encrypted()
+            || entry.is_symlink()
+            || !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            )
         {
-            return Err(PackageError::Invalid("Unsupported ZIP entry type or compression"));
+            return Err(PackageError::Invalid(
+                "Unsupported ZIP entry type or compression",
+            ));
         }
         if let Some(mode) = entry.unix_mode() {
             let file_type = mode & 0o170000;
             if mode & 0o7000 != 0
                 || (file_type != 0 && file_type != if directory { 0o040000 } else { 0o100000 })
             {
-                return Err(PackageError::Invalid("Special ZIP file type or permissions"));
+                return Err(PackageError::Invalid(
+                    "Special ZIP file type or permissions",
+                ));
             }
         }
         let raw_name = std::str::from_utf8(entry.name_raw())
@@ -165,7 +180,9 @@ pub fn validate(
             std::io::copy(&mut reader, &mut std::io::sink())?
         };
         if read != declared || read > limit {
-            return Err(PackageError::Invalid("ZIP entry size mismatch or limit exceeded"));
+            return Err(PackageError::Invalid(
+                "ZIP entry size mismatch or limit exceeded",
+            ));
         }
         expanded += read;
     }
@@ -186,12 +203,15 @@ pub fn validate(
     }
     let metadata = metadata.ok_or(PackageError::Invalid("Missing root metadata.json"))?;
     let meta: Metadata = serde_json::from_slice(&metadata).map_err(PackageError::Metadata)?;
-    let uuid: ExtensionUuid = meta.uuid.parse()
+    let uuid: ExtensionUuid = meta
+        .uuid
+        .parse()
         .map_err(|_| PackageError::Invalid("Invalid extension UUID"))?;
     if &uuid != expected_uuid {
         return Err(PackageError::Invalid("Extension UUID mismatch"));
     }
-    if meta.name.trim().is_empty() || meta.description.trim().is_empty()
+    if meta.name.trim().is_empty()
+        || meta.description.trim().is_empty()
         || meta.shell_versions.is_empty()
         || meta.shell_versions.iter().any(|version| version.is_empty())
     {
@@ -199,7 +219,9 @@ pub fn validate(
     }
     // Exact stable major match, not a prefix match or an inference from tags.
     if !meta.shell_versions.contains(&gnome_major.to_string()) {
-        return Err(PackageError::Invalid("GNOME version not explicitly supported"));
+        return Err(PackageError::Invalid(
+            "GNOME version not explicitly supported",
+        ));
     }
 
     Ok(PackageInfo {
@@ -217,7 +239,8 @@ fn safe_path(name: &str, directory: bool) -> Result<&str, PackageError> {
     } else {
         name
     };
-    if path.len() > 1024 || path.contains(['\\', ':'])
+    if path.len() > 1024
+        || path.contains(['\\', ':'])
         || path.chars().any(char::is_control)
         || path.split('/').count() > 32
         || path.split('/').any(|component| {
