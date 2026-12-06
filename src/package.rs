@@ -117,7 +117,7 @@ pub(crate) fn inspect(
     // indexed reader cannot fall back to a different EOCD after preflight.
     // This can reject otherwise valid archives containing the magic in data.
     let tail = &bytes[bytes.len().saturating_sub(22 + 65536)..];
-    if tail.windows(4).filter(|window| *window == b"PK\\x05\\x06").take(2).count() != 1 {
+    if tail.windows(4).filter(|window| *window == b"PK\x05\x06").take(2).count() != 1 {
         return Err(PackageError::Invalid("Ambiguous or missing ZIP end record"));
     }
     let preflight = ZipIterable::try_new(Cursor::new(bytes), Config::default())?;
