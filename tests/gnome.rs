@@ -25,11 +25,19 @@ fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
     fs::create_dir(&path).unwrap();
     assert_eq!(presence(&path).unwrap(), Presence::Directory);
     let metadata = path.join("metadata.json");
-    fs::write(&metadata, br#"{"uuid":"test@example.org","version":3,"version-name":"v0.3","shell-version":["51"]}"#).unwrap();
+    fs::write(
+        &metadata,
+        br#"{"uuid":"test@example.org","version":3,"version-name":"v0.3","shell-version":["51"]}"#,
+    )
+    .unwrap();
     let info = installed_metadata(&path, &uuid).unwrap();
     assert_eq!(info.version.unwrap().as_u64(), Some(3));
     assert_eq!(info.version_name.as_deref(), Some("v0.3"));
-    fs::write(&metadata, br#"{"uuid":"other@example.org","shell-version":["51"]}"#).unwrap();
+    fs::write(
+        &metadata,
+        br#"{"uuid":"other@example.org","shell-version":["51"]}"#,
+    )
+    .unwrap();
     assert!(installed_metadata(&path, &uuid).is_err());
     fs::write(&metadata, vec![b' '; 64 * 1024 + 1]).unwrap();
     assert!(installed_metadata(&path, &uuid).is_err());

@@ -225,7 +225,10 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
     let major: u32 = match major {
         Some(value) => parse(value).ok_or("Invalid GNOME major")?,
-        None => match gnome::shell_version().ok().and_then(|version| gnome::stable_major(&version)) {
+        None => match gnome::shell_version()
+            .ok()
+            .and_then(|version| gnome::stable_major(&version))
+        {
             Some(major) => {
                 println!("Detected GNOME major: {major}");
                 major
@@ -426,9 +429,10 @@ fn catalog_status(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-
 fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
-    let uuid = uuid.map(|value| parse::<ExtensionUuid>(value).ok_or("Invalid extension UUID")).transpose()?;
+    let uuid = uuid
+        .map(|value| parse::<ExtensionUuid>(value).ok_or("Invalid extension UUID"))
+        .transpose()?;
     let mut incomplete = false;
     match gnome::shell_version() {
         Ok(version) => {
@@ -447,16 +451,23 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
         let paths = gnome::ExtensionPaths::resolve(&uuid)?;
         for (label, path) in std::iter::once(("User extension", &paths.user))
             .chain(paths.system.iter().map(|path| ("System extension", path)))
-            .chain(paths.pending.iter().map(|path| ("Pending update", path))) {
+            .chain(paths.pending.iter().map(|path| ("Pending update", path)))
+        {
             match gnome::presence(path) {
                 Ok(presence) => {
                     println!("{label}: {path:?}: {presence}");
+                    if label != "User extension" && presence != gnome::Presence::Missing {
+                        println!("  Conflict: {label} path exists");
+                    }
                     if presence == gnome::Presence::Unexpected {
                         incomplete = true;
                     }
                     if label != "Pending update" && presence == gnome::Presence::Directory {
                         match gnome::installed_metadata(path, &uuid) {
-                            Ok(metadata) => println!("  On disk: version {:?}; name {:?}; shell-version {:?}", metadata.version, metadata.version_name, metadata.shell_versions),
+                            Ok(metadata) => println!(
+                                "  On disk: version {:?}; version-name {:?}; shell-version {:?}",
+                                metadata.version, metadata.version_name, metadata.shell_versions
+                            ),
                             Err(error) => {
                                 println!("  Metadata unknown: {error}");
                                 incomplete = true;
@@ -472,8 +483,22 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
         }
         match gnome::running_extension(&uuid) {
             Ok(Some(info)) => {
-                println!("Shell state: {}; type: {}; path: {:?}; enabled: {:?}; update flag: {:?}", info.state, if info.system {"system"} else {"per-user"}, info.path, info.enabled, info.pending_update);
-                if info.state == "unknown" {
+                println!(
+                    "Shell state: {}; type: {}; path: {:?}; enabled: {:?}; update flag: {:?}",
+                    info.state,
+                    if info.system { "system" } else { "per-user" },
+                    info.path,
+                    info.enabled,
+                    info.pending_update
+                );
+                println!(
+                    "Shell-reported version: {:?}; version-name {:?}",
+                    info.version, info.version_name
+                );
+                if info.system || info.pending_update == Some(true) {
+                    println!("Conflict: Shell reports system ownership or a pending update");
+                }
+                if info.state == "unknown" || info.enabled.is_none() || info.pending_update.is_none() {
                     incomplete = true;
                 }
             }
@@ -485,7 +510,9 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
         }
         match gnome::catalog_status(&uuid) {
             Ok(gnome::CatalogStatus::Listed) => println!("Official catalog: listed (conflict)"),
-            Ok(gnome::CatalogStatus::NotFound) => println!("Official catalog: not found at time of check"),
+            Ok(gnome::CatalogStatus::NotFound) => {
+                println!("Official catalog: not found at time of check")
+            }
             Err(error) => {
                 println!("Official catalog: unknown ({error})");
                 incomplete = true;

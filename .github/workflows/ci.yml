@@ -64,8 +64,9 @@ jobs:
       - run: cargo +stable build --locked
       - name: GNOME diagnostics without a running Shell
         run: |
-          dbus-run-session -- bash -eu -c '
+          dbus-run-session -- bash -euo pipefail -c '
             busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"type\"] == \"as\" and isinstance(d[\"data\"][0], list)"
+            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionCredentials s org.freedesktop.DBus | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"type\"] == \"a{sv}\" and d[\"data\"][0][\"UnixUserID\"][\"type\"] == \"u\""
             if target/debug/extstream doctor > "$RUNNER_TEMP/doctor.txt"; then
               echo "Unexpected complete GNOME diagnostics without Shell"
               exit 1
