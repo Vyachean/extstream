@@ -27,7 +27,7 @@ Usage:
   extstream --version
 
 Only add/remove change local tracking state. No command installs an extension.\nGitHub URLs must be HTTPS repository URLs.
-verify-package validates a local archive; verify-release downloads the exact selected asset into memory.";
+verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
