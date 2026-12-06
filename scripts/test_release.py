@@ -1,0 +1,76 @@
+import hashlib
+import io
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+from release import ARCHES, asset_name, prepare, version_number
+
+COMMIT = "a" * 40
+VERSION = "0.1.0"
+
+
+def make_archive(path, arch, commit=COMMIT, machine=None, extra=None):
+    if machine is None:
+        machine = {"x86_64": 62, "aarch64": 183}[arch]
+    binary = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
+    contents = {
+        "extstream": binary,
+        "LICENSE": b"MIT",
+        "THIRD-PARTY-LICENSES.txt": b"Notices",
+        "README.md": b"Preview",
+        "BUILD-INFO.txt": f"Version: {VERSION}\nCommit: {commit}\nArchitecture: {arch}\nRust: 1.89.0\n".encode(),
+    }
+    with tarfile.open(path, "w:gz") as archive:
+        for name, data in contents.items():
+            member = tarfile.TarInfo(name)
+            member.mode = 0o755 if name == "extstream" else 0o644
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+        if extra:
+            member = tarfile.TarInfo(extra)
+            member.type = tarfile.SYMTYPE
+            member.linkname = "/etc/passwd"
+            archive.addfile(member)
+
+
+class ReleaseTest(unittest.TestCase):
+    def test_rejects_non_release_versions(self):
+        for value in ("v0.1.0", "01.2.3", "0.1.0-rc.1", "1.2", "../1.2.3", "1.2.3\n"):
+            with self.assertRaises(ValueError):
+                version_number(value)
+
+    def test_formula_and_checksums_match_exact_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            for arch in ARCHES:
+                make_archive(path / asset_name(VERSION, arch), arch)
+            prepare(VERSION, path, COMMIT)
+            formula = (path / "extstream.rb").read_text()
+            sums = (path / "SHA256SUMS").read_text()
+            for arch in ARCHES:
+                name = asset_name(VERSION, arch)
+                checksum = hashlib.sha256((path / name).read_bytes()).hexdigest()
+                self.assertIn(f'{checksum}  {name}\n', sums)
+                self.assertIn(f'/v0.1.0/{name}"', formula)
+                self.assertIn(f'sha256 "{checksum}"', formula)
+            self.assertIn('version "0.1.0"', formula)
+            (path / "unexpected.tar.gz").write_bytes(b"bad")
+            with self.assertRaises(ValueError):
+                prepare(VERSION, path, COMMIT)
+
+    def test_rejects_wrong_commit_machine_and_extra_member(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            make_archive(path / asset_name(VERSION, "x86_64"), "x86_64")
+            arm = path / asset_name(VERSION, "aarch64")
+            for kwargs in ({"commit": "b" * 40}, {"machine": 62}, {"extra": "../escape"}):
+                make_archive(arm, "aarch64", **kwargs)
+                with self.assertRaises(ValueError):
+                    prepare(VERSION, path, COMMIT)
+                self.assertFalse((path / "extstream.rb").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
