@@ -76,6 +76,10 @@ cargo run --locked -- doctor extension@example.org
 
 The first command reports the running GNOME version and UUIDs reported by Shell. The second checks the UUID's user/system paths, installed metadata, pending update paths, live state and official catalog status. The host must provide systemd's `/usr/bin/busctl` with JSON support for live diagnostics. Missing session or failed requests are reported as unknown, not absent. XDG paths are resolved from the current process environment, which may differ from the running Shell. On-disk version, Shell-reported version and live state are separate observations; a successful diagnostic does not certify that mutation is safe. The output is diagnostic only, not a mutation safety gate. No extension or tracking data is changed.
 
+## Preview distribution
+
+Release infrastructure and same-repository Homebrew packaging are described in [the release guide](docs/releasing.md). Do not attempt Homebrew installation until a preview release is published and its generated formula has been reviewed and merged.
+
 ## License
 
 [MIT](LICENSE).
