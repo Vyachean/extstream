@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import re
+import tarfile
 from pathlib import Path
 
 ARCHES = ("x86_64", "aarch64")
@@ -64,11 +65,44 @@ end
 '''
 
 
-def prepare(version, directory):
+def validate_archive(path, version, arch, commit):
+    expected = {"extstream", "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", "README.md"}
+    with tarfile.open(path, "r:gz") as archive:
+        members = {}
+        total = 0
+        for member in archive:
+            if member.name not in expected or member.name in members or not member.isfile():
+                raise ValueError(f"Unexpected archive member: {member.name!r}")
+            total += member.size
+            if member.size <= 0 or total > 64 * 1024 * 1024:
+                raise ValueError("Invalid archive member size")
+            members[member.name] = member
+        if set(members) != expected:
+            raise ValueError("Incomplete release archive")
+        if not members["extstream"].mode & 0o111:
+            raise ValueError("Release binary is not executable")
+        info = archive.extractfile(members["BUILD-INFO.txt"]).read().decode("utf-8")
+        fields = info.splitlines()
+        if fields[:3] != [f"Version: {version}", f"Commit: {commit}", f"Architecture: {arch}"]:
+            raise ValueError("Release build identity mismatch")
+        # ELF64 little endian, machine 62 (x86-64) or 183 (AArch64).
+        header = archive.extractfile(members["extstream"]).read(20)
+        if header[:6] != b"\x7fELF\x02\x01" or len(header) != 20:
+            raise ValueError("Expected a Linux ELF64 binary")
+        machine = {"x86_64": 62, "aarch64": 183}[arch]
+        if int.from_bytes(header[18:20], "little") != machine:
+            raise ValueError("Binary architecture mismatch")
+
+
+def prepare(version, directory, commit):
     version_number(version)
     expected = {asset_name(version, arch) for arch in ARCHES}
     if {path.name for path in directory.glob("*.tar.gz")} != expected:
         raise ValueError("Unexpected or missing release archives")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Expected a full source commit SHA")
+    for arch in ARCHES:
+        validate_archive(directory / asset_name(version, arch), version, arch, commit)
     hashes = {arch: digest(directory / asset_name(version, arch)) for arch in ARCHES}
     (directory / "SHA256SUMS").write_text(
         "".join(f"{hashes[arch]}  {asset_name(version, arch)}\n" for arch in ARCHES),
@@ -81,5 +115,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", type=version_number)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--commit", required=True)
     args = parser.parse_args()
-    prepare(args.version, args.directory)
+    prepare(args.version, args.directory, args.commit)

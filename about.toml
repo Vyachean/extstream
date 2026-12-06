@@ -15,4 +15,6 @@ accepted = [
 ]
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 ignore-dev-dependencies = true
-workarounds = ["ring", "rustls"]
+workarounds = ["rustls", "unicode-ident"]
+# ring 0.17.14 declares Apache-2.0 AND ISC; the full original LICENSE is
+# additionally appended to the generated notice file by the packaging job.
