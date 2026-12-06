@@ -57,6 +57,7 @@ fn source(uuid: &str) -> Source {
             digest: format!("sha256:{}", "ab".repeat(32)).parse().unwrap(),
         },
         installed: None,
+        previous: None,
     }
 }
 
@@ -268,4 +269,250 @@ fn adoption_preserves_baseline_and_refuses_stale_or_already_managed_source() {
     expected.installed = Some(identity.clone());
     assert_eq!(registry.list().unwrap(), vec![expected]);
     assert!(registry.adopt(&source, identity).is_err());
+}
+
+#[test]
+fn durable_intent_serializes_tracking_and_survives_reopening() {
+    use extstream::transaction::{Intent, Operation, Recovery, advance, begin, observe_tree};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let before = source("one@example.org");
+    registry.add(before.clone()).unwrap();
+    let destination = temp.0.join("one@example.org");
+    let candidate = temp.0.join("candidate");
+    fs::create_dir(&candidate).unwrap();
+    fs::write(candidate.join("extension.js"), b"verified package").unwrap();
+    let fingerprint = observe_tree(&candidate).unwrap().unwrap();
+    let mut after = before.clone();
+    after.installed = Some(InstalledIdentity {
+        path: destination.clone(),
+        fingerprint,
+        asset: Some(before.accepted_asset),
+    });
+    let intent = Intent {
+        operation: Operation::Replace,
+        before: before.clone(),
+        after: after.clone(),
+        candidate: candidate.clone(),
+        previous: temp.0.join("previous"),
+    };
+    let guard = registry.transaction().unwrap();
+    begin(&guard, &intent).unwrap();
+    assert!(begin(&guard, &intent).is_err());
+    assert_eq!(advance(&guard, false).unwrap(), Recovery::NotApplied);
+    assert!(matches!(
+        registry.remove(&before.uuid),
+        Err(StateError::Busy)
+    ));
+    drop(guard);
+    assert_eq!(
+        temp.registry().pending_intent().unwrap(),
+        Some(intent.clone())
+    );
+    assert!(registry.remove(&before.uuid).is_err());
+    assert!(registry.add(source("two@example.org")).is_err());
+    assert_eq!(registry.list().unwrap(), vec![before.clone()]);
+    let guard = registry.transaction().unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("extension.js"), b"unrecognized").unwrap();
+    assert!(advance(&guard, true).is_err());
+    assert_eq!(
+        fs::read(destination.join("extension.js")).unwrap(),
+        b"unrecognized"
+    );
+    assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
+    fs::remove_dir_all(&destination).unwrap();
+    assert_eq!(advance(&guard, true).unwrap(), Recovery::NotApplied);
+    drop(guard);
+    // Process interruption after the durable rename, before registry commit.
+    let reopened = temp.registry();
+    let guard = reopened.transaction().unwrap();
+    assert_eq!(guard.pending().unwrap(), Some(intent));
+    assert_eq!(advance(&guard, true).unwrap(), Recovery::CommitRegistry);
+    drop(guard);
+    assert_eq!(reopened.list().unwrap(), vec![after.clone()]);
+    assert!(reopened.pending_intent().unwrap().is_some());
+    let guard = reopened.transaction().unwrap();
+    assert_eq!(advance(&guard, true).unwrap(), Recovery::Finish);
+    drop(guard);
+    assert!(reopened.pending_intent().unwrap().is_none());
+    assert_eq!(reopened.list().unwrap(), vec![after]);
+}
+
+#[test]
+fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
+    use extstream::transaction::{Intent, Operation, Recovery, advance, begin, observe_tree};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut current = source("one@example.org");
+    registry.add(current.clone()).unwrap();
+    let destination = temp.0.join("one@example.org");
+    let candidate = temp.0.join("candidate");
+    let previous = temp.0.join("previous");
+
+    // Fresh install plus two upgrades exercise both backup rotation cases.
+    for version in 1..=3_u8 {
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("extension.js"), [version]).unwrap();
+        let mut after = current.clone();
+        after.previous = current.installed.clone();
+        after.installed = Some(InstalledIdentity {
+            path: destination.clone(),
+            fingerprint: observe_tree(&candidate).unwrap().unwrap(),
+            asset: Some(after.accepted_asset),
+        });
+        let intent = Intent {
+            operation: Operation::Replace,
+            before: current.clone(),
+            after: after.clone(),
+            candidate: candidate.clone(),
+            previous: previous.clone(),
+        };
+        {
+            let guard = registry.transaction().unwrap();
+            begin(&guard, &intent).unwrap();
+            assert_eq!(advance(&guard, false).unwrap(), Recovery::NotApplied);
+        }
+        // Reopen the registry and release the OS lock after every action,
+        // simulating interruption at each completed operation boundary.
+        let mut steps = vec![Recovery::NotApplied, Recovery::CommitRegistry];
+        if version > 1 {
+            steps.push(Recovery::RotateBackup);
+        }
+        if version > 2 {
+            steps.push(Recovery::DiscardSuperseded);
+        }
+        steps.push(Recovery::Finish);
+        for expected in steps {
+            let reopened = temp.registry();
+            let guard = reopened.transaction().unwrap();
+            assert_eq!(advance(&guard, true).unwrap(), expected);
+        }
+        assert!(registry.pending_intent().unwrap().is_none());
+        assert_eq!(registry.list().unwrap(), vec![after.clone()]);
+        assert_eq!(
+            fs::read(destination.join("extension.js")).unwrap(),
+            [version]
+        );
+        assert!(!candidate.exists());
+        if version > 1 {
+            assert_eq!(
+                fs::read(previous.join("extension.js")).unwrap(),
+                [version - 1]
+            );
+        }
+        current = after;
+    }
+
+    let mut after = current.clone();
+    after.installed = current.previous.clone();
+    after.previous = current.installed.clone();
+    let intent = extstream::transaction::rollback_intent(&current, &candidate, &previous).unwrap();
+    assert_eq!(intent.after, after);
+    {
+        let guard = registry.transaction().unwrap();
+        begin(&guard, &intent).unwrap();
+    }
+    assert_eq!(
+        extstream::transaction::inspect_recovery(&registry, &intent).unwrap(),
+        Recovery::NotApplied
+    );
+    fs::write(previous.join("extension.js"), b"external edit").unwrap();
+    assert_eq!(
+        extstream::transaction::inspect_recovery(&registry, &intent).unwrap(),
+        Recovery::Conflict
+    );
+    {
+        let guard = registry.transaction().unwrap();
+        assert!(advance(&guard, true).is_err());
+        assert_eq!(guard.pending().unwrap(), Some(intent));
+    }
+    assert_eq!(registry.list().unwrap(), vec![current]);
+    assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [3]);
+    assert_eq!(
+        fs::read(previous.join("extension.js")).unwrap(),
+        b"external edit"
+    );
+    // Restore the known fingerprint; recovery must be repeatable.
+    fs::write(previous.join("extension.js"), [2]).unwrap();
+    for expected in [
+        Recovery::NotApplied,
+        Recovery::CommitRegistry,
+        Recovery::Finish,
+    ] {
+        let reopened = temp.registry();
+        let guard = reopened.transaction().unwrap();
+        assert_eq!(advance(&guard, true).unwrap(), expected);
+    }
+    assert_eq!(registry.list().unwrap(), vec![after]);
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [2]);
+    assert_eq!(fs::read(previous.join("extension.js")).unwrap(), [3]);
+}
+
+#[test]
+fn refuses_transaction_if_final_registry_would_exceed_size_limit() {
+    use extstream::transaction::{Intent, Operation, begin, observe_tree};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let before = source("one@example.org");
+    registry.add(before.clone()).unwrap();
+    let mut sources = vec![before.clone()];
+    for index in 0..200 {
+        sources.push(source(&format!("filler{index}@example.org")));
+    }
+    const LIMIT: usize = 256 * 1024;
+    let encoded = |sources: &[Source]| {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "sources": sources,
+        }))
+        .unwrap()
+    };
+    // Leave 32 bytes of headroom in a valid registry. Every filler tag
+    // remains within the individual tag limit; no malformed state is used.
+    let mut remaining = LIMIT - 32 - encoded(&sources).len();
+    for item in sources.iter_mut().skip(1) {
+        let add = remaining.min(1024 - item.release_tag.len());
+        item.release_tag.push_str(&"x".repeat(add));
+        remaining -= add;
+    }
+    assert_eq!(remaining, 0);
+    let original = encoded(&sources);
+    assert_eq!(original.len(), LIMIT - 32);
+    private_write(&temp.state(), &original);
+    assert_eq!(registry.list().unwrap(), sources);
+
+    let destination = temp.0.join(before.uuid.as_str());
+    let candidate = temp.0.join("candidate");
+    fs::create_dir(&candidate).unwrap();
+    fs::write(candidate.join("extension.js"), b"new").unwrap();
+    let fingerprint = observe_tree(&candidate).unwrap().unwrap();
+    let mut after = before.clone();
+    after.installed = Some(InstalledIdentity {
+        path: destination.clone(),
+        fingerprint,
+        asset: Some(after.accepted_asset),
+    });
+    let intent = Intent {
+        operation: Operation::Replace,
+        before,
+        after,
+        candidate: candidate.clone(),
+        previous: temp.0.join("previous"),
+    };
+    let guard = registry.transaction().unwrap();
+    let error = begin(&guard, &intent).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Registry record exceeds size limit")
+    );
+    assert!(guard.pending().unwrap().is_none());
+    assert!(!destination.exists());
+    assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
 }

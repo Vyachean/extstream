@@ -33,7 +33,7 @@ impl fmt::Display for PackageError {
         match self {
             Self::Invalid(message) => f.write_str(message),
             Self::Zip(_) => f.write_str("Invalid or unsupported ZIP archive"),
-            Self::Io(_) => f.write_str("Package I/O failed"),
+            Self::Io(error) => write!(f, "Package I/O failed: {error}"),
             Self::Metadata(_) => f.write_str("Invalid extension metadata JSON"),
         }
     }
@@ -78,6 +78,12 @@ struct Metadata {
     description: String,
     #[serde(rename = "shell-version")]
     shell_versions: Vec<String>,
+    // The installed-tree diagnostic also parses these optional fields.
+    // Reject incompatible types before a package can create an intent.
+    #[serde(rename = "version")]
+    _version: Option<serde_json::Number>,
+    #[serde(rename = "version-name")]
+    _version_name: Option<String>,
 }
 
 /// Validate a package against an explicitly chosen digest, UUID and stable
@@ -336,6 +342,8 @@ pub fn stage(
     let (info, directories) = inspect_with_layout(bytes, digest, Some(uuid), gnome_major)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let candidate = workspace.join("candidate");
+    #[cfg(test)]
+    crate::faults::hit("prepare-create-candidate")?;
     create_private_directory(&candidate)?;
     for directory in &directories {
         create_private_directory(&candidate.join(directory))?;
@@ -366,12 +374,16 @@ pub fn stage(
             .create_new(true)
             .mode(mode)
             .open(candidate.join(path))?;
+        #[cfg(test)]
+        crate::faults::hit("prepare-entry-write")?;
         let written = std::io::copy(&mut (&mut entry).take(limit + 1), &mut output)?;
         if written != size {
             return Err(PackageError::Invalid("Staged entry size mismatch"));
         }
         expanded += written;
         output.set_permissions(fs::Permissions::from_mode(mode))?;
+        #[cfg(test)]
+        crate::faults::hit("prepare-entry-sync")?;
         output.sync_all()?;
     }
     if expanded != info.expanded_bytes {
@@ -381,6 +393,8 @@ pub fn stage(
     for directory in directories.iter().rev() {
         File::open(candidate.join(directory))?.sync_all()?;
     }
+    #[cfg(test)]
+    crate::faults::hit("prepare-candidate-sync")?;
     File::open(&candidate)?.sync_all()?;
     File::open(workspace)?.sync_all()?;
     Ok(info)

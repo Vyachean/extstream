@@ -2,7 +2,7 @@
 
 ## Status
 
-Extstream v0.1.0 is a published read-only preview, not a supported extension installer. Do not treat proposed installation and recovery safeguards as implemented or audited.
+Extstream v0.1.0 is a published read-only preview, not a supported extension installer. The unreleased development branch implements an offline transaction coordinator; its full integration gates remain pending. Do not treat it as independently audited.
 
 ## Reporting vulnerabilities
 
@@ -17,3 +17,5 @@ Extstream will install code selected by the user from explicitly trusted upstrea
 Optional `EXTSTREAM_GITHUB_TOKEN` is read from the process environment only. Use a least-privilege token for public read access; the token is sent only to `https://api.github.com` and is never forwarded to CDN redirects, persisted in state, or printed by CLI diagnostics. Environment variables are not a secret store; do not set a broad token or put its value in shell history. CI uses a job-scoped read-only GitHub token only on live API steps.
 
 Extstream must not run as root, execute upstream installation scripts, silently change a source's identity, or bypass compatibility checks. Signature verification, where supported, must use independently trusted keys or identities. See the [design](docs/design.md) for planned controls.
+
+The initial development write policy requires a normal local logind tty, matching systemd user-manager paths, absent Shell/preferences services and visible same-user Shell/GJS processes, trusted user-owned directories, explicit consent, and exact verified source and filesystem identities. These are point-in-time observations, not a lock against a new graphical login, hidden processes or external same-UID writers. Do not use the write commands in an untrusted or containerized session or while another updater is modifying the same files. Explicit rollback may restore a recorded local tree with unknown remote catalog status, after warning and consent; a known listing or any local conflict still blocks it. Install, update and adoption require confirmed catalog absence. A durable journal permits recognized recovery states; unknown or partially removed trees are preserved for manual inspection. CI fault injection does not certify recovery after physical power loss.

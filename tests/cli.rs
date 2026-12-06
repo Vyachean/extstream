@@ -59,3 +59,18 @@ fn verify_package_rejects_fifo_without_waiting_for_writer() {
     fs::remove_dir_all(directory).unwrap();
     assert_eq!(status.expect("FIFO open blocked").code(), Some(1));
 }
+
+#[test]
+fn mutation_refuses_unestablished_host_bus() {
+    for command in ["install", "update", "rollback"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args([command, "test@example.org"])
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("normal host user and system buses")
+        );
+    }
+}

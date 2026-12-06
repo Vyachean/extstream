@@ -319,3 +319,440 @@ fn fingerprint_rejects_oversized_candidate_without_reading_payload() {
         "Candidate byte limit exceeded"
     );
 }
+
+#[test]
+fn prepared_zip_becomes_installed_only_through_transaction() {
+    use extstream::source::{AssetIdentity, RepositoryIdentity};
+    use extstream::state::{Registry, Source};
+    use extstream::transaction::{Recovery, advance, begin, prepare_replacement, rollback_intent};
+
+    let temp = Temp::new();
+    let destination = temp.destination().join(uuid().as_str());
+    let bytes = bundle(&[]);
+    let source = Source {
+        uuid: uuid(),
+        repository: RepositoryIdentity {
+            repository_id: 1.try_into().unwrap(),
+            owner_id: 2.try_into().unwrap(),
+            url: "https://github.com/test/example".parse().unwrap(),
+        },
+        asset_name: "extension.zip".into(),
+        release_tag: "v1".into(),
+        accepted_asset: AssetIdentity {
+            release_id: 3.try_into().unwrap(),
+            asset_id: 4.try_into().unwrap(),
+            digest: digest(&bytes),
+        },
+        installed: None,
+        previous: None,
+    };
+    let registry = Registry::new(temp.0.join("state")).unwrap();
+    registry.add(source.clone()).unwrap();
+    let staging = temp.0.join("staging");
+    let previous = temp.0.join("previous");
+    let candidate = staging.join("candidate");
+    let mut current = source;
+    for version in 1..=3_u8 {
+        let bytes = bundle(&[("release.txt", &[version])]);
+        let mut target = current.clone();
+        target.release_tag = format!("v{version}");
+        target.accepted_asset = AssetIdentity {
+            release_id: u64::from(version).try_into().unwrap(),
+            asset_id: u64::from(version).try_into().unwrap(),
+            digest: digest(&bytes),
+        };
+        // Keep the registered first pin; subsequent targets represent upgrades.
+        if version == 1 {
+            target = current.clone();
+        }
+        let bytes = if version == 1 { bundle(&[]) } else { bytes };
+        let guard = registry.transaction().unwrap();
+        let intent = prepare_replacement(
+            &current,
+            &target,
+            &bytes,
+            51,
+            &destination,
+            &staging,
+            &previous,
+        )
+        .unwrap();
+        assert_eq!(destination.exists(), version != 1);
+        assert!(guard.pending().unwrap().is_none());
+        begin(&guard, &intent).unwrap();
+        let mut steps = vec![Recovery::NotApplied, Recovery::CommitRegistry];
+        if version > 1 {
+            steps.push(Recovery::RotateBackup);
+        }
+        if version > 2 {
+            steps.push(Recovery::DiscardSuperseded);
+        }
+        steps.push(Recovery::Finish);
+        for expected in steps {
+            assert_eq!(advance(&guard, true).unwrap(), expected);
+        }
+        assert!(guard.pending().unwrap().is_none());
+        assert!(!candidate.exists());
+        assert!(staging.is_dir());
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        current = intent.after;
+        assert_eq!(registry.list().unwrap(), vec![current.clone()]);
+    }
+    assert_eq!(fs::read(destination.join("release.txt")).unwrap(), [3]);
+    assert_eq!(fs::read(previous.join("release.txt")).unwrap(), [2]);
+
+    // A different verified release with byte-identical extracted files must
+    // change only the registry; do not rotate the useful previous tree.
+    use std::os::unix::fs::MetadataExt;
+    let before_inode = fs::metadata(&destination).unwrap().ino();
+    let backup_inode = fs::metadata(&previous).unwrap().ino();
+    let bytes = bundle(&[("release.txt", &[3])]);
+    let mut target = current.clone();
+    target.release_tag = "v4".into();
+    target.accepted_asset = AssetIdentity {
+        release_id: 4.try_into().unwrap(),
+        asset_id: 4.try_into().unwrap(),
+        digest: digest(&bytes),
+    };
+    let guard = registry.transaction().unwrap();
+    let intent = prepare_replacement(
+        &current,
+        &target,
+        &bytes,
+        51,
+        &destination,
+        &staging,
+        &previous,
+    )
+    .unwrap();
+    assert_eq!(intent.operation, extstream::transaction::Operation::Refresh);
+    assert_eq!(intent.after.previous, current.previous);
+    begin(&guard, &intent).unwrap();
+    assert_eq!(advance(&guard, false).unwrap(), Recovery::NotApplied);
+    assert_eq!(registry.list().unwrap(), vec![current.clone()]);
+    drop(guard);
+    for expected in [
+        Recovery::NotApplied,
+        Recovery::DiscardSuperseded,
+        Recovery::Finish,
+    ] {
+        let guard = registry.transaction().unwrap();
+        assert_eq!(advance(&guard, true).unwrap(), expected);
+    }
+    assert_eq!(fs::metadata(&destination).unwrap().ino(), before_inode);
+    assert_eq!(fs::metadata(&previous).unwrap().ino(), backup_inode);
+    assert!(!candidate.exists());
+    current = intent.after;
+    assert_eq!(registry.list().unwrap(), vec![current.clone()]);
+
+    let intent = rollback_intent(&current, &candidate, &previous).unwrap();
+    let guard = registry.transaction().unwrap();
+    begin(&guard, &intent).unwrap();
+    for expected in [
+        Recovery::NotApplied,
+        Recovery::CommitRegistry,
+        Recovery::Finish,
+    ] {
+        assert_eq!(advance(&guard, true).unwrap(), expected);
+    }
+    assert!(guard.pending().unwrap().is_none());
+    assert_eq!(registry.list().unwrap(), vec![intent.after.clone()]);
+    assert_eq!(fs::read(destination.join("release.txt")).unwrap(), [2]);
+    assert_eq!(fs::read(previous.join("release.txt")).unwrap(), [3]);
+    drop(guard);
+    assert!(registry.remove(&current.uuid).is_err());
+    assert_eq!(registry.list().unwrap(), vec![intent.after]);
+    assert!(previous.is_dir());
+}
+
+#[test]
+fn preparation_preserves_nonempty_staging_without_an_intent() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    let staging = temp.0.join("staging");
+    DirBuilder::new().mode(0o700).create(&staging).unwrap();
+    fs::write(staging.join("unrecognized"), b"preserve").unwrap();
+    let bytes = bundle(&[]);
+    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &staging, &destination).is_err());
+    assert_eq!(fs::read(staging.join("unrecognized")).unwrap(), b"preserve");
+    assert!(!staging.join("candidate").exists());
+}
+
+// This runs only in a disposable, real PAM/logind login created by CI.
+// The helper seeds local verified fixture identities; actual rollback and
+// recovery must use the unmodified production CLI and its normal host gate.
+#[test]
+#[ignore = "requires a disposable real host tty; exercised by GNOME CI"]
+fn host_tty_rollback_and_recover() {
+    use extstream::gnome;
+    use extstream::source::{AssetIdentity, RepositoryIdentity};
+    use extstream::state::{Registry, Source};
+    use extstream::transaction::{Recovery, advance, begin, prepare_replacement, rollback_intent};
+    use std::process::{Command, Stdio};
+
+    let binary = std::env::var_os("EXTSTREAM_HOST_TEST_BINARY").expect("CI host binary");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let major = gnome::offline_major().expect("actual local tty must be authorized");
+    let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
+    fs::create_dir_all(home.join(".local/share")).unwrap();
+    let layout = gnome::ExtensionPaths::resolve(&uuid)
+        .unwrap()
+        .installation_layout(&uuid)
+        .unwrap();
+    layout.allocate(&uuid).unwrap();
+    let staging = layout.staging(&uuid);
+    let previous = layout.previous(&uuid);
+    let candidate = staging.join("candidate");
+    let mut source = Source {
+        uuid: uuid.clone(),
+        repository: RepositoryIdentity {
+            repository_id: 1.try_into().unwrap(),
+            owner_id: 2.try_into().unwrap(),
+            url: "https://github.com/test/fixture".parse().unwrap(),
+        },
+        asset_name: "fixture.zip".into(),
+        release_tag: "v1".into(),
+        accepted_asset: AssetIdentity {
+            release_id: 1.try_into().unwrap(),
+            asset_id: 1.try_into().unwrap(),
+            digest: Sha256Digest::from_bytes([0; 32]),
+        },
+        installed: None,
+        previous: None,
+    };
+    let make_zip = |version: u8| {
+        let metadata = format!(
+            r#"{{"uuid":"{uuid}","name":"Fixture","description":"Fixture","shell-version":["{major}"],"version":{version}}}"#
+        );
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("metadata.json", metadata.as_bytes()),
+            (
+                "extension.js",
+                br#"import GLib from 'gi://GLib';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Fixture extends Extension {
+    enable() {
+        GLib.file_set_contents(GLib.build_filenamev([GLib.get_user_data_dir(),
+            'extstream-ci-active-version']), String(this.metadata.version));
+    }
+    disable() {}
+}
+"#
+                .as_slice(),
+            ),
+            ("version.txt", &[version]),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let first = make_zip(1);
+    source.accepted_asset.digest = digest(&first);
+    let registry = Registry::open_default().unwrap();
+    assert!(registry.list().unwrap().is_empty());
+    registry.add(source.clone()).unwrap();
+    for version in 1..=2 {
+        let bytes = make_zip(version);
+        let mut target = source.clone();
+        target.release_tag = format!("v{version}");
+        target.accepted_asset = AssetIdentity {
+            release_id: u64::from(version).try_into().unwrap(),
+            asset_id: u64::from(version).try_into().unwrap(),
+            digest: digest(&bytes),
+        };
+        let guard = registry.transaction().unwrap();
+        let intent = prepare_replacement(
+            &source,
+            &target,
+            &bytes,
+            major,
+            &layout.destination,
+            &staging,
+            &previous,
+        )
+        .unwrap();
+        begin(&guard, &intent).unwrap();
+        for _ in 0..6 {
+            if advance(&guard, true).unwrap() == Recovery::Finish {
+                break;
+            }
+        }
+        assert!(guard.pending().unwrap().is_none());
+        source = intent.after;
+    }
+    let enabled = || {
+        let result = Command::new("/usr/bin/gsettings")
+            .args(["get", "org.gnome.shell", "enabled-extensions"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        result.stdout
+    };
+    let before_settings = enabled();
+    let run = |args: &[&str], answer: &[u8], success: bool, offline: bool| {
+        let mut command = Command::new(&binary);
+        command.args(args);
+        if offline {
+            // Fail the remote lookup without altering host logind, buses or
+            // authorization. Assert the real CLI observes the failure below.
+            for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                command.env(key, "http://127.0.0.1:1");
+            }
+            command.env_remove("NO_PROXY").env_remove("no_proxy");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        let output = child.wait_with_output().unwrap();
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.status.success(), success);
+        output
+    };
+    run(&["rollback", uuid.as_str()], b"n\n", true, false);
+    assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+    // The catalog probe must really fail; otherwise the offline path is
+    // not exercised. All existing normal-host authorization remains active.
+    run(&["catalog-status", uuid.as_str()], b"", false, true);
+    let paths = gnome::ExtensionPaths::resolve(&uuid).unwrap();
+    let pending = &paths.pending[0];
+    fs::create_dir_all(pending).unwrap();
+    run(&["rollback", uuid.as_str()], b"y\n", false, true);
+    assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+    fs::remove_dir(pending).unwrap();
+    let output = run(&["rollback", uuid.as_str()], b"y\n", true, true);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Official catalog status unknown"));
+    assert_eq!(
+        fs::read(layout.destination.join("version.txt")).unwrap(),
+        [1]
+    );
+    assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [2]);
+    let rolled_back = registry.list().unwrap().pop().unwrap();
+    let intent = rollback_intent(&rolled_back, &candidate, &previous).unwrap();
+    {
+        let guard = registry.transaction().unwrap();
+        begin(&guard, &intent).unwrap();
+        assert_eq!(advance(&guard, true).unwrap(), Recovery::NotApplied);
+    }
+    // Stop after the actual exchange, before registry commit.
+    assert!(registry.pending_intent().unwrap().is_some());
+    run(&["recover", "--dry-run"], b"", true, true);
+    run(&["recover"], b"n\n", true, true);
+    assert!(registry.pending_intent().unwrap().is_some());
+    run(&["recover"], b"y\n", true, true);
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert_eq!(registry.list().unwrap(), vec![intent.after]);
+    assert_eq!(
+        fs::read(layout.destination.join("version.txt")).unwrap(),
+        [2]
+    );
+    assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [1]);
+    assert_eq!(enabled(), before_settings);
+}
+
+#[test]
+#[ignore = "requires GNOME 51 in disposable real host tty; exercised by Fedora CI"]
+fn host_tty_live_github() {
+    use extstream::gnome;
+    use extstream::source::AssetIdentity;
+    use extstream::state::Registry;
+    use std::process::{Command, Stdio};
+
+    let binary = std::env::var_os("EXTSTREAM_HOST_TEST_BINARY").expect("CI host binary");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    assert_eq!(gnome::offline_major().unwrap(), 51);
+    assert_eq!(
+        PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
+        home.join("live/share")
+    );
+    let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
+    let url = "https://github.com/Vyachean/gnome-extension-transcode-searchapp";
+    let run = |args: &[&str], answer: &[u8]| {
+        let mut child = Command::new(&binary)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        let output = child.wait_with_output().unwrap();
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{args:?}");
+    };
+    let registry = Registry::open_default().unwrap();
+    assert!(registry.list().unwrap().is_empty());
+    run(&["add", url, "51"], b"y\n");
+    let latest = registry.list().unwrap().pop().unwrap();
+    assert_eq!(latest.uuid, uuid);
+    assert_eq!(latest.repository.repository_id.get(), 1238782084);
+    assert_eq!(latest.repository.owner_id.get(), 66068072);
+    assert_eq!(latest.asset_name, "transcode-appsearch.shell-extension.zip");
+    // Simulate a registry created when v0.1.0 was the current stable
+    // release. The actual CLI still verifies its exact public GitHub pin,
+    // archive, catalog absence and normal host gates before installation.
+    // Transcode AppSearch v0.1.0 and v0.2.1 both declare GNOME 51.
+    registry.remove(&uuid).unwrap();
+    let mut historical = latest.clone();
+    historical.release_tag = "v0.1.0".into();
+    historical.accepted_asset = AssetIdentity {
+        release_id: 470984917.try_into().unwrap(),
+        asset_id: 839934070.try_into().unwrap(),
+        digest: "sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19"
+            .parse()
+            .unwrap(),
+    };
+    assert_ne!(latest.accepted_asset, historical.accepted_asset);
+    registry.add(historical.clone()).unwrap();
+    let layout = gnome::ExtensionPaths::resolve(&uuid)
+        .unwrap()
+        .installation_layout(&uuid)
+        .unwrap();
+    run(&["install", uuid.as_str()], b"n\n");
+    assert!(!layout.destination.exists());
+    assert_eq!(registry.list().unwrap(), vec![historical.clone()]);
+    run(&["install", uuid.as_str()], b"y\n");
+    let installed = registry.list().unwrap().pop().unwrap();
+    assert_eq!(installed.accepted_asset, historical.accepted_asset);
+    let old = installed.installed.as_ref().unwrap();
+    assert_eq!(old.asset, Some(historical.accepted_asset));
+    let verified = fingerprint_installed(&layout.destination).unwrap();
+    assert_eq!(old.fingerprint, Sha256Digest::from_bytes(verified));
+
+    run(&["update", uuid.as_str()], b"y\n");
+    let updated = registry.list().unwrap().pop().unwrap();
+    assert_eq!(updated.release_tag, latest.release_tag);
+    assert_eq!(updated.accepted_asset, latest.accepted_asset);
+    assert_eq!(updated.previous.as_ref(), Some(old));
+    let new = updated.installed.as_ref().unwrap();
+    assert_eq!(new.asset, Some(latest.accepted_asset));
+    assert_ne!(new.fingerprint, old.fingerprint);
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+        new.fingerprint
+    );
+
+    run(&["rollback", uuid.as_str()], b"y\n");
+    let restored = registry.list().unwrap().pop().unwrap();
+    assert_eq!(restored.accepted_asset, latest.accepted_asset);
+    assert_eq!(restored.installed.as_ref(), Some(old));
+    assert_eq!(restored.previous.as_ref(), Some(new));
+    assert_eq!(
+        fingerprint_installed(&layout.destination).unwrap(),
+        verified
+    );
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&layout.previous(&uuid)).unwrap()),
+        new.fingerprint
+    );
+    assert!(registry.pending_intent().unwrap().is_none());
+}

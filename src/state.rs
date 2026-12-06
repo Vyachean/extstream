@@ -15,6 +15,8 @@ use crate::source::{
     AssetIdentity, ExtensionUuid, RepositoryIdentity, Sha256Digest, valid_asset_name,
 };
 
+use crate::transaction::{Intent, Operation, Recovery, Trees};
+
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_SOURCES: usize = 256;
@@ -43,7 +45,7 @@ impl fmt::Display for StateError {
             Self::NotRegistered => f.write_str("UUID is not registered"),
             Self::Durability(error) => write!(
                 f,
-                "State was replaced but directory sync failed; inspect list before retrying: {error}"
+                "Registry or journal change may be durable; directory sync failed; inspect list and recover --dry-run before retrying: {error}"
             ),
         }
     }
@@ -83,6 +85,9 @@ pub struct Source {
     pub accepted_asset: AssetIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed: Option<InstalledIdentity>,
+    /// Previous tree identity; path denotes its logical installed destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<InstalledIdentity>,
 }
 
 /// A recorded local tree, distinct from a checked release baseline. A missing
@@ -108,6 +113,15 @@ impl Data {
             version: SCHEMA,
             sources: Vec::new(),
         }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, StateError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() as u64 >= MAX_BYTES {
+            return Err(StateError::Invalid("Registry record exceeds size limit"));
+        }
+        Ok(bytes)
     }
 
     fn validate(&self) -> Result<(), StateError> {
@@ -138,6 +152,13 @@ impl Data {
                         != Some(std::ffi::OsStr::new(source.uuid.as_str()))
             }) {
                 return Err(StateError::Invalid("Invalid recorded installed path"));
+            }
+            if source.previous.as_ref().is_some_and(|previous| {
+                source.installed.as_ref().is_none_or(|installed| {
+                    previous.path != installed.path || previous.fingerprint == installed.fingerprint
+                })
+            }) {
+                return Err(StateError::Invalid("Invalid previous tree identity"));
             }
         }
         Ok(())
@@ -175,6 +196,25 @@ impl Registry {
         Ok(Self { directory })
     }
 
+    /// All production registry writers use the same trusted canonical path.
+    /// Read-only diagnostics may inspect a logical path without authorization.
+    pub fn open_default_write() -> Result<Self, StateError> {
+        let registry = Self::open_default()?;
+        let directory = crate::gnome::registry_directory(&registry.directory)
+            .map_err(|_| StateError::Invalid("Untrusted registry directory ancestry"))?;
+        Self::new(directory)
+    }
+
+    /// Production mutation path: bind the lock and state to trusted,
+    /// resolved ancestors, not a mutable logical path or managed symlink.
+    pub fn open_for_mutation(
+        layout: &crate::gnome::InstallationLayout,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let registry = Self::open_default_write()?;
+        layout.check_registry(&registry.directory)?;
+        Ok(registry)
+    }
+
     pub fn list(&self) -> Result<Vec<Source>, StateError> {
         if !self.check_directory()? {
             return Ok(Vec::new());
@@ -184,12 +224,13 @@ impl Registry {
 
     /// Call only after the user explicitly approved the verified source.
     pub fn add(&self, source: Source) -> Result<(), StateError> {
-        if source.installed.is_some() {
+        if source.installed.is_some() || source.previous.is_some() {
             return Err(StateError::Invalid(
                 "Registration cannot record installed files",
             ));
         }
         let _lock = self.lock()?;
+        self.require_no_intent()?;
         let mut data = self.load()?;
         if data.sources.iter().any(|item| item.uuid == source.uuid) {
             return Err(StateError::AlreadyRegistered);
@@ -211,6 +252,7 @@ impl Registry {
             return Err(StateError::NotRegistered);
         }
         let _lock = self.lock()?;
+        self.require_no_intent()?;
         let mut data = self.load()?;
         let source = data
             .sources
@@ -226,17 +268,98 @@ impl Registry {
 
     /// Forget tracking only. Never touch an extension's files or settings.
     pub fn remove(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        self.remove_inner(uuid, false)
+    }
+
+    /// Explicit acknowledgment that the user has moved the backup outside the
+    /// managed workspace. Never moves/deletes backup or installed files.
+    pub fn remove_after_backup_moved(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        self.remove_inner(uuid, true)
+    }
+
+    fn remove_inner(&self, uuid: &ExtensionUuid, backup_moved: bool) -> Result<(), StateError> {
         if !self.check_directory()? {
             return Err(StateError::NotRegistered);
         }
         let _lock = self.lock()?;
+        self.require_no_intent()?;
         let mut data = self.load()?;
+        let source = data
+            .sources
+            .iter()
+            .find(|source| &source.uuid == uuid)
+            .ok_or(StateError::NotRegistered)?;
+        if source.previous.is_some() {
+            if !backup_moved {
+                return Err(StateError::Invalid(
+                    "Previous tree is recorded; move the backup to a safe location, then use remove UUID --backup-moved",
+                ));
+            }
+            let paths = crate::gnome::ExtensionPaths::resolve(uuid)
+                .map_err(|_| StateError::Invalid("Cannot establish extension paths"))?;
+            let layout = paths
+                .installation_layout(uuid)
+                .map_err(|_| StateError::Invalid("Cannot establish backup layout"))?;
+            layout
+                .check_workspace(uuid)
+                .map_err(|_| StateError::Invalid("Cannot establish private backup workspace"))?;
+            if source
+                .installed
+                .as_ref()
+                .is_none_or(|installed| installed.path != layout.destination)
+            {
+                return Err(StateError::Invalid("Recorded backup destination differs"));
+            }
+            if crate::gnome::presence(&layout.previous(uuid))? != crate::gnome::Presence::Missing {
+                return Err(StateError::Invalid("Backup remains at its managed path"));
+            }
+            match fs::read_dir(layout.staging(uuid)) {
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        return Err(StateError::Invalid("Staging workspace is not empty"));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else if backup_moved {
+            return Err(StateError::Invalid("No recorded backup to forget"));
+        }
         let previous = data.sources.len();
         data.sources.retain(|source| &source.uuid != uuid);
         if previous == data.sources.len() {
             return Err(StateError::NotRegistered);
         }
         self.save(&data)
+    }
+
+    /// Hold the existing registry lock for a transaction or recovery attempt.
+    /// No extension paths or session state are authorized by obtaining this guard.
+    pub fn transaction(&self) -> Result<RegistryTransaction<'_>, StateError> {
+        Ok(RegistryTransaction {
+            registry: self,
+            _lock: self.lock()?,
+        })
+    }
+
+    /// Read-only diagnostic; a malformed intent is an error, never absence.
+    pub fn pending_intent(&self) -> Result<Option<Intent>, StateError> {
+        if !self.check_directory()? {
+            return Ok(None);
+        }
+        let Some(bytes) = read_private(&self.directory.join("intent.json"))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn require_no_intent(&self) -> Result<(), StateError> {
+        if check_file(&self.directory.join("intent.json"))? {
+            return Err(StateError::Invalid(
+                "Pending transaction; recover before changing tracking",
+            ));
+        }
+        Ok(())
     }
 
     fn check_directory(&self) -> Result<bool, StateError> {
@@ -258,13 +381,43 @@ impl Registry {
 
     fn lock(&self) -> Result<File, StateError> {
         if !self.check_directory()? {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.directory)?;
+            let mut missing = Vec::new();
+            for path in self.directory.ancestors() {
+                match fs::metadata(path) {
+                    Ok(meta) if meta.is_dir() => break,
+                    Ok(_) => {
+                        return Err(StateError::Invalid("Registry ancestor is not a directory"));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for path in missing.into_iter().rev() {
+                match DirBuilder::new().mode(0o700).create(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+                let meta = fs::symlink_metadata(path)?;
+                if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
+                    return Err(StateError::Invalid("Unexpected created registry ancestor"));
+                }
+            }
         }
         if !self.check_directory()? {
             return Err(StateError::Invalid("Registry directory is unavailable"));
+        }
+        // Retry the complete user-owned ancestor chain even when a previous
+        // attempt created directories but failed to persist their entries.
+        // Stop after flushing the first non-user-owned parent.
+        for path in self.directory.ancestors() {
+            let directory = File::open(path)?;
+            #[cfg(test)]
+            crate::faults::hit("registry-ancestor-sync")?;
+            directory.sync_all()?;
+            if directory.metadata()?.uid() != nix::unistd::geteuid().as_raw() {
+                break;
+            }
         }
         let path = self.directory.join("state.lock");
         let lock = match OpenOptions::new()
@@ -294,20 +447,9 @@ impl Registry {
     }
 
     fn load(&self) -> Result<Data, StateError> {
-        let path = self.directory.join("state.json");
-        if !check_file(&path)? {
+        let Some(bytes) = read_private(&self.directory.join("state.json"))? else {
             return Ok(Data::empty());
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        check_metadata(&file.metadata()?)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(StateError::Invalid("Source registry exceeds size limit"));
-        }
+        };
         let data: Data = serde_json::from_slice(&bytes)?;
         data.validate()?;
         Ok(data)
@@ -316,14 +458,17 @@ impl Registry {
     // Called only under the registry lock. A crash before rename leaves the
     // previous state intact; a later writer may discard our private temp file.
     fn save(&self, data: &Data) -> Result<(), StateError> {
-        data.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(data)?;
-        bytes.push(b'\n');
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(StateError::Invalid("Source registry exceeds size limit"));
+        self.write_private("state.json", &data.encode()?)
+    }
+
+    // The registry lock serializes all writers. Only known private temporary
+    // files can be removed; the intent target must be absent before creation.
+    fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), StateError> {
+        if bytes.len() as u64 >= MAX_BYTES {
+            return Err(StateError::Invalid("Registry record exceeds size limit"));
         }
-        let target = self.directory.join("state.json");
-        let temp = self.directory.join("state.json.tmp");
+        let target = self.directory.join(name);
+        let temp = self.directory.join(format!("{name}.tmp"));
         if check_file(&temp)? {
             fs::remove_file(&temp)?;
         }
@@ -332,15 +477,159 @@ impl Registry {
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
-        file.write_all(&bytes)?;
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-write"
+        } else {
+            "state-write"
+        })?;
+        file.write_all(bytes)?;
+        file.write_all(b"\n")?;
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-file-sync"
+        } else {
+            "state-file-sync"
+        })?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-rename"
+        } else {
+            "state-rename"
+        })?;
         fs::rename(&temp, &target)?;
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-dir-sync"
+        } else {
+            "state-dir-sync"
+        })?;
         File::open(&self.directory)
             .and_then(|directory| directory.sync_all())
             .map_err(StateError::Durability)?;
         Ok(())
     }
+}
+
+/// A single outstanding durable intent, protected by the same lock as
+/// add/adopt/remove. Only the transaction coordinator may supply observations;
+/// these methods do not prove that the caller synchronized the filesystem.
+pub struct RegistryTransaction<'a> {
+    registry: &'a Registry,
+    _lock: File,
+}
+
+impl RegistryTransaction<'_> {
+    pub fn check_layout(
+        &self,
+        layout: &crate::gnome::InstallationLayout,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let expected = Registry::open_for_mutation(layout)?;
+        if expected.directory != self.registry.directory {
+            return Err("Registry path changed during transaction".into());
+        }
+        Ok(())
+    }
+
+    pub fn pending(&self) -> Result<Option<Intent>, StateError> {
+        self.registry.pending_intent()
+    }
+
+    pub(crate) fn current(&self, intent: &Intent) -> Result<Source, StateError> {
+        let mut data = self.registry.load()?;
+        Ok(Self::source(&mut data, intent)?.clone())
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), StateError> {
+        File::open(&self.registry.directory)?.sync_all()?;
+        Ok(())
+    }
+
+    fn source<'a>(data: &'a mut Data, intent: &Intent) -> Result<&'a mut Source, StateError> {
+        data.sources
+            .iter_mut()
+            .find(|source| source.uuid == intent.before.uuid)
+            .ok_or(StateError::NotRegistered)
+    }
+
+    /// Publish an intent only from an observed initial state. The caller must
+    /// have verified, flushed and authorized all input trees before this call.
+    pub(crate) fn record(&self, intent: &Intent, trees: Trees) -> Result<(), StateError> {
+        self.registry.require_no_intent()?;
+        let mut data = self.registry.load()?;
+        let source = Self::source(&mut data, intent)?;
+        if intent.classify(source, trees) != Recovery::NotApplied {
+            return Err(StateError::Invalid("Transaction initial identity conflict"));
+        }
+        *source = intent.after.clone();
+        // The future state must fit before any live tree can be replaced.
+        // A full registry could otherwise leave an uncommittable transaction.
+        drop(data.encode()?);
+        self.registry
+            .write_private("intent.json", &serde_json::to_vec_pretty(intent)?)
+    }
+
+    /// Commit only after the coordinator has synced both rename parents and
+    /// verified the resulting fingerprints. The intent is deliberately retained.
+    pub(crate) fn commit(&self, trees: Trees) -> Result<(), StateError> {
+        let intent = self
+            .pending()?
+            .ok_or(StateError::Invalid("No pending transaction"))?;
+        let mut data = self.registry.load()?;
+        let source = Self::source(&mut data, &intent)?;
+        let expected = if intent.operation == Operation::Refresh {
+            Recovery::NotApplied
+        } else {
+            Recovery::CommitRegistry
+        };
+        if intent.classify(source, trees) != expected {
+            return Err(StateError::Invalid("Transaction commit identity conflict"));
+        }
+        *source = intent.after;
+        self.registry.save(&data)
+    }
+
+    /// Only a fully committed and finalized filesystem state may clear intent.
+    pub(crate) fn finish(&self, trees: Trees) -> Result<(), StateError> {
+        let intent = self
+            .pending()?
+            .ok_or(StateError::Invalid("No pending transaction"))?;
+        let mut data = self.registry.load()?;
+        if intent.classify(Self::source(&mut data, &intent)?, trees) != Recovery::Finish {
+            return Err(StateError::Invalid("Transaction final identity conflict"));
+        }
+        // Re-sync the registry directory before removing a recovery record,
+        // including after a prior state replacement with uncertain durability.
+        File::open(&self.registry.directory)?.sync_all()?;
+        #[cfg(test)]
+        crate::faults::hit("intent-remove")?;
+        fs::remove_file(self.registry.directory.join("intent.json"))?;
+        #[cfg(test)]
+        crate::faults::hit("intent-final-sync")?;
+        File::open(&self.registry.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(StateError::Durability)?;
+        Ok(())
+    }
+}
+
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, StateError> {
+    if !check_file(path)? {
+        return Ok(None);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    check_metadata(&file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(StateError::Invalid("Registry record exceeds size limit"));
+    }
+    Ok(Some(bytes))
 }
 
 // An open reader may hold the previous, now unlinked inode after rename.
@@ -366,5 +655,34 @@ fn check_file(path: &Path) -> Result<bool, StateError> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_flushes_existing_registry_ancestors() {
+        let root =
+            std::env::temp_dir().join(format!("extstream-registry-retry-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let registry = Registry::new(root.join("state/extstream")).unwrap();
+        crate::faults::arm("registry-ancestor-sync");
+        assert!(registry.transaction().is_err());
+        assert!(crate::faults::consumed());
+        assert!(registry.directory.is_dir());
+        crate::faults::arm("registry-ancestor-sync");
+        assert!(registry.transaction().is_err());
+        assert!(crate::faults::consumed());
+        assert!(registry.transaction().is_ok());
+        assert!(registry.pending_intent().unwrap().is_none());
     }
 }

@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# CI-only headless Wayland session registered by real PAM/logind. This is
+# not a GDM/seat test. The user, XDG paths and normal bus match the tty test.
+set -Eeuo pipefail
+umask 077
+test "$(id -un)" = extstream-ci
+test "$HOME" = /home/extstream-ci
+phase="$1"
+test "$phase" = before || test "$phase" = after
+# Journald can drop bursts of output; retain the complete fixture transcript
+# and failing command even when the service exits before a success marker.
+exec > "$HOME/registered-$phase-test.log" 2>&1
+trap 'printf "Graphical fixture failed: status=%s line=%s command=%s\n" "$?" "$LINENO" "$BASH_COMMAND" >&2' ERR
+loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p User
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Type --value)" = wayland
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Remote --value)" = no
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_DIRS=/usr/share
+test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
+export GNOME_SHELL_SESSION_MODE=user LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
+export WAYLAND_DISPLAY=extstream-registered
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
+sentinel=extstream-test@example.org
+local_update=transcode-appsearch@vyachean.github.io
+fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
+if [[ "$phase" == before ]]; then
+    mkdir -p "$fixture"
+    printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
+    cat > "$fixture/extension.js" <<'JS'
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Fixture extends Extension { enable() {} disable() {} }
+JS
+    cat > "$fixture/prefs.js" <<'JS'
+import Adw from 'gi://Adw';
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        window.add(new Adw.PreferencesPage({title: 'Extstream CI'}));
+        GLib.file_set_contents(GLib.build_filenamev([GLib.get_user_config_dir(),
+            'extstream-prefs-opened']), 'opened');
+    }
+}
+JS
+    gsettings set org.gnome.shell disable-user-extensions false
+    gsettings set org.gnome.shell enabled-extensions "['$sentinel']"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-tty.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/disabled-before-tty.txt"
+else
+    # Assert unchanged settings across logout, real tty transactions and
+    # re-login BEFORE enabling the local synthetic update fixture.
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-after-tty.txt"
+    cmp "$HOME/enabled-before-tty.txt" "$HOME/enabled-after-tty.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/disabled-after-tty.txt"
+    cmp "$HOME/disabled-before-tty.txt" "$HOME/disabled-after-tty.txt"
+    test "$(cat "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt" | od -An -tu1 | tr -d ' ')" = 2
+    # The real GitHub package resides in HOME/live/share, not this scan
+    # path. Only the in-tree synthetic fixture is executed by Shell.
+    rm -f "$XDG_DATA_HOME/extstream-ci-active-version"
+    gsettings set org.gnome.shell enabled-extensions "['$sentinel', '$local_update']"
+fi
+gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY" > "$HOME/registered-shell.log" 2>&1 &
+shell_pid=$!
+cleanup() {
+    status=$?
+    trap - EXIT
+    kill "$shell_pid" 2>/dev/null || true
+    wait "$shell_pid" 2>/dev/null || true
+    cat "$HOME/registered-shell.log"
+    exit "$status"
+}
+trap cleanup EXIT
+ready=false
+for ((attempt=0; attempt<60; attempt++)); do
+    kill -0 "$shell_pid"
+    if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1' 2>/dev/null; then
+        ready=true
+        break
+    fi
+    sleep 2
+done
+test "$ready" = true
+# Require the full production doctor observation on the normal user bus.
+ready=false
+for ((attempt=0; attempt<12; attempt++)); do
+    "$HOME/extstream" doctor "$sentinel" > "$HOME/registered-doctor.txt" 2>&1 || true
+    if grep -qF 'Shell state: active' "$HOME/registered-doctor.txt"; then
+        ready=true
+        break
+    fi
+    kill -0 "$shell_pid"
+    sleep 2
+done
+cat "$HOME/registered-doctor.txt"
+test "$ready" = true
+grep -F 'Offline session candidate: false' "$HOME/registered-doctor.txt"
+refuse_write() {
+    local command="$1"
+    if "$HOME/extstream" "$command" "$sentinel" > "$HOME/registered-refusal.txt" 2>&1; then
+        echo "Unexpected write authorization in registered Wayland session"
+        exit 1
+    fi
+    cat "$HOME/registered-refusal.txt"
+    grep -F 'Log out of GNOME, close preferences and use a local tty session' "$HOME/registered-refusal.txt"
+}
+for command in install update rollback; do
+    refuse_write "$command"
+done
+if [[ "$phase" == before ]]; then
+    test ! -e "$XDG_STATE_HOME/extstream"
+    # A disabled extension in a running Shell is still not safe to replace.
+    gnome-extensions disable "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] in (2,6)' 2>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+    refuse_write update
+    gnome-extensions enable "$sentinel"
+    gnome-extensions prefs "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-prefs-opened" &&
+            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.gnome.Shell.Extensions |
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [True]'; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+    grep -Fx opened "$XDG_CONFIG_HOME/extstream-prefs-opened"
+    refuse_write update
+    test ! -e "$XDG_STATE_HOME/extstream"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
+fi
+if [[ "$phase" == after ]]; then
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        kill -0 "$shell_pid"
+        if test -f "$XDG_DATA_HOME/extstream-ci-active-version" &&
+            test "$(cat "$XDG_DATA_HOME/extstream-ci-active-version")" = 2; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+    # Exercise real CLI adoption and forgetting a recorded backup after
+    # re-login, without ever activating the downloaded GitHub package.
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/adopt-enabled-before.txt"
+    if "$HOME/extstream" remove "$local_update" > "$HOME/remove-refusal.txt" 2>&1; then
+        echo "Unexpected removal while a backup is recorded"
+        exit 1
+    fi
+    cat "$HOME/remove-refusal.txt"
+    grep -F 'Previous tree is recorded' "$HOME/remove-refusal.txt"
+    mv "$XDG_DATA_HOME/extstream/$local_update/previous" "$HOME/retained-ci-backup"
+    "$HOME/extstream" remove "$local_update" --backup-moved
+    printf 'y\n' | "$HOME/extstream" add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
+    "$HOME/extstream" list > "$HOME/before-adoption.txt"
+    grep -F "$local_update" "$HOME/before-adoption.txt"
+    printf 'n\n' | "$HOME/extstream" adopt "$local_update"
+    "$HOME/extstream" list > "$HOME/cancelled-adoption.txt"
+    cmp "$HOME/before-adoption.txt" "$HOME/cancelled-adoption.txt"
+    printf 'y\n' | "$HOME/extstream" adopt "$local_update"
+    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    "$HOME/extstream" doctor "$local_update" > "$HOME/adoption-doctor.txt" 2>&1 || true
+    cat "$HOME/adoption-doctor.txt"
+    grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/adoption-doctor.txt"
+    grep -F 'Shell state: active' "$HOME/adoption-doctor.txt"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/adopt-enabled-before.txt" -
+    test -f "$HOME/retained-ci-backup/version.txt"
+    "$HOME/extstream" remove "$local_update"
+    "$HOME/extstream" list | grep -F 'No registered sources.'
+    test -f "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt"
+    test -f "$HOME/retained-ci-backup/version.txt"
+fi
+touch "$HOME/registered-$phase-passed"
+echo "Registered Wayland phase $phase passed"

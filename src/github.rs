@@ -558,7 +558,11 @@ pub fn verify_release(
     uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, DiscoveryError> {
-    Ok(retrieve_release(repository, asset, Some(uuid), gnome_major)?.package)
+    Ok(
+        retrieve_release(repository, asset, Some(uuid), gnome_major)?
+            .0
+            .package,
+    )
 }
 
 /// Registration may discover a UUID from the verified archive. The user must
@@ -568,13 +572,102 @@ pub fn inspect_release(
     asset: AssetIdentity,
     gnome_major: u32,
 ) -> Result<VerifiedRelease, DiscoveryError> {
-    retrieve_release(repository, asset, None, gnome_major)
+    Ok(retrieve_release(repository, asset, None, gnome_major)?.0)
 }
 
 pub struct VerifiedRelease {
     pub package: PackageInfo,
     pub release_tag: String,
     pub asset_name: String,
+    pub notes: Option<String>,
+}
+
+/// Retrieve exactly the approved pin, retaining the verified bytes for staging.
+/// Do not select a different release or asset during download.
+pub fn download_registered(
+    source: &Source,
+    gnome_major: u32,
+) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
+    let (verified, bytes) = retrieve_release(
+        &source.repository,
+        source.accepted_asset,
+        Some(&source.uuid),
+        gnome_major,
+    )?;
+    if verified.release_tag != source.release_tag || verified.asset_name != source.asset_name {
+        return Err(DiscoveryError::Invalid(
+            "Registered release identity changed",
+        ));
+    }
+    Ok((verified, bytes))
+}
+
+/// Recheck the exact approved remote identity after interactive consent.
+pub fn recheck_registered(
+    source: &Source,
+    approved_notes: Option<&str>,
+) -> Result<(), DiscoveryError> {
+    if recheck_registered_identity(source)?.as_deref() != approved_notes {
+        return Err(DiscoveryError::Invalid("Approved release notes changed"));
+    }
+    Ok(())
+}
+
+/// Revalidate an already approved journal pin before a not-applied recovery.
+/// Release notes were not persisted in the journal; recovery asks for consent
+/// to the recorded identity, not a different release or current latest tag.
+pub fn recheck_registered_identity(source: &Source) -> Result<Option<String>, DiscoveryError> {
+    let agent = crate::https_agent();
+    let path = repository_path(&source.repository.url);
+    check_repository(&agent, &path, &source.repository)?;
+    let response = get(
+        &agent,
+        &format!("{path}/releases/{}", source.accepted_asset.release_id),
+    )?;
+    let release = parse_release(&response)?;
+    let selected = selected_asset(&release, source.accepted_asset)?;
+    if release.tag != source.release_tag || selected.name != source.asset_name {
+        return Err(DiscoveryError::Invalid("Approved release identity changed"));
+    }
+    check_repository(&agent, &path, &source.repository)?;
+    release_notes(&response)
+}
+
+/// Select a proposed update without changing the registered baseline.
+/// The existing version policy also permits restoring the accepted pin after
+/// rollback or explicit adoption, but never silently selects an older tag.
+pub fn update_target(
+    source: &Source,
+    repository: &RepositoryIdentity,
+    release: &Release,
+) -> Result<Source, DiscoveryError> {
+    let installed = source.installed.as_ref().ok_or(DiscoveryError::Invalid(
+        "No recorded installation; install or adopt first",
+    ))?;
+    match classify_check(source, repository, release) {
+        CheckStatus::Unchanged if installed.asset != Some(source.accepted_asset) => {
+            return Ok(source.clone());
+        }
+        CheckStatus::NewerTag => {}
+        CheckStatus::Unchanged => {
+            return Err(DiscoveryError::Invalid("No newer release available"));
+        }
+        _ => {
+            return Err(DiscoveryError::Invalid(
+                "Update candidate blocked; inspect check",
+            ));
+        }
+    }
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == source.asset_name)
+        .and_then(|asset| asset.identity(release.id))
+        .ok_or(DiscoveryError::Invalid("No verified asset identity"))?;
+    let mut target = source.clone();
+    target.release_tag = release.tag.clone();
+    target.accepted_asset = asset;
+    Ok(target)
 }
 
 fn retrieve_release(
@@ -582,7 +675,7 @@ fn retrieve_release(
     asset: AssetIdentity,
     uuid: Option<&ExtensionUuid>,
     gnome_major: u32,
-) -> Result<VerifiedRelease, DiscoveryError> {
+) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
@@ -590,7 +683,9 @@ fn retrieve_release(
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
     check_repository(&agent, &path, repository)?;
-    let before = parse_release(&get(&agent, &release_path)?)?;
+    let response = get(&agent, &release_path)?;
+    let before = parse_release(&response)?;
+    let notes = release_notes(&response)?;
     let selected = selected_asset(&before, asset)?;
     let bytes = download(
         &agent,
@@ -599,18 +694,37 @@ fn retrieve_release(
     )?;
     let info = package::inspect(&bytes, asset.digest, uuid, gnome_major)
         .map_err(DiscoveryError::Package)?;
-    let after = parse_release(&get(&agent, &release_path)?)?;
-    if !same_selection(&before, &after, asset)? {
+    let response = get(&agent, &release_path)?;
+    let after = parse_release(&response)?;
+    if !same_selection(&before, &after, asset)? || release_notes(&response)? != notes {
         return Err(DiscoveryError::Invalid(
             "Selected release or asset metadata changed",
         ));
     }
     check_repository(&agent, &path, repository)?;
-    Ok(VerifiedRelease {
-        package: info,
-        asset_name: selected.name.clone(),
-        release_tag: before.tag,
-    })
+    Ok((
+        VerifiedRelease {
+            package: info,
+            asset_name: selected.name.clone(),
+            release_tag: before.tag,
+            notes,
+        },
+        bytes,
+    ))
+}
+
+fn release_notes(data: &[u8]) -> Result<Option<String>, DiscoveryError> {
+    if data.len() as u64 > MAX_RESPONSE {
+        return Err(DiscoveryError::Invalid(
+            "Release notes response exceeds limit",
+        ));
+    }
+    #[derive(Deserialize)]
+    struct Notes {
+        body: Option<String>,
+    }
+    let raw: Notes = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
+    Ok(raw.body)
 }
 
 fn same_selection(

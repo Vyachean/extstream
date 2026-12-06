@@ -4,7 +4,11 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) is available for Linux. It can inspect GNOME, validate release bundles, register sources and check release candidates. It cannot install, update or roll back extensions yet.
+> **Status:** [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) is available for Linux. It can inspect GNOME, validate release bundles, register sources and check release candidates. It cannot install, update or roll back extensions yet. The unreleased development branch contains an offline mutation CLI; its integration gates must pass before publication.
+
+## Supported GNOME versions
+
+Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. The published preview and unreleased mutation CLI have different verification status.
 
 ## Quick start
 
@@ -63,6 +67,10 @@ The first release will focus on GitHub Releases and user-installed extensions. T
 
 Extstream is not an extension store, source-code build system, or replacement for GNOME's extension settings.
 
+## For extension developers
+
+Publish ordinary GNOME extension ZIPs in GitHub Releases with a consistent asset name and stable UUID. No Extstream-specific integration is needed. See the [extension publishing guide](docs/extension-publishing.md) for requirements, release conventions and compatibility checks.
+
 ## Development
 
 The current prototype supports local URL validation and GitHub release discovery:
@@ -93,7 +101,7 @@ cargo run --locked -- check
 cargo run --locked -- remove extension@example.org
 ```
 
-Omit the GNOME major to detect it from a running stable GNOME Shell; otherwise enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). Registration records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Checks use exact asset names and pinned repository/owner IDs. Installation and installed-version comparison are not implemented yet. The development CLI supports explicit local adoption with `extstream adopt <UUID>` after registration. It records a local fingerprint, not proof of release provenance, and changes no extension files or settings. It refuses observed catalog, system and pending-update conflicts.
+Omit the GNOME major to detect it from a running stable GNOME Shell; otherwise enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). Registration records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Checks use exact asset names and pinned repository/owner IDs. The released preview does not install extensions. The development CLI supports explicit local adoption with `extstream adopt <UUID>` after registration. It records a local fingerprint, not proof of release provenance, and changes no extension files or settings. It refuses observed catalog, system and pending-update conflicts.
 
 `check [UUID]` compares GitHub's selected latest stable release with the accepted source baseline, not the installed version. Numeric tags with matching prefix and component count (one to three components) are ordered numerically; all other formats require review. Same-release changes, missing digests, ambiguous assets and repository changes are reported separately. A newer tag is only a candidate, not a verified or necessarily compatible package. Checks make no state changes or archive downloads, stop on quota exhaustion, HTTP 403, network errors or server failures, and have a 60-request per-run budget. Use a specific UUID to check one source. GitHub Latest is not a complete release history.
 
@@ -109,6 +117,23 @@ cargo run --locked -- doctor extension@example.org
 ```
 
 The first command reports the running GNOME version and UUIDs reported by Shell. The second checks the UUID's user/system paths, installed metadata, pending update paths, live state and official catalog status. The host must provide systemd's `/usr/bin/busctl` with JSON support for live diagnostics. Missing session or failed requests are reported as unknown, not absent. XDG paths are resolved from the current process environment, which may differ from the running Shell. On-disk version, Shell-reported version and live state are separate observations; a successful diagnostic does not certify that mutation is safe. The output is diagnostic only, not a mutation safety gate. No extension or tracking data is changed.
+
+### Offline mutation CLI (unreleased development)
+
+The development build supports:
+
+```sh
+extstream install extension@example.org --dry-run
+extstream update extension@example.org --dry-run
+extstream rollback extension@example.org --dry-run
+extstream recover --dry-run
+```
+
+A preview of installation/update/rollback uses a running stable GNOME Shell or an authorized offline local TTY and never grants permission to write. To apply an operation, log out of GNOME completely, close any extension preferences and switch to a local text console (for example Ctrl+Alt+F3). Log in as the same non-root user, run the corresponding command without `--dry-run`, review the exact release or fingerprint, and confirm. The host must have systemd/logind, the normal user and system buses, a matching HOME/XDG environment, GNOME Shell, and the host schema compiler and prlimit when needed. The initial policy refuses all graphical sessions, unrelated same-user GJS processes, ambiguous paths and unknown observations. Do not start another graphical login or modify extension files during a transaction. Extstream cannot prevent concurrent external writers or logins.
+
+A recorded previous tree is retained for rollback. Rollback checks the current GNOME major and does not change the accepted upstream baseline. A known catalog listing blocks rollback. If remote catalog status cannot be established, explicit rollback of the exact recorded local trees is permitted with a warning; all local ownership, session, path and fingerprint checks still apply. Install, update and adoption require a successful catalog absence check. Identical updates refresh the verified record without exchanging either installed or previous files. No command enables or disables extensions or modifies their settings. Log in again to load the files.
+
+If interrupted, inspect `extstream recover --dry-run` and use `extstream recover` from the local console to explicitly resume. Unknown fingerprints stop recovery; preserve all files and the journal. If the live replacement is already recognized, completing registry/backup bookkeeping does not require network access. Resuming a not-yet-applied replacement requires current catalog and source identity checks. If a superseded staging tree was partially deleted, preserve it and inspect the recorded live and previous fingerprints. Only if both exact recorded final identities and the committed registry are established, move the unknown superseded candidate intact to a separate safe location outside all scan roots and workspace, then inspect recovery again. It must report Finish before you approve completion. Otherwise preserve all trees and seek assistance; do not delete or edit the journal to force recovery. If there is no journal but a nonempty staging directory remains, inspect and move that directory intact outside GNOME scan roots and managed workspace before retrying. Do not edit state JSON or delete unknown files. The backup and staging locations are under the checked XDG data home at `extstream/UUID/previous` and `extstream/UUID/staging`. The registry is separate under XDG state home. To stop tracking when a backup is recorded, move it intact to a safe location, then use `extstream remove UUID --backup-moved`; installed files are not uninstalled. Older adoption records with a different logical path may require explicit review/re-adoption.
 
 ## Preview distribution
 

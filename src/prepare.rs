@@ -37,11 +37,12 @@ fn owned_directory(path: &Path, private: bool) -> Result<Metadata, PackageError>
     Ok(meta)
 }
 
-/// Allocate a fresh workspace beneath a trusted private parent. The existing
+/// Allocate or reuse an empty private workspace beneath a trusted parent. The existing
 /// destination parent is inspected only; it must be on the same filesystem.
 /// The caller must choose paths outside all GNOME scan paths, with trusted
 /// ancestors and no concurrent writers. This is not an authorization boundary.
 /// On failure a workspace may remain; never infer readiness from its existence.
+/// Nonempty workspaces are preserved and require explicit inspection.
 pub fn prepare(
     bytes: &[u8],
     digest: Sha256Digest,
@@ -73,13 +74,31 @@ pub fn prepare(
             "Workspace must be separate and on the destination filesystem",
         ));
     }
-    DirBuilder::new().mode(0o700).create(&workspace)?;
-    fs::set_permissions(&workspace, Permissions::from_mode(0o700))?;
+    #[cfg(test)]
+    crate::faults::hit("prepare-workspace-create")?;
+    match DirBuilder::new().mode(0o700).create(&workspace) {
+        Ok(()) => fs::set_permissions(&workspace, Permissions::from_mode(0o700))?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            owned_directory(&workspace, true)?;
+            if fs::read_dir(&workspace)?.next().is_some() {
+                return Err(invalid(
+                    "Staging workspace is not empty; inspect and preserve it before retrying",
+                ));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
     let package = package::stage(bytes, digest, uuid, gnome_major, &workspace)?;
     let candidate = workspace.join("candidate");
+    #[cfg(test)]
+    crate::faults::hit("prepare-schema")?;
     compile_schemas(&candidate)?;
+    #[cfg(test)]
+    crate::faults::hit("prepare-fingerprint")?;
     let fingerprint = fingerprint_candidate(&candidate)?;
     File::open(&workspace)?.sync_all()?;
+    #[cfg(test)]
+    crate::faults::hit("prepare-parent-sync")?;
     File::open(parent)?.sync_all()?;
     Ok(PreparedPackage {
         package,
@@ -177,7 +196,7 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
 /// sizes and contents in deterministic order, including empty directories.
 /// Sync the same tree before returning. Not a race-free proof against writers.
 pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
-    fingerprint(root, true)
+    fingerprint(root, true, true)
 }
 
 /// Read-only fingerprint for user-owned installed files. Accept ordinary
@@ -185,10 +204,15 @@ pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
 /// The same digest format is used for candidates and installed trees. This
 /// snapshot is not permission to replace files or proof of source provenance.
 pub fn fingerprint_installed(root: &Path) -> Result<[u8; 32], PackageError> {
-    fingerprint(root, false)
+    fingerprint(root, false, false)
 }
 
-fn fingerprint(root: &Path, candidate: bool) -> Result<[u8; 32], PackageError> {
+/// Flush a validated installed tree before recording a durable intent.
+pub(crate) fn sync_installed(root: &Path) -> Result<[u8; 32], PackageError> {
+    fingerprint(root, false, true)
+}
+
+fn fingerprint(root: &Path, candidate: bool, sync: bool) -> Result<[u8; 32], PackageError> {
     if nix::unistd::geteuid().is_root() {
         return Err(invalid("Extstream must not run as root"));
     }
@@ -201,6 +225,7 @@ fn fingerprint(root: &Path, candidate: bool) -> Result<[u8; 32], PackageError> {
         bytes: 0,
         device: meta.dev(),
         candidate,
+        sync,
     };
     visit(&root, Path::new(""), &mut budget, &mut hash, 0)?;
     Ok(hash.finalize().into())
@@ -211,6 +236,7 @@ struct Budget {
     bytes: u64,
     device: u64,
     candidate: bool,
+    sync: bool,
 }
 
 fn visit(
@@ -261,7 +287,7 @@ fn visit(
         for child in children {
             visit(root, &relative.join(child), budget, hash, depth + 1)?;
         }
-        if budget.candidate {
+        if budget.sync {
             File::open(path)?.sync_all()?;
         }
     } else if meta.is_file() && file_mode && meta.nlink() == 1 {
@@ -313,11 +339,79 @@ fn visit(
             return Err(invalid("Tree file changed during fingerprint"));
         }
         budget.bytes += read;
-        if budget.candidate {
+        if budget.sync {
             file.sync_all()?;
         }
     } else {
         return Err(invalid("Unexpected candidate type or permissions"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn preparation_errors_preserve_live_tree_and_unknown_remnants() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            (
+                "metadata.json",
+                r#"{"uuid":"test@example.org","name":"Fixture","description":"Test","shell-version":["51"]}"#.as_bytes(),
+            ),
+            ("extension.js", b"new".as_slice()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let digest = Sha256Digest::from_bytes(Sha256::digest(&bytes).into());
+        let uuid = "test@example.org".parse().unwrap();
+        for point in [
+            "prepare-workspace-create",
+            "prepare-create-candidate",
+            "prepare-entry-write",
+            "prepare-entry-sync",
+            "prepare-candidate-sync",
+            "prepare-schema",
+            "prepare-fingerprint",
+            "prepare-parent-sync",
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "extstream-preparation-{}-{point}",
+                std::process::id()
+            ));
+            DirBuilder::new().mode(0o700).create(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let destination = root.join("extensions");
+            let live = destination.join("test@example.org");
+            DirBuilder::new().mode(0o700).create(&destination).unwrap();
+            DirBuilder::new().mode(0o700).create(&live).unwrap();
+            fs::write(live.join("extension.js"), b"old").unwrap();
+            let original = fingerprint_installed(&live).unwrap();
+            let workspace = root.join("staging");
+            crate::faults::arm(point);
+            assert!(prepare(&bytes, digest, &uuid, 51, &workspace, &destination).is_err());
+            assert!(crate::faults::consumed(), "{point}");
+            assert_eq!(fingerprint_installed(&live).unwrap(), original);
+            if workspace.join("candidate").exists() {
+                let marker = workspace.join("candidate/unknown");
+                fs::write(&marker, b"preserve").unwrap();
+                assert!(prepare(&bytes, digest, &uuid, 51, &workspace, &destination).is_err());
+                assert_eq!(fs::read(marker).unwrap(), b"preserve");
+            } else {
+                assert!(prepare(&bytes, digest, &uuid, 51, &workspace, &destination).is_ok());
+            }
+            assert_eq!(fingerprint_installed(&live).unwrap(), original);
+        }
+    }
 }
