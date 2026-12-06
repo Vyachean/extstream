@@ -31,16 +31,30 @@ fn main() -> ExitCode {
             }
             match github::discover(&source) {
                 Ok((repository, release)) => {
-                    println!("Source: {} (repository ID {}, owner ID {})", repository.url, repository.repository_id, repository.owner_id);
-                    println!("Release: {:?} (ID {}, immutable: {})", release.tag, release.id, release.immutable);
+                    println!(
+                        "Source: {} (repository ID {}, owner ID {})",
+                        repository.url, repository.repository_id, repository.owner_id
+                    );
+                    println!(
+                        "Release: {:?} (ID {}, immutable: {})",
+                        release.tag, release.id, release.immutable
+                    );
                     if release.assets.is_empty() {
                         println!("No ZIP candidates within the supported size limit.");
                     }
                     for asset in &release.assets {
-                        let verification = asset.digest.map_or_else(|| "no published digest".to_owned(), |digest| digest.to_string());
-                        println!("  {:?} (ID {}, {} bytes, {})", asset.name, asset.id, asset.size, verification);
+                        let verification = asset.digest.map_or_else(
+                            || "no published digest".to_owned(),
+                            |digest| digest.to_string(),
+                        );
+                        println!(
+                            "  {:?} (ID {}, {} bytes, {})",
+                            asset.name, asset.id, asset.size, verification
+                        );
                     }
-                    println!("Candidates only: archive contents and integrity have not been verified.");
+                    println!(
+                        "Candidates only: archive contents and integrity have not been verified."
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(error) => {

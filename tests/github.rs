@@ -51,7 +51,10 @@ fn returns_multiple_candidates_without_guessing() {
     assert_eq!(result.tag, "v1.2");
     assert!(result.immutable);
     assert_eq!(result.assets.len(), 2);
-    assert_eq!(result.assets[0].identity(result.id).unwrap().asset_id.get(), 56);
+    assert_eq!(
+        result.assets[0].identity(result.id).unwrap().asset_id.get(),
+        56
+    );
     assert!(result.assets[1].identity(result.id).is_none());
 }
 
@@ -69,7 +72,12 @@ fn excludes_non_zip_unfinished_empty_and_oversized_assets() {
         entry[field] = value;
         entries.push(entry);
     }
-    assert!(parse_release(&bytes(&release(entries))).unwrap().assets.is_empty());
+    assert!(
+        parse_release(&bytes(&release(entries)))
+            .unwrap()
+            .assets
+            .is_empty()
+    );
 }
 
 #[test]

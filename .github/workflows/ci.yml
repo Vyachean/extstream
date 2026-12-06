@@ -20,17 +20,6 @@ jobs:
         run: |
           rustup update stable
           rustup component add --toolchain stable rustfmt clippy
-      # Temporary dependency bootstrap on this PR; removed after committing lockfile.
-      - name: Generate lockfile for review
-        run: |
-          cargo +stable generate-lockfile
-          echo EXTSTREAM_LOCK_BEGIN
-          cat Cargo.lock
-          echo EXTSTREAM_LOCK_END
-          cargo +stable fmt
-          echo EXTSTREAM_FORMAT_BEGIN
-          git diff -- src tests
-          echo EXTSTREAM_FORMAT_END
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked

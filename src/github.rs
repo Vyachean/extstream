@@ -28,7 +28,9 @@ impl fmt::Display for DiscoveryError {
             Self::Network(_) => f.write_str("GitHub request failed (network or TLS error)"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
             Self::Http(403 | 429) => f.write_str("GitHub request forbidden or rate limited"),
-            Self::Http(300..=399) => f.write_str("GitHub redirected the request; check the source URL"),
+            Self::Http(300..=399) => {
+                f.write_str("GitHub redirected the request; check the source URL")
+            }
             Self::Http(code) => write!(f, "GitHub returned HTTP {code}"),
             Self::Json(_) => f.write_str("Invalid GitHub API response"),
             Self::Invalid(reason) => f.write_str(reason),
@@ -119,8 +121,13 @@ pub fn parse_repository(
         .parse()
         .map_err(|_| DiscoveryError::Invalid("Invalid repository identity"))?;
 
-    if raw.private || &canonical != requested || !canonical.owner().eq_ignore_ascii_case(&raw.owner.login) {
-        return Err(DiscoveryError::Invalid("Repository identity does not match the requested public source"));
+    if raw.private
+        || &canonical != requested
+        || !canonical.owner().eq_ignore_ascii_case(&raw.owner.login)
+    {
+        return Err(DiscoveryError::Invalid(
+            "Repository identity does not match the requested public source",
+        ));
     }
 
     Ok(RepositoryIdentity {
@@ -135,7 +142,9 @@ pub fn parse_repository(
 pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
     let raw: ReleaseResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
     if raw.draft || raw.prerelease || raw.tag_name.is_empty() {
-        return Err(DiscoveryError::Invalid("Expected a published stable release with a tag"));
+        return Err(DiscoveryError::Invalid(
+            "Expected a published stable release with a tag",
+        ));
     }
 
     let mut seen = HashSet::new();
@@ -184,7 +193,11 @@ pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release),
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
-        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
         .new_agent();
     let path = format!("{API}/repos/{}/{}", source.owner(), source.repository());
@@ -193,7 +206,9 @@ pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release),
     // Check for a repository transfer or replacement during the two requests.
     let observed = parse_repository(source, &get(&agent, &path)?)?;
     if repository != observed {
-        return Err(DiscoveryError::Invalid("Repository identity changed during discovery"));
+        return Err(DiscoveryError::Invalid(
+            "Repository identity changed during discovery",
+        ));
     }
     Ok((repository, release))
 }
@@ -203,12 +218,19 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .header("User-Agent", concat!("extstream/", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            concat!("extstream/", env!("CARGO_PKG_VERSION")),
+        )
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     if response.status().as_u16() != 200 {
         return Err(DiscoveryError::Http(response.status().as_u16()));
     }
-    response.body_mut().with_config().limit(MAX_RESPONSE).read_to_vec()
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE)
+        .read_to_vec()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))
 }
