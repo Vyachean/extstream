@@ -23,6 +23,12 @@ jobs:
         run: |
           rustup update stable
           rustup component add --toolchain stable rustfmt clippy
+      - name: Formatting diagnostic
+        run: |
+          cargo +stable fmt
+          echo EXTSTREAM_FORMAT_BEGIN
+          git diff -- src tests
+          echo EXTSTREAM_FORMAT_END
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
@@ -56,6 +62,17 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo +stable build --locked
+      - name: GNOME diagnostics without a running Shell
+        run: |
+          dbus-run-session -- bash -eu -c '
+            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"type\"] == \"as\" and isinstance(d[\"data\"][0], list)"
+            if target/debug/extstream doctor > "$RUNNER_TEMP/doctor.txt"; then
+              echo "Unexpected complete GNOME diagnostics without Shell"
+              exit 1
+            fi
+            grep -F "Running GNOME Shell: unknown" "$RUNNER_TEMP/doctor.txt"
+            grep -F "Extensions reported by Shell: unknown" "$RUNNER_TEMP/doctor.txt"
+          '
       - name: Reject privileged execution
         run: |
           if sudo -n target/debug/extstream list; then

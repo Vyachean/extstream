@@ -22,6 +22,7 @@ Usage:
   extstream list
   extstream check [UUID]
   extstream catalog-status <UUID>
+  extstream doctor [UUID]
   extstream remove <UUID>
   extstream --version
 
@@ -41,6 +42,8 @@ fn main() -> ExitCode {
         [arg] if arg == "check" => run(check_sources(None)),
         [command, uuid] if command == "check" => run(check_sources(Some(uuid))),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
+        [arg] if arg == "doctor" => run(doctor(None)),
+        [command, uuid] if command == "doctor" => run(doctor(Some(uuid))),
         [command, uuid] if command == "remove" => run(remove_source(uuid)),
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
@@ -222,7 +225,13 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
     let major: u32 = match major {
         Some(value) => parse(value).ok_or("Invalid GNOME major")?,
-        None => prompt("GNOME major version (e.g. 51): ")?.parse()?,
+        None => match gnome::shell_version().ok().and_then(|version| gnome::stable_major(&version)) {
+            Some(major) => {
+                println!("Detected GNOME major: {major}");
+                major
+            }
+            None => prompt("GNOME major version (e.g. 51): ")?.parse()?,
+        },
     };
     if major < 45 {
         return Err("Unsupported GNOME major".into());
@@ -413,6 +422,92 @@ fn catalog_status(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     match gnome::catalog_status(&uuid)? {
         gnome::CatalogStatus::Listed => println!("{uuid}: listed in official GNOME catalog"),
         gnome::CatalogStatus::NotFound => println!("{uuid}: not found in official GNOME catalog"),
+    }
+    Ok(())
+}
+
+
+fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid = uuid.map(|value| parse::<ExtensionUuid>(value).ok_or("Invalid extension UUID")).transpose()?;
+    let mut incomplete = false;
+    match gnome::shell_version() {
+        Ok(version) => {
+            println!("Running GNOME Shell: {version:?}");
+            if gnome::stable_major(&version).is_none() {
+                println!("Stable supported GNOME major not established.");
+                incomplete = true;
+            }
+        }
+        Err(error) => {
+            println!("Running GNOME Shell: unknown ({error})");
+            incomplete = true;
+        }
+    }
+    if let Some(uuid) = uuid {
+        let paths = gnome::ExtensionPaths::resolve(&uuid)?;
+        for (label, path) in std::iter::once(("User extension", &paths.user))
+            .chain(paths.system.iter().map(|path| ("System extension", path)))
+            .chain(paths.pending.iter().map(|path| ("Pending update", path))) {
+            match gnome::presence(path) {
+                Ok(presence) => {
+                    println!("{label}: {path:?}: {presence}");
+                    if presence == gnome::Presence::Unexpected {
+                        incomplete = true;
+                    }
+                    if label != "Pending update" && presence == gnome::Presence::Directory {
+                        match gnome::installed_metadata(path, &uuid) {
+                            Ok(metadata) => println!("  On disk: version {:?}; name {:?}; shell-version {:?}", metadata.version, metadata.version_name, metadata.shell_versions),
+                            Err(error) => {
+                                println!("  Metadata unknown: {error}");
+                                incomplete = true;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    println!("{label}: {path:?}: unknown ({error})");
+                    incomplete = true;
+                }
+            }
+        }
+        match gnome::running_extension(&uuid) {
+            Ok(Some(info)) => {
+                println!("Shell state: {}; type: {}; path: {:?}; enabled: {:?}; update flag: {:?}", info.state, if info.system {"system"} else {"per-user"}, info.path, info.enabled, info.pending_update);
+                if info.state == "unknown" {
+                    incomplete = true;
+                }
+            }
+            Ok(None) => println!("Shell state: UUID not reported by running Shell"),
+            Err(error) => {
+                println!("Shell state: unknown ({error})");
+                incomplete = true;
+            }
+        }
+        match gnome::catalog_status(&uuid) {
+            Ok(gnome::CatalogStatus::Listed) => println!("Official catalog: listed (conflict)"),
+            Ok(gnome::CatalogStatus::NotFound) => println!("Official catalog: not found at time of check"),
+            Err(error) => {
+                println!("Official catalog: unknown ({error})");
+                incomplete = true;
+            }
+        }
+    } else {
+        match gnome::running_uuids() {
+            Ok(uuids) => {
+                println!("Extensions reported by Shell: {}", uuids.len());
+                for uuid in uuids {
+                    println!("  {uuid:?}");
+                }
+            }
+            Err(error) => {
+                println!("Extensions reported by Shell: unknown ({error})");
+                incomplete = true;
+            }
+        }
+    }
+    println!("Read-only diagnostic snapshot; not permission to modify an extension.");
+    if incomplete {
+        return Err("Diagnostic incomplete; unknown is not absent or inactive".into());
     }
     Ok(())
 }

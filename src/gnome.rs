@@ -1,5 +1,13 @@
-//! Read-only exact UUID lookup in the official GNOME catalog.
+//! Read-only GNOME catalog, session and installed-file diagnostics.
+use std::ffi::OsStr;
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
 
 use serde::Deserialize;
 
@@ -92,9 +100,316 @@ fn classify(uuid: &ExtensionUuid, code: u16, body: &[u8]) -> Result<CatalogStatu
     }
 }
 
+
+const SHELL: &str = "org.gnome.Shell";
+const SHELL_PATH: &str = "/org/gnome/Shell";
+const EXTENSIONS: &str = "org.gnome.Shell.Extensions";
+const MAX_BUS_REPLY: u64 = 2 * 1024 * 1024;
+const MAX_METADATA: u64 = 64 * 1024;
+
+#[derive(Debug)]
+pub struct DiagnosticError(&'static str);
+
+impl fmt::Display for DiagnosticError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DiagnosticError {}
+
+fn invalid_reply() -> DiagnosticError {
+    DiagnosticError("Unexpected GNOME D-Bus response")
+}
+
+/// Call only the running Shell, not an activatable extension service. The
+/// systemd tool is a host prerequisite, not a dependency embedded in Extstream.
+/// Its own D-Bus timeout bounds the normal request path.
+fn shell_call(interface: &str, method: &str, args: &[&str]) -> Result<Value, DiagnosticError> {
+    let mut child = Command::new("/usr/bin/busctl")
+        .args(["--user", "--json=short", "--no-pager", "--timeout=5s", "--auto-start=no", "--allow-interactive-authorization=no", "call", SHELL, SHELL_PATH, interface, method])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| DiagnosticError("Cannot launch host busctl"))?;
+    let mut bytes = Vec::new();
+    let result = child.stdout.take().expect("piped stdout").take(MAX_BUS_REPLY + 1).read_to_end(&mut bytes);
+    if result.is_err() || bytes.len() as u64 > MAX_BUS_REPLY {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(DiagnosticError("GNOME D-Bus response unreadable or too large"));
+    }
+    if !child.wait().map_err(|_| DiagnosticError("Cannot wait for busctl"))?.success() {
+        return Err(DiagnosticError("Running GNOME Shell unavailable or D-Bus request failed"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid_reply())
+}
+
+fn variant<'a>(value: &'a Value, kind: &str) -> Result<&'a Value, DiagnosticError> {
+    if value.get("type").and_then(Value::as_str) != Some(kind) {
+        return Err(invalid_reply());
+    }
+    value.get("data").ok_or_else(invalid_reply)
+}
+
+fn single_reply<'a>(value: &'a Value, kind: &str) -> Result<&'a Value, DiagnosticError> {
+    let values = variant(value, kind)?.as_array().ok_or_else(invalid_reply)?;
+    match values.as_slice() {
+        [value] => Ok(value),
+        _ => Err(invalid_reply()),
+    }
+}
+
+pub fn shell_version() -> Result<String, DiagnosticError> {
+    let reply = shell_call("org.freedesktop.DBus.Properties", "Get", &["ss", EXTENSIONS, "ShellVersion"])?;
+    parse_shell_version(&reply)
+}
+
+fn parse_shell_version(reply: &Value) -> Result<String, DiagnosticError> {
+    let version = variant(single_reply(reply, "v")?, "s")?.as_str().ok_or_else(invalid_reply)?;
+    if version.is_empty() || version.len() > 64 || version.chars().any(char::is_control) {
+        return Err(invalid_reply());
+    }
+    Ok(version.to_owned())
+}
+
+/// Stable GNOME version numbers only; development suffixes must not be
+/// silently interpreted as supported stable versions.
+pub fn stable_major(version: &str) -> Option<u32> {
+    let mut parts = version.split('.');
+    let major = parts.next()?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if parts.any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    major.parse::<u32>().ok().filter(|major| *major >= 45)
+}
+
+pub fn running_uuids() -> Result<Vec<String>, DiagnosticError> {
+    let reply = shell_call(EXTENSIONS, "ListExtensions", &[])?;
+    let entries = single_reply(&reply, "a{sa{sv}}")?.as_object().ok_or_else(invalid_reply)?;
+    Ok(entries.keys().cloned().collect())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunningExtension {
+    pub path: PathBuf,
+    pub system: bool,
+    pub state: &'static str,
+    pub enabled: Option<bool>,
+    pub pending_update: Option<bool>,
+}
+
+pub fn running_extension(uuid: &ExtensionUuid) -> Result<Option<RunningExtension>, DiagnosticError> {
+    let reply = shell_call(EXTENSIONS, "GetExtensionInfo", &["s", uuid.as_str()])?;
+    parse_running_extension(uuid, &reply)
+}
+
+fn parse_running_extension(uuid: &ExtensionUuid, reply: &Value) -> Result<Option<RunningExtension>, DiagnosticError> {
+    let info = single_reply(reply, "a{sv}")?.as_object().ok_or_else(invalid_reply)?;
+    if info.is_empty() {
+        return Ok(None);
+    }
+    let field = |key: &str, kind: &str| variant(info.get(key).ok_or_else(invalid_reply)?, kind);
+    if field("uuid", "s")?.as_str() != Some(uuid.as_str()) {
+        return Err(invalid_reply());
+    }
+    let path = PathBuf::from(field("path", "s")?.as_str().ok_or_else(invalid_reply)?);
+    if !path.is_absolute() {
+        return Err(invalid_reply());
+    }
+    let system = match field("type", "d")?.as_f64() {
+        Some(1.0) => true,
+        Some(2.0) => false,
+        _ => return Err(invalid_reply()),
+    };
+    let state = match field("state", "d")?.as_f64() {
+        Some(1.0) => "active",
+        Some(2.0) => "inactive",
+        Some(3.0) => "error",
+        Some(4.0) => "out of date",
+        Some(5.0) => "downloading",
+        Some(6.0) => "initialized",
+        Some(7.0) => "deactivating",
+        Some(8.0) => "activating",
+        _ => "unknown",
+    };
+    let optional_bool = |key: &str| -> Result<Option<bool>, DiagnosticError> {
+        info.get(key).map(|value| variant(value, "b")?.as_bool().ok_or_else(invalid_reply)).transpose()
+    };
+    Ok(Some(RunningExtension {
+        path,
+        system,
+        state,
+        enabled: optional_bool("enabled")?,
+        pending_update: optional_bool("hasUpdate")?,
+    }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Presence {
+    Missing,
+    Directory,
+    Unexpected,
+}
+
+impl fmt::Display for Presence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "not found",
+            Self::Directory => "directory present",
+            Self::Unexpected => "unexpected file type or symlink",
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ExtensionPaths {
+    pub user: PathBuf,
+    pub system: Vec<PathBuf>,
+    pub pending: Vec<PathBuf>,
+}
+
+impl ExtensionPaths {
+    pub fn resolve(uuid: &ExtensionUuid) -> Result<Self, DiagnosticError> {
+        let user = std::env::var_os("XDG_DATA_HOME");
+        let home = std::env::var_os("HOME");
+        let system = std::env::var_os("XDG_DATA_DIRS");
+        Self::from_environment(uuid, user.as_deref(), home.as_deref(), system.as_deref())
+    }
+
+    fn from_environment(uuid: &ExtensionUuid, user: Option<&OsStr>, home: Option<&OsStr>, system: Option<&OsStr>) -> Result<Self, DiagnosticError> {
+        let base = user.map(PathBuf::from).filter(|path| path.is_absolute())
+            .or_else(|| home.map(PathBuf::from).filter(|path| path.is_absolute()).map(|home| home.join(".local/share")))
+            .ok_or(DiagnosticError("No absolute XDG_DATA_HOME or HOME"))?;
+        let system = system.filter(|value| !value.is_empty()).unwrap_or(OsStr::new("/usr/local/share:/usr/share"));
+        let mut system_dirs = Vec::new();
+        for dir in std::env::split_paths(system) {
+            if !dir.is_absolute() {
+                return Err(DiagnosticError("XDG_DATA_DIRS contains a nonabsolute directory"));
+            }
+            if !system_dirs.contains(&dir) {
+                system_dirs.push(dir);
+            }
+        }
+        let extensions = |base: &Path| base.join("gnome-shell/extensions").join(uuid.as_str());
+        let pending = |base: &Path| base.join("gnome-shell/extension-updates").join(uuid.as_str());
+        let mut pending_dirs = vec![pending(&base)];
+        for dir in &system_dirs {
+            let path = pending(dir);
+            if !pending_dirs.contains(&path) {
+                pending_dirs.push(path);
+            }
+        }
+        Ok(Self {
+            user: extensions(&base),
+            system: system_dirs.iter().map(|dir| extensions(dir)).collect(),
+            pending: pending_dirs,
+        })
+    }
+}
+
+/// This is a diagnostic snapshot, not a race-free filesystem authorization.
+/// Even a broken symlink at the final component is reported as unexpected.
+pub fn presence(path: &Path) -> io::Result<Presence> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(Presence::Directory),
+        Ok(_) => Ok(Presence::Unexpected),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Presence::Missing),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InstalledMetadata {
+    uuid: ExtensionUuid,
+    pub version: Option<serde_json::Number>,
+    #[serde(rename = "version-name")]
+    pub version_name: Option<String>,
+    #[serde(rename = "shell-version")]
+    pub shell_versions: Vec<String>,
+}
+
+pub fn installed_metadata(path: &Path, uuid: &ExtensionUuid) -> Result<InstalledMetadata, DiagnosticError> {
+    if presence(path).ok() != Some(Presence::Directory) {
+        return Err(DiagnosticError("Extension directory missing or unexpected"));
+    }
+    let path = path.join("metadata.json");
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(DiagnosticError("Expected regular installed metadata file"));
+    }
+    let file = OpenOptions::new().read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path).map_err(|_| DiagnosticError("Cannot open installed metadata"))?;
+    let meta = file.metadata().map_err(|_| DiagnosticError("Cannot inspect installed metadata"))?;
+    if !meta.is_file() || meta.len() > MAX_METADATA {
+        return Err(DiagnosticError("Installed metadata is not a bounded regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA + 1).read_to_end(&mut bytes).map_err(|_| DiagnosticError("Cannot read installed metadata"))?;
+    if bytes.len() as u64 > MAX_METADATA {
+        return Err(DiagnosticError("Installed metadata exceeds size limit"));
+    }
+    let metadata: InstalledMetadata = serde_json::from_slice(&bytes).map_err(|_| DiagnosticError("Invalid installed metadata"))?;
+    if &metadata.uuid != uuid || metadata.shell_versions.is_empty() || metadata.shell_versions.iter().any(String::is_empty) {
+        return Err(DiagnosticError("Installed UUID or shell-version mismatch"));
+    }
+    Ok(metadata)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_shell_version_and_stable_major() {
+        let value = serde_json::json!({"type":"v","data":[{"type":"s","data":"51.1"}]});
+        assert_eq!(parse_shell_version(&value).unwrap(), "51.1");
+        assert_eq!(stable_major("51.1"), Some(51));
+        assert_eq!(stable_major("51"), Some(51));
+        for version in ["", "44.9", "51.beta", "51.1-rc", "GNOME Shell 51", "51.", "+51"] {
+            assert_eq!(stable_major(version), None);
+        }
+        assert!(parse_shell_version(&serde_json::json!({"type":"s","data":"51"})).is_err());
+    }
+
+    #[test]
+    fn running_status_distinguishes_absence_and_unknown() {
+        let uuid = "test@example.org".parse().unwrap();
+        let mut value = serde_json::json!({"type":"a{sv}","data":[{
+            "uuid":{"type":"s","data":"test@example.org"},
+            "path":{"type":"s","data":"/home/test/.local/share/gnome-shell/extensions/test@example.org"},
+            "type":{"type":"d","data":2.0},
+            "state":{"type":"d","data":1.0},
+            "enabled":{"type":"b","data":true},
+            "hasUpdate":{"type":"b","data":false}
+        }]});
+        let info = parse_running_extension(&uuid, &value).unwrap().unwrap();
+        assert!(!info.system);
+        assert_eq!(info.state, "active");
+        assert_eq!(info.pending_update, Some(false));
+        value["data"][0]["state"]["data"] = serde_json::json!(99);
+        assert_eq!(parse_running_extension(&uuid, &value).unwrap().unwrap().state, "unknown");
+        value["data"][0]["uuid"]["data"] = serde_json::json!("other@example.org");
+        assert!(parse_running_extension(&uuid, &value).is_err());
+        assert!(parse_running_extension(&uuid, &serde_json::json!({"type":"a{sv}","data":[{}]})).unwrap().is_none());
+        assert!(parse_running_extension(&uuid, &serde_json::json!({"type":"a{sv}","data":[]})).is_err());
+    }
+
+    #[test]
+    fn resolves_xdg_paths_and_checks_pending_in_all_data_dirs() {
+        let uuid = "test@example.org".parse().unwrap();
+        let paths = ExtensionPaths::from_environment(&uuid, Some(OsStr::new("relative")), Some(OsStr::new("/home/test")), Some(OsStr::new("/usr/share:/opt/share:/usr/share"))).unwrap();
+        assert_eq!(paths.user, PathBuf::from("/home/test/.local/share/gnome-shell/extensions/test@example.org"));
+        assert_eq!(paths.system.len(), 2);
+        assert_eq!(paths.pending.len(), 3);
+        assert_eq!(paths.pending[2], PathBuf::from("/opt/share/gnome-shell/extension-updates/test@example.org"));
+        assert!(ExtensionPaths::from_environment(&uuid, Some(OsStr::new("/data")), None, Some(OsStr::new("relative:/usr/share"))).is_err());
+    }
 
     #[test]
     fn catalog_requires_exact_uuid_and_recognizable_absence() {
