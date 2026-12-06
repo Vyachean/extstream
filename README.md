@@ -67,6 +67,10 @@ The first release will focus on GitHub Releases and user-installed extensions. T
 
 Extstream is not an extension store, source-code build system, or replacement for GNOME's extension settings.
 
+## For extension developers
+
+Publish ordinary GNOME extension ZIPs in GitHub Releases with a consistent asset name and stable UUID. No Extstream-specific integration is needed. See the [extension publishing guide](docs/extension-publishing.md) for requirements, release conventions and compatibility checks.
+
 ## Development
 
 The current prototype supports local URL validation and GitHub release discovery:
