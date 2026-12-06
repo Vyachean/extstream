@@ -70,6 +70,9 @@ export EXTSTREAM_HOST_TEST_BINARY="$HOME/extstream"
 test "$(id -un)" = extstream-ci
 test "$HOME" = /home/extstream-ci
 test -t 0
+# Keep the real TTY on stdin, but preserve test diagnostics independently of
+# PAM/journald routing. The parent collects this file even on failure.
+exec > "$HOME/tty-test.log" 2>&1
 terminal="$(tty)"
 loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p TTY
 test "$(loginctl show-session "$XDG_SESSION_ID" -p Type --value)" = tty
@@ -121,11 +124,17 @@ if systemctl is-active --quiet getty@tty2.service; then
     echo "Refusing to use an occupied virtual terminal"
     exit 1
 fi
+tty_status=0
 run_logged_unit extstream-tty "$logs/tty.txt" \
     --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=900 \
     --property=StandardInput=tty-fail --property=TTYPath=/dev/tty2 \
     --setenv=XDG_SESSION_TYPE=tty --setenv=XDG_SESSION_CLASS=user \
-    /bin/bash /home/extstream-ci/.bash_profile
+    /bin/bash /home/extstream-ci/.bash_profile || tty_status=$?
+if [[ -f /home/extstream-ci/tty-test.log ]]; then
+    cat /home/extstream-ci/tty-test.log >> "$logs/tty.txt"
+    cat /home/extstream-ci/tty-test.log
+fi
+test "$tty_status" = 0
 test -f /home/extstream-ci/host-test-passed
 stop_user
 test "$graphical_before" = 0

@@ -673,8 +673,8 @@ fn host_tty_live_github() {
         PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
         home.join("live/share")
     );
-    let uuid: ExtensionUuid = "mediashell@wstxda.github.com".parse().unwrap();
-    let url = "https://github.com/WSTxda/MediaShell";
+    let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
+    let url = "https://github.com/Vyachean/gnome-extension-transcode-searchapp";
     let run = |args: &[&str], answer: &[u8]| {
         let mut child = Command::new(&binary)
             .args(args)
@@ -694,23 +694,20 @@ fn host_tty_live_github() {
     run(&["add", url, "51"], b"y\n");
     let latest = registry.list().unwrap().pop().unwrap();
     assert_eq!(latest.uuid, uuid);
-    assert_eq!(latest.repository.repository_id.get(), 1264563604);
-    assert_eq!(latest.repository.owner_id.get(), 37253994);
-    assert_eq!(
-        latest.asset_name,
-        "mediashell@wstxda.github.com.shell-extension.zip"
-    );
-    // Simulate a registry created when 3.0.1 was the current stable
+    assert_eq!(latest.repository.repository_id.get(), 1238782084);
+    assert_eq!(latest.repository.owner_id.get(), 66068072);
+    assert_eq!(latest.asset_name, "transcode-appsearch.shell-extension.zip");
+    // Simulate a registry created when v0.1.0 was the current stable
     // release. The actual CLI still verifies its exact public GitHub pin,
     // archive, catalog absence and normal host gates before installation.
-    // MediaShell 3.0.1 and 3.0.2 both declare GNOME 51 compatibility.
+    // Transcode AppSearch v0.1.0 and v0.2.1 both declare GNOME 51.
     registry.remove(&uuid).unwrap();
     let mut historical = latest.clone();
-    historical.release_tag = "3.0.1".into();
+    historical.release_tag = "v0.1.0".into();
     historical.accepted_asset = AssetIdentity {
-        release_id: 421082236.try_into().unwrap(),
-        asset_id: 666763048.try_into().unwrap(),
-        digest: "sha256:70bdaf27606463c7f8f5ba651d16d77c987dbc9367d89c14a4dc1979803788ae"
+        release_id: 470984917.try_into().unwrap(),
+        asset_id: 839934070.try_into().unwrap(),
+        digest: "sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19"
             .parse()
             .unwrap(),
     };
