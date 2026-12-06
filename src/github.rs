@@ -10,7 +10,9 @@ use ureq::http::Uri;
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::package::{self, MAX_ARCHIVE_BYTES, PackageError, PackageInfo};
-use crate::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest};
+use crate::source::{
+    AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
+};
 
 const API: &str = "https://api.github.com";
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
@@ -18,6 +20,7 @@ const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 #[derive(Debug)]
 pub enum DiscoveryError {
     Network(Box<ureq::Error>),
+    AssetTransport,
     Http(u16),
     Json(serde_json::Error),
     Package(PackageError),
@@ -28,6 +31,7 @@ impl fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Network(_) => f.write_str("GitHub request failed (network or TLS error)"),
+            Self::AssetTransport => f.write_str("Asset download failed or exceeded its size limit"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
             Self::Http(403 | 429) => f.write_str("GitHub request forbidden or rate limited"),
             Self::Http(300..=399) => {
@@ -275,7 +279,9 @@ fn selected_size(release: &Release, expected: AssetIdentity) -> Result<u64, Disc
         .find(|asset| asset.id == expected.asset_id)
         .ok_or(DiscoveryError::Invalid("Selected ZIP asset is unavailable"))?;
     if asset.identity(release.id) != Some(expected) {
-        return Err(DiscoveryError::Invalid("Selected asset digest changed or is absent"));
+        return Err(DiscoveryError::Invalid(
+            "Selected asset digest changed or is absent",
+        ));
     }
     Ok(asset.size)
 }
@@ -297,7 +303,11 @@ pub fn verify_release(
     let release_path = format!("{path}/releases/{}", asset.release_id);
     check_repository(&agent, &path, repository)?;
     let size = selected_size(&parse_release(&get(&agent, &release_path)?)?, asset)?;
-    let bytes = download(&agent, &format!("{path}/releases/assets/{}", asset.asset_id), size)?;
+    let bytes = download(
+        &agent,
+        &format!("{path}/releases/assets/{}", asset.asset_id),
+        size,
+    )?;
     let info = package::validate(&bytes, asset.digest, uuid, gnome_major)
         .map_err(DiscoveryError::Package)?;
     let observed = selected_size(&parse_release(&get(&agent, &release_path)?)?, asset)?;
@@ -312,13 +322,23 @@ pub fn verify_release(
 /// userinfo, alternate ports, other hosts, relative URLs and non-HTTPS URLs.
 /// Do not include signed redirect URLs in diagnostic messages.
 fn asset_redirect(location: &str) -> Result<Uri, DiscoveryError> {
-    let uri: Uri = location.parse().map_err(|_| DiscoveryError::Invalid("Invalid asset redirect"))?;
+    if location.len() > 16384 || location.contains(['#', '\\']) {
+        return Err(DiscoveryError::Invalid("Invalid asset redirect"));
+    }
+    let uri: Uri = location
+        .parse()
+        .map_err(|_| DiscoveryError::Invalid("Invalid asset redirect"))?;
     let authority = uri.authority().map(|a| a.as_str());
     if uri.scheme_str() != Some("https")
-        || !matches!(authority, Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+        || !matches!(
+            authority,
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
         || uri.path() == "/"
     {
-        return Err(DiscoveryError::Invalid("Untrusted asset redirect destination"));
+        return Err(DiscoveryError::Invalid(
+            "Untrusted asset redirect destination",
+        ));
     }
     Ok(uri)
 }
@@ -331,7 +351,10 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
         .get(url)
         .header("Accept", "application/octet-stream")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .header("User-Agent", concat!("extstream/", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            concat!("extstream/", env!("CARGO_PKG_VERSION")),
+        )
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     if response.status().as_u16() == 302 {
@@ -345,14 +368,21 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
         }
         let uri = asset_redirect(location)?;
         // New request: no API-specific headers or credentials are forwarded.
-        response = agent.get(uri).call().map_err(|error| DiscoveryError::Network(Box::new(error)))?;
+        response = agent
+            .get(uri)
+            .call()
+            .map_err(|_| DiscoveryError::AssetTransport)?;
     }
     if response.status().as_u16() != 200 {
         return Err(DiscoveryError::Http(response.status().as_u16()));
     }
     // The stream limit is authoritative even if Content-Length is missing or wrong.
-    let bytes = response.body_mut().with_config().limit(size + 1).read_to_vec()
-        .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(size + 1)
+        .read_to_vec()
+        .map_err(|_| DiscoveryError::AssetTransport)?;
     if bytes.len() as u64 != size {
         return Err(DiscoveryError::Invalid("Downloaded asset size mismatch"));
     }
@@ -377,6 +407,8 @@ mod tests {
             "https://github.com/path",
             "/path",
             "https://release-assets.githubusercontent.com/",
+            "https://release-assets.githubusercontent.com/path#fragment",
+            "https://release-assets.githubusercontent.com/path\\other",
         ] {
             assert!(asset_redirect(url).is_err(), "{url}");
         }
@@ -386,15 +418,26 @@ mod tests {
     fn selection_checks_release_asset_and_digest() {
         let id = |value| NonZeroU64::new(value).unwrap();
         let digest = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
-        let expected = AssetIdentity { release_id: id(1), asset_id: id(2), digest };
+        let expected = AssetIdentity {
+            release_id: id(1),
+            asset_id: id(2),
+            digest,
+        };
         let mut release = Release {
             id: id(1),
             tag: "v1".into(),
             immutable: false,
-            assets: vec![ZipCandidate { id: id(2), name: "a.zip".into(), size: 100, digest: Some(digest) }],
+            assets: vec![ZipCandidate {
+                id: id(2),
+                name: "a.zip".into(),
+                size: 100,
+                digest: Some(digest),
+            }],
         };
         assert_eq!(selected_size(&release, expected).unwrap(), 100);
         release.assets[0].digest = None;
+        assert!(selected_size(&release, expected).is_err());
+        release.assets[0].digest = Some(format!("sha256:{}", "cd".repeat(32)).parse().unwrap());
         assert!(selected_size(&release, expected).is_err());
         release.assets[0].digest = Some(digest);
         release.assets[0].id = id(3);
@@ -402,5 +445,58 @@ mod tests {
         release.assets[0].id = id(2);
         release.id = id(4);
         assert!(selected_size(&release, expected).is_err());
+    }
+
+    // Only this test agent permits cleartext loopback. Production calls use
+    // the HTTPS-only agent and fixed GitHub API URLs.
+    fn mock_download(response: &'static str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .new_agent();
+        let result = download(&agent, &format!("http://{address}/asset"), size);
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn download_accepts_exact_body_and_rejects_short_or_long_body() {
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nzip";
+        assert_eq!(mock_download(response, 3).unwrap(), b"zip");
+        assert!(mock_download(response, 4).is_err());
+        assert!(mock_download(response, 1).is_err());
+    }
+
+    #[test]
+    fn download_rejects_untrusted_redirect_and_http_failure() {
+        let response = "HTTP/1.1 302 Found\r\nLocation: https://example.org/asset\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert!(matches!(
+            mock_download(response, 3),
+            Err(DiscoveryError::Invalid("Untrusted asset redirect destination"))
+        ));
+        let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert!(matches!(mock_download(response, 3), Err(DiscoveryError::Http(403))));
     }
 }

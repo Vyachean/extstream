@@ -4,7 +4,9 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::process::ExitCode;
 
-use extstream::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest};
+use extstream::source::{
+    AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
+};
 use extstream::{github, package};
 
 const USAGE: &str = "\
@@ -72,19 +74,53 @@ fn main() -> ExitCode {
                 }
             }
         }
-        [command, url, repo, owner, release, asset, digest, uuid, major]
-            if command == "verify-release" =>
-        {
+        [
+            command,
+            url,
+            repo,
+            owner,
+            release,
+            asset,
+            digest,
+            uuid,
+            major,
+        ] if command == "verify-release" => {
             let params = (
-                parse(url), parse(repo), parse(owner), parse(release), parse(asset),
-                parse(digest), parse(uuid), parse(major),
+                parse(url),
+                parse(repo),
+                parse(owner),
+                parse(release),
+                parse(asset),
+                parse(digest),
+                parse(uuid),
+                parse(major),
             );
-            let (Some(url), Some(repository_id), Some(owner_id), Some(release_id), Some(asset_id), Some(digest), Some(uuid), Some(major)) = params else {
-                eprintln!("Invalid repository, release, asset, digest, UUID or GNOME major.\\n{USAGE}");
+            let (
+                Some(url),
+                Some(repository_id),
+                Some(owner_id),
+                Some(release_id),
+                Some(asset_id),
+                Some(digest),
+                Some(uuid),
+                Some(major),
+            ) = params
+            else {
+                eprintln!(
+                    "Invalid repository, release, asset, digest, UUID or GNOME major.\n{USAGE}"
+                );
                 return ExitCode::from(2);
             };
-            let repository = RepositoryIdentity { repository_id, owner_id, url };
-            let asset = AssetIdentity { release_id, asset_id, digest };
+            let repository = RepositoryIdentity {
+                repository_id,
+                owner_id,
+                url,
+            };
+            let asset = AssetIdentity {
+                release_id,
+                asset_id,
+                digest,
+            };
             match github::verify_release(&repository, asset, &uuid, major) {
                 Ok(info) => report_package(&info),
                 Err(error) => {
