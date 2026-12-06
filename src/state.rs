@@ -201,13 +201,11 @@ impl Registry {
     /// Record an explicitly approved local snapshot, not verified upstream
     /// provenance. Compare the complete source pin under the existing lock.
     /// The caller must confirm the snapshot and recheck local/catalog conflicts.
-    pub fn adopt(
-        &self,
-        expected: &Source,
-        identity: InstalledIdentity,
-    ) -> Result<(), StateError> {
+    pub fn adopt(&self, expected: &Source, identity: InstalledIdentity) -> Result<(), StateError> {
         if expected.installed.is_some() || identity.asset.is_some() {
-            return Err(StateError::Invalid("Adoption requires unmanaged local files"));
+            return Err(StateError::Invalid(
+                "Adoption requires unmanaged local files",
+            ));
         }
         if !self.check_directory()? {
             return Err(StateError::NotRegistered);

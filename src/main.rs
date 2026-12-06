@@ -322,6 +322,16 @@ fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     if source.installed.is_some() {
         return Err("Installed identity already recorded; refusing to replace it".into());
     }
+    let identity = gnome::adoption_snapshot(&uuid)?;
+    println!("Registered upstream: {}", source.repository.url);
+    println!("Accepted release baseline: {:?}", source.release_tag);
+    println!("Installed path: {:?}", identity.path);
+    println!("Local fingerprint: {}", identity.fingerprint);
+    println!("Local files are NOT verified to originate from the accepted release.");
+    if !prompt("Adopt this local snapshot for tracking? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; no installed identity recorded.");
+        return Ok(());
+    }
     let major = gnome::stable_major(&gnome::shell_version()?)
         .ok_or("Stable GNOME major not established")?;
     let verified = github::inspect_release(&source.repository, source.accepted_asset, major)?;
@@ -330,15 +340,6 @@ fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         || verified.asset_name != source.asset_name
     {
         return Err("Accepted upstream release identity changed".into());
-    }
-    let identity = gnome::adoption_snapshot(&uuid)?;
-    println!("Registered upstream: {}", source.repository.url);
-    println!("Installed path: {:?}", identity.path);
-    println!("Local fingerprint: {}", identity.fingerprint);
-    println!("Local files are NOT verified to originate from the accepted release.");
-    if !prompt("Adopt this local snapshot for tracking? [y/N] ")?.eq_ignore_ascii_case("y") {
-        println!("Cancelled; no installed identity recorded.");
-        return Ok(());
     }
     if gnome::adoption_snapshot(&uuid)? != identity {
         return Err("Installed files changed; review adoption again".into());

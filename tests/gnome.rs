@@ -48,6 +48,30 @@ fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
         version_name: None,
     };
     assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(Some(info))).is_err());
+    for (system, pending_update, path_matches, allowed) in [
+        (false, Some(false), true, true),
+        (true, Some(false), true, false),
+        (false, Some(true), true, false),
+        (false, Some(false), false, false),
+    ] {
+        let info = RunningExtension {
+            path: if path_matches {
+                path.clone()
+            } else {
+                root.join("different")
+            },
+            system,
+            state: "active",
+            enabled: Some(true),
+            pending_update,
+            version: None,
+            version_name: None,
+        };
+        assert_eq!(
+            check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(Some(info))).is_ok(),
+            allowed
+        );
+    }
     assert_eq!(presence(&path).unwrap(), Presence::Missing);
     assert_eq!(
         installed_status(&path, &uuid, None).unwrap(),

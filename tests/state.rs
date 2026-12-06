@@ -256,6 +256,13 @@ fn adoption_preserves_baseline_and_refuses_stale_or_already_managed_source() {
     wrong_path.path = temp.0.join("wrong@example.org");
     assert!(registry.adopt(&source, wrong_path).is_err());
     assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+    let lock = File::open(temp.0.join("extstream/state.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(matches!(
+        registry.adopt(&source, identity.clone()),
+        Err(StateError::Busy)
+    ));
+    drop(lock);
     registry.adopt(&source, identity.clone()).unwrap();
     let mut expected = source.clone();
     expected.installed = Some(identity.clone());
