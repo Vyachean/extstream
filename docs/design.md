@@ -1,6 +1,6 @@
 # Product and technical design
 
-Status: proposed design; not an implementation contract until validated against GNOME behavior.
+Status: source-reviewed design; runtime behavior and transaction guarantees remain subject to the [technical validation plan](gnome-integration.md).
 
 ## Purpose and scope
 
@@ -27,7 +27,7 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 - Treat version labels and tags as opaque unless an ordering rule is established. Do not silently downgrade or accept prereleases by default.
 - Use conditional HTTP requests, bounded timeouts, download size limits and controlled redirects. No account or token required for normal public-source use.
 - Schedule checks via a user systemd timer; a six-hour interval is an initial proposal. No persistent daemon, network service, telemetry or root access.
-- Prefer existing GNOME installation interfaces where they provide sufficient guarantees; validate their actual behavior before choosing a transaction strategy.
+- Use GNOME interfaces for status and diagnostics. Do not use `gnome-extensions install --force` as the update transaction: it removes the old files before replacement and compiles schemas afterward. Stage and validate independently, then use a recoverable same-filesystem transaction as specified in [GNOME integration](gnome-integration.md).
 - A future GTK4/libadwaita UI should reuse the same core, not duplicate update logic. Additional providers are deferred until needed.
 
 ## Security and recovery requirements
@@ -37,14 +37,14 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 - Verify published digests where available and clearly distinguish integrity from authenticity. Never claim signature verification without a trusted identity and verified signature.
 - Stage and validate the complete package before modifying installed files. Design a recoverable transaction, keep one previous version initially, and prevent simultaneous changes by Extstream.
 - Fail safely on missing or ambiguous identity, incompatible metadata or failed required verification. Do not execute upstream scripts.
-- Clearly distinguish installed files from running code. A file rollback does not guarantee recovery of settings or extension-managed data.
+- Clearly distinguish installed files from running code. Do not replace active extension code or automatically toggle it; require a safe inactive state, and fall back to an offline session if runtime testing cannot establish safe in-session updates. A file rollback does not guarantee recovery of settings or extension-managed data.
 - Forbid unsafe Rust in first-party code. Review dependencies, commit Cargo.lock for the application, and regularly check for known vulnerabilities.
 
 ## Roadmap
 
 ### 0.1 — Core CLI
 
-Resolve the open questions below. Implement and test GitHub release discovery, source registration, archive validation, installation and recovery. Test failures, malicious archives and interrupted operations before distributing the first release.
+Implement GitHub release discovery, source registration and archive validation first. Gate the installation and recovery backend on the integration experiments in [GNOME integration](gnome-integration.md). Test failures, malicious archives and interrupted operations before distributing the first release.
 
 ### 0.2 — Background checks
 
@@ -54,11 +54,6 @@ Add user timer integration, aggregated notifications, diagnostics and portable s
 
 Stabilize configuration and CLI contracts, verify release and upgrade procedures, document the threat model and supported environments, and review security and recovery. Evaluate a native GUI based on actual user needs; it is not a prerequisite for a useful CLI.
 
-## Open questions before implementation
+## Validation gates
 
-- How GNOME's official update mechanism interacts with externally tracked UUIDs, and how to avoid collisions without globally disabling official updates.
-- Which installation interface and activation behavior are safe across supported GNOME releases, and how to recover after interruption or external changes.
-- How to distribute and update Extstream itself on mutable and atomic desktops without elevated privileges.
-- Which Rust dependencies, minimum supported Rust version and release verification scheme provide the best long-term maintenance trade-off.
-
-No supported GNOME version or security guarantee should be advertised until tested.
+See [GNOME integration](gnome-integration.md) for source-reviewed decisions, the remaining runtime experiments, and the release acceptance criteria. No supported GNOME version or security guarantee should be advertised until tested.
