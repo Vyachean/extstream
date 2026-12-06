@@ -1339,9 +1339,8 @@ mod tests {
 
     #[test]
     fn manager_session_is_not_an_interactive_login() {
-        let property = |value: &str| {
-            serde_json::json!({"type":"v","data":[{"type":"s","data":value}]})
-        };
+        let property =
+            |value: &str| serde_json::json!({"type":"v","data":[{"type":"s","data":value}]});
         assert_eq!(
             login_session_type(&property("manager"), &property("unspecified")).unwrap(),
             None
