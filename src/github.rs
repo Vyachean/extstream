@@ -767,7 +767,11 @@ mod tests {
             "http://127.0.0.1:1234/path",
             "https://extensions.gnome.org/path",
         ] {
-            assert!(api_authorization(other, Some("test_token")).unwrap().is_none());
+            assert!(
+                api_authorization(other, Some("test_token"))
+                    .unwrap()
+                    .is_none()
+            );
         }
         for bad in ["token with space", "token\n", "токен"] {
             assert!(api_authorization(url, Some(bad)).is_err());
