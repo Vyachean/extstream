@@ -56,8 +56,7 @@ pub fn check_batch(
     batch
 }
 
-pub const DEFAULT_INTERVAL_HOURS: u64 = 24;
-pub const MAX_INTERVAL_HOURS: u64 = 168;
+pub const DEFAULT_INTERVAL_HOURS: u64 = 7 * 24;
 const RETRY_MIN: u64 = 30 * 60;
 const RETRY_MAX: u64 = 6 * 60 * 60;
 const MAX_REMOTE_DELAY: u64 = 7 * 24 * 60 * 60;
@@ -158,10 +157,8 @@ impl BackgroundState {
         now: u64,
         interval_hours: u64,
     ) -> Result<Vec<Source>, StateError> {
-        if !(1..=MAX_INTERVAL_HOURS).contains(&interval_hours) {
-            return Err(StateError::Invalid(
-                "Background interval must be 1–168 hours",
-            ));
+        if interval_hours == 0 {
+            return Err(StateError::Invalid("Background interval must be positive"));
         }
         if now >= self.retry_from && now < self.retry_at {
             return Ok(Vec::new());
@@ -175,9 +172,9 @@ impl BackgroundState {
                 .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline);
             let is_due = entry.is_none_or(|entry| {
                 let interval = if entry.failed {
-                    (interval_hours * 3600).min(RETRY_MAX)
+                    RETRY_MAX
                 } else {
-                    interval_hours * 3600
+                    interval_hours.saturating_mul(3600)
                 };
                 now < entry.at || now - entry.at >= interval
             });
@@ -231,13 +228,11 @@ impl BackgroundState {
         let delay = (RETRY_MIN << self.failures).min(RETRY_MAX);
         self.failures = (self.failures + 1).min(5);
         self.retry_from = now;
-        self.retry_at = now
-            .saturating_add(delay)
-            .max(
-                remote
-                    .unwrap_or(0)
-                    .min(now.saturating_add(MAX_REMOTE_DELAY)),
-            );
+        self.retry_at = now.saturating_add(delay).max(
+            remote
+                .unwrap_or(0)
+                .min(now.saturating_add(MAX_REMOTE_DELAY)),
+        );
     }
 
     /// An unavailable desktop service must not consume the full normal

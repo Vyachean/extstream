@@ -422,10 +422,9 @@ fn notification_history_tracks_exact_identity_not_rotating_batches() {
     assert_eq!(pending[0].uuid, a.uuid);
 }
 
-
 #[test]
-fn scheduled_checks_use_daily_source_age_and_bounded_backoff() {
-    use extstream::background::{BackgroundState, check_batch};
+fn scheduled_checks_use_weekly_source_age_and_bounded_backoff() {
+    use extstream::background::{BackgroundState, DEFAULT_INTERVAL_HOURS, check_batch};
     use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
 
     let a = pinned_source();
@@ -434,6 +433,8 @@ fn scheduled_checks_use_daily_source_age_and_bounded_backoff() {
     let sources = [a.clone(), b.clone()];
     let mut state = BackgroundState::default();
     let now = 100_000;
+    let interval = DEFAULT_INTERVAL_HOURS;
+    assert_eq!(interval, 168);
     let check = |_: &extstream::state::Source| {
         Ok(CheckResult {
             status: CheckStatus::Unchanged,
@@ -441,32 +442,68 @@ fn scheduled_checks_use_daily_source_age_and_bounded_backoff() {
             candidate_asset: None,
         })
     };
-    assert_eq!(state.due(&sources, now, 24).unwrap().len(), 2);
+    assert_eq!(state.due(&sources, now, interval).unwrap().len(), 2);
     let batch = check_batch(&sources, None, check);
     state.record_attempts(&sources, &batch, now, None).unwrap();
-    assert!(state.due(&sources, now + 86_399, 24).unwrap().is_empty());
-    assert_eq!(state.due(&sources, now + 86_400, 24).unwrap().len(), 2);
+    assert!(
+        state
+            .due(&sources, now + 604_799, interval)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state.due(&sources, now + 604_800, interval).unwrap().len(),
+        2
+    );
     assert_eq!(state.due(&sources, now + 3600, 1).unwrap().len(), 2);
     assert!(state.due(&sources, now, 0).is_err());
-    assert!(state.due(&sources, now, 169).is_err());
-    assert_eq!(state.due(&sources, now - 1, 24).unwrap().len(), 2);
+    assert!(state.due(&sources, now + 604_800, 169).unwrap().is_empty());
+    assert!(
+        state
+            .due(&sources, now + 604_800, u64::MAX)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.due(&sources, now - 1, interval).unwrap().len(), 2);
 
     let mut changed = b;
     changed.release_tag = "v1.1".into();
     let changed_sources = [a, changed.clone()];
     assert_eq!(
-        state.due(&changed_sources, now, 24).unwrap(),
+        state.due(&changed_sources, now, interval).unwrap(),
         vec![changed.clone()]
     );
     let batch = check_batch(&[changed], None, |_| Err(DiscoveryError::RateLimited));
     state
         .record_attempts(&changed_sources, &batch, now, Some(now + 4000))
         .unwrap();
-    assert!(state.due(&changed_sources, now + 3999, 24).unwrap().is_empty());
-    assert_eq!(state.due(&changed_sources, now + 4000, 24).unwrap().len(), 1);
+    assert!(
+        state
+            .due(&changed_sources, now + 3999, interval)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .due(&changed_sources, now + 4000, interval)
+            .unwrap()
+            .len(),
+        1
+    );
     state
         .record_attempts(&changed_sources, &batch, now + 4000, None)
         .unwrap();
-    assert!(state.due(&changed_sources, now + 7599, 24).unwrap().is_empty());
-    assert_eq!(state.due(&changed_sources, now + 7600, 24).unwrap().len(), 1);
+    assert!(
+        state
+            .due(&changed_sources, now + 7599, interval)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .due(&changed_sources, now + 7600, interval)
+            .unwrap()
+            .len(),
+        1
+    );
 }
