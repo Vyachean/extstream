@@ -259,7 +259,6 @@ fn rejects_ambiguous_end_record_before_indexing() {
     assert_eq!(error.to_string(), "Ambiguous or missing ZIP end record");
 }
 
-
 struct Workspace(PathBuf);
 
 impl Workspace {
@@ -306,7 +305,10 @@ fn stage_preserves_validated_bytes_and_normalizes_permissions() {
     let info = stage(&bytes, digest(&bytes), &uuid(), 51, &workspace.0).unwrap();
     let root = workspace.0.join("candidate");
     assert_eq!(info.uuid, uuid());
-    assert_eq!(fs::read(root.join("metadata.json")).unwrap(), META.as_bytes());
+    assert_eq!(
+        fs::read(root.join("metadata.json")).unwrap(),
+        META.as_bytes()
+    );
     assert_eq!(fs::read(root.join("nested/data")).unwrap(), b"resource");
     assert_eq!(fs::read(root.join("bin/helper")).unwrap(), b"not executed");
     for (path, mode) in [
@@ -368,7 +370,9 @@ fn stage_bounds_implicit_directories_before_creating_candidate() {
     writer.start_file("extension.js", options).unwrap();
     writer.write_all(b"x").unwrap();
     for index in 0..2048 {
-        writer.start_file(format!("dir-{index}/data"), options).unwrap();
+        writer
+            .start_file(format!("dir-{index}/data"), options)
+            .unwrap();
         writer.write_all(b"x").unwrap();
     }
     let bytes = writer.finish().unwrap().into_inner();

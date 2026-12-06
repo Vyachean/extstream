@@ -286,14 +286,15 @@ pub fn stage(
     workspace: &Path,
 ) -> Result<PackageInfo, PackageError> {
     if nix::unistd::geteuid().is_root() || !workspace.is_absolute() {
-        return Err(PackageError::Invalid("Expected a non-root private staging workspace"));
+        return Err(PackageError::Invalid(
+            "Expected a non-root private staging workspace",
+        ));
     }
     let meta = fs::symlink_metadata(workspace)?;
-    if !meta.is_dir()
-        || meta.uid() != nix::unistd::geteuid().as_raw()
-        || meta.mode() & 0o077 != 0
-    {
-        return Err(PackageError::Invalid("Staging workspace must be private and owned by this user"));
+    if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(PackageError::Invalid(
+            "Staging workspace must be private and owned by this user",
+        ));
     }
     // No filesystem changes until full validation, including the digest,
     // CRCs, header consistency, metadata and all expanded bytes, has passed.
