@@ -451,3 +451,64 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
     assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [2]);
     assert_eq!(fs::read(previous.join("extension.js")).unwrap(), [3]);
 }
+
+#[test]
+fn refuses_transaction_if_final_registry_would_exceed_size_limit() {
+    use extstream::transaction::{Intent, Operation, begin, observe_tree};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let before = source("one@example.org");
+    registry.add(before.clone()).unwrap();
+    let mut sources = vec![before.clone()];
+    for index in 0..200 {
+        sources.push(source(&format!("filler{index}@example.org")));
+    }
+    const LIMIT: usize = 256 * 1024;
+    let encoded = |sources: &[Source]| {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "sources": sources,
+        }))
+        .unwrap()
+    };
+    // Leave 32 bytes of headroom in a valid registry. Every filler tag
+    // remains within the individual tag limit; no malformed state is used.
+    let mut remaining = LIMIT - 32 - encoded(&sources).len();
+    for item in sources.iter_mut().skip(1) {
+        let add = remaining.min(1024 - item.release_tag.len());
+        item.release_tag.push_str(&"x".repeat(add));
+        remaining -= add;
+    }
+    assert_eq!(remaining, 0);
+    let original = encoded(&sources);
+    assert_eq!(original.len(), LIMIT - 32);
+    private_write(&temp.state(), &original);
+    assert_eq!(registry.list().unwrap(), sources);
+
+    let destination = temp.0.join(before.uuid.as_str());
+    let candidate = temp.0.join("candidate");
+    fs::create_dir(&candidate).unwrap();
+    fs::write(candidate.join("extension.js"), b"new").unwrap();
+    let fingerprint = observe_tree(&candidate).unwrap().unwrap();
+    let mut after = before.clone();
+    after.installed = Some(InstalledIdentity {
+        path: destination.clone(),
+        fingerprint,
+        asset: Some(after.accepted_asset),
+    });
+    let intent = Intent {
+        operation: Operation::Replace,
+        before,
+        after,
+        candidate: candidate.clone(),
+        previous: temp.0.join("previous"),
+    };
+    let guard = registry.transaction().unwrap();
+    let error = begin(&guard, &intent).unwrap_err();
+    assert!(error.to_string().contains("Registry record exceeds size limit"));
+    assert!(guard.pending().unwrap().is_none());
+    assert!(!destination.exists());
+    assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
+}

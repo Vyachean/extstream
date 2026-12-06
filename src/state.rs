@@ -115,6 +115,15 @@ impl Data {
         }
     }
 
+    fn encode(&self) -> Result<Vec<u8>, StateError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() as u64 >= MAX_BYTES {
+            return Err(StateError::Invalid("Registry record exceeds size limit"));
+        }
+        Ok(bytes)
+    }
+
     fn validate(&self) -> Result<(), StateError> {
         if self.version != SCHEMA {
             return Err(StateError::Invalid("Unsupported source registry schema"));
@@ -449,8 +458,7 @@ impl Registry {
     // Called only under the registry lock. A crash before rename leaves the
     // previous state intact; a later writer may discard our private temp file.
     fn save(&self, data: &Data) -> Result<(), StateError> {
-        data.validate()?;
-        self.write_private("state.json", &serde_json::to_vec_pretty(data)?)
+        self.write_private("state.json", &data.encode()?)
     }
 
     // The registry lock serializes all writers. Only known private temporary
@@ -556,7 +564,9 @@ impl RegistryTransaction<'_> {
             return Err(StateError::Invalid("Transaction initial identity conflict"));
         }
         *source = intent.after.clone();
-        data.validate()?;
+        // The future state must fit before any live tree can be replaced.
+        // A full registry could otherwise leave an uncommittable transaction.
+        drop(data.encode()?);
         self.registry
             .write_private("intent.json", &serde_json::to_vec_pretty(intent)?)
     }
