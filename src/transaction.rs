@@ -5,7 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nix::fcntl::{RenameFlags, renameat2};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ pub struct Intent {
     pub operation: Operation,
     pub before: Source,
     pub after: Source,
+    pub candidate: PathBuf,
+    pub previous: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,19 @@ pub enum Recovery {
 }
 
 impl Intent {
+    fn paths_valid(&self, destination: &Path) -> bool {
+        let paths = [destination, self.candidate.as_path(), self.previous.as_path()];
+        paths.iter().all(|path| {
+            normalized_absolute(path)
+                .is_ok_and(|normalized| normalized.as_os_str() == path.as_os_str())
+                && path.file_name().is_some()
+        }) && !paths.iter().enumerate().any(|(i, first)| {
+            paths.iter().skip(i + 1).any(|second| {
+                first.starts_with(second) || second.starts_with(first)
+            })
+        })
+    }
+
     /// Decide from complete observed registry identity and tree fingerprints,
     /// not a persisted phase flag. Conflict means preserve all existing trees.
     pub fn classify(&self, current: &Source, trees: Trees) -> Recovery {
@@ -57,7 +72,8 @@ impl Intent {
             return Recovery::Conflict;
         };
         let old = self.before.installed.as_ref();
-        if self.before.uuid != self.after.uuid
+        if !self.paths_valid(&new.path)
+            || self.before.uuid != self.after.uuid
             || self.before.repository != self.after.repository
             || self.before.asset_name != self.after.asset_name
             || !normalized_absolute(&new.path)
@@ -236,36 +252,81 @@ pub fn move_tree(
     Ok(())
 }
 
+fn observe_intent(intent: &Intent) -> Result<Trees, PackageError> {
+    let destination = &intent
+        .after
+        .installed
+        .as_ref()
+        .ok_or(PackageError::Invalid("Missing target identity"))?
+        .path;
+    if !intent.paths_valid(destination) {
+        return Err(PackageError::Invalid("Transaction paths conflict"));
+    }
+    // Verify that every parent exists, including for absent trees.
+    for path in [destination, &intent.candidate, &intent.previous] {
+        open_parent(path)?;
+    }
+    Ok(Trees {
+        destination: observe_tree(destination)?,
+        candidate: observe_tree(&intent.candidate)?,
+        previous: observe_tree(&intent.previous)?,
+    })
+}
+
+/// Sync all initial trees before publishing an intent. The caller must
+/// hold the registry lock and authorize the exact paths and session.
+pub fn begin(
+    guard: &RegistryTransaction<'_>,
+    intent: &Intent,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if guard.pending()?.is_some() {
+        return Err("Pending transaction; recover first".into());
+    }
+    let observed = observe_intent(intent)?;
+    if intent.classify(&guard.current(intent)?, observed) != Recovery::NotApplied {
+        return Err("Transaction initial identity conflict".into());
+    }
+    let destination = &intent.after.installed.as_ref().ok_or("Missing target")?.path;
+    for (path, expected) in [
+        (destination, observed.destination),
+        (&intent.candidate, observed.candidate),
+        (&intent.previous, observed.previous),
+    ] {
+        if let Some(expected) = expected {
+            if Sha256Digest::from_bytes(sync_installed(path)?) != expected {
+                return Err("Transaction tree changed during sync".into());
+            }
+        }
+        open_parent(path)?.sync_all()?;
+    }
+    if observe_intent(intent)? != observed {
+        return Err("Transaction tree changed before recording intent".into());
+    }
+    guard.record(intent, observed)?;
+    Ok(())
+}
+
 /// Execute a single recovery step using real observations, not caller-supplied
 /// fingerprints. All paths and the session must already be authorized by the
 /// future production coordinator. A caller must explicitly authorize resuming
 /// a not-yet-applied operation. No CLI invokes this function yet.
 pub fn advance(
     guard: &RegistryTransaction<'_>,
-    destination: &Path,
-    candidate: &Path,
-    previous: &Path,
     resume: bool,
 ) -> Result<Recovery, Box<dyn std::error::Error>> {
     let intent = guard.pending()?.ok_or("No pending transaction")?;
-    let installed = intent.after.installed.as_ref().ok_or("Missing target identity")?;
-    if installed.path != destination
-        || destination.starts_with(candidate)
-        || candidate.starts_with(destination)
-        || destination.starts_with(previous)
-        || previous.starts_with(destination)
-        || candidate.starts_with(previous)
-        || previous.starts_with(candidate)
-    {
+    let installed = intent
+        .after
+        .installed
+        .as_ref()
+        .ok_or("Missing target identity")?;
+    let destination = installed.path.as_path();
+    let candidate = intent.candidate.as_path();
+    let previous = intent.previous.as_path();
+    if !intent.paths_valid(destination) {
         return Err("Transaction paths conflict".into());
     }
-    let observe = || -> Result<Trees, PackageError> {
-        Ok(Trees {
-            destination: observe_tree(destination)?,
-            candidate: observe_tree(candidate)?,
-            previous: observe_tree(previous)?,
-        })
-    };
+    let observe = || observe_intent(&intent);
     let current = guard.current(&intent)?;
     let observed = observe()?;
     let action = intent.classify(&current, observed);
@@ -301,7 +362,12 @@ pub fn advance(
                 Operation::Replace => candidate,
                 Operation::Rollback => previous,
             };
-            move_tree(from, destination, installed.fingerprint, observed.destination)?;
+            move_tree(
+                from,
+                destination,
+                installed.fingerprint,
+                observed.destination,
+            )?;
         }
         Recovery::CommitRegistry => guard.commit(observe()?)?,
         Recovery::RotateBackup => {
@@ -329,7 +395,6 @@ mod tests {
     use super::*;
     use crate::source::{AssetIdentity, RepositoryIdentity};
     use crate::state::InstalledIdentity;
-    use std::path::PathBuf;
 
     fn digest(value: u8) -> Sha256Digest {
         Sha256Digest::from_bytes([value; 32])
@@ -374,6 +439,8 @@ mod tests {
             operation: Operation::Replace,
             before: source(None),
             after: source(Some(2)),
+            candidate: PathBuf::from("/home/test/work/candidate"),
+            previous: PathBuf::from("/home/test/work/previous"),
         };
         assert_eq!(
             intent.classify(&intent.before, trees(None, Some(2), None)),
@@ -403,6 +470,8 @@ mod tests {
             operation: Operation::Replace,
             before,
             after,
+            candidate: PathBuf::from("/home/test/work/candidate"),
+            previous: PathBuf::from("/home/test/work/previous"),
         };
         for (current, observed, expected) in [
             (
@@ -465,6 +534,8 @@ mod tests {
             operation: Operation::Rollback,
             before,
             after,
+            candidate: PathBuf::from("/home/test/work/candidate"),
+            previous: PathBuf::from("/home/test/work/previous"),
         };
         assert_eq!(
             intent.classify(&intent.before, trees(Some(2), None, Some(1))),

@@ -294,6 +294,8 @@ fn durable_intent_serializes_tracking_and_survives_reopening() {
         operation: Operation::Replace,
         before: before.clone(),
         after: after.clone(),
+        candidate: candidate.clone(),
+        previous: temp.0.join("previous"),
     };
     let observe = || Trees {
         destination: observe_tree(&destination).unwrap(),
@@ -365,4 +367,103 @@ fn atomic_exchange_refuses_unrecognized_or_existing_target() {
     move_tree(&first, &second, old, Some(new)).unwrap();
     assert_eq!(observe_tree(&first).unwrap(), Some(new));
     assert_eq!(observe_tree(&second).unwrap(), Some(old));
+}
+
+#[test]
+fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
+    use extstream::transaction::{Intent, Operation, Recovery, advance, begin, observe_tree};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut current = source("one@example.org");
+    registry.add(current.clone()).unwrap();
+    let destination = temp.0.join("one@example.org");
+    let candidate = temp.0.join("candidate");
+    let previous = temp.0.join("previous");
+
+    // Fresh install plus two upgrades exercise both backup rotation cases.
+    for version in 1..=3_u8 {
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("extension.js"), [version]).unwrap();
+        let mut after = current.clone();
+        after.previous = current.installed.clone();
+        after.installed = Some(InstalledIdentity {
+            path: destination.clone(),
+            fingerprint: observe_tree(&candidate).unwrap().unwrap(),
+            asset: Some(after.accepted_asset),
+        });
+        let intent = Intent {
+            operation: Operation::Replace,
+            before: current.clone(),
+            after: after.clone(),
+            candidate: candidate.clone(),
+            previous: previous.clone(),
+        };
+        {
+            let guard = registry.transaction().unwrap();
+            begin(&guard, &intent).unwrap();
+            assert_eq!(advance(&guard, false).unwrap(), Recovery::NotApplied);
+        }
+        // Reopen the registry and release the OS lock after every action,
+        // simulating interruption at each completed operation boundary.
+        let mut steps = vec![Recovery::NotApplied, Recovery::CommitRegistry];
+        if version > 1 {
+            steps.push(Recovery::RotateBackup);
+        }
+        if version > 2 {
+            steps.push(Recovery::DiscardSuperseded);
+        }
+        steps.push(Recovery::Finish);
+        for expected in steps {
+            let reopened = temp.registry();
+            let guard = reopened.transaction().unwrap();
+            assert_eq!(advance(&guard, true).unwrap(), expected);
+        }
+        assert!(registry.pending_intent().unwrap().is_none());
+        assert_eq!(registry.list().unwrap(), vec![after.clone()]);
+        assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [version]);
+        assert!(!candidate.exists());
+        if version > 1 {
+            assert_eq!(
+                fs::read(previous.join("extension.js")).unwrap(),
+                [version - 1]
+            );
+        }
+        current = after;
+    }
+
+    let mut after = current.clone();
+    after.installed = current.previous.clone();
+    after.previous = current.installed.clone();
+    let intent = Intent {
+        operation: Operation::Rollback,
+        before: current.clone(),
+        after: after.clone(),
+        candidate: candidate.clone(),
+        previous: previous.clone(),
+    };
+    {
+        let guard = registry.transaction().unwrap();
+        begin(&guard, &intent).unwrap();
+    }
+    fs::write(previous.join("extension.js"), b"external edit").unwrap();
+    {
+        let guard = registry.transaction().unwrap();
+        assert!(advance(&guard, true).is_err());
+        assert_eq!(guard.pending().unwrap(), Some(intent));
+    }
+    assert_eq!(registry.list().unwrap(), vec![current]);
+    assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [3]);
+    assert_eq!(fs::read(previous.join("extension.js")).unwrap(), b"external edit");
+    // Restore the known fingerprint; recovery must be repeatable.
+    fs::write(previous.join("extension.js"), [2]).unwrap();
+    for expected in [Recovery::NotApplied, Recovery::CommitRegistry, Recovery::Finish] {
+        let reopened = temp.registry();
+        let guard = reopened.transaction().unwrap();
+        assert_eq!(advance(&guard, true).unwrap(), expected);
+    }
+    assert_eq!(registry.list().unwrap(), vec![after]);
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [2]);
+    assert_eq!(fs::read(previous.join("extension.js")).unwrap(), [3]);
 }
