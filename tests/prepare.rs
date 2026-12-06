@@ -9,7 +9,8 @@ use extstream::source::{ExtensionUuid, Sha256Digest};
 use sha2::{Digest, Sha256};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-const META: &str = r#"{"uuid":"test@example.org","name":"Test","description":"Test","shell-version":["51"]}"#;
+const META: &str =
+    r#"{"uuid":"test@example.org","name":"Test","description":"Test","shell-version":["51"]}"#;
 const XML: &str = r#"<schemalist><schema id="org.example.test" path="/org/example/test/"><key name="enabled" type="b"><default>true</default></key></schema></schemalist>"#;
 
 struct Temp(PathBuf);
@@ -46,9 +47,12 @@ impl Drop for Temp {
 
 fn bundle(extra: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in [("metadata.json", META.as_bytes()), ("extension.js", b"x".as_slice())]
-        .into_iter()
-        .chain(extra.iter().copied())
+    for (name, bytes) in [
+        ("metadata.json", META.as_bytes()),
+        ("extension.js", b"x".as_slice()),
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
     {
         zip.start_file(name, SimpleFileOptions::default()).unwrap();
         zip.write_all(bytes).unwrap();
@@ -73,15 +77,39 @@ fn prepares_without_touching_destination_and_detects_changes() {
     let temp = Temp::new();
     let destination = temp.destination();
     let bytes = bundle(&[("assets/data", b"resource")]);
-    let first = prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("first"), &destination)
-        .unwrap();
-    let second = prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("second"), &destination)
-        .unwrap();
+    let first = prepare(
+        &bytes,
+        digest(&bytes),
+        &uuid(),
+        51,
+        &temp.0.join("first"),
+        &destination,
+    )
+    .unwrap();
+    let second = prepare(
+        &bytes,
+        digest(&bytes),
+        &uuid(),
+        51,
+        &temp.0.join("second"),
+        &destination,
+    )
+    .unwrap();
     assert_eq!(first.fingerprint, second.fingerprint);
-    assert_eq!(first.fingerprint, fingerprint_candidate(&first.candidate).unwrap());
+    assert_eq!(
+        first.fingerprint,
+        fingerprint_candidate(&first.candidate).unwrap()
+    );
     fs::write(first.candidate.join("assets/data"), b"modified").unwrap();
-    assert_ne!(first.fingerprint, fingerprint_candidate(&first.candidate).unwrap());
-    fs::set_permissions(first.candidate.join("assets/data"), Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(
+        first.fingerprint,
+        fingerprint_candidate(&first.candidate).unwrap()
+    );
+    fs::set_permissions(
+        first.candidate.join("assets/data"),
+        Permissions::from_mode(0o644),
+    )
+    .unwrap();
     assert!(fingerprint_candidate(&first.candidate).is_err());
     symlink(&destination, second.candidate.join("link")).unwrap();
     assert!(fingerprint_candidate(&second.candidate).is_err());
@@ -94,9 +122,29 @@ fn refuses_existing_workspace_and_compiled_only_schemas() {
     let destination = temp.destination();
     let bytes = bundle(&[]);
     assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0, &destination).is_err());
-    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &destination.join("inside"), &destination).is_err());
+    assert!(
+        prepare(
+            &bytes,
+            digest(&bytes),
+            &uuid(),
+            51,
+            &destination.join("inside"),
+            &destination
+        )
+        .is_err()
+    );
     let bytes = bundle(&[("schemas/gschemas.compiled", b"untrusted")]);
-    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("compiled"), &destination).is_err());
+    assert!(
+        prepare(
+            &bytes,
+            digest(&bytes),
+            &uuid(),
+            51,
+            &temp.0.join("compiled"),
+            &destination
+        )
+        .is_err()
+    );
     assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
 }
 
@@ -109,13 +157,50 @@ fn real_schema_compilation_replaces_precompiled_data_and_rejects_invalid_xml() {
         ("schemas/org.example.test.gschema.xml", XML.as_bytes()),
         ("schemas/gschemas.compiled", b"untrusted"),
     ]);
-    let result = prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("valid"), &destination)
-        .unwrap();
+    let result = prepare(
+        &bytes,
+        digest(&bytes),
+        &uuid(),
+        51,
+        &temp.0.join("valid"),
+        &destination,
+    )
+    .unwrap();
     let compiled = fs::read(result.candidate.join("schemas/gschemas.compiled")).unwrap();
     assert!(!compiled.is_empty());
     assert_ne!(compiled, b"untrusted");
-    assert_eq!(result.fingerprint, fingerprint_candidate(&result.candidate).unwrap());
+    assert_eq!(
+        result.fingerprint,
+        fingerprint_candidate(&result.candidate).unwrap()
+    );
     let bytes = bundle(&[("schemas/broken.gschema.xml", b"<broken")]);
-    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &temp.0.join("invalid"), &destination).is_err());
+    assert!(
+        prepare(
+            &bytes,
+            digest(&bytes),
+            &uuid(),
+            51,
+            &temp.0.join("invalid"),
+            &destination
+        )
+        .is_err()
+    );
     assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+fn fingerprint_rejects_file_and_symlink_roots_and_hardlinks() {
+    let temp = Temp::new();
+    let root = temp.destination();
+    let path = root.join("file");
+    fs::write(&path, b"data").unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    assert!(fingerprint_candidate(&path).is_err());
+    let link = temp.0.join("link");
+    symlink(&root, &link).unwrap();
+    assert!(fingerprint_candidate(&link).is_err());
+    assert!(fingerprint_candidate(&link.join("")).is_err());
+    assert!(fingerprint_candidate(&root).is_ok());
+    fs::hard_link(&path, root.join("second")).unwrap();
+    assert!(fingerprint_candidate(&root).is_err());
 }

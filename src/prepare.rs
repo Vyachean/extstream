@@ -57,8 +57,12 @@ pub fn prepare(
     {
         return Err(invalid("Expected non-root preparation with absolute paths"));
     }
-    let parent = workspace.parent().ok_or_else(|| invalid("Invalid workspace"))?;
-    let name = workspace.file_name().ok_or_else(|| invalid("Invalid workspace"))?;
+    let parent = workspace
+        .parent()
+        .ok_or_else(|| invalid("Invalid workspace"))?;
+    let name = workspace
+        .file_name()
+        .ok_or_else(|| invalid("Invalid workspace"))?;
     let parent_meta = owned_directory(parent, true)?;
     let destination_meta = owned_directory(destination_parent, false)?;
     let workspace = fs::canonicalize(parent)?.join(name);
@@ -67,7 +71,9 @@ pub fn prepare(
         || workspace.starts_with(&destination)
         || destination.starts_with(&workspace)
     {
-        return Err(invalid("Workspace must be separate and on the destination filesystem"));
+        return Err(invalid(
+            "Workspace must be separate and on the destination filesystem",
+        ));
     }
     DirBuilder::new().mode(0o700).create(&workspace)?;
     fs::set_permissions(&workspace, Permissions::from_mode(0o700))?;
@@ -124,7 +130,13 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
     // Fixed host executables, no shell, inherited environment or package code.
     // prlimit applies bounds before exec; the parent also enforces wall time.
     let mut child = Command::new("/usr/bin/prlimit")
-        .args(["--as=536870912", "--fsize=134217728", "--cpu=10", "--core=0", "--"])
+        .args([
+            "--as=536870912",
+            "--fsize=134217728",
+            "--cpu=10",
+            "--core=0",
+            "--",
+        ])
         .arg("/usr/bin/glib-compile-schemas")
         .arg("--strict")
         .arg(&schemas)
@@ -166,10 +178,18 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
 /// Sync the same tree before returning. Not an installed-tree scanner or a
 /// race-free proof against writers with access to the workspace.
 pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
+    let root: PathBuf = root.components().collect();
+    if !root.is_absolute() {
+        return Err(invalid("Candidate path must be absolute"));
+    }
+    owned_directory(&root, true)?;
     let mut hash = Sha256::new();
     hash.update(b"extstream-candidate-v1\0");
-    let mut budget = Budget { entries: 0, bytes: 0 };
-    visit(root, Path::new(""), &mut budget, &mut hash, 0)?;
+    let mut budget = Budget {
+        entries: 0,
+        bytes: 0,
+    };
+    visit(&root, Path::new(""), &mut budget, &mut hash, 0)?;
     Ok(hash.finalize().into())
 }
 
@@ -185,7 +205,11 @@ fn visit(
     hash: &mut Sha256,
     depth: usize,
 ) -> Result<(), PackageError> {
-    let path = root.join(relative);
+    let path = if relative.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
     let name = relative.as_os_str().as_bytes();
     if depth > 32 || name.len() > 1024 {
         return Err(invalid("Candidate path exceeds limits"));
