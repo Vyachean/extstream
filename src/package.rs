@@ -100,8 +100,7 @@ pub(crate) fn inspect(
     expected_uuid: Option<&ExtensionUuid>,
     gnome_major: u32,
 ) -> Result<PackageInfo, PackageError> {
-    inspect_with_layout(bytes, expected_digest, expected_uuid, gnome_major)
-        .map(|(info, _)| info)
+    inspect_with_layout(bytes, expected_digest, expected_uuid, gnome_major).map(|(info, _)| info)
 }
 
 fn inspect_with_layout(
