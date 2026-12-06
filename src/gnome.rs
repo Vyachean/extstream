@@ -412,6 +412,17 @@ fn trusted_directory(meta: &fs::Metadata) -> bool {
 // Permit aliases only for XDG base directories / system scan paths, not for
 // user-managed children. A dangling alias is not an absent directory.
 fn checked_directory(path: &Path, aliases: bool) -> Result<PathBuf, DiagnosticError> {
+    resolve_directory(path, aliases, 0)
+}
+
+fn resolve_directory(
+    path: &Path,
+    aliases: bool,
+    depth: usize,
+) -> Result<PathBuf, DiagnosticError> {
+    if depth > 16 {
+        return Err(DiagnosticError("Too many directory aliases"));
+    }
     let path = normalized_absolute(path).map_err(|_| DiagnosticError("Invalid directory path"))?;
     let mut resolved = PathBuf::from("/");
     for part in path.components().skip(1) {
@@ -423,12 +434,19 @@ fn checked_directory(path: &Path, aliases: bool) -> Result<PathBuf, DiagnosticEr
                     && meta.file_type().is_symlink()
                     && (meta.uid() == 0 || meta.uid() == nix::unistd::geteuid().as_raw()) =>
             {
-                resolved = fs::canonicalize(&resolved)
-                    .map_err(|_| DiagnosticError("Cannot resolve directory alias"))?;
-                for ancestor in resolved.ancestors() {
-                    if !fs::symlink_metadata(ancestor).is_ok_and(|meta| trusted_directory(&meta)) {
-                        return Err(DiagnosticError("Untrusted directory alias target"));
-                    }
+                let target = fs::read_link(&resolved)
+                    .map_err(|_| DiagnosticError("Cannot read directory alias"))?;
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    resolved
+                        .parent()
+                        .ok_or(DiagnosticError("Invalid directory alias"))?
+                        .join(target)
+                };
+                resolved = resolve_directory(&target, true, depth + 1)?;
+                if !fs::symlink_metadata(&resolved).is_ok_and(|meta| trusted_directory(&meta)) {
+                    return Err(DiagnosticError("Missing or untrusted directory alias target"));
                 }
             }
             Ok(_) => return Err(DiagnosticError("Untrusted directory or unexpected link")),
@@ -521,16 +539,17 @@ impl ExtensionPaths {
         }
         // Existing directories can be on different filesystems. Preparation
         // must additionally check actual rename support after creation.
-        match (fs::metadata(&workspace), fs::metadata(&extensions)) {
-            (Ok(work), Ok(dest)) if work.dev() != dest.dev() => {
-                return Err(DiagnosticError(
-                    "Workspace and destination filesystems differ",
-                ));
-            }
-            (Err(error), _) | (_, Err(error)) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(DiagnosticError("Cannot inspect workspace or destination device"));
-            }
-            _ => {}
+        let device = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(meta) if trusted_directory(&meta) => Ok(Some(meta.dev())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(DiagnosticError("Cannot inspect directory device")),
+        };
+        let work_device = device(&workspace)?;
+        let dest_device = device(&extensions)?;
+        if work_device.is_some() && dest_device.is_some() && work_device != dest_device {
+            return Err(DiagnosticError(
+                "Workspace and destination filesystems differ",
+            ));
         }
         Ok(InstallationLayout {
             destination,
@@ -840,6 +859,7 @@ mod tests {
 
     #[test]
     fn installation_layout_checks_aliases_and_does_not_create_directories() {
+        use std::os::unix::fs::PermissionsExt;
         let home = PathBuf::from(std::env::var_os("HOME").expect("test HOME"));
         let base = fs::canonicalize(home)
             .unwrap()
@@ -872,6 +892,16 @@ mod tests {
         assert_eq!(layout.workspace_parent, data.join("extstream"));
         assert!(!layout.workspace_parent.exists());
         assert!(!data.join("gnome-shell").exists());
+        let unsafe_dir = base.join("unsafe");
+        fs::create_dir(&unsafe_dir).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&data, unsafe_dir.join("link")).unwrap();
+        let indirect = base.join("indirect");
+        std::os::unix::fs::symlink(unsafe_dir.join("link"), &indirect).unwrap();
+        assert!(checked_directory(&indirect, true).is_err());
+        let cycle = base.join("cycle");
+        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
+        assert!(checked_directory(&cycle, true).is_err());
         fs::create_dir(data.join("gnome-shell")).unwrap();
         std::os::unix::fs::symlink(&base, data.join("gnome-shell/extensions")).unwrap();
         assert!(paths.installation_layout(&uuid).is_err());
@@ -891,7 +921,6 @@ mod tests {
         assert!(paths.installation_layout(&uuid).is_err());
         paths.system.pop();
         fs::create_dir(data.join("extstream")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(data.join("extstream"), fs::Permissions::from_mode(0o777)).unwrap();
         assert!(paths.installation_layout(&uuid).is_err());
     }
