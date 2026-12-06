@@ -769,10 +769,7 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         if let Some(previous) = &source.previous {
-            println!(
-                "  Previous: {}",
-                format_installed_identity(Some(previous))
-            );
+            println!("  Previous: {}", format_installed_identity(Some(previous)));
         }
     }
     Ok(())
