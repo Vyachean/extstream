@@ -98,3 +98,5 @@ ZIP central-directory allocation remains open: the stable zip 9.9.0 reader does 
 - Initial remediation CI 47629966524 passed 41 tests, Clippy, Rust 1.89, build, license inventory, root rejection and live registration. Follow-up CI must validate catalog, ZIP and formatting changes.
 
 Follow-up compilation detected a stale reference to the relocated shared HTTPS agent. Corrected the reference and the binary EOCD signature, applied rustfmt output, and restored strict formatting verification. The final CI has not yet passed.
+
+CI 47630287134 passed MSRV, license inventory, RustSec and live integration, including root rejection and actual GNOME catalog responses for the listed AppIndicator UUID and absent Transcode UUID. Strict Clippy found only items-after-test-module; moved the test module to the end of main.rs without changing behavior. Re-run strict checks before merge.

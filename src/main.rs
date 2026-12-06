@@ -340,6 +340,15 @@ fn read_package(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn catalog_status(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    match gnome::catalog_status(&uuid)? {
+        gnome::CatalogStatus::Listed => println!("{uuid}: listed in official GNOME catalog"),
+        gnome::CatalogStatus::NotFound => println!("{uuid}: not found in official GNOME catalog"),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,13 +359,4 @@ mod tests {
         assert!(read_package(Path::new("/dev/null")).is_err());
         assert!(read_package(Path::new("/")).is_err());
     }
-}
-
-fn catalog_status(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
-    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
-    match gnome::catalog_status(&uuid)? {
-        gnome::CatalogStatus::Listed => println!("{uuid}: listed in official GNOME catalog"),
-        gnome::CatalogStatus::NotFound => println!("{uuid}: not found in official GNOME catalog"),
-    }
-    Ok(())
 }
