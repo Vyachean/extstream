@@ -83,13 +83,7 @@ jobs:
           if [[ "$status" = existing ]]; then
             # A tag without a published release is a partial failure, not success.
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" > "$RUNNER_TEMP/release.json"
-            python3 - "$version" "$RUNNER_TEMP/release.json" <<'PY'
-            import json, sys
-            from pathlib import Path
-            sys.path.insert(0, "scripts")
-            from release import validate_published_release
-            validate_published_release(sys.argv[1], json.loads(Path(sys.argv[2]).read_text()))
-            PY
+            python3 -c 'import json,sys; sys.path.insert(0,"scripts"); from release import validate_published_release; validate_published_release(sys.argv[1], json.load(sys.stdin))' "$version" < "$RUNNER_TEMP/release.json"
             echo "Version $version already published; no changes."
             exit 0
           fi
