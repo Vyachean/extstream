@@ -302,6 +302,7 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
         asset_name: verified.asset_name,
         release_tag: verified.release_tag,
         accepted_asset: asset,
+        installed: None,
     };
     registry.add(source)?;
     println!("Source registered. No extension was installed.");
@@ -479,6 +480,25 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
                     println!("{label}: {path:?}: unknown ({error})");
                     incomplete = true;
                 }
+            }
+        }
+        match Registry::open_default().and_then(|registry| registry.list()) {
+            Ok(sources) => {
+                let recorded = sources
+                    .iter()
+                    .find(|source| source.uuid == uuid)
+                    .and_then(|source| source.installed.as_ref());
+                match gnome::installed_status(&paths.user, &uuid, recorded) {
+                    Ok(status) => println!("Installed identity: {status}"),
+                    Err(error) => {
+                        println!("Installed identity: unknown ({error})");
+                        incomplete = true;
+                    }
+                }
+            }
+            Err(error) => {
+                println!("Installed identity: unknown ({error})");
+                incomplete = true;
             }
         }
         match gnome::running_extension(&uuid) {

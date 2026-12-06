@@ -130,6 +130,7 @@ fn pinned_source() -> extstream::state::Source {
         asset_name: release.assets[0].name.clone(),
         release_tag: release.tag.clone(),
         accepted_asset: release.assets[0].identity(release.id).unwrap(),
+        installed: None,
     }
 }
 

@@ -1,8 +1,11 @@
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 
-use extstream::gnome::{Presence, installed_metadata, presence};
+use extstream::gnome::{InstalledStatus, Presence, installed_metadata, installed_status, presence};
+use extstream::prepare::fingerprint_installed;
+use extstream::source::Sha256Digest;
+use extstream::state::InstalledIdentity;
 
 #[test]
 fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
@@ -44,4 +47,22 @@ fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
     fs::remove_file(&metadata).unwrap();
     symlink(root.join("missing"), &metadata).unwrap();
     assert!(installed_metadata(&path, &uuid).is_err());
+    fs::remove_file(&metadata).unwrap();
+    fs::write(&metadata, br#"{"uuid":"test@example.org","shell-version":["51"]}"#).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&metadata, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(installed_status(&path, &uuid, None).unwrap(), InstalledStatus::Unmanaged);
+    let mut record = InstalledIdentity {
+        path: path.clone(),
+        fingerprint: Sha256Digest::from_bytes(fingerprint_installed(&path).unwrap()),
+        asset: None,
+    };
+    assert_eq!(installed_status(&path, &uuid, Some(&record)).unwrap(), InstalledStatus::Matches);
+    fs::write(path.join("external-edit"), b"changed").unwrap();
+    assert_eq!(installed_status(&path, &uuid, Some(&record)).unwrap(), InstalledStatus::Changed);
+    record.path = root.join("other").join(uuid.as_str());
+    assert_eq!(installed_status(&path, &uuid, Some(&record)).unwrap(), InstalledStatus::PathMismatch);
+    record.path = path.clone();
+    fs::remove_dir_all(&path).unwrap();
+    assert_eq!(installed_status(&path, &uuid, Some(&record)).unwrap(), InstalledStatus::MissingRecorded);
 }
