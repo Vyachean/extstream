@@ -90,4 +90,5 @@ if [[ "$phase" == after ]]; then
     done
     test "$ready" = true
 fi
+touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"

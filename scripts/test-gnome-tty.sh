@@ -19,7 +19,7 @@ fi
 cleanup() {
     "${admin[@]}" loginctl terminate-user extstream-ci || true
     for attempt in {1..20}; do
-        if ! sudo loginctl show-user extstream-ci >/dev/null 2>&1; then
+        if ! "${admin[@]}" loginctl show-user extstream-ci >/dev/null 2>&1; then
             break
         fi
         sleep 1
@@ -40,7 +40,7 @@ fi
 stop_user() {
     "${admin[@]}" loginctl terminate-user extstream-ci || true
     for attempt in {1..30}; do
-        if ! sudo loginctl show-user extstream-ci >/dev/null 2>&1; then
+        if ! "${admin[@]}" loginctl show-user extstream-ci >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
@@ -55,7 +55,7 @@ run_logged_unit() {
     # reject this in confined services (Fedora bug 2461071). Let PID 1
     # connect stdout/stderr to journald; retain the actual unit exit status.
     "${admin[@]}" systemd-run --unit="$unit" --wait --collect \
-        --property=StandardInput=null --property=StandardOutput=journal \
+        --property=StandardOutput=journal \
         --property=StandardError=journal "$@" > "$log" 2>&1 || status=$?
     "${admin[@]}" journalctl --sync
     "${admin[@]}" journalctl -b -u "$unit.service" --no-pager -o cat >> "$log"
@@ -66,7 +66,8 @@ graphical() {
     run_logged_unit "extstream-graphical-$1" "$logs/registered-$1.txt" \
         --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=300 \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
-        /bin/bash /home/extstream-ci/graphical-test "$1"
+        /bin/bash /home/extstream-ci/graphical-test "$1" || return $?
+    "${admin[@]}" test -f "/home/extstream-ci/registered-$1-passed"
 }
 if [[ "$registered" == true ]]; then
     # Report the graphical failure independently; still run the tty smoke
@@ -74,12 +75,22 @@ if [[ "$registered" == true ]]; then
     graphical before || graphical_before=$?
     stop_user
 fi
-# A login shell executes the fixture after PAM creates the real session.
+# Execute the fixture only after PAM creates the real local tty session.
 "${admin[@]}" tee /home/extstream-ci/.bash_profile >/dev/null <<'PROFILE'
 set -euo pipefail
 umask 077
 export EXTSTREAM_HOST_TEST_BINARY="$HOME/extstream"
+test "$(id -un)" = extstream-ci
+test "$HOME" = /home/extstream-ci
+test -t 0
+terminal="$(tty)"
 loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p TTY
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Type --value)" = tty
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Remote --value)" = no
+test "$(loginctl show-session "$XDG_SESSION_ID" -p TTY --value)" = "${terminal#/dev/}"
+test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+unset DBUS_SYSTEM_BUS_ADDRESS
 systemctl --user is-system-running || true
 # Explicitly establish the same XDG environment in this disposable login and
 # its real user manager. Do not alter the production authorization checks.
@@ -111,10 +122,26 @@ touch "$HOME/host-test-passed"
 exit 0
 PROFILE
 "${admin[@]}" chown extstream-ci:extstream-ci /home/extstream-ci/.bash_profile
-# Launch outside the runner's own login scope so pam_systemd creates a
-# separate session, with a real pseudo-terminal supplied by script.
-run_logged_unit extstream-tty "$logs/tty.txt" --property=RuntimeMaxSec=600 \
-    /usr/bin/script -qefc '/usr/bin/login -f extstream-ci' /dev/null
+# The Fedora VM already passed PAMName=login for the graphical phase.
+# Use the same PAM entry point on a real, unused virtual terminal rather
+# than nesting util-linux login under script, which failed to exec bash.
+# Never modify SELinux policy or bypass Extstream's session checks.
+if [[ "$registered" == true ]]; then
+    test -c /dev/tty2
+    if "${admin[@]}" systemctl is-active --quiet getty@tty2.service; then
+        echo "Refusing to use an occupied virtual terminal"
+        exit 1
+    fi
+    run_logged_unit extstream-tty "$logs/tty.txt" \
+        --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=900 \
+        --property=StandardInput=tty-fail --property=TTYPath=/dev/tty2 \
+        --setenv=XDG_SESSION_TYPE=tty --setenv=XDG_SESSION_CLASS=user \
+        /bin/bash /home/extstream-ci/.bash_profile
+else
+    # Keep the existing Ubuntu compatibility harness.
+    run_logged_unit extstream-tty "$logs/tty.txt" --property=RuntimeMaxSec=600 \
+        /usr/bin/script -qefc '/usr/bin/login -f extstream-ci' /dev/null
+fi
 "${admin[@]}" test -f /home/extstream-ci/host-test-passed
 if [[ "$registered" == true ]]; then
     stop_user
