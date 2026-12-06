@@ -310,7 +310,6 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-
 fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
     let mut sources = Registry::open_default()?.list()?;
     if let Some(uuid) = uuid {
@@ -324,19 +323,25 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
         println!("No registered sources.");
         return Ok(());
     }
-    let checker = github::Checker::new();
+    let mut checker = github::Checker::new();
     let mut failures = 0usize;
     let mut checked = 0usize;
     let mut candidates = 0usize;
+    let mut review = 0usize;
     for source in &sources {
         match checker.check(source) {
             Ok(result) => {
                 checked += 1;
                 if result.status == github::CheckStatus::NewerTag {
                     candidates += 1;
+                } else if result.status != github::CheckStatus::Unchanged {
+                    review += 1;
                 }
                 match result.latest_tag {
-                    Some(tag) => println!("{}: {:?} -> {:?}: {}", source.uuid, source.release_tag, tag, result.status),
+                    Some(tag) => println!(
+                        "{}: {:?} -> {:?}: {}",
+                        source.uuid, source.release_tag, tag, result.status
+                    ),
                     None => println!("{}: {}", source.uuid, result.status),
                 }
             }
@@ -345,15 +350,25 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
                 failures += 1;
                 // A forbidden response may indicate a secondary rate limit.
                 // Stop rather than repeatedly requesting more resources.
-                if matches!(error, github::DiscoveryError::RateLimited | github::DiscoveryError::BudgetExhausted | github::DiscoveryError::Http(403)) {
+                if matches!(
+                    error,
+                    github::DiscoveryError::RateLimited
+                        | github::DiscoveryError::BudgetExhausted
+                        | github::DiscoveryError::Http(403 | 500..=599)
+                        | github::DiscoveryError::Network(_)
+                ) {
                     break;
                 }
             }
         }
     }
     let skipped = sources.len() - checked - failures;
-    println!("Checked: {checked}; newer-tag candidates: {candidates}; failed: {failures}; skipped: {skipped}.");
-    println!("Compared with accepted source baselines, not installed extensions. No packages downloaded.");
+    println!(
+        "Checked: {checked}; newer-tag candidates: {candidates}; review or blocked: {review}; failed: {failures}; skipped: {skipped}."
+    );
+    println!(
+        "Compared with accepted source baselines, not installed extensions. No packages downloaded."
+    );
     if failures != 0 || skipped != 0 {
         return Err("Check incomplete; inspect the reported errors".into());
     }
