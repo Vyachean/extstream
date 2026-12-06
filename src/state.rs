@@ -187,15 +187,23 @@ impl Registry {
         Ok(Self { directory })
     }
 
+    /// All production registry writers use the same trusted canonical path.
+    /// Read-only diagnostics may inspect a logical path without authorization.
+    pub fn open_default_write() -> Result<Self, StateError> {
+        let registry = Self::open_default()?;
+        let directory = crate::gnome::registry_directory(&registry.directory)
+            .map_err(|_| StateError::Invalid("Untrusted registry directory ancestry"))?;
+        Self::new(directory)
+    }
+
     /// Production mutation path: bind the lock and state to trusted,
     /// resolved ancestors, not a mutable logical path or managed symlink.
     pub fn open_for_mutation(
         layout: &crate::gnome::InstallationLayout,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let registry = Self::open_default()?;
-        let directory = crate::gnome::registry_directory(&registry.directory)?;
-        layout.check_registry(&directory)?;
-        Ok(Self::new(directory)?)
+        let registry = Self::open_default_write()?;
+        layout.check_registry(&registry.directory)?;
+        Ok(registry)
     }
 
     pub fn list(&self) -> Result<Vec<Source>, StateError> {
@@ -385,16 +393,22 @@ impl Registry {
                 if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
                     return Err(StateError::Invalid("Unexpected created registry ancestor"));
                 }
-                File::open(path)?.sync_all()?;
-                File::open(
-                    path.parent()
-                        .ok_or(StateError::Invalid("Missing registry parent"))?,
-                )?
-                .sync_all()?;
             }
         }
         if !self.check_directory()? {
             return Err(StateError::Invalid("Registry directory is unavailable"));
+        }
+        // Retry the complete user-owned ancestor chain even when a previous
+        // attempt created directories but failed to persist their entries.
+        // Stop after flushing the first non-user-owned parent.
+        for path in self.directory.ancestors() {
+            let directory = File::open(path)?;
+            #[cfg(test)]
+            crate::faults::hit("registry-ancestor-sync")?;
+            directory.sync_all()?;
+            if directory.metadata()?.uid() != nix::unistd::geteuid().as_raw() {
+                break;
+            }
         }
         let path = self.directory.join("state.lock");
         let lock = match OpenOptions::new()
@@ -631,5 +645,34 @@ fn check_file(path: &Path) -> Result<bool, StateError> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_flushes_existing_registry_ancestors() {
+        let root = std::env::temp_dir()
+            .join(format!("extstream-registry-retry-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let registry = Registry::new(root.join("state/extstream")).unwrap();
+        crate::faults::arm("registry-ancestor-sync");
+        assert!(registry.transaction().is_err());
+        assert!(crate::faults::consumed());
+        assert!(registry.directory.is_dir());
+        crate::faults::arm("registry-ancestor-sync");
+        assert!(registry.transaction().is_err());
+        assert!(crate::faults::consumed());
+        assert!(registry.transaction().is_ok());
+        assert!(registry.pending_intent().unwrap().is_none());
     }
 }

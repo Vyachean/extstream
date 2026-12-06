@@ -824,6 +824,7 @@ mod tests {
 
     #[test]
     fn cross_device_rename_preserves_both_trees() {
+        use std::fs::DirBuilder;
         use std::os::unix::fs::DirBuilderExt;
 
         let Some(other) = std::env::var_os("EXTSTREAM_TEST_OTHER_FILESYSTEM") else {
@@ -842,7 +843,10 @@ mod tests {
         let _first = Cleanup(first.clone());
         DirBuilder::new().mode(0o700).create(&second).unwrap();
         let _second = Cleanup(second.clone());
-        assert_ne!(fs::metadata(&first).unwrap().dev(), fs::metadata(&second).unwrap().dev());
+        assert_ne!(
+            fs::metadata(&first).unwrap().dev(),
+            fs::metadata(&second).unwrap().dev()
+        );
         let from = first.join("candidate");
         let to = second.join("destination");
         fs::create_dir(&from).unwrap();

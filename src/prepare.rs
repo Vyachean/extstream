@@ -380,8 +380,10 @@ mod tests {
             "prepare-fingerprint",
             "prepare-parent-sync",
         ] {
-            let root = std::env::temp_dir()
-                .join(format!("extstream-preparation-{}-{point}", std::process::id()));
+            let root = std::env::temp_dir().join(format!(
+                "extstream-preparation-{}-{point}",
+                std::process::id()
+            ));
             DirBuilder::new().mode(0o700).create(&root).unwrap();
             struct Cleanup(PathBuf);
             impl Drop for Cleanup {

@@ -29,7 +29,9 @@ jobs:
           rustup component add --toolchain stable rustfmt clippy
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
+        if: success() || failure()
       - run: cargo +stable test --locked
+        if: success() || failure()
       - run: cargo +stable build --locked
       # Reuse the already tested binary for real-host diagnostics. This is
       # not a release build and must never be published as a release.
@@ -207,7 +209,7 @@ jobs:
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
         run: |
-          export XDG_STATE_HOME="$(mktemp -d)"
+          export XDG_STATE_HOME="$(mktemp -d "$HOME/.extstream-state.XXXXXX")"
           trap 'rm -rf "$XDG_STATE_HOME"' EXIT
           printf 'n\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
           test ! -e "$XDG_STATE_HOME/extstream/state.json"

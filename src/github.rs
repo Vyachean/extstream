@@ -607,6 +607,16 @@ pub fn recheck_registered(
     source: &Source,
     approved_notes: Option<&str>,
 ) -> Result<(), DiscoveryError> {
+    if recheck_registered_identity(source)?.as_deref() != approved_notes {
+        return Err(DiscoveryError::Invalid("Approved release notes changed"));
+    }
+    Ok(())
+}
+
+/// Revalidate an already approved journal pin before a not-applied recovery.
+/// Release notes were not persisted in the journal; recovery asks for consent
+/// to the recorded identity, not a different release or current latest tag.
+pub fn recheck_registered_identity(source: &Source) -> Result<Option<String>, DiscoveryError> {
     let agent = crate::https_agent();
     let path = repository_path(&source.repository.url);
     check_repository(&agent, &path, &source.repository)?;
@@ -616,13 +626,11 @@ pub fn recheck_registered(
     )?;
     let release = parse_release(&response)?;
     let selected = selected_asset(&release, source.accepted_asset)?;
-    if release_notes(&response)?.as_deref() != approved_notes {
-        return Err(DiscoveryError::Invalid("Approved release notes changed"));
-    }
     if release.tag != source.release_tag || selected.name != source.asset_name {
         return Err(DiscoveryError::Invalid("Approved release identity changed"));
     }
-    check_repository(&agent, &path, &source.repository)
+    check_repository(&agent, &path, &source.repository)?;
+    release_notes(&response)
 }
 
 /// Select a proposed update without changing the registered baseline.

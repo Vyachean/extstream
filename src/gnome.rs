@@ -941,7 +941,9 @@ impl InstallationLayout {
             .parent()
             .ok_or(DiagnosticError("Missing Shell directory"))?;
         if overlap(directory, shell) || overlap(directory, &self.workspace_parent) {
-            return Err(DiagnosticError("Registry overlaps Shell or package workspace"));
+            return Err(DiagnosticError(
+                "Registry overlaps Shell or package workspace",
+            ));
         }
         Ok(())
     }

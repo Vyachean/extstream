@@ -331,7 +331,8 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
         installed: None,
         previous: None,
     };
-    registry.add(source)?;
+    let writer = Registry::open_default_write()?;
+    writer.add(source)?;
     println!("Source registered. No extension was installed.");
     Ok(())
 }
@@ -369,7 +370,8 @@ fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::adoption_snapshot(&uuid)? != identity {
         return Err("Installed files changed; review adoption again".into());
     }
-    registry.adopt(&source, identity)?;
+    let writer = Registry::open_default_write()?;
+    writer.adopt(&source, identity)?;
     println!("Local installed identity recorded. No extension files or settings changed.");
     Ok(())
 }
@@ -557,6 +559,9 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     let action = extstream::transaction::inspect_recovery(&registry, &intent)?;
     println!("Pending transaction: {uuid} ({:?})", intent.operation);
+    println!("Destination: {:?}", layout.destination);
+    println!("Candidate: {:?}", intent.candidate);
+    println!("Previous: {:?}", intent.previous);
     println!("Observed recovery state: {action:?}");
     if action == Recovery::Conflict {
         return Err("Transaction identity conflict; preserve all trees".into());
@@ -576,20 +581,19 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     if guard.pending()?.as_ref() != Some(&intent) {
         return Err("Pending transaction changed; review recovery again".into());
     }
-    authorize_layout(uuid, &layout, major)?;
+    authorize_local_layout(uuid, &layout, major)?;
     let action = transaction::inspect_recovery(&registry, &intent)?;
     if action == Recovery::Conflict {
         return Err("Transaction identity conflict; preserve all trees".into());
     }
-    let target = if action == Recovery::NotApplied {
+    if action == Recovery::NotApplied {
         match intent.operation {
-            transaction::Operation::Rollback => &intent.previous,
-            transaction::Operation::Replace | transaction::Operation::Refresh => &intent.candidate,
+            transaction::Operation::Rollback => {}
+            transaction::Operation::Replace | transaction::Operation::Refresh => {
+                github::recheck_registered_identity(&intent.after)?;
+            }
         }
-    } else {
-        &layout.destination
-    };
-    check_compatible_tree(target, uuid, major)?;
+    }
     complete_transaction(&guard, &intent, &layout, major)
 }
 
@@ -607,8 +611,11 @@ fn check_compatible_tree(
 
 fn operation_major(dry_run: bool) -> Result<u32, Box<dyn std::error::Error>> {
     if dry_run {
-        gnome::stable_major(&gnome::shell_version()?)
-            .ok_or_else(|| "Stable GNOME major not established".into())
+        match gnome::shell_version() {
+            Ok(version) => gnome::stable_major(&version)
+                .ok_or_else(|| "Stable GNOME major not established".into()),
+            Err(_) => Ok(gnome::offline_major()?),
+        }
     } else {
         Ok(gnome::offline_major()?)
     }
@@ -619,9 +626,12 @@ fn check_operation_ownership(
     uuid: &ExtensionUuid,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let running = if dry_run {
+    let running = if dry_run && gnome::shell_version().is_ok() {
         gnome::running_extension(uuid)
     } else {
+        if dry_run {
+            gnome::offline_major()?;
+        }
         // This is used only after the separate offline authorization.
         Ok(None)
     };
@@ -636,6 +646,15 @@ fn authorize_layout(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = gnome::ExtensionPaths::resolve(uuid)?;
     check_operation_ownership(&paths, uuid, false)?;
+    authorize_local_layout(uuid, layout, major)
+}
+
+fn authorize_local_layout(
+    uuid: &ExtensionUuid,
+    layout: &gnome::InstallationLayout,
+    major: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
     if &paths.installation_layout(uuid)? != layout {
         return Err("Installation layout changed".into());
     }
@@ -667,15 +686,30 @@ fn complete_transaction(
     major: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let uuid = &intent.before.uuid;
-    // Every action rechecks environment, paths, catalog and durable journal.
-    // The transaction module rechecks exact fingerprints and registry state.
+    // Complete already-applied states without a network dependency. The
+    // non-resuming path can never replace live files. Initial application
+    // still requires fresh catalog, session and compatibility authorization.
     for _ in 0..6 {
-        authorize_layout(uuid, layout, major)?;
+        authorize_local_layout(uuid, layout, major)?;
         guard.check_layout(layout)?;
         if guard.pending()?.as_ref() != Some(intent) {
             return Err("Pending transaction changed; preserve all trees".into());
         }
-        let action = transaction::advance(guard, true)?;
+        let action = transaction::advance(guard, false)?;
+        let action = if action == Recovery::NotApplied {
+            authorize_layout(uuid, layout, major)?;
+            guard.check_layout(layout)?;
+            let target = match intent.operation {
+                transaction::Operation::Rollback => &intent.previous,
+                transaction::Operation::Replace | transaction::Operation::Refresh => {
+                    &intent.candidate
+                }
+            };
+            check_compatible_tree(target, uuid, major)?;
+            transaction::advance(guard, true)?
+        } else {
+            action
+        };
         if action == Recovery::Finish {
             println!("Transaction complete. Extension settings unchanged.");
             println!("Log in to GNOME to load the installed files.");
@@ -780,7 +814,7 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
 
 fn remove_source(uuid: &OsStr, backup_moved: bool) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
-    let registry = Registry::open_default()?;
+    let registry = Registry::open_default_write()?;
     if backup_moved {
         registry.remove_after_backup_moved(&uuid)?;
     } else {
