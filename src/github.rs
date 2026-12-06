@@ -3,11 +3,9 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::time::Duration;
 
 use serde::Deserialize;
 use ureq::http::Uri;
-use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::package::{self, MAX_ARCHIVE_BYTES, PackageError, PackageInfo};
 use crate::source::{
@@ -34,8 +32,12 @@ impl fmt::Display for DiscoveryError {
             Self::Network(_) => f.write_str("GitHub request failed (network or TLS error)"),
             Self::AssetTransport => f.write_str("Asset download failed or exceeded its size limit"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
-            Self::RateLimited => f.write_str("GitHub API rate limit reached; stop checking and retry later"),
-            Self::Http(403) => f.write_str("GitHub request forbidden (possibly a secondary rate limit)"),
+            Self::RateLimited => {
+                f.write_str("GitHub API rate limit reached; stop checking and retry later")
+            }
+            Self::Http(403) => {
+                f.write_str("GitHub request forbidden (possibly a secondary rate limit)")
+            }
             Self::Http(300..=399) => {
                 f.write_str("GitHub redirected the request; check the source URL")
             }
@@ -161,7 +163,12 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
         ));
     }
     let raw: ReleaseResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
-    if raw.draft || raw.prerelease || raw.tag_name.is_empty() || raw.tag_name.len() > 1024 || raw.tag_name.chars().any(char::is_control) {
+    if raw.draft
+        || raw.prerelease
+        || raw.tag_name.is_empty()
+        || raw.tag_name.len() > 1024
+        || raw.tag_name.chars().any(char::is_control)
+    {
         return Err(DiscoveryError::Invalid(
             "Expected a published stable release with a tag",
         ));
@@ -212,27 +219,12 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
 /// Query only fixed GitHub API endpoints, with bounded responses and no
 /// automatic redirects. Never trust URLs embedded in API responses.
 pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
-    let agent = agent();
+    let agent = crate::https_agent();
     let path = repository_path(source);
     let repository = parse_repository(source, &get(&agent, &path)?)?;
     let release = parse_release(&get(&agent, &format!("{path}/releases/latest"))?)?;
     check_repository(&agent, &path, &repository)?;
     Ok((repository, release))
-}
-
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .new_agent()
 }
 
 fn repository_path(source: &RepositoryUrl) -> String {
@@ -276,7 +268,13 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
 fn api_error(code: u16, headers: &ureq::http::HeaderMap) -> DiscoveryError {
     // A successful request with remaining=0 is still a valid response.
     // A caller performing a batch must stop on RateLimited (or 403).
-    if code == 429 || (code == 403 && (headers.get("x-ratelimit-remaining").is_some_and(|value| value == "0") || headers.contains_key("retry-after"))) {
+    if code == 429
+        || (code == 403
+            && (headers
+                .get("x-ratelimit-remaining")
+                .is_some_and(|value| value == "0")
+                || headers.contains_key("retry-after")))
+    {
         DiscoveryError::RateLimited
     } else {
         DiscoveryError::Http(code)
@@ -451,17 +449,30 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn rate_limit_is_distinguished_from_forbidden() {
         let mut headers = ureq::http::HeaderMap::new();
-        assert!(matches!(api_error(403, &headers), DiscoveryError::Http(403)));
-        assert!(matches!(api_error(429, &headers), DiscoveryError::RateLimited));
+        assert!(matches!(
+            api_error(403, &headers),
+            DiscoveryError::Http(403)
+        ));
+        assert!(matches!(
+            api_error(429, &headers),
+            DiscoveryError::RateLimited
+        ));
         headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
-        assert!(matches!(api_error(403, &headers), DiscoveryError::RateLimited));
+        assert!(matches!(
+            api_error(403, &headers),
+            DiscoveryError::RateLimited
+        ));
         headers.clear();
         headers.insert("retry-after", "60".parse().unwrap());
-        assert!(matches!(api_error(403, &headers), DiscoveryError::RateLimited));
+        assert!(matches!(
+            api_error(403, &headers),
+            DiscoveryError::RateLimited
+        ));
     }
 
     #[test]

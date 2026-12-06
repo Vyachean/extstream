@@ -209,7 +209,8 @@ fn rejects_too_many_entries() {
             .unwrap();
     }
     let bytes = writer.finish().unwrap().into_inner();
-    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
+    let error = validate(&bytes, digest(&bytes), &uuid(), 51).unwrap_err();
+    assert_eq!(error.to_string(), "Invalid ZIP entry count before indexing");
 }
 
 #[test]
@@ -244,4 +245,12 @@ fn rejects_truncated_archives_without_panicking() {
         let truncated = &bytes[..length];
         assert!(validate(truncated, digest(truncated), &uuid(), 51).is_err());
     }
+}
+
+#[test]
+fn rejects_ambiguous_end_record_before_indexing() {
+    let mut bytes = basic(META);
+    bytes.extend_from_slice(b"PK\x05\x06");
+    let error = validate(&bytes, digest(&bytes), &uuid(), 51).unwrap_err();
+    assert_eq!(error.to_string(), "Ambiguous or missing ZIP end record");
 }

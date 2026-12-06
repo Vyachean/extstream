@@ -6,6 +6,8 @@ use std::io::{Cursor, Read};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use zip::read::Config;
+use zip::unstable::read::ZipIterable;
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::source::{ExtensionUuid, Sha256Digest};
@@ -110,7 +112,22 @@ pub(crate) fn inspect(
         return Err(PackageError::Invalid("SHA-256 mismatch"));
     }
 
+    // Both readers search for an end-of-central-directory record within the
+    // last 22 + 65536 bytes. Reject multiple signatures conservatively so the
+    // indexed reader cannot fall back to a different EOCD after preflight.
+    // This can reject otherwise valid archives containing the magic in data.
+    let tail = &bytes[bytes.len().saturating_sub(22 + 65536)..];
+    if tail.windows(4).filter(|window| *window == b"PK\\x05\\x06").take(2).count() != 1 {
+        return Err(PackageError::Invalid("Ambiguous or missing ZIP end record"));
+    }
+    let preflight = ZipIterable::try_new(Cursor::new(bytes), Config::default())?;
+    if preflight.is_empty() || preflight.len() > MAX_ENTRIES {
+        return Err(PackageError::Invalid("Invalid ZIP entry count before indexing"));
+    }
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    if archive.len() != preflight.len() {
+        return Err(PackageError::Invalid("ZIP preflight entry count mismatch"));
+    }
     if archive.is_empty() || archive.len() > MAX_ENTRIES {
         return Err(PackageError::Invalid("Invalid ZIP entry count"));
     }

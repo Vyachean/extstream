@@ -27,8 +27,12 @@ fn verify_package_rejects_fifo_without_waiting_for_writer() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let directory = std::env::temp_dir().join(format!("extstream-fifo-test-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("extstream-fifo-test-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
     let path = directory.join("fifo");
     nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_extstream"))

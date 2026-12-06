@@ -10,7 +10,7 @@ use extstream::source::{
     AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
 };
 use extstream::state::{Registry, Source};
-use extstream::{github, package};
+use extstream::{github, gnome, package};
 
 const USAGE: &str = "\
 Usage:
@@ -20,6 +20,7 @@ Usage:
   extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream add <GITHUB_URL> [GNOME_MAJOR]
   extstream list
+  extstream catalog-status <UUID>
   extstream remove <UUID>
   extstream --version
 
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
     }
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
+        [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [command, uuid] if command == "remove" => run(remove_source(uuid)),
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
@@ -259,6 +261,9 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
         .ok_or("Selected ZIP has no published SHA-256")?;
     let verified = github::inspect_release(&repository, asset, major)?;
     let info = verified.package;
+    if gnome::catalog_status(&info.uuid)? == gnome::CatalogStatus::Listed {
+        return Err("UUID is listed in the official GNOME catalog; use the official update mechanism".into());
+    }
     println!("Verified release: {:?}", verified.release_tag);
     println!("Verified archive: {:?} ({})", info.name, info.uuid);
     println!(
@@ -310,7 +315,10 @@ fn read_package(path: &Path) -> io::Result<Vec<u8>> {
     // Reject special files before opening; nonblocking/no-follow also protect
     // against a final-component replacement between metadata and open.
     if !std::fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular ZIP file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular ZIP file",
+        ));
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -318,10 +326,14 @@ fn read_package(path: &Path) -> io::Result<Vec<u8>> {
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > package::MAX_ARCHIVE_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular ZIP file within the size limit"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular ZIP file within the size limit",
+        ));
     }
     let mut bytes = Vec::new();
-    file.take(package::MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(package::MAX_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -335,4 +347,13 @@ mod tests {
         assert!(read_package(Path::new("/dev/null")).is_err());
         assert!(read_package(Path::new("/")).is_err());
     }
+}
+
+fn catalog_status(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    match gnome::catalog_status(&uuid)? {
+        gnome::CatalogStatus::Listed => println!("{uuid}: listed in official GNOME catalog"),
+        gnome::CatalogStatus::NotFound => println!("{uuid}: not found in official GNOME catalog"),
+    }
+    Ok(())
 }

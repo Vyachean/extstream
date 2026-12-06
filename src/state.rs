@@ -190,7 +190,10 @@ impl Registry {
             Ok(meta)
                 if meta.is_dir()
                     && meta.mode() & 0o077 == 0
-                    && meta.uid() == nix::unistd::geteuid().as_raw() => Ok(true),
+                    && meta.uid() == nix::unistd::geteuid().as_raw() =>
+            {
+                Ok(true)
+            }
             Ok(_) => Err(StateError::Invalid(
                 "Registry directory must be owned by this user, private and not a symlink",
             )),
@@ -220,7 +223,11 @@ impl Registry {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 check_file(&path)?;
-                OpenOptions::new().read(true).write(true).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK).open(&path)?
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                    .open(&path)?
             }
             Err(error) => return Err(error.into()),
         };
@@ -237,7 +244,10 @@ impl Registry {
         if !check_file(&path)? {
             return Ok(Data::empty());
         }
-        let file = OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK).open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
         check_metadata(&file.metadata()?)?;
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -282,7 +292,11 @@ impl Registry {
 // An open reader may hold the previous, now unlinked inode after rename.
 // Multiple hard links are never accepted.
 fn check_metadata(meta: &Metadata) -> Result<(), StateError> {
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.nlink() > 1 || meta.uid() != nix::unistd::geteuid().as_raw() {
+    if !meta.is_file()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() > 1
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+    {
         return Err(StateError::Invalid(
             "Registry file must be owned by this user, private, regular and not multiply linked",
         ));
