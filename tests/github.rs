@@ -276,3 +276,78 @@ fn update_target_preserves_pin_on_refusal_and_supports_rollback_baseline() {
     latest.tag = "v1.1".into();
     assert!(update_target(&pinned, &pinned.repository, &latest).is_err());
 }
+
+#[test]
+fn background_batches_are_bounded_and_fair_across_registry_changes() {
+    use extstream::background::check_batch;
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let mut sources: Vec<_> = (0..25)
+        .rev()
+        .map(|i| {
+            let mut source = pinned_source();
+            source.uuid = format!("extension-{i:02}@example.org").parse().unwrap();
+            source
+        })
+        .collect();
+    let check = |_: &extstream::state::Source| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: None,
+        })
+    };
+    let first = check_batch(&sources, None, check);
+    assert_eq!(first.results.len(), 20);
+    assert_eq!(first.skipped, 5);
+    assert_eq!(
+        first.cursor.as_ref().unwrap().as_str(),
+        "extension-19@example.org"
+    );
+    sources.retain(|source| Some(&source.uuid) != first.cursor.as_ref());
+    let second = check_batch(&sources, first.cursor.as_ref(), check);
+    assert_eq!(second.results.len(), 20);
+    assert_eq!(second.skipped, 4);
+    assert_eq!(second.results[0].0.as_str(), "extension-20@example.org");
+    assert_eq!(second.results[5].0.as_str(), "extension-00@example.org");
+    assert_eq!(second.cursor.unwrap().as_str(), "extension-14@example.org");
+    let empty = check_batch(&[], None, check);
+    assert!(empty.cursor.is_none());
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.skipped, 0);
+}
+
+#[test]
+fn background_batches_stop_on_shared_errors_and_advance_cursor() {
+    use extstream::background::check_batch;
+    use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
+
+    let mut a = pinned_source();
+    a.uuid = "a@example.org".parse().unwrap();
+    let mut b = pinned_source();
+    b.uuid = "b@example.org".parse().unwrap();
+    let sources = [b, a];
+    for error in [
+        DiscoveryError::RateLimited,
+        DiscoveryError::BudgetExhausted,
+        DiscoveryError::Http(401),
+        DiscoveryError::Http(403),
+        DiscoveryError::Http(503),
+    ] {
+        let mut error = Some(error);
+        let batch = check_batch(&sources, None, |_| Err(error.take().unwrap()));
+        assert_eq!(batch.results.len(), 1);
+        assert_eq!(batch.skipped, 1);
+        assert_eq!(batch.cursor.as_ref().unwrap().as_str(), "a@example.org");
+        let next = check_batch(&sources, batch.cursor.as_ref(), |_| {
+            Ok(CheckResult {
+                status: CheckStatus::Unchanged,
+                latest_tag: None,
+            })
+        });
+        assert_eq!(next.results[0].0.as_str(), "b@example.org");
+        assert_eq!(next.skipped, 0);
+    }
+    let batch = check_batch(&sources, None, |_| Err(DiscoveryError::Http(404)));
+    assert_eq!(batch.results.len(), 2);
+    assert_eq!(batch.skipped, 0);
+}

@@ -57,6 +57,19 @@ impl fmt::Display for DiscoveryError {
     }
 }
 
+impl DiscoveryError {
+    /// Shared stopping rule for interactive and scheduled check batches.
+    pub fn stops_batch(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited
+                | Self::BudgetExhausted
+                | Self::Http(401 | 403 | 500..=599)
+                | Self::Network(_)
+        )
+    }
+}
+
 impl std::error::Error for DiscoveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

@@ -839,13 +839,7 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
                 failures += 1;
                 // A forbidden response may indicate a secondary rate limit.
                 // Stop rather than repeatedly requesting more resources.
-                if matches!(
-                    error,
-                    github::DiscoveryError::RateLimited
-                        | github::DiscoveryError::BudgetExhausted
-                        | github::DiscoveryError::Http(403 | 500..=599)
-                        | github::DiscoveryError::Network(_)
-                ) {
+                if error.stops_batch() {
                     break;
                 }
             }
