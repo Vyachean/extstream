@@ -16,6 +16,28 @@ def version_number(value):
     return value
 
 
+def version_status(version, remote_tags):
+    """Never republish a tag or create an older release than an existing tag."""
+    current = tuple(map(int, version_number(version).split(".")))
+    seen = []
+    for line in remote_tags.splitlines():
+        if not line:
+            continue
+        sha, separator, ref = line.partition("\t")
+        if not separator or not re.fullmatch(r"[0-9a-f]{40}", sha) or not ref.startswith("refs/tags/v"):
+            raise ValueError("Unexpected remote tag listing")
+        try:
+            parsed = tuple(map(int, version_number(ref.removeprefix("refs/tags/v")).split(".")))
+        except ValueError:
+            continue
+        seen.append(parsed)
+    if current in seen:
+        return "existing"
+    if any(tag > current for tag in seen):
+        raise ValueError("Release version is older than an existing version tag")
+    return "new"
+
+
 def asset_name(version, arch):
     return f"extstream-{version}-linux-{arch}.tar.gz"
 

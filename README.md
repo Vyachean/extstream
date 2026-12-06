@@ -78,7 +78,7 @@ The first command reports the running GNOME version and UUIDs reported by Shell.
 
 ## Preview distribution
 
-Release infrastructure and same-repository Homebrew packaging are described in [the release guide](docs/releasing.md). Do not attempt Homebrew installation until a preview release is published and its generated formula has been reviewed and merged.
+Preview releases are built and published automatically after successful main CI for an unpublished version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). Do not attempt Homebrew installation until a preview release is published and its generated formula has been reviewed and merged.
 
 ## License
 

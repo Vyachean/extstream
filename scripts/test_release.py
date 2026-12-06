@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release import ARCHES, asset_name, prepare, version_number
+from release import ARCHES, asset_name, prepare, version_number, version_status
 
 COMMIT = "a" * 40
 VERSION = "0.1.0"
@@ -40,6 +40,17 @@ class ReleaseTest(unittest.TestCase):
         for value in ("v0.1.0", "01.2.3", "0.1.0-rc.1", "1.2", "../1.2.3", "1.2.3\n"):
             with self.assertRaises(ValueError):
                 version_number(value)
+
+    def test_release_decision(self):
+        tags = f"{COMMIT}\trefs/tags/v0.1.0\n{COMMIT}\trefs/tags/v0.9.0\n"
+        self.assertEqual(version_status("0.1.0", ""), "new")
+        self.assertEqual(version_status("0.9.0", tags), "existing")
+        self.assertEqual(version_status("0.10.0", tags), "new")
+        with self.assertRaises(ValueError):
+            version_status("0.8.0", tags)
+        with self.assertRaises(ValueError):
+            version_status("0.10.0", "malformed")
+        self.assertEqual(version_status("0.1.0", f"{COMMIT}\trefs/tags/v0.1.0-rc.1\n"), "new")
 
     def test_formula_and_checksums_match_exact_archives(self):
         with tempfile.TemporaryDirectory() as directory:
