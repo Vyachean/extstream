@@ -198,6 +198,32 @@ impl Registry {
         self.save(&data)
     }
 
+    /// Record an explicitly approved local snapshot, not verified upstream
+    /// provenance. Compare the complete source pin under the existing lock.
+    /// The caller must confirm the snapshot and recheck local/catalog conflicts.
+    pub fn adopt(&self, expected: &Source, identity: InstalledIdentity) -> Result<(), StateError> {
+        if expected.installed.is_some() || identity.asset.is_some() {
+            return Err(StateError::Invalid(
+                "Adoption requires unmanaged local files",
+            ));
+        }
+        if !self.check_directory()? {
+            return Err(StateError::NotRegistered);
+        }
+        let _lock = self.lock()?;
+        let mut data = self.load()?;
+        let source = data
+            .sources
+            .iter_mut()
+            .find(|source| source.uuid == expected.uuid)
+            .ok_or(StateError::NotRegistered)?;
+        if source != expected {
+            return Err(StateError::Invalid("Source changed; review adoption again"));
+        }
+        source.installed = Some(identity);
+        self.save(&data)
+    }
+
     /// Forget tracking only. Never touch an extension's files or settings.
     pub fn remove(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
         if !self.check_directory()? {

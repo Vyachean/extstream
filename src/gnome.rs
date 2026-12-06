@@ -406,6 +406,66 @@ pub fn presence(path: &Path) -> io::Result<Presence> {
     }
 }
 
+/// Refuse observed catalog, system or official-update conflicts. This is a
+/// snapshot of the resolved paths, not proof of a safe session or authority
+/// to replace files. Unknown I/O or remote status is an error, not absence.
+pub fn check_ownership(
+    paths: &ExtensionPaths,
+    catalog: Result<CatalogStatus, CatalogError>,
+    running: Result<Option<RunningExtension>, DiagnosticError>,
+) -> Result<(), DiagnosticError> {
+    match catalog {
+        Ok(CatalogStatus::NotFound) => {}
+        Ok(CatalogStatus::Listed) => {
+            return Err(DiagnosticError("UUID listed in official catalog"));
+        }
+        Err(_) => return Err(DiagnosticError("Official catalog status unknown")),
+    }
+    for path in paths.system.iter().chain(&paths.pending) {
+        if presence(path).map_err(|_| DiagnosticError("Cannot check conflict path"))?
+            != Presence::Missing
+        {
+            return Err(DiagnosticError(
+                "System extension or official pending update exists",
+            ));
+        }
+    }
+    if running?.is_some_and(|info| {
+        info.system || info.path != paths.user || info.pending_update != Some(false)
+    }) {
+        return Err(DiagnosticError(
+            "Shell ownership, path or update flag conflicts or is unknown",
+        ));
+    }
+    Ok(())
+}
+
+fn check_entrypoint(path: &Path) -> Result<(), DiagnosticError> {
+    if !fs::symlink_metadata(path.join("extension.js"))
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return Err(DiagnosticError("Missing or invalid root extension.js"));
+    }
+    Ok(())
+}
+
+/// Create a read-only snapshot for explicit adoption. Not a mutation gate.
+pub fn adoption_snapshot(uuid: &ExtensionUuid) -> Result<InstalledIdentity, DiagnosticError> {
+    let paths = ExtensionPaths::resolve(uuid)?;
+    check_ownership(&paths, catalog_status(uuid), running_extension(uuid))?;
+    let path =
+        normalized_absolute(&paths.user).map_err(|_| DiagnosticError("Invalid installed path"))?;
+    installed_metadata(&path, uuid)?;
+    check_entrypoint(&path)?;
+    let fingerprint = fingerprint_installed(&path)
+        .map_err(|_| DiagnosticError("Cannot fingerprint installed tree"))?;
+    Ok(InstalledIdentity {
+        path,
+        fingerprint: crate::source::Sha256Digest::from_bytes(fingerprint),
+        asset: None,
+    })
+}
+
 /// Installed ownership diagnostics; never grants mutation permission.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InstalledStatus {
@@ -520,6 +580,29 @@ pub fn installed_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adoption_entrypoint_must_be_nonempty_regular_file() {
+        let path =
+            std::env::temp_dir().join(format!("extstream-entrypoint-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let entry = path.join("extension.js");
+        assert!(check_entrypoint(&path).is_err());
+        fs::write(&entry, b"").unwrap();
+        assert!(check_entrypoint(&path).is_err());
+        fs::write(&entry, b"code").unwrap();
+        assert!(check_entrypoint(&path).is_ok());
+        fs::remove_file(&entry).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &entry).unwrap();
+        assert!(check_entrypoint(&path).is_err());
+    }
 
     #[test]
     fn parses_shell_version_and_stable_major() {
