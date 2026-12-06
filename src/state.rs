@@ -34,9 +34,14 @@ impl fmt::Display for StateError {
             Self::Json(error) => write!(f, "Invalid source registry JSON: {error}"),
             Self::Invalid(reason) => f.write_str(reason),
             Self::Busy => f.write_str("Source registry is busy; try again"),
-            Self::AlreadyRegistered => f.write_str("UUID is already registered; remove it explicitly first"),
+            Self::AlreadyRegistered => {
+                f.write_str("UUID is already registered; remove it explicitly first")
+            }
             Self::NotRegistered => f.write_str("UUID is not registered"),
-            Self::Durability(error) => write!(f, "State was replaced but directory sync failed; inspect list before retrying: {error}"),
+            Self::Durability(error) => write!(
+                f,
+                "State was replaced but directory sync failed; inspect list before retrying: {error}"
+            ),
         }
     }
 }
@@ -84,7 +89,10 @@ struct Data {
 
 impl Data {
     fn empty() -> Self {
-        Self { version: SCHEMA, sources: Vec::new() }
+        Self {
+            version: SCHEMA,
+            sources: Vec::new(),
+        }
     }
 
     fn validate(&self) -> Result<(), StateError> {
@@ -104,7 +112,9 @@ impl Data {
                 || source.release_tag.len() > 1024
                 || source.release_tag.chars().any(char::is_control)
             {
-                return Err(StateError::Invalid("Invalid registered release or asset name"));
+                return Err(StateError::Invalid(
+                    "Invalid registered release or asset name",
+                ));
             }
         }
         Ok(())
@@ -159,6 +169,9 @@ impl Registry {
 
     /// Forget tracking only. Never touch an extension's files or settings.
     pub fn remove(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        if !self.check_directory()? {
+            return Err(StateError::NotRegistered);
+        }
         let _lock = self.lock()?;
         let mut data = self.load()?;
         let previous = data.sources.len();
@@ -172,7 +185,9 @@ impl Registry {
     fn check_directory(&self) -> Result<bool, StateError> {
         match fs::symlink_metadata(&self.directory) {
             Ok(meta) if meta.is_dir() && meta.mode() & 0o077 == 0 => Ok(true),
-            Ok(_) => Err(StateError::Invalid("Registry directory must be private and not a symlink")),
+            Ok(_) => Err(StateError::Invalid(
+                "Registry directory must be private and not a symlink",
+            )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
@@ -180,13 +195,22 @@ impl Registry {
 
     fn lock(&self) -> Result<File, StateError> {
         if !self.check_directory()? {
-            DirBuilder::new().recursive(true).mode(0o700).create(&self.directory)?;
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.directory)?;
         }
         if !self.check_directory()? {
             return Err(StateError::Invalid("Registry directory is unavailable"));
         }
         let path = self.directory.join("state.lock");
-        let lock = match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
+        let lock = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 check_file(&path)?;
@@ -233,19 +257,29 @@ impl Registry {
         if check_file(&temp)? {
             fs::remove_file(&temp)?;
         }
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, &target)?;
-        File::open(&self.directory)?.sync_all().map_err(StateError::Durability)?;
+        File::open(&self.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(StateError::Durability)?;
         Ok(())
     }
 }
 
+// An open reader may hold the previous, now unlinked inode after rename.
+// Multiple hard links are never accepted.
 fn check_metadata(meta: &Metadata) -> Result<(), StateError> {
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
-        return Err(StateError::Invalid("Registry file must be private, regular and not linked"));
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.nlink() > 1 {
+        return Err(StateError::Invalid(
+            "Registry file must be private, regular and not linked",
+        ));
     }
     Ok(())
 }

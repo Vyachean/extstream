@@ -56,7 +56,7 @@ impl std::error::Error for DiscoveryError {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Release {
     pub id: NonZeroU64,
     pub tag: String,
@@ -64,7 +64,7 @@ pub struct Release {
     pub assets: Vec<ZipCandidate>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipCandidate {
     pub id: NonZeroU64,
     pub name: String,
@@ -269,7 +269,7 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
 
 /// Check an explicitly selected release and asset against a fresh API response.
 /// Neither a different release nor a changed digest is silently accepted.
-fn selected_size(release: &Release, expected: AssetIdentity) -> Result<u64, DiscoveryError> {
+fn selected_asset(release: &Release, expected: AssetIdentity) -> Result<&ZipCandidate, DiscoveryError> {
     if release.id != expected.release_id {
         return Err(DiscoveryError::Invalid("Release identity mismatch"));
     }
@@ -283,7 +283,7 @@ fn selected_size(release: &Release, expected: AssetIdentity) -> Result<u64, Disc
             "Selected asset digest changed or is absent",
         ));
     }
-    Ok(asset.size)
+    Ok(asset)
 }
 
 /// Retrieve and validate the exact approved package in memory. No local file
@@ -295,7 +295,7 @@ pub fn verify_release(
     uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, DiscoveryError> {
-    inspect_release(repository, asset, Some(uuid), gnome_major)
+    Ok(retrieve_release(repository, asset, Some(uuid), gnome_major)?.package)
 }
 
 /// Registration may discover a UUID from the verified archive. The user must
@@ -303,9 +303,23 @@ pub fn verify_release(
 pub fn inspect_release(
     repository: &RepositoryIdentity,
     asset: AssetIdentity,
+    gnome_major: u32,
+) -> Result<VerifiedRelease, DiscoveryError> {
+    retrieve_release(repository, asset, None, gnome_major)
+}
+
+pub struct VerifiedRelease {
+    pub package: PackageInfo,
+    pub release_tag: String,
+    pub asset_name: String,
+}
+
+fn retrieve_release(
+    repository: &RepositoryIdentity,
+    asset: AssetIdentity,
     uuid: Option<&ExtensionUuid>,
     gnome_major: u32,
-) -> Result<PackageInfo, DiscoveryError> {
+) -> Result<VerifiedRelease, DiscoveryError> {
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
@@ -313,20 +327,29 @@ pub fn inspect_release(
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
     check_repository(&agent, &path, repository)?;
-    let size = selected_size(&parse_release(&get(&agent, &release_path)?)?, asset)?;
+    let before = parse_release(&get(&agent, &release_path)?)?;
+    let selected = selected_asset(&before, asset)?;
     let bytes = download(
         &agent,
         &format!("{path}/releases/assets/{}", asset.asset_id),
-        size,
+        selected.size,
     )?;
     let info = package::inspect(&bytes, asset.digest, uuid, gnome_major)
         .map_err(DiscoveryError::Package)?;
-    let observed = selected_size(&parse_release(&get(&agent, &release_path)?)?, asset)?;
-    if observed != size {
-        return Err(DiscoveryError::Invalid("Selected asset size changed"));
+    let after = parse_release(&get(&agent, &release_path)?)?;
+    if !same_selection(&before, &after, asset)? {
+        return Err(DiscoveryError::Invalid("Selected release or asset metadata changed"));
     }
     check_repository(&agent, &path, repository)?;
-    Ok(info)
+    Ok(VerifiedRelease {
+        package: info,
+        release_tag: before.tag,
+        asset_name: selected.name.clone(),
+    })
+}
+
+fn same_selection(before: &Release, after: &Release, asset: AssetIdentity) -> Result<bool, DiscoveryError> {
+    Ok(before.tag == after.tag && selected_asset(before, asset)? == selected_asset(after, asset)?)
 }
 
 /// Allow one explicit redirect to GitHub's known release-asset CDN. Reject
@@ -445,17 +468,23 @@ mod tests {
                 digest: Some(digest),
             }],
         };
-        assert_eq!(selected_size(&release, expected).unwrap(), 100);
+        assert_eq!(selected_asset(&release, expected).unwrap().size, 100);
+        let mut renamed = release.clone();
+        renamed.assets[0].name = "renamed.zip".into();
+        assert!(!same_selection(&release, &renamed, expected).unwrap());
+        renamed = release.clone();
+        renamed.tag = "v2".into();
+        assert!(!same_selection(&release, &renamed, expected).unwrap());
         release.assets[0].digest = None;
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
         release.assets[0].digest = Some(format!("sha256:{}", "cd".repeat(32)).parse().unwrap());
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
         release.assets[0].digest = Some(digest);
         release.assets[0].id = id(3);
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
         release.assets[0].id = id(2);
         release.id = id(4);
-        assert!(selected_size(&release, expected).is_err());
+        assert!(selected_asset(&release, expected).is_err());
     }
 
     // Only this test agent permits cleartext loopback. Production calls use

@@ -74,6 +74,8 @@ jobs:
       - name: Register and forget a real source in isolated state
         run: |
           export XDG_STATE_HOME="$(mktemp -d)"
+          printf 'n\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
+          test ! -e "$XDG_STATE_HOME/extstream/state.json"
           printf 'y\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
           target/debug/extstream list | grep -F 'transcode-appsearch@vyachean.github.io'
           target/debug/extstream remove transcode-appsearch@vyachean.github.io

@@ -28,9 +28,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
-        [command, uuid] if command == "remove" => {
-            run(remove_source(uuid))
-        }
+        [command, uuid] if command == "remove" => run(remove_source(uuid)),
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
         [arg] if arg == "--version" => {
@@ -220,7 +218,10 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     }
     let registry = Registry::open_default()?;
     let (repository, release) = github::discover(&url)?;
-    println!("Source: {} (repository {}, owner {})", repository.url, repository.repository_id, repository.owner_id);
+    println!(
+        "Source: {} (repository {}, owner {})",
+        repository.url, repository.repository_id, repository.owner_id
+    );
     println!("Stable release: {:?}", release.tag);
     if release.assets.is_empty() {
         return Err("No supported ZIP assets".into());
@@ -229,25 +230,45 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
         &release.assets[0]
     } else {
         for (index, asset) in release.assets.iter().enumerate() {
-            println!("{}. {:?} ({} bytes, {})", index + 1, asset.name, asset.size, if asset.digest.is_some() { "digest available" } else { "no digest" });
+            println!(
+                "{}. {:?} ({} bytes, {})",
+                index + 1,
+                asset.name,
+                asset.size,
+                if asset.digest.is_some() {
+                    "digest available"
+                } else {
+                    "no digest"
+                }
+            );
         }
         let index: usize = prompt("Select ZIP number (empty cancels): ")?.parse()?;
-        release.assets.get(index.checked_sub(1).ok_or("Invalid selection")?).ok_or("Invalid selection")?
+        release
+            .assets
+            .get(index.checked_sub(1).ok_or("Invalid selection")?)
+            .ok_or("Invalid selection")?
     };
-    let asset = selected.identity(release.id).ok_or("Selected ZIP has no published SHA-256")?;
-    let info = github::inspect_release(&repository, asset, None, major)?;
+    let asset = selected
+        .identity(release.id)
+        .ok_or("Selected ZIP has no published SHA-256")?;
+    let verified = github::inspect_release(&repository, asset, major)?;
+    let info = verified.package;
+    println!("Verified release: {:?}", verified.release_tag);
     println!("Verified archive: {:?} ({})", info.name, info.uuid);
-    println!("Asset: {:?}; SHA-256: {}", selected.name, asset.digest);
-    println!("Integrity checked; publisher authenticity and extension code safety are not established.");
-    if !prompt("Trust this source and register it for tracking? [y/N] ")?.eq_ignore_ascii_case("y") {
+    println!("Asset: {:?}; SHA-256: {}", verified.asset_name, asset.digest);
+    println!(
+        "Integrity checked; publisher authenticity and extension code safety are not established."
+    );
+    if !prompt("Trust this source and register it for tracking? [y/N] ")?.eq_ignore_ascii_case("y")
+    {
         println!("Cancelled; no source registered.");
         return Ok(());
     }
     let source = Source {
         uuid: info.uuid,
         repository,
-        asset_name: selected.name.clone(),
-        release_tag: release.tag,
+        asset_name: verified.asset_name,
+        release_tag: verified.release_tag,
         accepted_asset: asset,
     };
     registry.add(source)?;
@@ -261,7 +282,10 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
         println!("No registered sources.");
     }
     for source in sources {
-        println!("{} — {} — {:?} / {:?}", source.uuid, source.repository.url, source.release_tag, source.asset_name);
+        println!(
+            "{} — {} — {:?} / {:?}",
+            source.uuid, source.repository.url, source.release_tag, source.asset_name
+        );
     }
     Ok(())
 }

@@ -13,7 +13,11 @@ impl Temp {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
-            let path = std::env::temp_dir().join(format!("extstream-state-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let path = std::env::temp_dir().join(format!(
+                "extstream-state-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Self(path),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -56,7 +60,13 @@ fn source(uuid: &str) -> Source {
 }
 
 fn private_write(path: &Path, data: &[u8]) {
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).unwrap();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
     file.write_all(data).unwrap();
 }
 
@@ -70,11 +80,20 @@ fn roundtrip_and_remove_preserve_other_sources() {
     let second = source("two@example.org");
     registry.add(first.clone()).unwrap();
     registry.add(second.clone()).unwrap();
-    assert_eq!(temp.registry().list().unwrap(), vec![first.clone(), second.clone()]);
-    assert_eq!(fs::metadata(temp.state()).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        temp.registry().list().unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+    assert_eq!(
+        fs::metadata(temp.state()).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     registry.remove(&first.uuid).unwrap();
     assert_eq!(registry.list().unwrap(), vec![second]);
-    assert!(matches!(registry.remove(&first.uuid), Err(StateError::NotRegistered)));
+    assert!(matches!(
+        registry.remove(&first.uuid),
+        Err(StateError::NotRegistered)
+    ));
 }
 
 #[test]
@@ -85,7 +104,10 @@ fn duplicate_registration_does_not_replace_pin() {
     registry.add(original.clone()).unwrap();
     let mut changed = original.clone();
     changed.repository.owner_id = 99.try_into().unwrap();
-    assert!(matches!(registry.add(changed), Err(StateError::AlreadyRegistered)));
+    assert!(matches!(
+        registry.add(changed),
+        Err(StateError::AlreadyRegistered)
+    ));
     assert_eq!(registry.list().unwrap(), vec![original]);
 }
 
@@ -112,9 +134,15 @@ fn lock_contention_and_stale_temp_are_safe() {
     registry.add(first.clone()).unwrap();
     let lock = File::open(temp.0.join("extstream/state.lock")).unwrap();
     lock.try_lock().unwrap();
-    assert!(matches!(registry.add(second.clone()), Err(StateError::Busy)));
+    assert!(matches!(
+        registry.add(second.clone()),
+        Err(StateError::Busy)
+    ));
     drop(lock);
-    private_write(&temp.0.join("extstream/state.json.tmp"), b"interrupted write");
+    private_write(
+        &temp.0.join("extstream/state.json.tmp"),
+        b"interrupted write",
+    );
     registry.add(second.clone()).unwrap();
     assert_eq!(registry.list().unwrap(), vec![first, second]);
 }
@@ -134,6 +162,41 @@ fn refuses_symlinked_state_and_temp_without_touching_target() {
     fs::remove_file(temp.state()).unwrap();
     symlink(&outside, temp.state()).unwrap();
     assert!(registry.list().is_err());
-    assert!(registry.remove(&"one@example.org".parse().unwrap()).is_err());
+    assert!(
+        registry
+            .remove(&"one@example.org".parse().unwrap())
+            .is_err()
+    );
     assert_eq!(fs::read(outside).unwrap(), b"keep");
+}
+
+#[test]
+fn invalid_persisted_identity_and_oversized_state_fail_closed() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    registry.add(source("one@example.org")).unwrap();
+    let original = fs::read(temp.state()).unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    document["sources"][0]["repository"]["url"] = serde_json::json!("https://evil.test/a/b");
+    let invalid = serde_json::to_vec(&document).unwrap();
+    private_write(&temp.state(), &invalid);
+    assert!(registry.list().is_err());
+    assert!(registry.add(source("two@example.org")).is_err());
+    assert_eq!(fs::read(temp.state()).unwrap(), invalid);
+    let oversized = vec![b' '; 256 * 1024 + 1];
+    private_write(&temp.state(), &oversized);
+    assert!(registry.list().is_err());
+    assert!(registry.remove(&"one@example.org".parse().unwrap()).is_err());
+    assert_eq!(fs::read(temp.state()).unwrap(), oversized);
+}
+
+#[test]
+fn remove_unknown_source_does_not_create_registry() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    assert!(matches!(
+        registry.remove(&"one@example.org".parse().unwrap()),
+        Err(StateError::NotRegistered)
+    ));
+    assert!(!temp.0.join("extstream").exists());
 }
