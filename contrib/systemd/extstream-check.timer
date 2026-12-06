@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically check Extstream sources
+
+[Timer]
+OnStartupSec=5min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Unit=extstream-check.service
+
+[Install]
+WantedBy=timers.target

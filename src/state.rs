@@ -554,6 +554,7 @@ impl BackgroundSession<'_> {
 
     pub fn save(&self, state: &crate::background::BackgroundState) -> Result<(), StateError> {
         state.validate()?;
+        check_file(&self.registry.directory.join("background.json"))?;
         self.registry
             .write_private("background.json", &serde_json::to_vec(state)?)
     }

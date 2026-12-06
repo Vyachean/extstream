@@ -28,6 +28,7 @@ Usage:
   extstream list
   extstream check [UUID]
   extstream background-check
+  extstream background-reset
   extstream catalog-status <UUID>
   extstream doctor [UUID]
   extstream remove <UUID> [--backup-moved]
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         [arg] if arg == "list" => run(list_sources()),
         [arg] if arg == "check" => run(check_sources(None)),
         [arg] if arg == "background-check" => run(background_check()),
+        [arg] if arg == "background-reset" => run(background_reset()),
         [command, uuid] if command == "check" => run(check_sources(Some(uuid))),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),
@@ -897,12 +899,24 @@ fn background_check() -> Result<(), Box<dyn std::error::Error>> {
             println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
         }
         gnome::notify_candidates(pending.len())?;
+        println!("Desktop notification service acknowledged the candidate summary.");
         state.acknowledge(&pending);
         session.save(&state)?;
     }
     if failures != 0 {
         return Err("Background check incomplete; inspect the reported errors".into());
     }
+    Ok(())
+}
+
+fn background_reset() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_background()?;
+    let session = registry.background()?;
+    // Preserve unknown or unsafe files; this explicit reset applies only
+    // to recognized background state and never touches source pins.
+    session.load()?;
+    session.save(&background::BackgroundState::default())?;
+    println!("Background cursor and notification history reset; source registry unchanged.");
     Ok(())
 }
 

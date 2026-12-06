@@ -75,7 +75,6 @@ fn mutation_refuses_unestablished_host_bus() {
     }
 }
 
-
 #[test]
 fn background_check_empty_registry_only_writes_background_state() {
     use std::fs;
@@ -98,7 +97,7 @@ fn background_check_empty_registry_only_writes_background_state() {
             .arg("background-check")
             .env("XDG_STATE_HOME", state)
             .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_DATA_DIRS", "/usr/share")
+            .env("XDG_DATA_DIRS", root.join("system-data"))
             .output()
             .unwrap()
     };
@@ -107,6 +106,16 @@ fn background_check_empty_registry_only_writes_background_state() {
     assert!(root.join("state/extstream/background.json").is_file());
     assert!(!root.join("state/extstream/state.json").exists());
     assert!(!root.join("data").exists());
+
+    let reset = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("background-reset")
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_DATA_DIRS", root.join("system-data"))
+        .output()
+        .unwrap();
+    assert!(reset.status.success(), "{reset:?}");
+    assert!(!root.join("state/extstream/state.json").exists());
 
     // Reject state paths inside Shell directories before making any writes.
     let overlapping = root.join("data/gnome-shell/extensions/test@example.org");
