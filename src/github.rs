@@ -619,7 +619,11 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
         )
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
-    if response.status().as_u16() == 302 {
+    let code = response.status().as_u16();
+    if !matches!(code, 200 | 302) {
+        return Err(api_error(code, response.headers()));
+    }
+    if code == 302 {
         let mut locations = response.headers().get_all("location").iter();
         let location = locations
             .next()
@@ -812,6 +816,12 @@ mod tests {
         assert!(matches!(
             mock_download(response, 3),
             Err(DiscoveryError::Http(403))
+        ));
+        let response =
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert!(matches!(
+            mock_download(response, 3),
+            Err(DiscoveryError::RateLimited)
         ));
     }
 }
