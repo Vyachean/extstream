@@ -6,6 +6,10 @@ Extstream is an independent extension updater for GNOME, designed to track and i
 
 > **Status:** [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) is available for Linux. It can inspect GNOME, validate release bundles, register sources and check release candidates. It cannot install, update or roll back extensions yet. The unreleased development branch contains an offline mutation CLI; its integration gates must pass before publication.
 
+## Supported GNOME versions
+
+Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. The published preview and unreleased mutation CLI have different verification status.
+
 ## Quick start
 
 Install the CLI with [Homebrew](https://brew.sh/) (Linux; tested on Bluefin x86-64 with GNOME 51.1):

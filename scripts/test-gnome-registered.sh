@@ -31,14 +31,29 @@ if [[ "$phase" == before ]]; then
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 export default class Fixture extends Extension { enable() {} disable() {} }
 JS
+    cat > "$fixture/prefs.js" <<'JS'
+import Adw from 'gi://Adw';
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        window.add(new Adw.PreferencesPage({title: 'Extstream CI'}));
+        GLib.file_set_contents(GLib.build_filenamev([GLib.get_user_config_dir(),
+            'extstream-prefs-opened']), 'opened');
+    }
+}
+JS
     gsettings set org.gnome.shell disable-user-extensions false
     gsettings set org.gnome.shell enabled-extensions "['$sentinel']"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-tty.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/disabled-before-tty.txt"
 else
     # Assert unchanged settings across logout, real tty transactions and
     # re-login BEFORE enabling the local synthetic update fixture.
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-after-tty.txt"
     cmp "$HOME/enabled-before-tty.txt" "$HOME/enabled-after-tty.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/disabled-after-tty.txt"
+    cmp "$HOME/disabled-before-tty.txt" "$HOME/disabled-after-tty.txt"
     test "$(cat "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt" | od -An -tu1 | tr -d ' ')" = 2
     # The real GitHub package resides in HOME/live/share, not this scan
     # path. Only the in-tree synthetic fixture is executed by Shell.
@@ -67,16 +82,66 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 2
 done
 test "$ready" = true
-# No alternate D-Bus address: verify rejection by the real session gate,
-# not by the earlier private-bus guard.
-for command in install update rollback; do
+# Require the full production doctor observation on the normal user bus.
+ready=false
+for ((attempt=0; attempt<12; attempt++)); do
+    "$HOME/extstream" doctor "$sentinel" > "$HOME/registered-doctor.txt" 2>&1 || true
+    if grep -qF 'Shell state: active' "$HOME/registered-doctor.txt"; then
+        ready=true
+        break
+    fi
+    kill -0 "$shell_pid"
+    sleep 2
+done
+cat "$HOME/registered-doctor.txt"
+test "$ready" = true
+grep -F 'Offline session candidate: false' "$HOME/registered-doctor.txt"
+refuse_write() {
+    local command="$1"
     if "$HOME/extstream" "$command" "$sentinel" > "$HOME/registered-refusal.txt" 2>&1; then
         echo "Unexpected write authorization in registered Wayland session"
         exit 1
     fi
     cat "$HOME/registered-refusal.txt"
     grep -F 'Log out of GNOME, close preferences and use a local tty session' "$HOME/registered-refusal.txt"
+}
+for command in install update rollback; do
+    refuse_write "$command"
 done
+if [[ "$phase" == before ]]; then
+    test ! -e "$XDG_STATE_HOME/extstream"
+    # A disabled extension in a running Shell is still not safe to replace.
+    gnome-extensions disable "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] in (2,6)' 2>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+    refuse_write update
+    gnome-extensions enable "$sentinel"
+    gnome-extensions prefs "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-prefs-opened" &&
+            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.gnome.Shell.Extensions |
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [True]'; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+    grep -Fx opened "$XDG_CONFIG_HOME/extstream-prefs-opened"
+    refuse_write update
+    test ! -e "$XDG_STATE_HOME/extstream"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
+fi
 if [[ "$phase" == after ]]; then
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do

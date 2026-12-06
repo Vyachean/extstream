@@ -54,6 +54,10 @@ Add user timer integration, aggregated notifications, diagnostics and portable s
 
 Stabilize configuration and CLI contracts, verify release and upgrade procedures, document the threat model and supported environments, and review security and recovery. Evaluate a native GUI based on actual user needs; it is not a prerequisite for a useful CLI.
 
+## Supported versions
+
+Focus on current stable GNOME releases, initially GNOME 51. No mandatory legacy-version CI or version-specific shims; advance the integration target with stable GNOME releases. Keep exact package compatibility and host safety checks.
+
 ## Validation gates
 
 See [GNOME integration](gnome-integration.md) for source-reviewed decisions, the remaining runtime experiments, and the release acceptance criteria. No supported GNOME version or security guarantee should be advertised until tested.
