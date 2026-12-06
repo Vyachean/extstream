@@ -592,9 +592,18 @@ export default class Fixture extends Extension {
         result.stdout
     };
     let before_settings = enabled();
-    let run = |args: &[&str], answer: &[u8], success: bool| {
-        let mut child = Command::new(&binary)
-            .args(args)
+    let run = |args: &[&str], answer: &[u8], success: bool, offline: bool| {
+        let mut command = Command::new(&binary);
+        command.args(args);
+        if offline {
+            // Fail the remote lookup without altering host logind, buses or
+            // authorization. Assert the real CLI observes the failure below.
+            for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                command.env(key, "http://127.0.0.1:1");
+            }
+            command.env_remove("NO_PROXY").env_remove("no_proxy");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -605,10 +614,23 @@ export default class Fixture extends Extension {
         println!("{}", String::from_utf8_lossy(&output.stdout));
         eprintln!("{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(output.status.success(), success);
+        output
     };
-    run(&["rollback", uuid.as_str()], b"n\n", true);
+    run(&["rollback", uuid.as_str()], b"n\n", true, false);
     assert_eq!(registry.list().unwrap(), vec![source.clone()]);
-    run(&["rollback", uuid.as_str()], b"y\n", true);
+    // The catalog probe must really fail; otherwise the offline path is
+    // not exercised. All existing normal-host authorization remains active.
+    run(&["catalog-status", uuid.as_str()], b"", false, true);
+    let paths = gnome::ExtensionPaths::resolve(&uuid).unwrap();
+    let pending = &paths.pending[0];
+    fs::create_dir_all(pending).unwrap();
+    run(&["rollback", uuid.as_str()], b"y\n", false, true);
+    assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+    fs::remove_dir(pending).unwrap();
+    let output = run(&["rollback", uuid.as_str()], b"y\n", true, true);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Official catalog status unknown")
+    );
     assert_eq!(
         fs::read(layout.destination.join("version.txt")).unwrap(),
         [1]
@@ -623,10 +645,10 @@ export default class Fixture extends Extension {
     }
     // Stop after the actual exchange, before registry commit.
     assert!(registry.pending_intent().unwrap().is_some());
-    run(&["recover", "--dry-run"], b"", true);
-    run(&["recover"], b"n\n", true);
+    run(&["recover", "--dry-run"], b"", true, true);
+    run(&["recover"], b"n\n", true, true);
     assert!(registry.pending_intent().unwrap().is_some());
-    run(&["recover"], b"y\n", true);
+    run(&["recover"], b"y\n", true, true);
     assert!(registry.pending_intent().unwrap().is_none());
     assert_eq!(registry.list().unwrap(), vec![intent.after]);
     assert_eq!(
