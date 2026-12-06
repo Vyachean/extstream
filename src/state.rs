@@ -28,6 +28,7 @@ pub enum StateError {
     Invalid(&'static str),
     Busy,
     AlreadyRegistered,
+    PortableConflict(ExtensionUuid),
     NotRegistered,
     Durability(io::Error),
 }
@@ -41,6 +42,12 @@ impl fmt::Display for StateError {
             Self::Busy => f.write_str("Source registry is busy; try again"),
             Self::AlreadyRegistered => {
                 f.write_str("UUID is already registered; remove it explicitly first")
+            }
+            Self::PortableConflict(uuid) => {
+                write!(
+                    f,
+                    "Portable source conflicts with local UUID {uuid}; no sources imported"
+                )
             }
             Self::NotRegistered => f.write_str("UUID is not registered"),
             Self::Durability(error) => write!(
@@ -240,6 +247,9 @@ impl PortableConfig {
     pub fn encode(&self) -> Result<Vec<u8>, StateError> {
         self.validate()?;
         let mut bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() as u64 >= MAX_PORTABLE_BYTES {
+            bytes = serde_json::to_vec(self)?;
+        }
         bytes.push(b'\n');
         if bytes.len() as u64 > MAX_PORTABLE_BYTES {
             return Err(StateError::Invalid(
@@ -267,6 +277,19 @@ impl PortableConfig {
         .validate()
     }
 
+    /// Select one proposal without changing the original file. The complete
+    /// input must already have passed structural validation.
+    pub fn select(&mut self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        self.validate()?;
+        if !self.sources.iter().any(|entry| &entry.uuid == uuid) {
+            return Err(StateError::Invalid(
+                "Selected UUID is not in portable configuration",
+            ));
+        }
+        self.sources.retain(|entry| &entry.uuid == uuid);
+        Ok(())
+    }
+
     /// Exact portable identity match is a no-op, even for a locally adopted
     /// or installed source. A different pin for the same UUID blocks import.
     pub fn new_sources(&self, current: &[Source]) -> Result<Vec<Source>, StateError> {
@@ -275,9 +298,7 @@ impl PortableConfig {
         for entry in &self.sources {
             if let Some(existing) = current.iter().find(|source| source.uuid == entry.uuid) {
                 if PortableSource::from(existing) != *entry {
-                    return Err(StateError::Invalid(
-                        "Portable source conflicts with local UUID",
-                    ));
+                    return Err(StateError::PortableConflict(entry.uuid.clone()));
                 }
             } else {
                 additions.push(entry.proposal());
@@ -340,6 +361,16 @@ impl Registry {
         crate::gnome::check_background_directory(&registry.directory)
             .map_err(|_| StateError::Invalid("Untrusted or overlapping background directory"))?;
         Ok(registry)
+    }
+
+    /// Re-establish the canonical, non-overlapping state path after review.
+    pub fn recheck_tracking_directory(&self) -> Result<(), StateError> {
+        if Self::open_background()?.directory != self.directory {
+            return Err(StateError::Invalid(
+                "Registry directory changed; review import again",
+            ));
+        }
+        Ok(())
     }
 
     /// Production mutation path: bind the lock and state to trusted,

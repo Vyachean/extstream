@@ -258,7 +258,19 @@ jobs:
           target/debug/extstream export > "$XDG_STATE_HOME/empty.json"
           printf 'n\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
           target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
-          printf 'y\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
+          printf 'y\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51 --uuid transcode-appsearch@vyachean.github.io
+          target/debug/extstream export | cmp "$XDG_STATE_HOME/sources.json" -
+          # Tampering with an otherwise valid pin must fail before writes.
+          python3 - "$XDG_STATE_HOME/sources.json" "$XDG_STATE_HOME/conflict.json" <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          data["sources"][0]["repository"]["owner_id"] += 1
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(data))
+          PY
+          if target/debug/extstream import "$XDG_STATE_HOME/conflict.json" 51; then
+            echo "Unexpected conflict acceptance"
+            exit 1
+          fi
           target/debug/extstream export | cmp "$XDG_STATE_HOME/sources.json" -
           cp "$XDG_STATE_HOME/extstream/state.json" "$XDG_STATE_HOME/before.json"
           target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51

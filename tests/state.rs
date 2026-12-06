@@ -609,7 +609,18 @@ fn portable_roundtrip_excludes_local_identity_and_preserves_existing_state() {
     );
     assert_eq!(decoded.new_sources(&[]).unwrap()[0].installed, None);
     first.repository.owner_id = 99.try_into().unwrap();
-    assert!(decoded.new_sources(&[first]).is_err());
+    assert!(matches!(
+        decoded.new_sources(std::slice::from_ref(&first)),
+        Err(StateError::PortableConflict(uuid)) if uuid == first.uuid
+    ));
+    let mut selected = decoded;
+    assert!(
+        selected
+            .select(&"missing@example.org".parse().unwrap())
+            .is_err()
+    );
+    selected.select(&"two@example.org".parse().unwrap()).unwrap();
+    assert_eq!(selected.new_sources(&[first]).unwrap().len(), 1);
 }
 
 #[test]
@@ -659,6 +670,17 @@ fn portable_import_is_atomic_and_refuses_stale_snapshot_or_local_identity() {
         Err(StateError::Busy)
     ));
     drop(guard);
+    // A pending intent (including an unreadable or incomplete one) blocks
+    // import even when no other process currently holds the registry lock.
+    let intent = temp.0.join("extstream/intent.json");
+    private_write(&intent, b"unrecognized pending intent");
+    assert!(
+        registry
+            .import_verified(&snapshot, std::slice::from_ref(&second))
+            .is_err()
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
+    fs::remove_file(intent).unwrap();
     let mut invalid = third.clone();
     invalid.installed = Some(InstalledIdentity {
         path: "/home/local/three@example.org".into(),

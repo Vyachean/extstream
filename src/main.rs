@@ -27,7 +27,7 @@ Usage:
   extstream recover [--dry-run]
   extstream list
   extstream export
-  extstream import <JSON> [GNOME_MAJOR]
+  extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream check [UUID]
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
@@ -50,9 +50,17 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
         [arg] if arg == "export" => run(export_sources()),
-        [command, path] if command == "import" => run(import_sources(Path::new(path), None)),
+        [command, path] if command == "import" => {
+            run(import_sources(Path::new(path), None, None))
+        }
         [command, path, major] if command == "import" => {
-            run(import_sources(Path::new(path), Some(major)))
+            run(import_sources(Path::new(path), Some(major), None))
+        }
+        [command, path, option, uuid] if command == "import" && option == "--uuid" => {
+            run(import_sources(Path::new(path), None, Some(uuid)))
+        }
+        [command, path, major, option, uuid] if command == "import" && option == "--uuid" => {
+            run(import_sources(Path::new(path), Some(major), Some(uuid)))
         }
         [arg] if arg == "check" => run(check_sources(None)),
         [arg] if arg == "background-check" => {
@@ -295,8 +303,15 @@ fn export_sources() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn import_sources(path: &Path, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
-    let config = PortableConfig::decode(&read_bounded_file(path, MAX_PORTABLE_BYTES)?)?;
+fn import_sources(
+    path: &Path,
+    major: Option<&OsStr>,
+    uuid: Option<&OsStr>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = PortableConfig::decode(&read_bounded_file(path, MAX_PORTABLE_BYTES)?)?;
+    if let Some(uuid) = uuid {
+        config.select(&parse(uuid).ok_or("Invalid extension UUID")?)?;
+    }
     let registry = Registry::open_background()?;
     let current = registry.list()?;
     let additions = config.new_sources(&current)?;
@@ -345,8 +360,11 @@ fn import_sources(path: &Path, major: Option<&OsStr>) -> Result<(), Box<dyn std:
         github::recheck_registered_identity(source)?;
         require_catalog_absence(&source.uuid)?;
     }
-    let writer = Registry::open_background()?;
-    writer.import_verified(&current, &additions)?;
+    // Use the same canonical registry path as the reviewed snapshot. Recheck
+    // the configured path before committing; a changed alias must not redirect
+    // the approved import to a different registry, even if both are empty.
+    registry.recheck_tracking_directory()?;
+    registry.import_verified(&current, &additions)?;
     println!(
         "Registered {} source(s). No extensions were installed.",
         additions.len()

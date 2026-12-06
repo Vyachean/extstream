@@ -153,6 +153,14 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
     let result = command().arg("import").arg(&config).output().unwrap();
     assert!(result.status.success(), "{result:?}");
     assert!(!root.join("state").exists());
+    let result = command()
+        .arg("import")
+        .arg(&config)
+        .args(["--uuid", "missing@example.org"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!root.join("state").exists());
     fs::write(&config, b"{invalid").unwrap();
     assert!(
         !command()
