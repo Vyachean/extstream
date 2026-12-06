@@ -396,13 +396,10 @@ fn install_source(
     layout.check_workspace(&uuid)?;
     let status = gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?;
     println!("Installed identity: {status}");
-    if let Some(installed) = &source.installed {
-        println!("Installed fingerprint: {}", installed.fingerprint);
-        println!("Installed asset provenance: {:?}", installed.asset);
-        if installed.asset.is_none() {
-            println!("Installed files were adopted; release provenance is unverified.");
-        }
-    }
+    println!(
+        "Recorded installation: {}",
+        format_installed_identity(source.installed.as_ref())
+    );
     println!("Previous tree location: {:?}", layout.previous(&uuid));
     let expected = if update {
         gnome::InstalledStatus::Matches
@@ -424,8 +421,11 @@ fn install_source(
     println!("Accepted baseline: {:?}", source.release_tag);
     println!("Verified candidate: {:?}", verified.release_tag);
     println!(
-        "Asset: {:?}; SHA-256: {}",
-        verified.asset_name, target.accepted_asset.digest
+        "Asset: {:?}; release ID {}; asset ID {}; SHA-256: {}",
+        verified.asset_name,
+        target.accepted_asset.release_id,
+        target.accepted_asset.asset_id,
+        target.accepted_asset.digest
     );
     println!(
         "GNOME major: {major}; destination: {:?}",
@@ -512,13 +512,14 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
         &layout.staging(&uuid).join("candidate"),
         &previous,
     )?;
-    let installed = intent
-        .after
-        .installed
-        .as_ref()
-        .ok_or("No previous identity")?;
-    println!("Rollback target fingerprint: {}", installed.fingerprint);
-    println!("Rollback target provenance: {:?}", installed.asset);
+    println!(
+        "Current: {}",
+        format_installed_identity(intent.before.installed.as_ref())
+    );
+    println!(
+        "Rollback target: {}",
+        format_installed_identity(intent.after.installed.as_ref())
+    );
     if dry_run {
         println!("Dry run only; no extension files or tracking state changed.");
         return Ok(());
@@ -569,11 +570,11 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     );
     println!(
         "Before: {}",
-        recovery_identity(intent.before.installed.as_ref())
+        format_installed_identity(intent.before.installed.as_ref())
     );
     println!(
         "Target: {}",
-        recovery_identity(intent.after.installed.as_ref())
+        format_installed_identity(intent.after.installed.as_ref())
     );
     if action == Recovery::Conflict {
         return Err("Transaction identity conflict; preserve all trees".into());
@@ -609,8 +610,8 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     complete_transaction(&guard, &intent, &layout, major)
 }
 
-// The accepted source pin can differ from the actual rollback target.
-fn recovery_identity(identity: Option<&extstream::state::InstalledIdentity>) -> String {
+// Recorded tree provenance is distinct from the accepted source pin.
+fn format_installed_identity(identity: Option<&extstream::state::InstalledIdentity>) -> String {
     let Some(identity) = identity else {
         return "No recorded installation".into();
     };
@@ -762,13 +763,16 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
         );
         if let Some(installed) = &source.installed {
             println!("  Recorded installed path: {:?}", installed.path);
-            println!("  Local fingerprint: {}", installed.fingerprint);
-            if installed.asset.is_none() {
-                println!("  Adopted local files; release provenance unverified");
-            }
+            println!(
+                "  Installed: {}",
+                format_installed_identity(Some(installed))
+            );
         }
         if let Some(previous) = &source.previous {
-            println!("  Previous fingerprint: {}", previous.fingerprint);
+            println!(
+                "  Previous: {}",
+                format_installed_identity(Some(previous))
+            );
         }
     }
     Ok(())
@@ -1075,14 +1079,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recovery_identity_distinguishes_adopted_and_verified_trees() {
+    fn format_installed_identity_distinguishes_adopted_and_verified_trees() {
         let mut identity = extstream::state::InstalledIdentity {
             path: "/home/test/extension".into(),
             fingerprint: Sha256Digest::from_bytes([1; 32]),
             asset: None,
         };
-        assert_eq!(recovery_identity(None), "No recorded installation");
-        let adopted = recovery_identity(Some(&identity));
+        assert_eq!(format_installed_identity(None), "No recorded installation");
+        let adopted = format_installed_identity(Some(&identity));
         assert!(adopted.contains("release provenance unverified"));
         assert!(adopted.contains(&identity.fingerprint.to_string()));
         let asset = AssetIdentity {
@@ -1091,7 +1095,7 @@ mod tests {
             digest: Sha256Digest::from_bytes([2; 32]),
         };
         identity.asset = Some(asset);
-        let verified = recovery_identity(Some(&identity));
+        let verified = format_installed_identity(Some(&identity));
         assert!(verified.contains("release ID 7; asset ID 8"));
         assert!(verified.contains(&identity.fingerprint.to_string()));
         assert!(verified.contains(&asset.digest.to_string()));
