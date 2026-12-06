@@ -88,6 +88,8 @@ jobs:
           persist-credentials: false
       - run: cargo +stable build --locked
       - name: Verify two pinned upstream release bundles through Extstream
+        env:
+          EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
         run: |
           target/debug/extstream verify-release https://github.com/Vyachean/gnome-extension-transcode-searchapp 1238782084 66068072 470984917 839934070 sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19 transcode-appsearch@vyachean.github.io 51
           target/debug/extstream verify-release https://github.com/ubuntu/gnome-shell-extension-appindicator 8378160 4604537 393482661 580677086 sha256:f2b17c7c5590f729853cd353f20a9e59b6e0c32e9c0a561976e09f5a97487730 appindicatorsupport@rgcjonas.gmail.com 51
@@ -101,6 +103,8 @@ jobs:
           persist-credentials: false
       - run: cargo +stable build --locked
       - name: Register and forget a real source in isolated state
+        env:
+          EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
         run: |
           export XDG_STATE_HOME="$(mktemp -d)"
           trap 'rm -rf "$XDG_STATE_HOME"' EXIT
@@ -123,9 +127,23 @@ jobs:
           persist-credentials: false
       - run: cargo +stable build --locked
       - name: Live read-only discovery
+        env:
+          EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
         run: |
           target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp
           target/debug/extstream discover https://github.com/ubuntu/gnome-shell-extension-appindicator
+      - name: Anonymous discovery smoke test
+        run: |
+          # Keep the anonymous path exercised without making a shared IP quota
+          # a release blocker. All other failures remain fatal.
+          if env -u EXTSTREAM_GITHUB_TOKEN target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp > "$RUNNER_TEMP/anonymous.out" 2> "$RUNNER_TEMP/anonymous.err"; then
+            cat "$RUNNER_TEMP/anonymous.out"
+          elif grep -Fx 'GitHub API rate limit reached; stop checking and retry later' "$RUNNER_TEMP/anonymous.err"; then
+            echo "::warning::Anonymous GitHub quota exhausted; authenticated discovery remains mandatory"
+          else
+            cat "$RUNNER_TEMP/anonymous.err" >&2
+            exit 1
+          fi
       - name: Verify exact UUID catalog lookup
         run: |
           target/debug/extstream catalog-status appindicatorsupport@rgcjonas.gmail.com | grep -F ': listed in official GNOME catalog'

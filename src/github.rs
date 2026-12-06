@@ -6,7 +6,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use serde::Deserialize;
-use ureq::http::Uri;
+use ureq::http::{HeaderValue, Uri};
 
 use crate::package::{self, MAX_ARCHIVE_BYTES, PackageError, PackageInfo};
 use crate::source::{
@@ -434,19 +434,60 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
     get_with_quota(agent, url, None)
 }
 
+// Only an explicitly supplied token may be used, and only for the fixed API
+// origin. No GitHub CLI credentials, config files, or generic token variables.
+fn api_authorization(
+    url: &str,
+    token: Option<&str>,
+) -> Result<Option<HeaderValue>, DiscoveryError> {
+    let uri: Uri = url
+        .parse()
+        .map_err(|_| DiscoveryError::Invalid("Invalid API URL"))?;
+    if uri.scheme_str() != Some("https")
+        || uri.authority().map(|authority| authority.as_str()) != Some("api.github.com")
+    {
+        return Ok(None);
+    }
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Ok(None);
+    };
+    if token.len() > 4096 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(DiscoveryError::Invalid("Invalid EXTSTREAM_GITHUB_TOKEN"));
+    }
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| DiscoveryError::Invalid("Invalid EXTSTREAM_GITHUB_TOKEN"))?;
+    value.set_sensitive(true);
+    Ok(Some(value))
+}
+
+fn configured_authorization(url: &str) -> Result<Option<HeaderValue>, DiscoveryError> {
+    let token = match std::env::var("EXTSTREAM_GITHUB_TOKEN") {
+        Ok(token) => Some(token),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(DiscoveryError::Invalid("Invalid EXTSTREAM_GITHUB_TOKEN"));
+        }
+    };
+    api_authorization(url, token.as_deref())
+}
+
 fn get_with_quota(
     agent: &ureq::Agent,
     url: &str,
     remaining: Option<&mut Option<u32>>,
 ) -> Result<Vec<u8>, DiscoveryError> {
-    let mut response = agent
+    let mut request = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header(
             "User-Agent",
             concat!("extstream/", env!("CARGO_PKG_VERSION")),
-        )
+        );
+    if let Some(authorization) = configured_authorization(url)? {
+        request = request.header("Authorization", authorization);
+    }
+    let mut response = request
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     if let Some(remaining) = remaining {
@@ -609,14 +650,18 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
     if size == 0 || size > MAX_ARCHIVE_BYTES {
         return Err(DiscoveryError::Invalid("Invalid asset size"));
     }
-    let mut response = agent
+    let mut request = agent
         .get(url)
         .header("Accept", "application/octet-stream")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header(
             "User-Agent",
             concat!("extstream/", env!("CARGO_PKG_VERSION")),
-        )
+        );
+    if let Some(authorization) = configured_authorization(url)? {
+        request = request.header("Authorization", authorization);
+    }
+    let mut response = request
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     let code = response.status().as_u16();
@@ -699,6 +744,35 @@ mod tests {
             api_error(403, &headers),
             DiscoveryError::RateLimited
         ));
+    }
+
+    #[test]
+    fn authorization_is_explicit_and_restricted_to_exact_api_origin() {
+        let url = "https://api.github.com/repos/owner/repo";
+        assert!(api_authorization(url, None).unwrap().is_none());
+        assert!(api_authorization(url, Some("")).unwrap().is_none());
+        let header = api_authorization(url, Some("test_token_123"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.to_str().unwrap(), "Bearer test_token_123");
+        assert!(header.is_sensitive());
+        for other in [
+            "https://release-assets.githubusercontent.com/path",
+            "https://objects.githubusercontent.com/path",
+            "https://api.github.com.evil.test/path",
+            "https://api.github.com@evil.test/path",
+            "https://evil@api.github.com/path",
+            "https://api.github.com:443/path",
+            "http://api.github.com/path",
+            "http://127.0.0.1:1234/path",
+            "https://extensions.gnome.org/path",
+        ] {
+            assert!(api_authorization(other, Some("test_token")).unwrap().is_none());
+        }
+        for bad in ["token with space", "token\n", "токен"] {
+            assert!(api_authorization(url, Some(bad)).is_err());
+        }
+        assert!(api_authorization(url, Some(&"x".repeat(4097))).is_err());
     }
 
     #[test]
