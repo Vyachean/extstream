@@ -461,6 +461,7 @@ fn install_source(
         &layout.staging(&uuid),
         &layout.previous(&uuid),
     )?;
+    check_compatible_tree(&intent.candidate, &uuid, major)?;
     authorize_layout(&uuid, &layout, major, false)?;
     transaction::begin(&guard, &intent)?;
     complete_transaction(&guard, &intent, &layout, major)

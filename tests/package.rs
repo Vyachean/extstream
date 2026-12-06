@@ -83,6 +83,21 @@ fn rejects_missing_metadata_or_entrypoint_and_invalid_metadata() {
     }
 }
 
+#[test]
+fn validates_optional_version_fields_before_staging() {
+    for (fields, valid) in [
+        (r#","version":1,"version-name":"1.2.0""#, true),
+        (r#","version":null,"version-name":null"#, true),
+        (r#","version":"1.2.0""#, false),
+        (r#","version-name":42"#, false),
+        (r#","version":1,"version":2"#, false),
+    ] {
+        let metadata = format!("{}{fields}}}", META.strip_suffix('}').unwrap());
+        let bytes = basic(&metadata);
+        assert_eq!(validate(&bytes, digest(&bytes), &uuid(), 51).is_ok(), valid);
+    }
+}
+
 fn replace_name(bytes: &mut [u8], old: &[u8], new: &[u8]) {
     assert_eq!(old.len(), new.len());
     let positions: Vec<_> = bytes

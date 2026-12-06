@@ -48,7 +48,7 @@ Example metadata:
 }
 ```
 
-The required fields are `uuid`, nonblank `name` and `description`, and `shell-version` with an exact string for the intended stable GNOME major. The validator accepts majors 45 and later, but that does not establish Extstream host support for all of them. Only declare versions you actually support. `version-name` is recommended; Extstream orders releases by their GitHub tags, not by this field.
+The required fields are `uuid`, nonblank `name` and `description`, and `shell-version` with an exact string for the intended stable GNOME major. The validator accepts majors 45 and later, but that does not establish Extstream host support for all of them. Only declare versions you actually support. If present, `version` must be numeric and `version-name` a string (null is treated as absent). `version-name` is recommended; Extstream orders releases by their GitHub tags, not by this field.
 
 For GSettings, include the source `*.gschema.xml` files in the root `schemas/` directory, and any required `*.enums.xml` or `*.gschema.override` inputs. In the development installer, the host compiler rebuilds `gschemas.compiled` with strict validation. A compiled-only schema bundle is rejected. Validate schemas in your own build, for example with `glib-compile-schemas --strict schemas/` when the directory contains schemas.
 

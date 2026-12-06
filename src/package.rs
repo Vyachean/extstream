@@ -78,6 +78,12 @@ struct Metadata {
     description: String,
     #[serde(rename = "shell-version")]
     shell_versions: Vec<String>,
+    // The installed-tree diagnostic also parses these optional fields.
+    // Reject incompatible types before a package can create an intent.
+    #[serde(rename = "version")]
+    _version: Option<serde_json::Number>,
+    #[serde(rename = "version-name")]
+    _version_name: Option<String>,
 }
 
 /// Validate a package against an explicitly chosen digest, UUID and stable
