@@ -42,6 +42,8 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 
 ## Roadmap
 
+Track the remaining implementation and release gates in the [completion checklist for stable CLI 1.0](completion-checklist.md).
+
 ### 0.1 — Core CLI
 
 Implement GitHub release discovery, source registration and archive validation first. Gate the installation and recovery backend on the integration experiments in [GNOME integration](gnome-integration.md). Test failures, malicious archives and interrupted operations before distributing the first release.
