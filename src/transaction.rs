@@ -273,6 +273,8 @@ fn move_tree(
     } else {
         RenameFlags::RENAME_NOREPLACE
     };
+    #[cfg(test)]
+    crate::faults::hit("tree-rename")?;
     renameat2(
         &from_dir,
         from.file_name()
@@ -283,7 +285,11 @@ fn move_tree(
         flag,
     )
     .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+    #[cfg(test)]
+    crate::faults::hit("tree-source-sync")?;
     from_dir.sync_all()?;
+    #[cfg(test)]
+    crate::faults::hit("tree-target-sync")?;
     to_dir.sync_all()?;
     Ok(())
 }
@@ -505,7 +511,11 @@ pub fn advance(
             if observe_tree(candidate)? != Some(expected) {
                 return Err("Superseded tree changed".into());
             }
+            #[cfg(test)]
+            crate::faults::hit("superseded-remove")?;
             fs::remove_dir_all(candidate)?;
+            #[cfg(test)]
+            crate::faults::hit("superseded-sync")?;
             open_parent(candidate)?.sync_all()?;
         }
         Recovery::Finish => guard.finish(observed)?,
@@ -710,5 +720,107 @@ mod tests {
         move_tree(&first, &second, old, Some(new)).unwrap();
         assert_eq!(observe_tree(&first).unwrap(), Some(new));
         assert_eq!(observe_tree(&second).unwrap(), Some(old));
+    }
+
+    #[test]
+    fn injected_io_failures_recover_without_losing_live_or_backup() {
+        use crate::state::Registry;
+        use std::os::unix::fs::DirBuilderExt;
+
+        for point in [
+            "intent-write",
+            "intent-file-sync",
+            "intent-rename",
+            "intent-dir-sync",
+            "tree-rename",
+            "tree-source-sync",
+            "tree-target-sync",
+            "state-write",
+            "state-file-sync",
+            "state-rename",
+            "state-dir-sync",
+            "superseded-remove",
+            "superseded-sync",
+            "intent-remove",
+            "intent-final-sync",
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "extstream-fault-{}-{point}",
+                std::process::id()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let registry = Registry::new(root.join("state")).unwrap();
+            let mut current = source(None);
+            registry.add(current.clone()).unwrap();
+            let destination = root.join(current.uuid.as_str());
+            let candidate = root.join("candidate");
+            let previous = root.join("previous");
+            for version in 1..=3_u8 {
+                fs::create_dir(&candidate).unwrap();
+                fs::write(candidate.join("version"), [version]).unwrap();
+                let mut after = current.clone();
+                after.previous = current.installed.clone();
+                after.installed = Some(InstalledIdentity {
+                    path: destination.clone(),
+                    fingerprint: observe_tree(&candidate).unwrap().unwrap(),
+                    asset: Some(after.accepted_asset),
+                });
+                let intent = Intent {
+                    operation: Operation::Replace,
+                    before: current.clone(),
+                    after: after.clone(),
+                    candidate: candidate.clone(),
+                    previous: previous.clone(),
+                };
+                if version == 3 {
+                    crate::faults::arm(point);
+                }
+                {
+                    let guard = registry.transaction().unwrap();
+                    if begin(&guard, &intent).is_err() {
+                        assert_eq!(version, 3);
+                        assert!(crate::faults::consumed(), "{point}");
+                    }
+                }
+                // A failed journal publication may leave only a temp file.
+                // The recognized candidate remains available for a retry.
+                if registry.pending_intent().unwrap().is_none() {
+                    let guard = registry.transaction().unwrap();
+                    begin(&guard, &intent).unwrap();
+                }
+                for _ in 0..8 {
+                    let reopened = Registry::new(root.join("state")).unwrap();
+                    let guard = reopened.transaction().unwrap();
+                    if guard.pending().unwrap().is_none() {
+                        break;
+                    }
+                    match advance(&guard, true) {
+                        Ok(_) => {}
+                        Err(error) => {
+                            assert_eq!(version, 3, "{point}: {error}");
+                            assert!(crate::faults::consumed(), "{point}: {error}");
+                            assert!(destination.is_dir());
+                            assert!(previous.is_dir());
+                        }
+                    }
+                }
+                assert!(registry.pending_intent().unwrap().is_none(), "{point}");
+                assert_eq!(registry.list().unwrap(), vec![after.clone()], "{point}");
+                assert_eq!(fs::read(destination.join("version")).unwrap(), [version]);
+                if version > 1 {
+                    assert_eq!(fs::read(previous.join("version")).unwrap(), [version - 1]);
+                }
+                assert!(!candidate.exists());
+                current = after;
+            }
+            assert!(crate::faults::consumed(), "{point} not exercised");
+        }
     }
 }

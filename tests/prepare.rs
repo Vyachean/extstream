@@ -478,7 +478,6 @@ fn preparation_preserves_nonempty_staging_without_an_intent() {
     assert!(!staging.join("candidate").exists());
 }
 
-
 // This runs only in a disposable, real PAM/logind login created by CI.
 // The helper seeds local verified fixture identities; actual rollback and
 // recovery must use the unmodified production CLI and its normal host gate.
@@ -597,7 +596,10 @@ fn host_tty_rollback_and_recover() {
     run(&["rollback", uuid.as_str()], b"n\n", true);
     assert_eq!(registry.list().unwrap(), vec![source.clone()]);
     run(&["rollback", uuid.as_str()], b"y\n", true);
-    assert_eq!(fs::read(layout.destination.join("version.txt")).unwrap(), [1]);
+    assert_eq!(
+        fs::read(layout.destination.join("version.txt")).unwrap(),
+        [1]
+    );
     assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [2]);
     let rolled_back = registry.list().unwrap().pop().unwrap();
     let intent = rollback_intent(&rolled_back, &candidate, &previous).unwrap();
@@ -614,7 +616,10 @@ fn host_tty_rollback_and_recover() {
     run(&["recover"], b"y\n", true);
     assert!(registry.pending_intent().unwrap().is_none());
     assert_eq!(registry.list().unwrap(), vec![intent.after]);
-    assert_eq!(fs::read(layout.destination.join("version.txt")).unwrap(), [2]);
+    assert_eq!(
+        fs::read(layout.destination.join("version.txt")).unwrap(),
+        [2]
+    );
     assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [1]);
     assert_eq!(enabled(), before_settings);
 }

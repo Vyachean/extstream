@@ -420,11 +420,35 @@ impl Registry {
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-write"
+        } else {
+            "state-write"
+        })?;
         file.write_all(bytes)?;
         file.write_all(b"\n")?;
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-file-sync"
+        } else {
+            "state-file-sync"
+        })?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-rename"
+        } else {
+            "state-rename"
+        })?;
         fs::rename(&temp, &target)?;
+        #[cfg(test)]
+        crate::faults::hit(if name == "intent.json" {
+            "intent-dir-sync"
+        } else {
+            "state-dir-sync"
+        })?;
         File::open(&self.directory)
             .and_then(|directory| directory.sync_all())
             .map_err(StateError::Durability)?;
@@ -509,7 +533,11 @@ impl RegistryTransaction<'_> {
         // Re-sync the registry directory before removing a recovery record,
         // including after a prior state replacement with uncertain durability.
         File::open(&self.registry.directory)?.sync_all()?;
+        #[cfg(test)]
+        crate::faults::hit("intent-remove")?;
         fs::remove_file(self.registry.directory.join("intent.json"))?;
+        #[cfg(test)]
+        crate::faults::hit("intent-final-sync")?;
         File::open(&self.registry.directory)
             .and_then(|directory| directory.sync_all())
             .map_err(StateError::Durability)?;

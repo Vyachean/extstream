@@ -22,6 +22,16 @@ set -euo pipefail
 export EXTSTREAM_HOST_TEST_BINARY="$HOME/extstream"
 loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p TTY
 systemctl --user is-system-running || true
+# Explicitly establish the same XDG environment in this disposable login and
+# its real user manager. Do not alter the production authorization checks.
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state"
+export XDG_DATA_DIRS=/usr/local/share:/usr/share
+systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS
+if XDG_DATA_HOME="$HOME/conflicting-data" "$HOME/extstream" rollback test@example.org; then
+    echo "Unexpected authorization with mismatched XDG environment"
+    exit 1
+fi
 "$HOME/host-test" --ignored --exact host_tty_rollback_and_recover --nocapture
 touch "$HOME/host-test-passed"
 exit 0

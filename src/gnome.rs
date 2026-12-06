@@ -436,9 +436,12 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
         }
         let local = std::env::var_os(key);
         if local.as_deref() != value {
-            return Err(DiagnosticError(
-                "TTY and systemd user manager XDG/HOME environments differ",
-            ));
+            return Err(DiagnosticError(match key {
+                "HOME" => "TTY and systemd user manager HOME differ",
+                "XDG_DATA_HOME" => "TTY and systemd user manager XDG_DATA_HOME differ",
+                "XDG_DATA_DIRS" => "TTY and systemd user manager XDG_DATA_DIRS differ",
+                _ => "TTY and systemd user manager XDG_STATE_HOME differ",
+            }));
         }
     }
     let mut child = Command::new("/usr/bin/timeout")
@@ -513,11 +516,13 @@ fn local_tty_session() -> Result<bool, DiagnosticError> {
     let kind = property("Type")?;
     let remote = property("Remote")?;
     let tty = property("TTY")?;
-    Ok(variant(single_reply(&kind, "v")?, "s")?.as_str() == Some("tty")
-        && variant(single_reply(&remote, "v")?, "b")?.as_bool() == Some(false)
-        && variant(single_reply(&tty, "v")?, "s")?
-            .as_str()
-            .is_some_and(|tty| !tty.is_empty()))
+    Ok(
+        variant(single_reply(&kind, "v")?, "s")?.as_str() == Some("tty")
+            && variant(single_reply(&remote, "v")?, "b")?.as_bool() == Some(false)
+            && variant(single_reply(&tty, "v")?, "s")?
+                .as_str()
+                .is_some_and(|tty| !tty.is_empty()),
+    )
 }
 
 fn parse_shell_version(reply: &Value) -> Result<String, DiagnosticError> {

@@ -106,6 +106,18 @@ jobs:
             exit 1
           fi
 
+  filesystems:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install filesystem tooling
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends btrfs-progs e2fsprogs
+      - name: Test real ext4 and btrfs mounts
+        run: bash scripts/test-filesystems.sh
+
   gnome_wayland:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
