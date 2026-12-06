@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
+use std::io::Read;
 use std::process::ExitCode;
 
-use extstream::github;
-use extstream::source::RepositoryUrl;
+use extstream::{github, package};
+use extstream::source::{ExtensionUuid, RepositoryUrl, Sha256Digest};
 
 const USAGE: &str = "Usage: extstream <inspect-source|discover> <https://github.com/OWNER/REPOSITORY>\n\
                     inspect-source: validate URL locally\n\
-                    discover: inspect the latest stable GitHub release; no installation";
+                    discover: inspect the latest stable GitHub release; no installation\n\
+                    verify-package <ZIP> <sha256:DIGEST> <UUID> <GNOME_MAJOR>: read-only validation";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -55,6 +57,36 @@ fn main() -> ExitCode {
                     println!(
                         "Candidates only: archive contents and integrity have not been verified."
                     );
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [command, path, digest, uuid, major] if command == "verify-package" => {
+            let parameters = (
+                digest.to_str().and_then(|s| s.parse::<Sha256Digest>().ok()),
+                uuid.to_str().and_then(|s| s.parse::<ExtensionUuid>().ok()),
+                major.to_str().and_then(|s| s.parse::<u32>().ok()),
+            );
+            let (Some(digest), Some(uuid), Some(major)) = parameters else {
+                eprintln!("Invalid digest, UUID or GNOME major.");
+                return ExitCode::from(2);
+            };
+            let mut bytes = Vec::new();
+            let result = std::fs::File::open(path).and_then(|file| {
+                file.take(package::MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes)
+            });
+            if let Err(error) = result {
+                eprintln!("Cannot read ZIP: {error}");
+                return ExitCode::FAILURE;
+            }
+            match package::validate(&bytes, digest, &uuid, major) {
+                Ok(info) => {
+                    println!("Validated package {:?} ({}, {} entries, {} expanded bytes)", info.name, info.uuid, info.entries, info.expanded_bytes);
+                    println!("Digest matches; publisher authenticity and extension code safety are not established.");
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
