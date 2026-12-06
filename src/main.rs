@@ -19,6 +19,7 @@ Usage:
   extstream verify-package <ZIP> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream add <GITHUB_URL> [GNOME_MAJOR]
+  extstream adopt <UUID>
   extstream list
   extstream check [UUID]
   extstream catalog-status <UUID>
@@ -26,7 +27,7 @@ Usage:
   extstream remove <UUID>
   extstream --version
 
-Only add/remove change local tracking state. No command installs an extension.\nGitHub URLs must be HTTPS repository URLs.
+Only add/adopt/remove change local tracking state. No command installs an extension.\nGitHub URLs must be HTTPS repository URLs.
 verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 fn main() -> ExitCode {
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         [arg] if arg == "doctor" => run(doctor(None)),
         [command, uuid] if command == "doctor" => run(doctor(Some(uuid))),
         [command, uuid] if command == "remove" => run(remove_source(uuid)),
+        [command, uuid] if command == "adopt" => run(adopt_source(uuid)),
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
         [arg] if arg == "--version" => {
@@ -309,6 +311,43 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let registry = Registry::open_default()?;
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered; add its upstream source first")?;
+    if source.installed.is_some() {
+        return Err("Installed identity already recorded; refusing to replace it".into());
+    }
+    let major = gnome::stable_major(&gnome::shell_version()?)
+        .ok_or("Stable GNOME major not established")?;
+    let verified = github::inspect_release(&source.repository, source.accepted_asset, major)?;
+    if verified.package.uuid != uuid
+        || verified.release_tag != source.release_tag
+        || verified.asset_name != source.asset_name
+    {
+        return Err("Accepted upstream release identity changed".into());
+    }
+    let identity = gnome::adoption_snapshot(&uuid)?;
+    println!("Registered upstream: {}", source.repository.url);
+    println!("Installed path: {:?}", identity.path);
+    println!("Local fingerprint: {}", identity.fingerprint);
+    println!("Local files are NOT verified to originate from the accepted release.");
+    if !prompt("Adopt this local snapshot for tracking? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; no installed identity recorded.");
+        return Ok(());
+    }
+    if gnome::adoption_snapshot(&uuid)? != identity {
+        return Err("Installed files changed; review adoption again".into());
+    }
+    registry.adopt(&source, identity)?;
+    println!("Local installed identity recorded. No extension files or settings changed.");
+    Ok(())
+}
+
 fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     let sources = Registry::open_default()?.list()?;
     if sources.is_empty() {
@@ -319,6 +358,13 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
             "{} — {} — {:?} / {:?}",
             source.uuid, source.repository.url, source.release_tag, source.asset_name
         );
+        if let Some(installed) = &source.installed {
+            println!("  Recorded installed path: {:?}", installed.path);
+            println!("  Local fingerprint: {}", installed.fingerprint);
+            if installed.asset.is_none() {
+                println!("  Adopted local files; release provenance unverified");
+            }
+        }
     }
     Ok(())
 }

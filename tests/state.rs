@@ -234,3 +234,31 @@ fn installed_identity_is_separate_and_registration_cannot_set_it() {
     private_write(&temp.state(), &serde_json::to_vec(&new).unwrap());
     assert!(registry.list().is_err());
 }
+
+#[test]
+fn adoption_preserves_baseline_and_refuses_stale_or_already_managed_source() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let source = source("one@example.org");
+    registry.add(source.clone()).unwrap();
+    let identity = InstalledIdentity {
+        path: temp.0.join("one@example.org"),
+        fingerprint: Sha256Digest::from_bytes([7; 32]),
+        asset: None,
+    };
+    let mut stale = source.clone();
+    stale.release_tag = "v2".into();
+    assert!(registry.adopt(&stale, identity.clone()).is_err());
+    let mut false_provenance = identity.clone();
+    false_provenance.asset = Some(source.accepted_asset);
+    assert!(registry.adopt(&source, false_provenance).is_err());
+    let mut wrong_path = identity.clone();
+    wrong_path.path = temp.0.join("wrong@example.org");
+    assert!(registry.adopt(&source, wrong_path).is_err());
+    assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+    registry.adopt(&source, identity.clone()).unwrap();
+    let mut expected = source.clone();
+    expected.installed = Some(identity.clone());
+    assert_eq!(registry.list().unwrap(), vec![expected]);
+    assert!(registry.adopt(&source, identity).is_err());
+}

@@ -2,7 +2,10 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 
-use extstream::gnome::{InstalledStatus, Presence, installed_metadata, installed_status, presence};
+use extstream::gnome::{
+    CatalogError, CatalogStatus, ExtensionPaths, InstalledStatus, Presence, RunningExtension,
+    check_ownership, installed_metadata, installed_status, presence,
+};
 use extstream::prepare::fingerprint_installed;
 use extstream::source::Sha256Digest;
 use extstream::state::InstalledIdentity;
@@ -20,6 +23,31 @@ fn disk_diagnostics_distinguish_missing_directory_and_symlink() {
     let _cleanup = Cleanup(root.clone());
     let uuid = "test@example.org".parse().unwrap();
     let path = root.join("test@example.org");
+    let paths = ExtensionPaths {
+        user: path.clone(),
+        system: vec![root.join("system")],
+        pending: vec![root.join("pending")],
+    };
+    let absent = Ok(CatalogStatus::NotFound);
+    assert!(check_ownership(&paths, absent, Ok(None)).is_ok());
+    assert!(check_ownership(&paths, Ok(CatalogStatus::Listed), Ok(None)).is_err());
+    assert!(check_ownership(&paths, Err(CatalogError), Ok(None)).is_err());
+    symlink(root.join("missing"), &paths.pending[0]).unwrap();
+    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(None)).is_err());
+    fs::remove_file(&paths.pending[0]).unwrap();
+    fs::create_dir(&paths.system[0]).unwrap();
+    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(None)).is_err());
+    fs::remove_dir(&paths.system[0]).unwrap();
+    let info = RunningExtension {
+        path: path.clone(),
+        system: false,
+        state: "active",
+        enabled: Some(true),
+        pending_update: None,
+        version: None,
+        version_name: None,
+    };
+    assert!(check_ownership(&paths, Ok(CatalogStatus::NotFound), Ok(Some(info))).is_err());
     assert_eq!(presence(&path).unwrap(), Presence::Missing);
     assert_eq!(
         installed_status(&path, &uuid, None).unwrap(),

@@ -406,6 +406,50 @@ pub fn presence(path: &Path) -> io::Result<Presence> {
     }
 }
 
+/// Refuse observed catalog, system or official-update conflicts. This is a
+/// snapshot of the resolved paths, not proof of a safe session or authority
+/// to replace files. Unknown I/O or remote status is an error, not absence.
+pub fn check_ownership(
+    paths: &ExtensionPaths,
+    catalog: Result<CatalogStatus, CatalogError>,
+    running: Result<Option<RunningExtension>, DiagnosticError>,
+) -> Result<(), DiagnosticError> {
+    match catalog {
+        Ok(CatalogStatus::NotFound) => {}
+        Ok(CatalogStatus::Listed) => return Err(DiagnosticError("UUID listed in official catalog")),
+        Err(_) => return Err(DiagnosticError("Official catalog status unknown")),
+    }
+    for path in paths.system.iter().chain(&paths.pending) {
+        if presence(path).map_err(|_| DiagnosticError("Cannot check conflict path"))?
+            != Presence::Missing
+        {
+            return Err(DiagnosticError("System extension or official pending update exists"));
+        }
+    }
+    if let Some(info) = running? {
+        if info.system || info.path != paths.user || info.pending_update != Some(false) {
+            return Err(DiagnosticError("Shell ownership, path or update flag conflicts or is unknown"));
+        }
+    }
+    Ok(())
+}
+
+/// Create a read-only snapshot for explicit adoption. Not a mutation gate.
+pub fn adoption_snapshot(uuid: &ExtensionUuid) -> Result<InstalledIdentity, DiagnosticError> {
+    let paths = ExtensionPaths::resolve(uuid)?;
+    check_ownership(&paths, catalog_status(uuid), running_extension(uuid))?;
+    let path = normalized_absolute(&paths.user)
+        .map_err(|_| DiagnosticError("Invalid installed path"))?;
+    installed_metadata(&path, uuid)?;
+    let fingerprint = fingerprint_installed(&path)
+        .map_err(|_| DiagnosticError("Cannot fingerprint installed tree"))?;
+    Ok(InstalledIdentity {
+        path,
+        fingerprint: crate::source::Sha256Digest::from_bytes(fingerprint),
+        asset: None,
+    })
+}
+
 /// Installed ownership diagnostics; never grants mutation permission.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InstalledStatus {
