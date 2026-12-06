@@ -6,6 +6,7 @@ pub mod package;
 pub mod prepare;
 pub mod source;
 pub mod state;
+pub mod transaction;
 
 use std::time::Duration;
 use ureq::tls::{RootCerts, TlsConfig};
