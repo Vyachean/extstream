@@ -23,6 +23,12 @@ jobs:
         run: |
           rustup update stable
           rustup component add --toolchain stable rustfmt clippy
+      - name: Formatting diagnostic
+        run: |
+          cargo +stable fmt
+          echo EXTSTREAM_FORMAT_BEGIN
+          git diff -- src tests
+          echo EXTSTREAM_FORMAT_END
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
@@ -82,6 +88,9 @@ jobs:
           test ! -e "$XDG_STATE_HOME/extstream/state.json"
           printf 'y\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
           target/debug/extstream list | grep -F 'transcode-appsearch@vyachean.github.io'
+          cp "$XDG_STATE_HOME/extstream/state.json" "$XDG_STATE_HOME/before.json"
+          target/debug/extstream check transcode-appsearch@vyachean.github.io | grep -F 'No release metadata changes'
+          cmp "$XDG_STATE_HOME/before.json" "$XDG_STATE_HOME/extstream/state.json"
           target/debug/extstream remove transcode-appsearch@vyachean.github.io
           target/debug/extstream list | grep -F 'No registered sources.'
 

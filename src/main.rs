@@ -20,6 +20,7 @@ Usage:
   extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream add <GITHUB_URL> [GNOME_MAJOR]
   extstream list
+  extstream check [UUID]
   extstream catalog-status <UUID>
   extstream remove <UUID>
   extstream --version
@@ -37,6 +38,8 @@ fn main() -> ExitCode {
     }
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
+        [arg] if arg == "check" => run(check_sources(None)),
+        [command, uuid] if command == "check" => run(check_sources(Some(uuid))),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [command, uuid] if command == "remove" => run(remove_source(uuid)),
         [command, url] if command == "add" => run(add_source(url, None)),
@@ -303,6 +306,56 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
             "{} — {} — {:?} / {:?}",
             source.uuid, source.repository.url, source.release_tag, source.asset_name
         );
+    }
+    Ok(())
+}
+
+
+fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sources = Registry::open_default()?.list()?;
+    if let Some(uuid) = uuid {
+        let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+        sources.retain(|source| source.uuid == uuid);
+        if sources.is_empty() {
+            return Err("UUID is not registered".into());
+        }
+    }
+    if sources.is_empty() {
+        println!("No registered sources.");
+        return Ok(());
+    }
+    let checker = github::Checker::new();
+    let mut failures = 0usize;
+    let mut checked = 0usize;
+    let mut candidates = 0usize;
+    for source in &sources {
+        match checker.check(source) {
+            Ok(result) => {
+                checked += 1;
+                if result.status == github::CheckStatus::NewerTag {
+                    candidates += 1;
+                }
+                match result.latest_tag {
+                    Some(tag) => println!("{}: {:?} -> {:?}: {}", source.uuid, source.release_tag, tag, result.status),
+                    None => println!("{}: {}", source.uuid, result.status),
+                }
+            }
+            Err(error) => {
+                eprintln!("{}: {error}", source.uuid);
+                failures += 1;
+                // A forbidden response may indicate a secondary rate limit.
+                // Stop rather than repeatedly requesting more resources.
+                if matches!(error, github::DiscoveryError::RateLimited | github::DiscoveryError::BudgetExhausted | github::DiscoveryError::Http(403)) {
+                    break;
+                }
+            }
+        }
+    }
+    let skipped = sources.len() - checked - failures;
+    println!("Checked: {checked}; newer-tag candidates: {candidates}; failed: {failures}; skipped: {skipped}.");
+    println!("Compared with accepted source baselines, not installed extensions. No packages downloaded.");
+    if failures != 0 || skipped != 0 {
+        return Err("Check incomplete; inspect the reported errors".into());
     }
     Ok(())
 }

@@ -4,7 +4,7 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata, retrieve explicitly selected assets, validate ZIP bundles and register sources, but cannot install or update extensions.
+> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata, retrieve explicitly selected assets, validate ZIP bundles, register sources and check release candidates, but cannot install or update extensions.
 
 ## Why Extstream?
 
@@ -57,10 +57,13 @@ See the [design and roadmap](docs/design.md), [contribution guidelines](CONTRIBU
 ```sh
 cargo run --locked -- add https://github.com/owner/repository 51
 cargo run --locked -- list
+cargo run --locked -- check
 cargo run --locked -- remove extension@example.org
 ```
 
-Omit the GNOME major to enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). It records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Exact asset name matching is the initial tracking policy; version ordering, catalog ownership checks and installation are not implemented yet.
+Omit the GNOME major to enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). It records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Checks use exact asset names and pinned repository/owner IDs. Installation and installed-version comparison are not implemented yet.
+
+`check [UUID]` compares GitHub's selected latest stable release with the accepted source baseline, not the installed version. Numeric tags with matching prefix and component count (one to three components) are ordered numerically; all other formats require review. Same-release changes, missing digests, ambiguous assets and repository changes are reported separately. A newer tag is only a candidate, not a verified or necessarily compatible package. Checks make no state changes or archive downloads, stop on quota exhaustion or HTTP 403, and have a 60-request per-run budget. Use a specific UUID to check one source. GitHub Latest is not a complete release history.
 
 The experimental `verify-release` command takes the repository URL, numeric repository/owner/release/asset IDs, expected SHA-256, UUID and GNOME major (see `--help`). It downloads and validates the selected asset in memory; it does not save or install it. IDs and digest must be explicitly selected from trusted source information, not guessed.
 
