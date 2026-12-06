@@ -305,6 +305,7 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
         release_tag: verified.release_tag,
         accepted_asset: asset,
         installed: None,
+        previous: None,
     };
     registry.add(source)?;
     println!("Source registered. No extension was installed.");

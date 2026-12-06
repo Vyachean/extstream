@@ -85,6 +85,9 @@ pub struct Source {
     pub accepted_asset: AssetIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed: Option<InstalledIdentity>,
+    /// Previous tree identity; path denotes its logical installed destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<InstalledIdentity>,
 }
 
 /// A recorded local tree, distinct from a checked release baseline. A missing
@@ -141,6 +144,13 @@ impl Data {
             }) {
                 return Err(StateError::Invalid("Invalid recorded installed path"));
             }
+            if source.previous.as_ref().is_some_and(|previous| {
+                source.installed.as_ref().is_none_or(|installed| {
+                    previous.path != installed.path || previous.fingerprint == installed.fingerprint
+                })
+            }) {
+                return Err(StateError::Invalid("Invalid previous tree identity"));
+            }
         }
         Ok(())
     }
@@ -186,7 +196,7 @@ impl Registry {
 
     /// Call only after the user explicitly approved the verified source.
     pub fn add(&self, source: Source) -> Result<(), StateError> {
-        if source.installed.is_some() {
+        if source.installed.is_some() || source.previous.is_some() {
             return Err(StateError::Invalid(
                 "Registration cannot record installed files",
             ));
@@ -266,7 +276,9 @@ impl Registry {
 
     fn require_no_intent(&self) -> Result<(), StateError> {
         if check_file(&self.directory.join("intent.json"))? {
-            return Err(StateError::Invalid("Pending transaction; recover before changing tracking"));
+            return Err(StateError::Invalid(
+                "Pending transaction; recover before changing tracking",
+            ));
         }
         Ok(())
     }
@@ -382,6 +394,16 @@ impl RegistryTransaction<'_> {
         self.registry.pending_intent()
     }
 
+    pub(crate) fn current(&self, intent: &Intent) -> Result<Source, StateError> {
+        let mut data = self.registry.load()?;
+        Ok(Self::source(&mut data, intent)?.clone())
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), StateError> {
+        File::open(&self.registry.directory)?.sync_all()?;
+        Ok(())
+    }
+
     fn source<'a>(data: &'a mut Data, intent: &Intent) -> Result<&'a mut Source, StateError> {
         data.sources
             .iter_mut()
@@ -407,7 +429,9 @@ impl RegistryTransaction<'_> {
     /// Commit only after the coordinator has synced both rename parents and
     /// verified the resulting fingerprints. The intent is deliberately retained.
     pub fn commit(&self, trees: Trees) -> Result<(), StateError> {
-        let intent = self.pending()?.ok_or(StateError::Invalid("No pending transaction"))?;
+        let intent = self
+            .pending()?
+            .ok_or(StateError::Invalid("No pending transaction"))?;
         let mut data = self.registry.load()?;
         let source = Self::source(&mut data, &intent)?;
         if intent.classify(source, trees) != Recovery::CommitRegistry {
@@ -419,7 +443,9 @@ impl RegistryTransaction<'_> {
 
     /// Only a fully committed and finalized filesystem state may clear intent.
     pub fn finish(&self, trees: Trees) -> Result<(), StateError> {
-        let intent = self.pending()?.ok_or(StateError::Invalid("No pending transaction"))?;
+        let intent = self
+            .pending()?
+            .ok_or(StateError::Invalid("No pending transaction"))?;
         let mut data = self.registry.load()?;
         if intent.classify(Self::source(&mut data, &intent)?, trees) != Recovery::Finish {
             return Err(StateError::Invalid("Transaction final identity conflict"));

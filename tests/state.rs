@@ -57,6 +57,7 @@ fn source(uuid: &str) -> Source {
             digest: format!("sha256:{}", "ab".repeat(32)).parse().unwrap(),
         },
         installed: None,
+        previous: None,
     }
 }
 
@@ -293,7 +294,6 @@ fn durable_intent_serializes_tracking_and_survives_reopening() {
         operation: Operation::Replace,
         before: before.clone(),
         after: after.clone(),
-        previous_before: None,
     };
     let observe = || Trees {
         destination: observe_tree(&destination).unwrap(),
@@ -305,14 +305,28 @@ fn durable_intent_serializes_tracking_and_survives_reopening() {
     assert!(guard.record(&intent, observe()).is_err());
     assert!(guard.commit(observe()).is_err());
     assert!(guard.finish(observe()).is_err());
-    assert!(matches!(registry.remove(&before.uuid), Err(StateError::Busy)));
+    assert!(matches!(
+        registry.remove(&before.uuid),
+        Err(StateError::Busy)
+    ));
     drop(guard);
-    assert_eq!(temp.registry().pending_intent().unwrap(), Some(intent.clone()));
+    assert_eq!(
+        temp.registry().pending_intent().unwrap(),
+        Some(intent.clone())
+    );
     assert!(registry.remove(&before.uuid).is_err());
     assert!(registry.add(source("two@example.org")).is_err());
     assert_eq!(registry.list().unwrap(), vec![before.clone()]);
     let guard = registry.transaction().unwrap();
-    assert!(move_tree(&candidate, &destination, Sha256Digest::from_bytes([0; 32]), None).is_err());
+    assert!(
+        move_tree(
+            &candidate,
+            &destination,
+            Sha256Digest::from_bytes([0; 32]),
+            None
+        )
+        .is_err()
+    );
     assert!(!destination.exists());
     move_tree(&candidate, &destination, fingerprint, None).unwrap();
     drop(guard);

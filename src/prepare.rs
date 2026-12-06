@@ -177,7 +177,7 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
 /// sizes and contents in deterministic order, including empty directories.
 /// Sync the same tree before returning. Not a race-free proof against writers.
 pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
-    fingerprint(root, true)
+    fingerprint(root, true, true)
 }
 
 /// Read-only fingerprint for user-owned installed files. Accept ordinary
@@ -185,10 +185,15 @@ pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
 /// The same digest format is used for candidates and installed trees. This
 /// snapshot is not permission to replace files or proof of source provenance.
 pub fn fingerprint_installed(root: &Path) -> Result<[u8; 32], PackageError> {
-    fingerprint(root, false)
+    fingerprint(root, false, false)
 }
 
-fn fingerprint(root: &Path, candidate: bool) -> Result<[u8; 32], PackageError> {
+/// Flush a validated installed tree before recording a durable intent.
+pub(crate) fn sync_installed(root: &Path) -> Result<[u8; 32], PackageError> {
+    fingerprint(root, false, true)
+}
+
+fn fingerprint(root: &Path, candidate: bool, sync: bool) -> Result<[u8; 32], PackageError> {
     if nix::unistd::geteuid().is_root() {
         return Err(invalid("Extstream must not run as root"));
     }
@@ -201,6 +206,7 @@ fn fingerprint(root: &Path, candidate: bool) -> Result<[u8; 32], PackageError> {
         bytes: 0,
         device: meta.dev(),
         candidate,
+        sync,
     };
     visit(&root, Path::new(""), &mut budget, &mut hash, 0)?;
     Ok(hash.finalize().into())
@@ -211,6 +217,7 @@ struct Budget {
     bytes: u64,
     device: u64,
     candidate: bool,
+    sync: bool,
 }
 
 fn visit(
@@ -261,7 +268,7 @@ fn visit(
         for child in children {
             visit(root, &relative.join(child), budget, hash, depth + 1)?;
         }
-        if budget.candidate {
+        if budget.sync {
             File::open(path)?.sync_all()?;
         }
     } else if meta.is_file() && file_mode && meta.nlink() == 1 {
@@ -313,7 +320,7 @@ fn visit(
             return Err(invalid("Tree file changed during fingerprint"));
         }
         budget.bytes += read;
-        if budget.candidate {
+        if budget.sync {
             file.sync_all()?;
         }
     } else {

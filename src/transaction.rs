@@ -11,9 +11,9 @@ use nix::fcntl::{RenameFlags, renameat2};
 use serde::{Deserialize, Serialize};
 
 use crate::package::{PackageError, normalized_absolute};
-use crate::prepare::fingerprint_installed;
+use crate::prepare::{fingerprint_installed, sync_installed};
 use crate::source::Sha256Digest;
-use crate::state::Source;
+use crate::state::{RegistryTransaction, Source};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,7 +30,6 @@ pub struct Intent {
     pub operation: Operation,
     pub before: Source,
     pub after: Source,
-    pub previous_before: Option<Sha256Digest>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +44,7 @@ pub enum Recovery {
     NotApplied,
     CommitRegistry,
     RotateBackup,
+    DiscardSuperseded,
     Finish,
     Conflict,
 }
@@ -67,6 +67,28 @@ impl Intent {
         {
             return Recovery::Conflict;
         }
+        if self.after.previous.as_ref() != old {
+            return Recovery::Conflict;
+        }
+        let previous_before = self.before.previous.as_ref().map(|tree| tree.fingerprint);
+        if self.before.previous.as_ref().is_some_and(|tree| {
+            old.is_none_or(|old| tree.path != old.path || tree.fingerprint == old.fingerprint)
+        }) {
+            return Recovery::Conflict;
+        }
+        match self.operation {
+            Operation::Replace if new.asset != Some(self.after.accepted_asset) => {
+                return Recovery::Conflict;
+            }
+            Operation::Rollback
+                if self.before.previous.as_ref() != Some(new)
+                    || self.before.accepted_asset != self.after.accepted_asset
+                    || self.before.release_tag != self.after.release_tag =>
+            {
+                return Recovery::Conflict;
+            }
+            _ => {}
+        }
         let old = old.map(|identity| identity.fingerprint);
         let new = Some(new.fingerprint);
         let before = current == &self.before;
@@ -77,7 +99,7 @@ impl Intent {
 
         match self.operation {
             Operation::Replace => {
-                if old.is_none() && self.previous_before.is_some() {
+                if old.is_none() && previous_before.is_some() {
                     return Recovery::Conflict;
                 }
                 if before
@@ -85,7 +107,7 @@ impl Intent {
                         == (Trees {
                             destination: old,
                             candidate: new,
-                            previous: self.previous_before,
+                            previous: previous_before,
                         })
                 {
                     return Recovery::NotApplied;
@@ -97,7 +119,7 @@ impl Intent {
                 // old live tree in the candidate slot. Do not rotate until
                 // registry commit; the existing previous tree must survive.
                 if before {
-                    return if trees.candidate == old && trees.previous == self.previous_before {
+                    return if trees.candidate == old && trees.previous == previous_before {
                         Recovery::CommitRegistry
                     } else {
                         Recovery::Conflict
@@ -106,16 +128,19 @@ impl Intent {
                 if trees.candidate.is_none() && trees.previous == old {
                     return Recovery::Finish;
                 }
-                if old.is_some()
-                    && trees.candidate == old
-                    && (trees.previous == self.previous_before || trees.previous.is_none())
-                {
+                if old.is_some() && trees.candidate == old && trees.previous == previous_before {
                     return Recovery::RotateBackup;
+                }
+                if previous_before.is_some()
+                    && trees.previous == old
+                    && trees.candidate == previous_before
+                {
+                    return Recovery::DiscardSuperseded;
                 }
                 Recovery::Conflict
             }
             Operation::Rollback => {
-                if old.is_none() || self.previous_before != new || trees.candidate.is_some() {
+                if old.is_none() || previous_before != new || trees.candidate.is_some() {
                     return Recovery::Conflict;
                 }
                 if before && trees.destination == old && trees.previous == new {
@@ -138,9 +163,9 @@ impl Intent {
 /// directory types are errors; only a missing final entry means absence.
 pub fn observe_tree(path: &Path) -> Result<Option<Sha256Digest>, PackageError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => {
-            fingerprint_installed(path).map(Sha256Digest::from_bytes).map(Some)
-        }
+        Ok(meta) if meta.is_dir() => fingerprint_installed(path)
+            .map(Sha256Digest::from_bytes)
+            .map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
         Ok(_) => Err(PackageError::Invalid("Unexpected transaction tree type")),
@@ -148,16 +173,15 @@ pub fn observe_tree(path: &Path) -> Result<Option<Sha256Digest>, PackageError> {
 }
 
 fn open_parent(path: &Path) -> Result<File, PackageError> {
-    let parent = path.parent().ok_or(PackageError::Invalid("Missing tree parent"))?;
+    let parent = path
+        .parent()
+        .ok_or(PackageError::Invalid("Missing tree parent"))?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
         .open(parent)?;
     let meta = file.metadata()?;
-    if !meta.is_dir()
-        || meta.uid() != nix::unistd::geteuid().as_raw()
-        || meta.mode() & 0o022 != 0
-    {
+    if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
         return Err(PackageError::Invalid("Untrusted tree parent"));
     }
     Ok(file)
@@ -185,7 +209,9 @@ pub fn move_tree(
     let from_dir = open_parent(&from)?;
     let to_dir = open_parent(&to)?;
     if from_dir.metadata()?.dev() != to_dir.metadata()?.dev() {
-        return Err(PackageError::Invalid("Transaction parents are on different devices"));
+        return Err(PackageError::Invalid(
+            "Transaction parents are on different devices",
+        ));
     }
     if observe_tree(&from)? != Some(expected_from) || observe_tree(&to)? != expected_to {
         return Err(PackageError::Invalid("Transaction tree identity conflict"));
@@ -197,15 +223,105 @@ pub fn move_tree(
     };
     renameat2(
         &from_dir,
-        from.file_name().ok_or(PackageError::Invalid("Missing source name"))?,
+        from.file_name()
+            .ok_or(PackageError::Invalid("Missing source name"))?,
         &to_dir,
-        to.file_name().ok_or(PackageError::Invalid("Missing target name"))?,
+        to.file_name()
+            .ok_or(PackageError::Invalid("Missing target name"))?,
         flag,
     )
     .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
     from_dir.sync_all()?;
     to_dir.sync_all()?;
     Ok(())
+}
+
+/// Execute a single recovery step using real observations, not caller-supplied
+/// fingerprints. All paths and the session must already be authorized by the
+/// future production coordinator. A caller must explicitly authorize resuming
+/// a not-yet-applied operation. No CLI invokes this function yet.
+pub fn advance(
+    guard: &RegistryTransaction<'_>,
+    destination: &Path,
+    candidate: &Path,
+    previous: &Path,
+    resume: bool,
+) -> Result<Recovery, Box<dyn std::error::Error>> {
+    let intent = guard.pending()?.ok_or("No pending transaction")?;
+    let installed = intent.after.installed.as_ref().ok_or("Missing target identity")?;
+    if installed.path != destination
+        || destination.starts_with(candidate)
+        || candidate.starts_with(destination)
+        || destination.starts_with(previous)
+        || previous.starts_with(destination)
+        || candidate.starts_with(previous)
+        || previous.starts_with(candidate)
+    {
+        return Err("Transaction paths conflict".into());
+    }
+    let observe = || -> Result<Trees, PackageError> {
+        Ok(Trees {
+            destination: observe_tree(destination)?,
+            candidate: observe_tree(candidate)?,
+            previous: observe_tree(previous)?,
+        })
+    };
+    let current = guard.current(&intent)?;
+    let observed = observe()?;
+    let action = intent.classify(&current, observed);
+    if action == Recovery::Conflict {
+        return Err("Transaction identity conflict; preserve all trees".into());
+    }
+    if action == Recovery::NotApplied && !resume {
+        return Ok(action);
+    }
+
+    // Re-establish durability after a process interruption or failed fsync.
+    // Refuse to proceed if any recognized tree changes during flushing.
+    for (path, expected) in [
+        (destination, observed.destination),
+        (candidate, observed.candidate),
+        (previous, observed.previous),
+    ] {
+        if let Some(expected) = expected {
+            if Sha256Digest::from_bytes(sync_installed(path)?) != expected {
+                return Err("Transaction tree changed during sync".into());
+            }
+        }
+        open_parent(path)?.sync_all()?;
+    }
+    guard.sync()?;
+    if observe()? != observed {
+        return Err("Transaction tree changed before recovery step".into());
+    }
+
+    match action {
+        Recovery::NotApplied => {
+            let from = match intent.operation {
+                Operation::Replace => candidate,
+                Operation::Rollback => previous,
+            };
+            move_tree(from, destination, installed.fingerprint, observed.destination)?;
+        }
+        Recovery::CommitRegistry => guard.commit(observe()?)?,
+        Recovery::RotateBackup => {
+            let old = observed.candidate.ok_or("Missing old tree")?;
+            move_tree(candidate, previous, old, observed.previous)?;
+        }
+        Recovery::DiscardSuperseded => {
+            // Keep the live and previous trees intact. A partially removed
+            // superseded tree is an unknown fingerprint and stops recovery.
+            let expected = observed.candidate.ok_or("Missing superseded tree")?;
+            if observe_tree(candidate)? != Some(expected) {
+                return Err("Superseded tree changed".into());
+            }
+            fs::remove_dir_all(candidate)?;
+            open_parent(candidate)?.sync_all()?;
+        }
+        Recovery::Finish => guard.finish(observe()?)?,
+        Recovery::Conflict => unreachable!(),
+    }
+    Ok(action)
 }
 
 #[cfg(test)]
@@ -240,6 +356,7 @@ mod tests {
                 fingerprint: digest(value),
                 asset: Some(asset),
             }),
+            previous: None,
         }
     }
 
@@ -257,7 +374,6 @@ mod tests {
             operation: Operation::Replace,
             before: source(None),
             after: source(Some(2)),
-            previous_before: None,
         };
         assert_eq!(
             intent.classify(&intent.before, trees(None, Some(2), None)),
@@ -279,21 +395,61 @@ mod tests {
 
     #[test]
     fn replacement_and_backup_rotation_boundaries() {
+        let mut before = source(Some(1));
+        before.previous = source(Some(3)).installed;
+        let mut after = source(Some(2));
+        after.previous = before.installed.clone();
         let intent = Intent {
             operation: Operation::Replace,
-            before: source(Some(1)),
-            after: source(Some(2)),
-            previous_before: Some(digest(3)),
+            before,
+            after,
         };
         for (current, observed, expected) in [
-            (&intent.before, trees(Some(1), Some(2), Some(3)), Recovery::NotApplied),
-            (&intent.before, trees(Some(2), Some(1), Some(3)), Recovery::CommitRegistry),
-            (&intent.after, trees(Some(2), Some(1), Some(3)), Recovery::RotateBackup),
-            (&intent.after, trees(Some(2), Some(1), None), Recovery::RotateBackup),
-            (&intent.after, trees(Some(2), None, Some(1)), Recovery::Finish),
-            (&intent.before, trees(Some(2), Some(1), None), Recovery::Conflict),
-            (&intent.after, trees(Some(2), Some(7), Some(3)), Recovery::Conflict),
-            (&intent.after, trees(Some(2), None, Some(3)), Recovery::Conflict),
+            (
+                &intent.before,
+                trees(Some(1), Some(2), Some(3)),
+                Recovery::NotApplied,
+            ),
+            (
+                &intent.before,
+                trees(Some(2), Some(1), Some(3)),
+                Recovery::CommitRegistry,
+            ),
+            (
+                &intent.after,
+                trees(Some(2), Some(1), Some(3)),
+                Recovery::RotateBackup,
+            ),
+            (
+                &intent.after,
+                trees(Some(2), Some(1), None),
+                Recovery::Conflict,
+            ),
+            (
+                &intent.after,
+                trees(Some(2), Some(3), Some(1)),
+                Recovery::DiscardSuperseded,
+            ),
+            (
+                &intent.after,
+                trees(Some(2), None, Some(1)),
+                Recovery::Finish,
+            ),
+            (
+                &intent.before,
+                trees(Some(2), Some(1), None),
+                Recovery::Conflict,
+            ),
+            (
+                &intent.after,
+                trees(Some(2), Some(7), Some(3)),
+                Recovery::Conflict,
+            ),
+            (
+                &intent.after,
+                trees(Some(2), None, Some(3)),
+                Recovery::Conflict,
+            ),
         ] {
             assert_eq!(intent.classify(current, observed), expected);
         }
@@ -301,11 +457,14 @@ mod tests {
 
     #[test]
     fn rollback_and_unknown_identity() {
+        let mut before = source(Some(2));
+        before.previous = source(Some(1)).installed;
+        let mut after = source(Some(1));
+        after.previous = before.installed.clone();
         let intent = Intent {
             operation: Operation::Rollback,
-            before: source(Some(2)),
-            after: source(Some(1)),
-            previous_before: Some(digest(1)),
+            before,
+            after,
         };
         assert_eq!(
             intent.classify(&intent.before, trees(Some(2), None, Some(1))),
