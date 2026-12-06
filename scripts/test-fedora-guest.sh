@@ -18,7 +18,14 @@ finish() {
 trap finish EXIT
 test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux sudo python3
+# Fedora splits util-linux into subpackages. Ask DNF for the actual
+# required executables rather than assuming a package name provides them.
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux sudo python3 \
+    /usr/bin/script /usr/bin/login /usr/bin/prlimit /usr/bin/glib-compile-schemas
+for executable in /usr/bin/script /usr/bin/login /usr/bin/prlimit /usr/bin/glib-compile-schemas; do
+    test -x "$executable"
+    rpm -qf "$executable"
+done
 gnome-shell --version | grep -E '^GNOME Shell 51([.]|$)'
 export GITHUB_ACTIONS=true RUNNER_TEMP=/var/tmp/extstream-ci
 mkdir -p "$RUNNER_TEMP"

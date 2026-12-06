@@ -15,7 +15,8 @@ printf '50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0  %s\n' 
 qemu-img resize "$root/$image" 20G
 install -m 0755 "$1" "$root/seed/extstream"
 install -m 0755 "$2" "$root/seed/host-test"
-cp scripts/test-gnome-wayland.sh scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh "$root/seed/"
+cp scripts/test-gnome-wayland.sh scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh \
+    scripts/test-gnome-registered.sh "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config
 ssh_pwauth: false

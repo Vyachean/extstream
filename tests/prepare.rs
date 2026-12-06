@@ -528,7 +528,19 @@ fn host_tty_rollback_and_recover() {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, data) in [
             ("metadata.json", metadata.as_bytes()),
-            ("extension.js", b"x".as_slice()),
+            (
+                "extension.js",
+                br#"import GLib from 'gi://GLib';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Fixture extends Extension {
+    enable() {
+        GLib.file_set_contents(GLib.build_filenamev([GLib.get_user_data_dir(),
+            'extstream-ci-active-version']), String(this.metadata.version));
+    }
+    disable() {}
+}
+"#.as_slice(),
+            ),
             ("version.txt", &[version]),
         ] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();

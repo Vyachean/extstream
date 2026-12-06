@@ -23,6 +23,37 @@ cleanup() {
 trap cleanup EXIT
 sudo install -m 0755 "$1" /home/extstream-ci/extstream
 sudo install -m 0755 "$2" /home/extstream-ci/host-test
+# On GNOME 51 test a real headless compositor on the normal systemd user
+# bus in a PAM-registered Wayland session of the SAME account as the tty.
+registered=false
+graphical_before=0
+if gnome-shell --version | grep -Eq '^GNOME Shell 51([.]|$)'; then
+    registered=true
+    sudo install -m 0755 "$(dirname "$0")/test-gnome-registered.sh" /home/extstream-ci/graphical-test
+fi
+stop_user() {
+    sudo loginctl terminate-user extstream-ci || true
+    for attempt in {1..30}; do
+        if ! sudo loginctl show-user extstream-ci >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "Test user still has a logind session or user manager"
+    return 1
+}
+graphical() {
+    sudo systemd-run --wait --collect --pipe --uid=extstream-ci \
+        --property=PAMName=login --property=RuntimeMaxSec=300 \
+        --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
+        /bin/bash /home/extstream-ci/graphical-test "$1" 2>&1 | tee "$logs/registered-$1.txt"
+}
+if [[ "$registered" == true ]]; then
+    # Report the graphical failure independently; still run the tty smoke
+    # test if the graphical user and processes have been fully stopped.
+    graphical before || graphical_before=$?
+    stop_user
+fi
 # A login shell executes the fixture after PAM creates the real session.
 sudo tee /home/extstream-ci/.bash_profile >/dev/null <<'PROFILE'
 set -euo pipefail
@@ -64,3 +95,9 @@ sudo chown extstream-ci:extstream-ci /home/extstream-ci/.bash_profile
 # separate session, with a real pseudo-terminal supplied by script.
 sudo systemd-run --wait --collect --pipe /usr/bin/script -qefc '/bin/login -f extstream-ci' /dev/null </dev/null 2>&1 | tee "$logs/tty.txt"
 sudo test -f /home/extstream-ci/host-test-passed
+if [[ "$registered" == true ]]; then
+    stop_user
+    test "$graphical_before" = 0
+    graphical after
+    stop_user
+fi

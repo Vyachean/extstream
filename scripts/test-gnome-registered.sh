@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# CI-only headless Wayland session registered by real PAM/logind. This is
+# not a GDM/seat test. The user, XDG paths and normal bus match the tty test.
+set -euo pipefail
+umask 077
+test "$(id -un)" = extstream-ci
+test "$HOME" = /home/extstream-ci
+phase="$1"
+test "$phase" = before || test "$phase" = after
+loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p User
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Type --value)" = wayland
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Remote --value)" = no
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_DIRS=/usr/share
+test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
+export GNOME_SHELL_SESSION_MODE=user LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
+export WAYLAND_DISPLAY=extstream-registered
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
+sentinel=extstream-test@example.org
+local_update=transcode-appsearch@vyachean.github.io
+fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
+if [[ "$phase" == before ]]; then
+    mkdir -p "$fixture"
+    printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
+    cat > "$fixture/extension.js" <<'JS'
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Fixture extends Extension { enable() {} disable() {} }
+JS
+    gsettings set org.gnome.shell disable-user-extensions false
+    gsettings set org.gnome.shell enabled-extensions "['$sentinel']"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-tty.txt"
+else
+    # Assert unchanged settings across logout, real tty transactions and
+    # re-login BEFORE enabling the local synthetic update fixture.
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-after-tty.txt"
+    cmp "$HOME/enabled-before-tty.txt" "$HOME/enabled-after-tty.txt"
+    test "$(cat "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt" | od -An -tu1 | tr -d ' ')" = 2
+    # The real GitHub package resides in HOME/live/share, not this scan
+    # path. Only the in-tree synthetic fixture is executed by Shell.
+    rm -f "$XDG_DATA_HOME/extstream-ci-active-version"
+    gsettings set org.gnome.shell enabled-extensions "['$sentinel', '$local_update']"
+fi
+gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY" > "$HOME/registered-shell.log" 2>&1 &
+shell_pid=$!
+cleanup() {
+    status=$?
+    trap - EXIT
+    kill "$shell_pid" 2>/dev/null || true
+    wait "$shell_pid" 2>/dev/null || true
+    cat "$HOME/registered-shell.log"
+    exit "$status"
+}
+trap cleanup EXIT
+ready=false
+for ((attempt=0; attempt<60; attempt++)); do
+    kill -0 "$shell_pid"
+    if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1' 2>/dev/null; then
+        ready=true
+        break
+    fi
+    sleep 2
+done
+test "$ready" = true
+# No alternate D-Bus address: verify rejection by the real session gate,
+# not by the earlier private-bus guard.
+for command in install update rollback; do
+    if "$HOME/extstream" "$command" "$sentinel" > "$HOME/registered-refusal.txt" 2>&1; then
+        echo "Unexpected write authorization in registered Wayland session"
+        exit 1
+    fi
+    cat "$HOME/registered-refusal.txt"
+    grep -F 'Log out of GNOME, close preferences and use a local tty session' "$HOME/registered-refusal.txt"
+done
+if [[ "$phase" == after ]]; then
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        kill -0 "$shell_pid"
+        if test -f "$XDG_DATA_HOME/extstream-ci-active-version" &&
+            test "$(cat "$XDG_DATA_HOME/extstream-ci-active-version")" = 2; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+fi
+echo "Registered Wayland phase $phase passed"
