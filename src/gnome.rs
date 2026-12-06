@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -395,6 +395,167 @@ impl ExtensionPaths {
     }
 }
 
+/// Proposed locations only. The directories need not exist yet. Callers must
+/// recheck immediately before mutation and separately establish session safety.
+#[derive(Debug)]
+pub struct InstallationLayout {
+    pub destination: PathBuf,
+    pub workspace_parent: PathBuf,
+}
+
+fn trusted_directory(meta: &fs::Metadata) -> bool {
+    let uid = nix::unistd::geteuid().as_raw();
+    meta.is_dir() && (meta.uid() == 0 || meta.uid() == uid) && meta.mode() & 0o022 == 0
+}
+
+// Resolve existing trusted directory prefixes without creating missing paths.
+// Permit aliases only for XDG base directories / system scan paths, not for
+// user-managed children. A dangling alias is not an absent directory.
+fn checked_directory(path: &Path, aliases: bool) -> Result<PathBuf, DiagnosticError> {
+    resolve_directory(path, aliases, 0)
+}
+
+fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf, DiagnosticError> {
+    if depth > 16 {
+        return Err(DiagnosticError("Too many directory aliases"));
+    }
+    let path = normalized_absolute(path).map_err(|_| DiagnosticError("Invalid directory path"))?;
+    let mut resolved = PathBuf::from("/");
+    for part in path.components().skip(1) {
+        resolved.push(part.as_os_str());
+        match fs::symlink_metadata(&resolved) {
+            Ok(meta) if trusted_directory(&meta) => {}
+            Ok(meta)
+                if aliases
+                    && meta.file_type().is_symlink()
+                    && (meta.uid() == 0 || meta.uid() == nix::unistd::geteuid().as_raw()) =>
+            {
+                let target = fs::read_link(&resolved)
+                    .map_err(|_| DiagnosticError("Cannot read directory alias"))?;
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    resolved
+                        .parent()
+                        .ok_or(DiagnosticError("Invalid directory alias"))?
+                        .join(target)
+                };
+                resolved = resolve_directory(&target, true, depth + 1)?;
+                if !fs::symlink_metadata(&resolved).is_ok_and(|meta| trusted_directory(&meta)) {
+                    return Err(DiagnosticError(
+                        "Missing or untrusted directory alias target",
+                    ));
+                }
+            }
+            Ok(_) => return Err(DiagnosticError("Untrusted directory or unexpected link")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(DiagnosticError("Cannot inspect directory ancestors")),
+        }
+    }
+    Ok(resolved)
+}
+
+fn user_directory_if_present(path: &Path) -> Result<(), DiagnosticError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw() => {
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(DiagnosticError("Expected user-owned directory")),
+    }
+}
+
+fn overlap(first: &Path, second: &Path) -> bool {
+    first.starts_with(second) || second.starts_with(first)
+}
+
+impl ExtensionPaths {
+    /// Validate a fixed workspace outside all resolved GNOME scan roots.
+    /// This is a filesystem layout check, not permission to mutate.
+    pub fn installation_layout(
+        &self,
+        uuid: &ExtensionUuid,
+    ) -> Result<InstallationLayout, DiagnosticError> {
+        if nix::unistd::geteuid().is_root() {
+            return Err(DiagnosticError("Extstream must not run as root"));
+        }
+        let suffix = Path::new("gnome-shell/extensions").join(uuid.as_str());
+        let base = self
+            .user
+            .ancestors()
+            .nth(3)
+            .filter(|base| base.join(&suffix) == self.user)
+            .ok_or(DiagnosticError("Unexpected user extension path"))?;
+        let base = checked_directory(base, true)?;
+        if !fs::symlink_metadata(&base).is_ok_and(|meta| {
+            trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw()
+        }) {
+            return Err(DiagnosticError(
+                "Expected existing user-owned XDG data home",
+            ));
+        }
+        let shell = checked_directory(&base.join("gnome-shell"), false)?;
+        let extensions = checked_directory(&shell.join("extensions"), false)?;
+        let updates = checked_directory(&shell.join("extension-updates"), false)?;
+        let workspace = checked_directory(&base.join("extstream"), false)?;
+        for directory in [&shell, &extensions, &updates, &workspace] {
+            user_directory_if_present(directory)?;
+        }
+        let destination = extensions.join(uuid.as_str());
+        user_directory_if_present(&destination)?;
+        let pending = updates.join(uuid.as_str());
+        if presence(&pending).map_err(|_| DiagnosticError("Cannot inspect pending update"))?
+            != Presence::Missing
+        {
+            return Err(DiagnosticError("Official pending update exists"));
+        }
+        for path in self.system.iter().chain(&self.pending) {
+            let parent = path
+                .parent()
+                .ok_or(DiagnosticError("Invalid GNOME scan path"))?;
+            if path.file_name() != Some(OsStr::new(uuid.as_str())) {
+                return Err(DiagnosticError("Invalid GNOME scan UUID"));
+            }
+            let root = checked_directory(parent, true)?;
+            if overlap(&workspace, &root) {
+                return Err(DiagnosticError("Workspace overlaps GNOME scan path"));
+            }
+            if root == updates && self.pending.contains(path) {
+                continue; // Already checked the user pending directory.
+            }
+            if overlap(&extensions, &root) {
+                return Err(DiagnosticError("User and system GNOME scan paths overlap"));
+            }
+            if presence(&root.join(uuid.as_str()))
+                .map_err(|_| DiagnosticError("Cannot inspect GNOME conflict path"))?
+                != Presence::Missing
+            {
+                return Err(DiagnosticError(
+                    "System extension or official pending update exists",
+                ));
+            }
+        }
+        // Existing directories can be on different filesystems. Preparation
+        // must additionally check actual rename support after creation.
+        let device = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(meta) if trusted_directory(&meta) => Ok(Some(meta.dev())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(DiagnosticError("Cannot inspect directory device")),
+        };
+        let work_device = device(&workspace)?;
+        let dest_device = device(&extensions)?;
+        if work_device.is_some() && dest_device.is_some() && work_device != dest_device {
+            return Err(DiagnosticError(
+                "Workspace and destination filesystems differ",
+            ));
+        }
+        Ok(InstallationLayout {
+            destination,
+            workspace_parent: workspace,
+        })
+    }
+}
+
 /// This is a diagnostic snapshot, not a race-free filesystem authorization.
 /// Even a broken symlink at the final component is reported as unexpected.
 pub fn presence(path: &Path) -> io::Result<Presence> {
@@ -692,6 +853,74 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn installation_layout_checks_aliases_and_does_not_create_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = PathBuf::from(std::env::var_os("HOME").expect("test HOME"));
+        let base = fs::canonicalize(home)
+            .unwrap()
+            .join(format!("extstream-layout-test-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let data = base.join("data");
+        fs::create_dir(&data).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        let uuid = "test@example.org".parse().unwrap();
+        let mut paths = ExtensionPaths::from_environment(
+            &uuid,
+            Some(alias.as_os_str()),
+            None,
+            Some(base.join("system").as_os_str()),
+        )
+        .unwrap();
+        let layout = paths.installation_layout(&uuid).unwrap();
+        assert_eq!(
+            layout.destination,
+            data.join("gnome-shell/extensions/test@example.org")
+        );
+        assert_eq!(layout.workspace_parent, data.join("extstream"));
+        assert!(!layout.workspace_parent.exists());
+        assert!(!data.join("gnome-shell").exists());
+        let unsafe_dir = base.join("unsafe");
+        fs::create_dir(&unsafe_dir).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&data, unsafe_dir.join("link")).unwrap();
+        let indirect = base.join("indirect");
+        std::os::unix::fs::symlink(unsafe_dir.join("link"), &indirect).unwrap();
+        assert!(checked_directory(&indirect, true).is_err());
+        let cycle = base.join("cycle");
+        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
+        assert!(checked_directory(&cycle, true).is_err());
+        fs::create_dir(data.join("gnome-shell")).unwrap();
+        std::os::unix::fs::symlink(&base, data.join("gnome-shell/extensions")).unwrap();
+        assert!(paths.installation_layout(&uuid).is_err());
+        fs::remove_file(data.join("gnome-shell/extensions")).unwrap();
+        fs::create_dir(data.join("gnome-shell/extensions")).unwrap();
+        fs::create_dir(data.join("gnome-shell/extension-updates")).unwrap();
+        let pending = data.join("gnome-shell/extension-updates/test@example.org");
+        fs::create_dir(&pending).unwrap();
+        assert!(paths.installation_layout(&uuid).is_err());
+        fs::remove_dir(&pending).unwrap();
+        paths
+            .system
+            .push(data.join("gnome-shell/extensions/test@example.org"));
+        assert!(paths.installation_layout(&uuid).is_err());
+        paths.system.pop();
+        paths.system.push(data.join("extstream/test@example.org"));
+        assert!(paths.installation_layout(&uuid).is_err());
+        paths.system.pop();
+        fs::create_dir(data.join("extstream")).unwrap();
+        fs::set_permissions(data.join("extstream"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(paths.installation_layout(&uuid).is_err());
     }
 
     #[test]
