@@ -27,7 +27,7 @@ Usage:
   extstream recover [--dry-run]
   extstream list
   extstream check [UUID]
-  extstream background-check
+  extstream background-check [--interval-hours HOURS]
   extstream background-reset
   extstream catalog-status <UUID>
   extstream doctor [UUID]
@@ -48,7 +48,17 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
         [arg] if arg == "check" => run(check_sources(None)),
-        [arg] if arg == "background-check" => run(background_check()),
+        [arg] if arg == "background-check" => {
+            run(background_check(background::DEFAULT_INTERVAL_HOURS))
+        }
+        [command, option, hours]
+            if command == "background-check" && option == "--interval-hours" =>
+        {
+            match parse(hours) {
+                Some(hours) => run(background_check(hours)),
+                None => run(Err("Invalid background interval".into())),
+            }
+        }
         [arg] if arg == "background-reset" => run(background_reset()),
         [command, uuid] if command == "check" => run(check_sources(Some(uuid))),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
@@ -862,13 +872,24 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-fn background_check() -> Result<(), Box<dyn std::error::Error>> {
+fn unix_now() -> Result<u64, std::time::SystemTimeError> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
+fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::open_background()?;
     let session = registry.background()?;
     let mut state = session.load()?;
     let sources = registry.list()?;
-    let mut checker = github::Checker::new();
-    let batch = background::check_batch(&sources, state.cursor(), |source| checker.check(source));
+    let due = state.due(&sources, unix_now()?, interval_hours)?;
+    if due.is_empty() && !sources.is_empty() {
+        println!("No background checks due or checks deferred; no network requests.");
+        return Ok(());
+    }
+    let mut checker = github::Checker::background();
+    let batch = background::check_batch(&due, state.cursor(), |source| checker.check(source));
     let failures = batch
         .results
         .iter()
@@ -890,7 +911,9 @@ fn background_check() -> Result<(), Box<dyn std::error::Error>> {
     if registry.list()? != sources {
         return Err("Source registry changed during background check; retry later".into());
     }
+    let now = unix_now()?;
     let pending = state.observe(&sources, &batch)?;
+    state.record_attempts(&sources, &batch, now, checker.retry_at())?;
     // Advance the cursor even if the desktop service is unavailable. Never
     // record a notification as delivered before the service acknowledges it.
     session.save(&state)?;
@@ -898,7 +921,11 @@ fn background_check() -> Result<(), Box<dyn std::error::Error>> {
         for candidate in &pending {
             println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
         }
-        gnome::notify_candidates(pending.len())?;
+        if let Err(error) = gnome::notify_candidates(pending.len()) {
+            state.defer_notification(&pending, now);
+            session.save(&state)?;
+            return Err(error.into());
+        }
         println!("Desktop notification service acknowledged the candidate summary.");
         state.acknowledge(&pending);
         session.save(&state)?;

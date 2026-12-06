@@ -17,7 +17,15 @@ systemctl --user list-timers extstream-check.timer
 systemctl --user status extstream-check.timer
 ```
 
-The default timer checks after user-manager startup and then every six hours, with a small randomized delay. It is not a persistent calendar timer; missed checks are not queued when the user manager is stopped. Do not enable lingering just for Extstream. Adjust the timer with `systemctl --user edit extstream-check.timer` if desired, then restart the timer. A six-hour interval is the initial conservative default; shorter intervals can exhaust shared anonymous quotas. The oneshot service has a 25-minute ceiling (the 60-request budget and per-request timeout remain enforced). No new daemon or root privileges are needed.
+The default timer starts a lightweight local due-check after user-manager startup and every 30 minutes, with a small randomized delay. Calendar timers can fire after resume if an occurrence was missed during sleep; Extstream only contacts GitHub for sources whose last successful check is at least 24 hours old, or whose accepted pin changed. No network requests when nothing is due. No wake-up from suspend, persistent catch-up service, network watcher, or lingering is required. Time resolution is approximately 30 minutes plus jitter. Adjust the desired interval from 1 to 168 hours in a service drop-in:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/home/linuxbrew/.linuxbrew/bin/extstream background-check --interval-hours 48
+```
+
+Use `systemctl --user edit extstream-check.service` and your actual stable absolute executable path. Manual `extstream check` remains independent of the schedule. A batch uses at most 30 API requests and tries to leave six requests of the observed shared quota untouched. A large registry is checked incrementally; a target interval is not a guarantee. The oneshot service retains its 25-minute hard ceiling. No new daemon or root privileges are needed.
 
 ## Check, diagnose, stop
 
@@ -29,10 +37,10 @@ systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
 ```
 
-The first start runs one batch. A stopped timer does not stop an already running check; stop the service separately. The user manager must have the same HOME and XDG state/data paths as your normal CLI; verify your environment if sources differ. A notification service must be present on the normal user bus. When unavailable, the cursor still advances but undelivered candidates can be retried when revisited. Service acknowledgement does not prove the notification was displayed or read. A crash after delivery and before saving history may cause a duplicate. Network failures or quota exhaustion end the batch without repeated requests; the next scheduled run resumes with the persisted cursor. No API token is required; shared IP quotas may limit progress. Never put a personal token in the example units or logs.
+The first start evaluates due sources and runs a batch only if needed. A stopped timer does not stop an already running check; stop the service separately. The user manager must have the same HOME and XDG state/data paths as your normal CLI; verify your environment if sources differ. A notification service must be present on the normal user bus. When unavailable, the cursor still advances but undelivered candidates can be retried when revisited. Service acknowledgement does not prove the notification was displayed or read. A crash after delivery and before saving history may cause a duplicate. Shared network failures and quota exhaustion stop the batch and defer further checks for 30 minutes, then exponentially up to six hours. Numeric Retry-After and X-RateLimit-Reset headers can extend that delay (bounded to seven days). Individual non-transient source errors are rechecked after at most six hours. The next due run resumes with the persisted cursor. No API token is required; shared IP quotas may limit progress. Never put a personal token in the example units or logs.
 
 ## Reset or remove
 
-With the timer and service stopped, run `extstream background-reset` to clear the cursor and acknowledged notification history. Previously notified candidates may be shown again. The source registry, backup files, extension files and settings remain unchanged. A corrupt, unknown-version or unsafe state file is not silently overwritten; preserve it for inspection before retrying.
+With the timer and service stopped, run `extstream background-reset` to clear the cursor, check timestamps, retry delay and acknowledged notification history. Previously notified candidates may be shown again. The source registry, backup files, extension files and settings remain unchanged. A corrupt, unknown-version or unsafe state file is not silently overwritten; preserve it for inspection before retrying.
 
 To remove scheduling, disable the timer, stop the service, remove only the two unit files and any drop-ins you created for them, then run `systemctl --user daemon-reload`. Optional history reset is separate. Do not remove lock files while a check might be running. Removing a tracked source uses the existing explicit `extstream remove UUID`; background history for missing UUIDs is pruned on a subsequent check. Scheduling never removes extensions or source pins.

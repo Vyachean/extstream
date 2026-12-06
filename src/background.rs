@@ -56,6 +56,12 @@ pub fn check_batch(
     batch
 }
 
+pub const DEFAULT_INTERVAL_HOURS: u64 = 24;
+pub const MAX_INTERVAL_HOURS: u64 = 168;
+const RETRY_MIN: u64 = 30 * 60;
+const RETRY_MAX: u64 = 6 * 60 * 60;
+const MAX_REMOTE_DELAY: u64 = 7 * 24 * 60 * 60;
+
 const STATE_VERSION: u32 = 1;
 const MAX_NOTIFIED: usize = 256;
 
@@ -64,6 +70,15 @@ const MAX_NOTIFIED: usize = 256;
 struct Notified {
     uuid: ExtensionUuid,
     key: Sha256Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checked {
+    uuid: ExtensionUuid,
+    baseline: Sha256Digest,
+    at: u64,
+    failed: bool,
 }
 
 /// Separate from source pins and transaction intents. Only successful
@@ -75,6 +90,14 @@ pub struct BackgroundState {
     version: u32,
     cursor: Option<ExtensionUuid>,
     notified: Vec<Notified>,
+    #[serde(default)]
+    checked: Vec<Checked>,
+    #[serde(default)]
+    retry_at: u64,
+    #[serde(default)]
+    retry_from: u64,
+    #[serde(default)]
+    failures: u8,
 }
 
 impl Default for BackgroundState {
@@ -83,6 +106,10 @@ impl Default for BackgroundState {
             version: STATE_VERSION,
             cursor: None,
             notified: Vec::new(),
+            checked: Vec::new(),
+            retry_at: 0,
+            retry_from: 0,
+            failures: 0,
         }
     }
 }
@@ -99,7 +126,13 @@ impl BackgroundState {
     }
 
     pub(crate) fn validate(&self) -> Result<(), StateError> {
-        if self.version != STATE_VERSION || self.notified.len() > MAX_NOTIFIED {
+        if self.version != STATE_VERSION
+            || self.notified.len() > MAX_NOTIFIED
+            || self.checked.len() > MAX_NOTIFIED
+            || self.failures > 5
+            || self.retry_at < self.retry_from
+            || self.retry_at - self.retry_from > MAX_REMOTE_DELAY
+        {
             return Err(StateError::Invalid(
                 "Unsupported or oversized background state",
             ));
@@ -110,7 +143,111 @@ impl BackgroundState {
                 "Duplicate background notification UUID",
             ));
         }
+        uuids.clear();
+        if self.checked.iter().any(|entry| !uuids.insert(&entry.uuid)) {
+            return Err(StateError::Invalid("Duplicate background check UUID"));
+        }
         Ok(())
+    }
+
+    /// Choose only due sources. A new registration or changed accepted pin
+    /// is due immediately. Backwards clock steps must not defer indefinitely.
+    pub fn due(
+        &self,
+        sources: &[Source],
+        now: u64,
+        interval_hours: u64,
+    ) -> Result<Vec<Source>, StateError> {
+        if !(1..=MAX_INTERVAL_HOURS).contains(&interval_hours) {
+            return Err(StateError::Invalid(
+                "Background interval must be 1–168 hours",
+            ));
+        }
+        if now >= self.retry_from && now < self.retry_at {
+            return Ok(Vec::new());
+        }
+        let mut due = Vec::new();
+        for source in sources {
+            let baseline = baseline_key(source)?;
+            let entry = self
+                .checked
+                .iter()
+                .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline);
+            let is_due = entry.is_none_or(|entry| {
+                let interval = if entry.failed {
+                    (interval_hours * 3600).min(RETRY_MAX)
+                } else {
+                    interval_hours * 3600
+                };
+                now < entry.at || now - entry.at >= interval
+            });
+            if is_due {
+                due.push(source.clone());
+            }
+        }
+        Ok(due)
+    }
+
+    /// Persist completed observations; shared transport/quota failures
+    /// defer the whole batch but leave the failed source due for later.
+    pub fn record_attempts(
+        &mut self,
+        sources: &[Source],
+        batch: &Batch,
+        now: u64,
+        quota_retry_at: Option<u64>,
+    ) -> Result<(), StateError> {
+        self.checked
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        let mut stopped = false;
+        for (uuid, result) in &batch.results {
+            if result.as_ref().is_err_and(DiscoveryError::stops_batch) {
+                stopped = true;
+                break;
+            }
+            let source = sources
+                .iter()
+                .find(|source| &source.uuid == uuid)
+                .ok_or(StateError::Invalid("Background result has no source"))?;
+            self.checked.retain(|entry| &entry.uuid != uuid);
+            self.checked.push(Checked {
+                uuid: uuid.clone(),
+                baseline: baseline_key(source)?,
+                at: now,
+                failed: result.is_err(),
+            });
+        }
+        if stopped || quota_retry_at.is_some_and(|at| at > now) {
+            self.defer(now, quota_retry_at);
+        } else {
+            self.retry_at = 0;
+            self.retry_from = 0;
+            self.failures = 0;
+        }
+        Ok(())
+    }
+
+    fn defer(&mut self, now: u64, remote: Option<u64>) {
+        let delay = (RETRY_MIN << self.failures).min(RETRY_MAX);
+        self.failures = (self.failures + 1).min(5);
+        self.retry_from = now;
+        self.retry_at = now
+            .saturating_add(delay)
+            .max(
+                remote
+                    .unwrap_or(0)
+                    .min(now.saturating_add(MAX_REMOTE_DELAY)),
+            );
+    }
+
+    /// An unavailable desktop service must not consume the full normal
+    /// interval. Recheck only undelivered candidates after bounded backoff.
+    pub fn defer_notification(&mut self, pending: &[Notification], now: u64) {
+        self.checked
+            .retain(|entry| !pending.iter().any(|item| item.uuid == entry.uuid));
+        if !(now >= self.retry_from && now < self.retry_at) {
+            self.defer(now, None);
+        }
     }
 
     /// Reconcile a batch with the registry snapshot used to check it. Keep
@@ -182,4 +319,14 @@ impl BackgroundState {
             });
         }
     }
+}
+
+fn baseline_key(source: &Source) -> Result<Sha256Digest, StateError> {
+    let bytes = serde_json::to_vec(&(
+        &source.repository,
+        &source.asset_name,
+        &source.release_tag,
+        source.accepted_asset,
+    ))?;
+    Ok(Sha256Digest::from_bytes(Sha256::digest(bytes).into()))
 }

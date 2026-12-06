@@ -2,9 +2,9 @@
 Description=Periodically check Extstream sources
 
 [Timer]
-OnStartupSec=5min
-OnUnitActiveSec=6h
-RandomizedDelaySec=15min
+OnStartupSec=2min
+OnCalendar=*-*-* *:00,30:00
+RandomizedDelaySec=2min
 Unit=extstream-check.service
 
 [Install]
