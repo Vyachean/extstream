@@ -380,6 +380,19 @@ impl Registry {
     }
 
     fn lock(&self) -> Result<File, StateError> {
+        self.lock_named("state.lock")
+    }
+
+    /// Serialize periodic checks separately from source and intent writers.
+    /// The production caller opens the same canonical trusted directory.
+    pub fn background(&self) -> Result<BackgroundSession<'_>, StateError> {
+        Ok(BackgroundSession {
+            registry: self,
+            _lock: self.lock_named("background.lock")?,
+        })
+    }
+
+    fn lock_named(&self, name: &str) -> Result<File, StateError> {
         if !self.check_directory()? {
             let mut missing = Vec::new();
             for path in self.directory.ancestors() {
@@ -419,7 +432,7 @@ impl Registry {
                 break;
             }
         }
-        let path = self.directory.join("state.lock");
+        let path = self.directory.join(name);
         let lock = match OpenOptions::new()
             .read(true)
             .write(true)
@@ -510,6 +523,31 @@ impl Registry {
             .and_then(|directory| directory.sync_all())
             .map_err(StateError::Durability)?;
         Ok(())
+    }
+}
+
+/// Private background state, using the registry's bounded atomic I/O but
+/// never its mutation lock or transaction files. Hold across a single batch
+/// and notification delivery; dropping the guard releases the lock.
+pub struct BackgroundSession<'a> {
+    registry: &'a Registry,
+    _lock: File,
+}
+
+impl BackgroundSession<'_> {
+    pub fn load(&self) -> Result<crate::background::BackgroundState, StateError> {
+        let Some(bytes) = read_private(&self.registry.directory.join("background.json"))? else {
+            return Ok(crate::background::BackgroundState::default());
+        };
+        let state: crate::background::BackgroundState = serde_json::from_slice(&bytes)?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn save(&self, state: &crate::background::BackgroundState) -> Result<(), StateError> {
+        state.validate()?;
+        self.registry
+            .write_private("background.json", &serde_json::to_vec(state)?)
     }
 }
 

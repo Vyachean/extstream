@@ -294,6 +294,7 @@ fn background_batches_are_bounded_and_fair_across_registry_changes() {
         Ok(CheckResult {
             status: CheckStatus::Unchanged,
             latest_tag: None,
+            candidate_asset: None,
         })
     };
     let first = check_batch(&sources, None, check);
@@ -342,6 +343,7 @@ fn background_batches_stop_on_shared_errors_and_advance_cursor() {
             Ok(CheckResult {
                 status: CheckStatus::Unchanged,
                 latest_tag: None,
+                candidate_asset: None,
             })
         });
         assert_eq!(next.results[0].0.as_str(), "b@example.org");
@@ -350,4 +352,56 @@ fn background_batches_stop_on_shared_errors_and_advance_cursor() {
     let batch = check_batch(&sources, None, |_| Err(DiscoveryError::Http(404)));
     assert_eq!(batch.results.len(), 2);
     assert_eq!(batch.skipped, 0);
+}
+
+#[test]
+fn notification_history_tracks_exact_identity_not_rotating_batches() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
+
+    let mut a = pinned_source();
+    a.uuid = "a@example.org".parse().unwrap();
+    let mut b = pinned_source();
+    b.uuid = "b@example.org".parse().unwrap();
+    let mut state = BackgroundState::default();
+    let mut candidate = a.accepted_asset;
+    candidate.release_id = 79.try_into().unwrap();
+    candidate.asset_id = 57.try_into().unwrap();
+    let newer = |_: &extstream::state::Source| {
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v1.3".into()),
+            candidate_asset: Some(candidate),
+        })
+    };
+    let sources = [a.clone(), b.clone()];
+    let batch = check_batch(&sources, None, newer);
+    let pending = state.observe(&sources, &batch).unwrap();
+    assert_eq!(pending.len(), 2);
+    // No acknowledgement on failure, so delivery is retryable.
+    assert_eq!(state.observe(&sources, &batch).unwrap().len(), 2);
+    state.acknowledge(&pending);
+    assert!(state.observe(&sources, &batch).unwrap().is_empty());
+
+    let failed = check_batch(&sources, None, |_| Err(DiscoveryError::RateLimited));
+    assert!(state.observe(&sources, &failed).unwrap().is_empty());
+    assert!(state.observe(&sources, &batch).unwrap().is_empty());
+
+    // Same tag but a changed asset digest is not the same notification.
+    let changed = check_batch(&sources, None, |_| {
+        let mut result = newer(&a).unwrap();
+        result.candidate_asset.as_mut().unwrap().digest =
+            extstream::source::Sha256Digest::from_bytes([5; 32]);
+        Ok(result)
+    });
+    assert_eq!(state.observe(&sources, &changed).unwrap().len(), 2);
+
+    // Removal prunes only that source; retaining/rechecking b is silent.
+    let remaining = [b];
+    let batch_b = check_batch(&remaining, None, newer);
+    assert!(state.observe(&remaining, &batch_b).unwrap().is_empty());
+    let batch = check_batch(&sources, None, newer);
+    let pending = state.observe(&sources, &batch).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].uuid, a.uuid);
 }

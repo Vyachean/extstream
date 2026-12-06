@@ -368,6 +368,9 @@ pub fn classify_check(
 pub struct CheckResult {
     pub status: CheckStatus,
     pub latest_tag: Option<String>,
+    /// Exact published identity for a newer-tag candidate only; not a
+    /// verified package or authorization to install.
+    pub candidate_asset: Option<AssetIdentity>,
 }
 
 /// A single bounded read-only check run. Reuses one HTTPS connection pool.
@@ -396,17 +399,31 @@ impl Checker {
             return Ok(CheckResult {
                 status: CheckStatus::RepositoryChanged(change),
                 latest_tag: None,
+                candidate_asset: None,
             });
         }
         let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
         let after = parse_repository(&source.repository.url, &self.get(&path)?)?;
         let status = classify_check(source, &after, &release);
+        let candidate_asset = if status == CheckStatus::NewerTag {
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name == source.asset_name)
+                .and_then(|asset| asset.identity(release.id))
+        } else {
+            None
+        };
         let latest_tag = if matches!(status, CheckStatus::RepositoryChanged(_)) {
             None
         } else {
             Some(release.tag)
         };
-        Ok(CheckResult { status, latest_tag })
+        Ok(CheckResult {
+            status,
+            latest_tag,
+            candidate_asset,
+        })
     }
 
     fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {

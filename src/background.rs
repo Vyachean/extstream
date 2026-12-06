@@ -1,9 +1,13 @@
-//! Bounded read-only batch policy for periodic checks. No scheduling or
-//! filesystem writes here; the caller persists the cursor and notifications.
+//! Bounded read-only batches and notification deduplication policy.
 
-use crate::github::{CheckResult, DiscoveryError};
-use crate::source::ExtensionUuid;
-use crate::state::Source;
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::github::{CheckResult, CheckStatus, DiscoveryError};
+use crate::source::{ExtensionUuid, Sha256Digest};
+use crate::state::{Source, StateError};
 
 /// A normal complete check needs three API requests. Keep the existing
 /// 60-request checker budget and also bound the number of sources attempted.
@@ -50,4 +54,131 @@ pub fn check_batch(
         }
     }
     batch
+}
+
+const STATE_VERSION: u32 = 1;
+const MAX_NOTIFIED: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Notified {
+    uuid: ExtensionUuid,
+    key: Sha256Digest,
+}
+
+/// Separate from source pins and transaction intents. Only successful
+/// desktop deliveries are acknowledged. Errors and unchecked sources never
+/// erase notification history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackgroundState {
+    version: u32,
+    cursor: Option<ExtensionUuid>,
+    notified: Vec<Notified>,
+}
+
+impl Default for BackgroundState {
+    fn default() -> Self {
+        Self {
+            version: STATE_VERSION,
+            cursor: None,
+            notified: Vec::new(),
+        }
+    }
+}
+
+pub struct Notification {
+    pub uuid: ExtensionUuid,
+    pub tag: String,
+    key: Sha256Digest,
+}
+
+impl BackgroundState {
+    pub fn cursor(&self) -> Option<&ExtensionUuid> {
+        self.cursor.as_ref()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), StateError> {
+        if self.version != STATE_VERSION || self.notified.len() > MAX_NOTIFIED {
+            return Err(StateError::Invalid(
+                "Unsupported or oversized background state",
+            ));
+        }
+        let mut uuids = HashSet::new();
+        if self.notified.iter().any(|entry| !uuids.insert(&entry.uuid)) {
+            return Err(StateError::Invalid(
+                "Duplicate background notification UUID",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reconcile a batch with the registry snapshot used to check it. Keep
+    /// per-source history rather than a batch hash: rotating subsets must not
+    /// re-notify unchanged candidates. Missing or failed results are unknown.
+    pub fn observe(
+        &mut self,
+        sources: &[Source],
+        batch: &Batch,
+    ) -> Result<Vec<Notification>, StateError> {
+        self.cursor = batch.cursor.clone();
+        self.notified
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        let mut notifications = Vec::new();
+        for (uuid, result) in &batch.results {
+            let Ok(result) = result else {
+                continue;
+            };
+            let Some(source) = sources.iter().find(|source| &source.uuid == uuid) else {
+                return Err(StateError::Invalid("Background result has no source"));
+            };
+            if result.status != CheckStatus::NewerTag {
+                self.notified.retain(|entry| &entry.uuid != uuid);
+                continue;
+            }
+            let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
+                return Err(StateError::Invalid(
+                    "Background candidate has no exact identity",
+                ));
+            };
+            // Include the accepted baseline and upstream identity, not the
+            // installed fingerprint. Reusing a UUID must not inherit consent
+            // or deduplication from an unrelated source or changed release.
+            let bytes = serde_json::to_vec(&(
+                &source.repository,
+                &source.asset_name,
+                &source.release_tag,
+                source.accepted_asset,
+                tag,
+                asset,
+            ))?;
+            let key = Sha256Digest::from_bytes(Sha256::digest(bytes).into());
+            if !self
+                .notified
+                .iter()
+                .any(|entry| &entry.uuid == uuid && entry.key == key)
+            {
+                notifications.push(Notification {
+                    uuid: uuid.clone(),
+                    tag: tag.clone(),
+                    key,
+                });
+            }
+        }
+        Ok(notifications)
+    }
+
+    /// Call only after the aggregate notification was successfully delivered.
+    /// If delivery fails, retain the old acknowledgement and retry on the
+    /// source's next successful check.
+    pub fn acknowledge(&mut self, delivered: &[Notification]) {
+        for notification in delivered {
+            self.notified
+                .retain(|entry| entry.uuid != notification.uuid);
+            self.notified.push(Notified {
+                uuid: notification.uuid.clone(),
+                key: notification.key,
+            });
+        }
+    }
 }
