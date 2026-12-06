@@ -35,7 +35,7 @@ env:
   SOURCE_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_run' && 'refs/heads/main' || github.ref }}
+  group: release-${{ github.event_name == 'workflow_run' && github.event.workflow_run.event != 'push' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
