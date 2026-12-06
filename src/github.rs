@@ -817,7 +817,8 @@ mod tests {
             mock_download(response, 3),
             Err(DiscoveryError::Http(403))
         ));
-        let response = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let response =
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         assert!(matches!(
             mock_download(response, 3),
             Err(DiscoveryError::RateLimited)

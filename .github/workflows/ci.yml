@@ -78,22 +78,32 @@ jobs:
             echo "Unexpected privileged execution"
             exit 1
           fi
-      - name: Live read-only discovery
-        run: |
-          target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp
-          target/debug/extstream discover https://github.com/ubuntu/gnome-shell-extension-appindicator
+
+  live_packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --locked
       - name: Verify two pinned upstream release bundles through Extstream
         run: |
           target/debug/extstream verify-release https://github.com/Vyachean/gnome-extension-transcode-searchapp 1238782084 66068072 470984917 839934070 sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19 transcode-appsearch@vyachean.github.io 51
           target/debug/extstream verify-release https://github.com/ubuntu/gnome-shell-extension-appindicator 8378160 4604537 393482661 580677086 sha256:f2b17c7c5590f729853cd353f20a9e59b6e0c32e9c0a561976e09f5a97487730 appindicatorsupport@rgcjonas.gmail.com 51
 
-      - name: Verify exact UUID catalog lookup
-        run: |
-          target/debug/extstream catalog-status appindicatorsupport@rgcjonas.gmail.com | grep -F ': listed in official GNOME catalog'
-          target/debug/extstream catalog-status transcode-appsearch@vyachean.github.io | grep -F ': not found in official GNOME catalog'
+  live_tracking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --locked
       - name: Register and forget a real source in isolated state
         run: |
           export XDG_STATE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$XDG_STATE_HOME"' EXIT
           printf 'n\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
           test ! -e "$XDG_STATE_HOME/extstream/state.json"
           printf 'y\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
@@ -103,6 +113,23 @@ jobs:
           cmp "$XDG_STATE_HOME/before.json" "$XDG_STATE_HOME/extstream/state.json"
           target/debug/extstream remove transcode-appsearch@vyachean.github.io
           target/debug/extstream list | grep -F 'No registered sources.'
+
+  live_discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --locked
+      - name: Live read-only discovery
+        run: |
+          target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp
+          target/debug/extstream discover https://github.com/ubuntu/gnome-shell-extension-appindicator
+      - name: Verify exact UUID catalog lookup
+        run: |
+          target/debug/extstream catalog-status appindicatorsupport@rgcjonas.gmail.com | grep -F ': listed in official GNOME catalog'
+          target/debug/extstream catalog-status transcode-appsearch@vyachean.github.io | grep -F ': not found in official GNOME catalog'
 
   licenses:
     runs-on: ubuntu-latest
