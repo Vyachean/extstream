@@ -494,9 +494,14 @@ mod tests {
         let response = "HTTP/1.1 302 Found\r\nLocation: https://example.org/asset\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         assert!(matches!(
             mock_download(response, 3),
-            Err(DiscoveryError::Invalid("Untrusted asset redirect destination"))
+            Err(DiscoveryError::Invalid(
+                "Untrusted asset redirect destination"
+            ))
         ));
         let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        assert!(matches!(mock_download(response, 3), Err(DiscoveryError::Http(403))));
+        assert!(matches!(
+            mock_download(response, 3),
+            Err(DiscoveryError::Http(403))
+        ));
     }
 }
