@@ -400,7 +400,10 @@ impl Checker {
         if self.remaining == Some(0) {
             return Err(DiscoveryError::RateLimited);
         }
-        self.budget = self.budget.checked_sub(1).ok_or(DiscoveryError::BudgetExhausted)?;
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .ok_or(DiscoveryError::BudgetExhausted)?;
         get_with_quota(&self.agent, url, Some(&mut self.remaining))
     }
 }
@@ -657,11 +660,17 @@ mod tests {
     fn exhausted_check_budget_stops_before_network_request() {
         let mut checker = Checker::new();
         checker.remaining = Some(0);
-        assert!(matches!(checker.get("https://invalid.invalid/"), Err(DiscoveryError::RateLimited)));
+        assert!(matches!(
+            checker.get("https://invalid.invalid/"),
+            Err(DiscoveryError::RateLimited)
+        ));
         assert_eq!(checker.budget, CHECK_REQUEST_BUDGET);
         checker.remaining = None;
         checker.budget = 0;
-        assert!(matches!(checker.get("https://invalid.invalid/"), Err(DiscoveryError::BudgetExhausted)));
+        assert!(matches!(
+            checker.get("https://invalid.invalid/"),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
     }
 
     #[test]

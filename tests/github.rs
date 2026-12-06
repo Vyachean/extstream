@@ -233,8 +233,14 @@ fn check_rejects_reused_asset_identity_and_same_release_digest_change() {
     let source = pinned_source();
     let mut release = parse_release(&bytes(&release(vec![asset()]))).unwrap();
     release.assets[0].digest = Some(format!("sha256:{}", "cd".repeat(32)).parse().unwrap());
-    assert_eq!(classify_check(&source, &source.repository, &release), CheckStatus::ReleaseChanged);
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::ReleaseChanged
+    );
     release.id = 79.try_into().unwrap();
     release.tag = "v1.3".into();
-    assert_eq!(classify_check(&source, &source.repository, &release), CheckStatus::ReleaseChanged);
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::ReleaseChanged
+    );
 }
