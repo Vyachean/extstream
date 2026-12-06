@@ -2,9 +2,16 @@
 //! An observation of absence is valid only after checking the actual path.
 //! Unreadable/unrecognized trees must never be mapped to absence.
 
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+use nix::fcntl::{RenameFlags, renameat2};
 use serde::{Deserialize, Serialize};
 
-use crate::package::normalized_absolute;
+use crate::package::{PackageError, normalized_absolute};
+use crate::prepare::fingerprint_installed;
 use crate::source::Sha256Digest;
 use crate::state::Source;
 
@@ -125,6 +132,80 @@ impl Intent {
             }
         }
     }
+}
+
+/// Observe the complete local tree. Unreadable, unexpected or modified
+/// directory types are errors; only a missing final entry means absence.
+pub fn observe_tree(path: &Path) -> Result<Option<Sha256Digest>, PackageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            fingerprint_installed(path).map(Sha256Digest::from_bytes).map(Some)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(PackageError::Invalid("Unexpected transaction tree type")),
+    }
+}
+
+fn open_parent(path: &Path) -> Result<File, PackageError> {
+    let parent = path.parent().ok_or(PackageError::Invalid("Missing tree parent"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(parent)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(PackageError::Invalid("Untrusted tree parent"));
+    }
+    Ok(file)
+}
+
+/// Atomic directory rename (absent destination) or exchange (known existing
+/// destination). Never falls back to copy/delete. Both parent directories
+/// are synced after the syscall; an error then means recover from the journal.
+/// Caller must hold the registry lock, have a durable intent, sync tree
+/// contents and authorize actual paths/session; not a production entrypoint.
+pub fn move_tree(
+    from: &Path,
+    to: &Path,
+    expected_from: Sha256Digest,
+    expected_to: Option<Sha256Digest>,
+) -> Result<(), PackageError> {
+    if nix::unistd::geteuid().is_root() {
+        return Err(PackageError::Invalid("Extstream must not run as root"));
+    }
+    let from = normalized_absolute(from)?;
+    let to = normalized_absolute(to)?;
+    if from.starts_with(&to) || to.starts_with(&from) {
+        return Err(PackageError::Invalid("Transaction trees overlap"));
+    }
+    let from_dir = open_parent(&from)?;
+    let to_dir = open_parent(&to)?;
+    if from_dir.metadata()?.dev() != to_dir.metadata()?.dev() {
+        return Err(PackageError::Invalid("Transaction parents are on different devices"));
+    }
+    if observe_tree(&from)? != Some(expected_from) || observe_tree(&to)? != expected_to {
+        return Err(PackageError::Invalid("Transaction tree identity conflict"));
+    }
+    let flag = if expected_to.is_some() {
+        RenameFlags::RENAME_EXCHANGE
+    } else {
+        RenameFlags::RENAME_NOREPLACE
+    };
+    renameat2(
+        &from_dir,
+        from.file_name().ok_or(PackageError::Invalid("Missing source name"))?,
+        &to_dir,
+        to.file_name().ok_or(PackageError::Invalid("Missing target name"))?,
+        flag,
+    )
+    .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+    from_dir.sync_all()?;
+    to_dir.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]

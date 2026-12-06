@@ -269,3 +269,86 @@ fn adoption_preserves_baseline_and_refuses_stale_or_already_managed_source() {
     assert_eq!(registry.list().unwrap(), vec![expected]);
     assert!(registry.adopt(&source, identity).is_err());
 }
+
+#[test]
+fn durable_intent_serializes_tracking_and_survives_reopening() {
+    use extstream::transaction::{Intent, Operation, Trees, move_tree, observe_tree};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let before = source("one@example.org");
+    registry.add(before.clone()).unwrap();
+    let destination = temp.0.join("one@example.org");
+    let candidate = temp.0.join("candidate");
+    fs::create_dir(&candidate).unwrap();
+    fs::write(candidate.join("extension.js"), b"verified package").unwrap();
+    let fingerprint = observe_tree(&candidate).unwrap().unwrap();
+    let mut after = before.clone();
+    after.installed = Some(InstalledIdentity {
+        path: destination.clone(),
+        fingerprint,
+        asset: Some(before.accepted_asset),
+    });
+    let intent = Intent {
+        operation: Operation::Replace,
+        before: before.clone(),
+        after: after.clone(),
+        previous_before: None,
+    };
+    let observe = || Trees {
+        destination: observe_tree(&destination).unwrap(),
+        candidate: observe_tree(&candidate).unwrap(),
+        previous: None,
+    };
+    let guard = registry.transaction().unwrap();
+    guard.record(&intent, observe()).unwrap();
+    assert!(guard.record(&intent, observe()).is_err());
+    assert!(guard.commit(observe()).is_err());
+    assert!(guard.finish(observe()).is_err());
+    assert!(matches!(registry.remove(&before.uuid), Err(StateError::Busy)));
+    drop(guard);
+    assert_eq!(temp.registry().pending_intent().unwrap(), Some(intent.clone()));
+    assert!(registry.remove(&before.uuid).is_err());
+    assert!(registry.add(source("two@example.org")).is_err());
+    assert_eq!(registry.list().unwrap(), vec![before.clone()]);
+    let guard = registry.transaction().unwrap();
+    assert!(move_tree(&candidate, &destination, Sha256Digest::from_bytes([0; 32]), None).is_err());
+    assert!(!destination.exists());
+    move_tree(&candidate, &destination, fingerprint, None).unwrap();
+    drop(guard);
+    // Process interruption after the durable rename, before registry commit.
+    let reopened = temp.registry();
+    let guard = reopened.transaction().unwrap();
+    assert_eq!(guard.pending().unwrap(), Some(intent));
+    guard.commit(observe()).unwrap();
+    drop(guard);
+    assert_eq!(reopened.list().unwrap(), vec![after.clone()]);
+    assert!(reopened.pending_intent().unwrap().is_some());
+    let guard = reopened.transaction().unwrap();
+    guard.finish(observe()).unwrap();
+    drop(guard);
+    assert!(reopened.pending_intent().unwrap().is_none());
+    assert_eq!(reopened.list().unwrap(), vec![after]);
+}
+
+#[test]
+fn atomic_exchange_refuses_unrecognized_or_existing_target() {
+    use extstream::transaction::{move_tree, observe_tree};
+
+    let temp = Temp::new();
+    let first = temp.0.join("first");
+    let second = temp.0.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(first.join("extension.js"), b"first").unwrap();
+    fs::write(second.join("extension.js"), b"second").unwrap();
+    let old = observe_tree(&first).unwrap().unwrap();
+    let new = observe_tree(&second).unwrap().unwrap();
+    assert!(move_tree(&first, &second, old, None).is_err());
+    assert!(move_tree(&first, &second, old, Some(old)).is_err());
+    assert_eq!(observe_tree(&first).unwrap(), Some(old));
+    assert_eq!(observe_tree(&second).unwrap(), Some(new));
+    move_tree(&first, &second, old, Some(new)).unwrap();
+    assert_eq!(observe_tree(&first).unwrap(), Some(new));
+    assert_eq!(observe_tree(&second).unwrap(), Some(old));
+}

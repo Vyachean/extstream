@@ -15,6 +15,8 @@ use crate::source::{
     AssetIdentity, ExtensionUuid, RepositoryIdentity, Sha256Digest, valid_asset_name,
 };
 
+use crate::transaction::{Intent, Recovery, Trees};
+
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_SOURCES: usize = 256;
@@ -190,6 +192,7 @@ impl Registry {
             ));
         }
         let _lock = self.lock()?;
+        self.require_no_intent()?;
         let mut data = self.load()?;
         if data.sources.iter().any(|item| item.uuid == source.uuid) {
             return Err(StateError::AlreadyRegistered);
@@ -211,6 +214,7 @@ impl Registry {
             return Err(StateError::NotRegistered);
         }
         let _lock = self.lock()?;
+        self.require_no_intent()?;
         let mut data = self.load()?;
         let source = data
             .sources
@@ -230,6 +234,7 @@ impl Registry {
             return Err(StateError::NotRegistered);
         }
         let _lock = self.lock()?;
+        self.require_no_intent()?;
         let mut data = self.load()?;
         let previous = data.sources.len();
         data.sources.retain(|source| &source.uuid != uuid);
@@ -237,6 +242,33 @@ impl Registry {
             return Err(StateError::NotRegistered);
         }
         self.save(&data)
+    }
+
+    /// Hold the existing registry lock for a transaction or recovery attempt.
+    /// No extension paths or session state are authorized by obtaining this guard.
+    pub fn transaction(&self) -> Result<RegistryTransaction<'_>, StateError> {
+        Ok(RegistryTransaction {
+            registry: self,
+            _lock: self.lock()?,
+        })
+    }
+
+    /// Read-only diagnostic; a malformed intent is an error, never absence.
+    pub fn pending_intent(&self) -> Result<Option<Intent>, StateError> {
+        if !self.check_directory()? {
+            return Ok(None);
+        }
+        let Some(bytes) = read_private(&self.directory.join("intent.json"))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn require_no_intent(&self) -> Result<(), StateError> {
+        if check_file(&self.directory.join("intent.json"))? {
+            return Err(StateError::Invalid("Pending transaction; recover before changing tracking"));
+        }
+        Ok(())
     }
 
     fn check_directory(&self) -> Result<bool, StateError> {
@@ -294,20 +326,9 @@ impl Registry {
     }
 
     fn load(&self) -> Result<Data, StateError> {
-        let path = self.directory.join("state.json");
-        if !check_file(&path)? {
+        let Some(bytes) = read_private(&self.directory.join("state.json"))? else {
             return Ok(Data::empty());
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        check_metadata(&file.metadata()?)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(StateError::Invalid("Source registry exceeds size limit"));
-        }
+        };
         let data: Data = serde_json::from_slice(&bytes)?;
         data.validate()?;
         Ok(data)
@@ -317,13 +338,17 @@ impl Registry {
     // previous state intact; a later writer may discard our private temp file.
     fn save(&self, data: &Data) -> Result<(), StateError> {
         data.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(data)?;
-        bytes.push(b'\n');
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(StateError::Invalid("Source registry exceeds size limit"));
+        self.write_private("state.json", &serde_json::to_vec_pretty(data)?)
+    }
+
+    // The registry lock serializes all writers. Only known private temporary
+    // files can be removed; the intent target must be absent before creation.
+    fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), StateError> {
+        if bytes.len() as u64 >= MAX_BYTES {
+            return Err(StateError::Invalid("Registry record exceeds size limit"));
         }
-        let target = self.directory.join("state.json");
-        let temp = self.directory.join("state.json.tmp");
+        let target = self.directory.join(name);
+        let temp = self.directory.join(format!("{name}.tmp"));
         if check_file(&temp)? {
             fs::remove_file(&temp)?;
         }
@@ -332,7 +357,8 @@ impl Registry {
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
+        file.write_all(b"\n")?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, &target)?;
@@ -341,6 +367,89 @@ impl Registry {
             .map_err(StateError::Durability)?;
         Ok(())
     }
+}
+
+/// A single outstanding durable intent, protected by the same lock as
+/// add/adopt/remove. Only the transaction coordinator may supply observations;
+/// these methods do not prove that the caller synchronized the filesystem.
+pub struct RegistryTransaction<'a> {
+    registry: &'a Registry,
+    _lock: File,
+}
+
+impl RegistryTransaction<'_> {
+    pub fn pending(&self) -> Result<Option<Intent>, StateError> {
+        self.registry.pending_intent()
+    }
+
+    fn source<'a>(data: &'a mut Data, intent: &Intent) -> Result<&'a mut Source, StateError> {
+        data.sources
+            .iter_mut()
+            .find(|source| source.uuid == intent.before.uuid)
+            .ok_or(StateError::NotRegistered)
+    }
+
+    /// Publish an intent only from an observed initial state. The caller must
+    /// have verified, flushed and authorized all input trees before this call.
+    pub fn record(&self, intent: &Intent, trees: Trees) -> Result<(), StateError> {
+        self.registry.require_no_intent()?;
+        let mut data = self.registry.load()?;
+        let source = Self::source(&mut data, intent)?;
+        if intent.classify(source, trees) != Recovery::NotApplied {
+            return Err(StateError::Invalid("Transaction initial identity conflict"));
+        }
+        *source = intent.after.clone();
+        data.validate()?;
+        self.registry
+            .write_private("intent.json", &serde_json::to_vec_pretty(intent)?)
+    }
+
+    /// Commit only after the coordinator has synced both rename parents and
+    /// verified the resulting fingerprints. The intent is deliberately retained.
+    pub fn commit(&self, trees: Trees) -> Result<(), StateError> {
+        let intent = self.pending()?.ok_or(StateError::Invalid("No pending transaction"))?;
+        let mut data = self.registry.load()?;
+        let source = Self::source(&mut data, &intent)?;
+        if intent.classify(source, trees) != Recovery::CommitRegistry {
+            return Err(StateError::Invalid("Transaction commit identity conflict"));
+        }
+        *source = intent.after;
+        self.registry.save(&data)
+    }
+
+    /// Only a fully committed and finalized filesystem state may clear intent.
+    pub fn finish(&self, trees: Trees) -> Result<(), StateError> {
+        let intent = self.pending()?.ok_or(StateError::Invalid("No pending transaction"))?;
+        let mut data = self.registry.load()?;
+        if intent.classify(Self::source(&mut data, &intent)?, trees) != Recovery::Finish {
+            return Err(StateError::Invalid("Transaction final identity conflict"));
+        }
+        // Re-sync the registry directory before removing a recovery record,
+        // including after a prior state replacement with uncertain durability.
+        File::open(&self.registry.directory)?.sync_all()?;
+        fs::remove_file(self.registry.directory.join("intent.json"))?;
+        File::open(&self.registry.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(StateError::Durability)?;
+        Ok(())
+    }
+}
+
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, StateError> {
+    if !check_file(path)? {
+        return Ok(None);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    check_metadata(&file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(StateError::Invalid("Registry record exceeds size limit"));
+    }
+    Ok(Some(bytes))
 }
 
 // An open reader may hold the previous, now unlinked inode after rename.
