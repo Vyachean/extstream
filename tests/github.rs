@@ -101,3 +101,10 @@ fn rejects_unsafe_or_inconsistent_release_data() {
     assert!(parse_release(&bytes(&data)).is_err());
     assert!(parse_release(b"not json").is_err());
 }
+
+#[test]
+fn rejects_oversized_api_documents_before_parsing() {
+    let oversized = vec![b' '; 2 * 1024 * 1024 + 1];
+    assert!(parse_repository(&source(), &oversized).is_err());
+    assert!(parse_release(&oversized).is_err());
+}

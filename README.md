@@ -4,7 +4,7 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata, but cannot install or update extensions.
+> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata and validate local ZIP bundles, but cannot install or update extensions.
 
 ## Why Extstream?
 
@@ -41,6 +41,14 @@ cargo run --locked -- discover https://github.com/owner/repository
 ```
 
 Discovery lists potential ZIP assets without downloading, verifying or installing them. It uses GitHub's latest stable release endpoint, not a version-ordering policy. A published digest is only a claim until the actual package is checked.
+
+Validate a local archive using an explicitly selected digest, UUID and stable GNOME major version:
+
+```sh
+cargo run --locked -- verify-package extension.zip sha256:YOUR_64_HEX_DIGEST extension@example.org 51
+```
+
+Validation reads the archive without extracting files or running extension code. It checks SHA-256, ZIP structure, paths and entry types, bounded decompression (32 MiB archive, 128 MiB expanded, 4096 entries), root metadata and extension.js, UUID and exact stable GNOME major compatibility. A matching digest does not prove publisher authenticity or safe extension behavior. Rust 1.89 is the declared minimum and is tested with the locked Linux dependency graph in CI.
 
 
 See the [design and roadmap](docs/design.md), [contribution guidelines](CONTRIBUTING.md) and [security policy](SECURITY.md).
