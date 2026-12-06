@@ -27,8 +27,10 @@ install -m 0755 "$seed/extstream" "$RUNNER_TEMP/extstream"
 install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
 useradd --create-home --shell /bin/bash extstream-wayland
 chmod 0700 /home/extstream-wayland
+loginctl enable-linger extstream-wayland
 install -d -m 0700 -o extstream-wayland -g extstream-wayland "$RUNNER_TEMP/gnome"
 runuser -u extstream-wayland -- env HOME=/home/extstream-wayland RUNNER_TEMP="$RUNNER_TEMP/gnome" \
-    bash "$seed/test-gnome-wayland.sh" "$RUNNER_TEMP/extstream"
+    bash -c 'umask 077; exec bash "$@"' _ "$seed/test-gnome-wayland.sh" "$RUNNER_TEMP/extstream"
+loginctl disable-linger extstream-wayland
 loginctl terminate-user extstream-wayland || true
 bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test"

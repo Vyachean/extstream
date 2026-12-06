@@ -438,8 +438,8 @@ pub fn begin(
 
 /// Execute a single recovery step using real observations, not caller-supplied
 /// fingerprints. All paths and the session must already be authorized by the
-/// future production coordinator. A caller must explicitly authorize resuming
-/// a not-yet-applied operation. No CLI invokes this function yet.
+/// production coordinator. A caller must explicitly authorize resuming
+/// a not-yet-applied operation.
 pub fn advance(
     guard: &RegistryTransaction<'_>,
     resume: bool,
@@ -820,5 +820,39 @@ mod tests {
             }
             assert!(crate::faults::consumed(), "{point} not exercised");
         }
+    }
+
+    #[test]
+    fn cross_device_rename_preserves_both_trees() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let Some(other) = std::env::var_os("EXTSTREAM_TEST_OTHER_FILESYSTEM") else {
+            return;
+        };
+        let name = format!("extstream-cross-device-{}", std::process::id());
+        let first = std::env::temp_dir().join(&name);
+        let second = PathBuf::from(other).join(&name);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        DirBuilder::new().mode(0o700).create(&first).unwrap();
+        let _first = Cleanup(first.clone());
+        DirBuilder::new().mode(0o700).create(&second).unwrap();
+        let _second = Cleanup(second.clone());
+        assert_ne!(fs::metadata(&first).unwrap().dev(), fs::metadata(&second).unwrap().dev());
+        let from = first.join("candidate");
+        let to = second.join("destination");
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("extension.js"), b"new").unwrap();
+        fs::write(to.join("extension.js"), b"old").unwrap();
+        let a = observe_tree(&from).unwrap().unwrap();
+        let b = observe_tree(&to).unwrap().unwrap();
+        assert!(move_tree(&from, &to, a, Some(b)).is_err());
+        assert_eq!(observe_tree(&from).unwrap(), Some(a));
+        assert_eq!(observe_tree(&to).unwrap(), Some(b));
     }
 }

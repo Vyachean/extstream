@@ -74,6 +74,8 @@ pub fn prepare(
             "Workspace must be separate and on the destination filesystem",
         ));
     }
+    #[cfg(test)]
+    crate::faults::hit("prepare-workspace-create")?;
     match DirBuilder::new().mode(0o700).create(&workspace) {
         Ok(()) => fs::set_permissions(&workspace, Permissions::from_mode(0o700))?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -88,9 +90,15 @@ pub fn prepare(
     }
     let package = package::stage(bytes, digest, uuid, gnome_major, &workspace)?;
     let candidate = workspace.join("candidate");
+    #[cfg(test)]
+    crate::faults::hit("prepare-schema")?;
     compile_schemas(&candidate)?;
+    #[cfg(test)]
+    crate::faults::hit("prepare-fingerprint")?;
     let fingerprint = fingerprint_candidate(&candidate)?;
     File::open(&workspace)?.sync_all()?;
+    #[cfg(test)]
+    crate::faults::hit("prepare-parent-sync")?;
     File::open(parent)?.sync_all()?;
     Ok(PreparedPackage {
         package,
@@ -338,4 +346,70 @@ fn visit(
         return Err(invalid("Unexpected candidate type or permissions"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn preparation_errors_preserve_live_tree_and_unknown_remnants() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            (
+                "metadata.json",
+                r#"{"uuid":"test@example.org","name":"Fixture","description":"Test","shell-version":["51"]}"#.as_bytes(),
+            ),
+            ("extension.js", b"new".as_slice()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let digest = Sha256Digest::from_bytes(Sha256::digest(&bytes).into());
+        let uuid = "test@example.org".parse().unwrap();
+        for point in [
+            "prepare-workspace-create",
+            "prepare-create-candidate",
+            "prepare-entry-write",
+            "prepare-entry-sync",
+            "prepare-candidate-sync",
+            "prepare-schema",
+            "prepare-fingerprint",
+            "prepare-parent-sync",
+        ] {
+            let root = std::env::temp_dir()
+                .join(format!("extstream-preparation-{}-{point}", std::process::id()));
+            DirBuilder::new().mode(0o700).create(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let destination = root.join("extensions");
+            let live = destination.join("test@example.org");
+            DirBuilder::new().mode(0o700).create(&destination).unwrap();
+            DirBuilder::new().mode(0o700).create(&live).unwrap();
+            fs::write(live.join("extension.js"), b"old").unwrap();
+            let original = fingerprint_installed(&live).unwrap();
+            let workspace = root.join("staging");
+            crate::faults::arm(point);
+            assert!(prepare(&bytes, digest, &uuid, 51, &workspace, &destination).is_err());
+            assert!(crate::faults::consumed(), "{point}");
+            assert_eq!(fingerprint_installed(&live).unwrap(), original);
+            if workspace.join("candidate").exists() {
+                let marker = workspace.join("candidate/unknown");
+                fs::write(&marker, b"preserve").unwrap();
+                assert!(prepare(&bytes, digest, &uuid, 51, &workspace, &destination).is_err());
+                assert_eq!(fs::read(marker).unwrap(), b"preserve");
+            } else {
+                assert!(prepare(&bytes, digest, &uuid, 51, &workspace, &destination).is_ok());
+            }
+            assert_eq!(fingerprint_installed(&live).unwrap(), original);
+        }
+    }
 }

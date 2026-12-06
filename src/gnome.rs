@@ -780,6 +780,21 @@ fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf
     Ok(resolved)
 }
 
+/// Resolve the state base like an XDG data base, but never follow a link at
+/// the managed registry directory itself. No directory is created here.
+pub(crate) fn registry_directory(path: &Path) -> Result<PathBuf, DiagnosticError> {
+    let base = path
+        .parent()
+        .ok_or(DiagnosticError("Missing registry parent"))?;
+    if path.file_name() != Some(OsStr::new("extstream")) {
+        return Err(DiagnosticError("Unexpected registry directory name"));
+    }
+    let base = checked_directory(base, true)?;
+    let directory = checked_directory(&base.join("extstream"), false)?;
+    user_directory_if_present(&directory)?;
+    Ok(directory)
+}
+
 fn user_directory_if_present(path: &Path) -> Result<(), DiagnosticError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw() => {
@@ -913,6 +928,20 @@ impl InstallationLayout {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => return Err(DiagnosticError("Workspace must be private and user-owned")),
             }
+        }
+        Ok(())
+    }
+
+    pub fn check_registry(&self, directory: &Path) -> Result<(), DiagnosticError> {
+        let extensions = self
+            .destination
+            .parent()
+            .ok_or(DiagnosticError("Missing extension parent"))?;
+        let shell = extensions
+            .parent()
+            .ok_or(DiagnosticError("Missing Shell directory"))?;
+        if overlap(directory, shell) || overlap(directory, &self.workspace_parent) {
+            return Err(DiagnosticError("Registry overlaps Shell or package workspace"));
         }
         Ok(())
     }

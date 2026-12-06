@@ -395,6 +395,14 @@ fn install_source(
     layout.check_workspace(&uuid)?;
     let status = gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?;
     println!("Installed identity: {status}");
+    if let Some(installed) = &source.installed {
+        println!("Installed fingerprint: {}", installed.fingerprint);
+        println!("Installed asset provenance: {:?}", installed.asset);
+        if installed.asset.is_none() {
+            println!("Installed files were adopted; release provenance is unverified.");
+        }
+    }
+    println!("Previous tree location: {:?}", layout.previous(&uuid));
     let expected = if update {
         gnome::InstalledStatus::Matches
     } else {
@@ -435,7 +443,9 @@ fn install_source(
         println!("Cancelled; no extension files changed.");
         return Ok(());
     }
+    let registry = Registry::open_for_mutation(&layout)?;
     let guard = registry.transaction()?;
+    guard.check_layout(&layout)?;
     ensure_current(&registry, &guard, &source)?;
     github::recheck_registered(&target, verified.notes.as_deref())?;
     authorize_layout(&uuid, &layout, major)?;
@@ -516,7 +526,9 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
         println!("Cancelled; no extension files changed.");
         return Ok(());
     }
+    let registry = Registry::open_for_mutation(&layout)?;
     let guard = registry.transaction()?;
+    guard.check_layout(&layout)?;
     ensure_current(&registry, &guard, &source)?;
     authorize_layout(&uuid, &layout, major)?;
     transaction::begin(&guard, &intent)?;
@@ -558,7 +570,9 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
         println!("Cancelled; journal and all trees preserved.");
         return Ok(());
     }
+    let registry = Registry::open_for_mutation(&layout)?;
     let guard = registry.transaction()?;
+    guard.check_layout(&layout)?;
     if guard.pending()?.as_ref() != Some(&intent) {
         return Err("Pending transaction changed; review recovery again".into());
     }
@@ -657,6 +671,7 @@ fn complete_transaction(
     // The transaction module rechecks exact fingerprints and registry state.
     for _ in 0..6 {
         authorize_layout(uuid, layout, major)?;
+        guard.check_layout(layout)?;
         if guard.pending()?.as_ref() != Some(intent) {
             return Err("Pending transaction changed; preserve all trees".into());
         }

@@ -6,7 +6,9 @@ binary="$(realpath "$1")"
 logs="${RUNNER_TEMP:?CI runner required}/extstream-gnome-logs"
 mkdir -p "$logs"
 root="$(mktemp -d "$HOME/.extstream-gnome-ci.XXXXXX")"
-trap 'rm -rf -- "$root"' EXIT
+# Session services may still be closing their private caches after the bus
+# exits. Do not turn cleanup races into a successful functional test failure.
+trap 'status=$?; rm -rf -- "$root" || echo "Private CI cache cleanup deferred"; exit "$status"' EXIT
 export HOME="$root/home"
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_CONFIG_HOME="$HOME/.config"
@@ -74,8 +76,20 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 1
 done
 test "$ready" = true
-"$binary" doctor "$uuid" > "$logs/active.txt" 2>&1 || true
+# Initial GetExtensionInfo can succeed before all Shell bus methods are
+# responsive under software rendering. Require a complete active observation.
+ready=false
+for ((attempt=0; attempt<12; attempt++)); do
+    "$binary" doctor "$uuid" > "$logs/active.txt" 2>&1 || true
+    if grep -qF 'Shell state: active' "$logs/active.txt"; then
+        ready=true
+        break
+    fi
+    kill -0 "$shell_pid"
+    sleep 2
+done
 cat "$logs/active.txt"
+test "$ready" = true
 grep -F 'Shell/preferences bus services present: true' "$logs/active.txt"
 grep -F 'Shell/GJS processes present: true' "$logs/active.txt"
 grep -F 'Shell state: active' "$logs/active.txt"

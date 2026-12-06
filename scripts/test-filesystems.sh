@@ -24,7 +24,8 @@ for fs in ext4 btrfs; do
     test "$(findmnt -T "$mountpoint" -no FSTYPE)" = "$fs"
     sudo mkdir "$mountpoint/tests"
     sudo chown "$(id -u):$(id -g)" "$mountpoint/tests"
-    TMPDIR="$mountpoint/tests" cargo +stable test --locked --lib transaction::tests
+    EXTSTREAM_TEST_OTHER_FILESYSTEM="$root" TMPDIR="$mountpoint/tests" cargo +stable test --locked --lib transaction::tests
+    TMPDIR="$mountpoint/tests" cargo +stable test --locked --lib prepare::tests
     TMPDIR="$mountpoint/tests" cargo +stable test --locked --test prepare prepared_zip_becomes_installed_only_through_transaction
     TMPDIR="$mountpoint/tests" cargo +stable test --locked --test state full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts
     sudo umount "$mountpoint"
