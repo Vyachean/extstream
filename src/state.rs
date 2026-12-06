@@ -15,7 +15,7 @@ use crate::source::{
     AssetIdentity, ExtensionUuid, RepositoryIdentity, Sha256Digest, valid_asset_name,
 };
 
-use crate::transaction::{Intent, Recovery, Trees};
+use crate::transaction::{Intent, Operation, Recovery, Trees};
 
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
@@ -240,20 +240,64 @@ impl Registry {
 
     /// Forget tracking only. Never touch an extension's files or settings.
     pub fn remove(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        self.remove_inner(uuid, false)
+    }
+
+    /// Explicit acknowledgment that the user has moved the backup outside the
+    /// managed workspace. Never moves/deletes backup or installed files.
+    pub fn remove_after_backup_moved(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        self.remove_inner(uuid, true)
+    }
+
+    fn remove_inner(&self, uuid: &ExtensionUuid, backup_moved: bool) -> Result<(), StateError> {
         if !self.check_directory()? {
             return Err(StateError::NotRegistered);
         }
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;
-        if data
+        let source = data
             .sources
             .iter()
-            .any(|source| &source.uuid == uuid && source.previous.is_some())
-        {
-            return Err(StateError::Invalid(
-                "Previous tree is recorded; refusing to forget its identity until backup retention is resolved",
-            ));
+            .find(|source| &source.uuid == uuid)
+            .ok_or(StateError::NotRegistered)?;
+        if source.previous.is_some() {
+            if !backup_moved {
+                return Err(StateError::Invalid(
+                    "Previous tree is recorded; move the backup to a safe location, then use remove UUID --backup-moved",
+                ));
+            }
+            let paths = crate::gnome::ExtensionPaths::resolve(uuid)
+                .map_err(|_| StateError::Invalid("Cannot establish extension paths"))?;
+            let layout = paths
+                .installation_layout(uuid)
+                .map_err(|_| StateError::Invalid("Cannot establish backup layout"))?;
+            layout
+                .check_workspace(uuid)
+                .map_err(|_| StateError::Invalid("Cannot establish private backup workspace"))?;
+            if source
+                .installed
+                .as_ref()
+                .is_none_or(|installed| installed.path != layout.destination)
+            {
+                return Err(StateError::Invalid("Recorded backup destination differs"));
+            }
+            if crate::gnome::presence(&layout.previous(uuid))?
+                != crate::gnome::Presence::Missing
+            {
+                return Err(StateError::Invalid("Backup remains at its managed path"));
+            }
+            match fs::read_dir(layout.staging(uuid)) {
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        return Err(StateError::Invalid("Staging workspace is not empty"));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else if backup_moved {
+            return Err(StateError::Invalid("No recorded backup to forget"));
         }
         let previous = data.sources.len();
         data.sources.retain(|source| &source.uuid != uuid);
@@ -443,7 +487,12 @@ impl RegistryTransaction<'_> {
             .ok_or(StateError::Invalid("No pending transaction"))?;
         let mut data = self.registry.load()?;
         let source = Self::source(&mut data, &intent)?;
-        if intent.classify(source, trees) != Recovery::CommitRegistry {
+        let expected = if intent.operation == Operation::Refresh {
+            Recovery::NotApplied
+        } else {
+            Recovery::CommitRegistry
+        };
+        if intent.classify(source, trees) != expected {
             return Err(StateError::Invalid("Transaction commit identity conflict"));
         }
         *source = intent.after;

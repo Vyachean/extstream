@@ -20,6 +20,7 @@ use crate::state::{InstalledIdentity, RegistryTransaction, Source};
 pub enum Operation {
     Replace,
     Rollback,
+    Refresh,
 }
 
 /// One durable intent will identify both registry states and every tree.
@@ -82,11 +83,19 @@ impl Intent {
             || self.before.repository != self.after.repository
             || self.before.asset_name != self.after.asset_name
             || new.path.file_name() != Some(std::ffi::OsStr::new(self.after.uuid.as_str()))
-            || old.is_some_and(|old| old.path != new.path || old.fingerprint == new.fingerprint)
+            || old.is_some_and(|old| old.path != new.path)
         {
             return Recovery::Conflict;
         }
-        if self.after.previous.as_ref() != old {
+        let identical = old.is_some_and(|old| old.fingerprint == new.fingerprint);
+        if self.operation == Operation::Refresh {
+            if !identical
+                || self.before == self.after
+                || self.after.previous != self.before.previous
+            {
+                return Recovery::Conflict;
+            }
+        } else if identical || self.after.previous.as_ref() != old {
             return Recovery::Conflict;
         }
         let previous_before = self.before.previous.as_ref().map(|tree| tree.fingerprint);
@@ -96,7 +105,9 @@ impl Intent {
             return Recovery::Conflict;
         }
         match self.operation {
-            Operation::Replace if new.asset != Some(self.after.accepted_asset) => {
+            Operation::Replace | Operation::Refresh
+                if new.asset != Some(self.after.accepted_asset) =>
+            {
                 return Recovery::Conflict;
             }
             Operation::Rollback
@@ -117,6 +128,17 @@ impl Intent {
         }
 
         match self.operation {
+            Operation::Refresh => {
+                if trees.destination != new || trees.previous != previous_before {
+                    return Recovery::Conflict;
+                }
+                match (before, trees.candidate) {
+                    (true, candidate) if candidate == new => Recovery::NotApplied,
+                    (false, candidate) if candidate == new => Recovery::DiscardSuperseded,
+                    (false, None) => Recovery::Finish,
+                    _ => Recovery::Conflict,
+                }
+            }
             Operation::Replace => {
                 if before
                     && trees
@@ -308,6 +330,14 @@ pub fn prepare_replacement(
     {
         return Err("Approved source or destination changed".into());
     }
+    if before == target
+        && before
+            .installed
+            .as_ref()
+            .is_some_and(|installed| installed.asset == Some(target.accepted_asset))
+    {
+        return Err("Installed release already matches the accepted pin".into());
+    }
     let prepared = prepare(
         bytes,
         target.accepted_asset.digest,
@@ -316,15 +346,26 @@ pub fn prepare_replacement(
         workspace,
         destination.parent().ok_or("Missing destination parent")?,
     )?;
+    let fingerprint = Sha256Digest::from_bytes(prepared.fingerprint);
+    let identical = before
+        .installed
+        .as_ref()
+        .is_some_and(|installed| installed.fingerprint == fingerprint);
     let mut after = target.clone();
-    after.previous = before.installed.clone();
+    if !identical {
+        after.previous = before.installed.clone();
+    }
     after.installed = Some(InstalledIdentity {
         path: destination.to_owned(),
-        fingerprint: Sha256Digest::from_bytes(prepared.fingerprint),
+        fingerprint,
         asset: Some(target.accepted_asset),
     });
     let intent = Intent {
-        operation: Operation::Replace,
+        operation: if identical {
+            Operation::Refresh
+        } else {
+            Operation::Replace
+        },
         before: before.clone(),
         after,
         candidate: prepared.candidate,
@@ -436,18 +477,22 @@ pub fn advance(
     }
 
     match action {
-        Recovery::NotApplied => {
-            let from = match intent.operation {
-                Operation::Replace => candidate,
-                Operation::Rollback => previous,
-            };
-            move_tree(
-                from,
-                destination,
-                installed.fingerprint,
-                observed.destination,
-            )?;
-        }
+        Recovery::NotApplied => match intent.operation {
+            Operation::Refresh => guard.commit(observed)?,
+            Operation::Replace | Operation::Rollback => {
+                let from = if intent.operation == Operation::Replace {
+                    candidate
+                } else {
+                    previous
+                };
+                move_tree(
+                    from,
+                    destination,
+                    installed.fingerprint,
+                    observed.destination,
+                )?;
+            }
+        },
         Recovery::CommitRegistry => guard.commit(observed)?,
         Recovery::RotateBackup => {
             let old = observed.candidate.ok_or("Missing old tree")?;

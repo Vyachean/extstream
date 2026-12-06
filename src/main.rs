@@ -28,7 +28,7 @@ Usage:
   extstream check [UUID]
   extstream catalog-status <UUID>
   extstream doctor [UUID]
-  extstream remove <UUID>
+  extstream remove <UUID> [--backup-moved]
   extstream --version
 
 Only add/adopt/remove change local tracking state. No command installs an extension.\nGitHub URLs must be HTTPS repository URLs.
@@ -49,7 +49,10 @@ fn main() -> ExitCode {
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),
         [command, uuid] if command == "doctor" => run(doctor(Some(uuid))),
-        [command, uuid] if command == "remove" => run(remove_source(uuid)),
+        [command, uuid] if command == "remove" => run(remove_source(uuid, false)),
+        [command, uuid, option] if command == "remove" && option == "--backup-moved" => {
+            run(remove_source(uuid, true))
+        }
         [command, uuid] if command == "adopt" => run(adopt_source(uuid)),
         [command, uuid, option]
             if (command == "install" || command == "update") && option == "--dry-run" =>
@@ -591,9 +594,14 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-fn remove_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+fn remove_source(uuid: &OsStr, backup_moved: bool) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
-    Registry::open_default()?.remove(&uuid)?;
+    let registry = Registry::open_default()?;
+    if backup_moved {
+        registry.remove_after_backup_moved(&uuid)?;
+    } else {
+        registry.remove(&uuid)?;
+    }
     println!("Source removed; extension files and settings unchanged.");
     Ok(())
 }

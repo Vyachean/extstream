@@ -400,6 +400,51 @@ fn prepared_zip_becomes_installed_only_through_transaction() {
     }
     assert_eq!(fs::read(destination.join("release.txt")).unwrap(), [3]);
     assert_eq!(fs::read(previous.join("release.txt")).unwrap(), [2]);
+
+    // A different verified release with byte-identical extracted files must
+    // change only the registry; do not rotate the useful previous tree.
+    use std::os::unix::fs::MetadataExt;
+    let before_inode = fs::metadata(&destination).unwrap().ino();
+    let backup_inode = fs::metadata(&previous).unwrap().ino();
+    let bytes = bundle(&[("release.txt", &[3])]);
+    let mut target = current.clone();
+    target.release_tag = "v4".into();
+    target.accepted_asset = AssetIdentity {
+        release_id: 4.try_into().unwrap(),
+        asset_id: 4.try_into().unwrap(),
+        digest: digest(&bytes),
+    };
+    let guard = registry.transaction().unwrap();
+    let intent = prepare_replacement(
+        &current,
+        &target,
+        &bytes,
+        51,
+        &destination,
+        &staging,
+        &previous,
+    )
+    .unwrap();
+    assert_eq!(intent.operation, extstream::transaction::Operation::Refresh);
+    assert_eq!(intent.after.previous, current.previous);
+    begin(&guard, &intent).unwrap();
+    assert_eq!(advance(&guard, false).unwrap(), Recovery::NotApplied);
+    assert_eq!(registry.list().unwrap(), vec![current.clone()]);
+    drop(guard);
+    for expected in [
+        Recovery::NotApplied,
+        Recovery::DiscardSuperseded,
+        Recovery::Finish,
+    ] {
+        let guard = registry.transaction().unwrap();
+        assert_eq!(advance(&guard, true).unwrap(), expected);
+    }
+    assert_eq!(fs::metadata(&destination).unwrap().ino(), before_inode);
+    assert_eq!(fs::metadata(&previous).unwrap().ino(), backup_inode);
+    assert!(!candidate.exists());
+    current = intent.after;
+    assert_eq!(registry.list().unwrap(), vec![current.clone()]);
+
     let intent = rollback_intent(&current, &candidate, &previous).unwrap();
     let guard = registry.transaction().unwrap();
     begin(&guard, &intent).unwrap();
@@ -428,9 +473,7 @@ fn preparation_preserves_nonempty_staging_without_an_intent() {
     DirBuilder::new().mode(0o700).create(&staging).unwrap();
     fs::write(staging.join("unrecognized"), b"preserve").unwrap();
     let bytes = bundle(&[]);
-    assert!(
-        prepare(&bytes, digest(&bytes), &uuid(), 51, &staging, &destination).is_err()
-    );
+    assert!(prepare(&bytes, digest(&bytes), &uuid(), 51, &staging, &destination).is_err());
     assert_eq!(fs::read(staging.join("unrecognized")).unwrap(), b"preserve");
     assert!(!staging.join("candidate").exists());
 }
