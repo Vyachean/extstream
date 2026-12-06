@@ -46,3 +46,52 @@ jobs:
           persist-credentials: false
       - run: cargo +stable install cargo-audit --version 0.23.0 --locked
       - run: cargo audit --deny warnings
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --locked
+      - name: Live read-only discovery
+        run: |
+          target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp
+          target/debug/extstream discover https://github.com/ubuntu/gnome-shell-extension-appindicator
+      - name: Validate two pinned upstream release bundles
+        run: |
+          set -eu
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 33554432 -o "$work/transcode.zip" 'https://github.com/Vyachean/gnome-extension-transcode-searchapp/releases/download/v0.1.0/transcode-appsearch.shell-extension.zip'
+          target/debug/extstream verify-package "$work/transcode.zip" sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19 transcode-appsearch@vyachean.github.io 51
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 33554432 -o "$work/appindicator.zip" 'https://github.com/ubuntu/gnome-shell-extension-appindicator/releases/download/v66/appindicatorsupport%40rgcjonas.gmail.com.zip'
+          target/debug/extstream verify-package "$work/appindicator.zip" sha256:f2b17c7c5590f729853cd353f20a9e59b6e0c32e9c0a561976e09f5a97487730 appindicatorsupport@rgcjonas.gmail.com 51
+
+  licenses:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Inventory resolved dependency licenses
+        run: |
+          cargo +stable metadata --locked --format-version 1 > "$RUNNER_TEMP/extstream-metadata.json"
+          python3 - "$RUNNER_TEMP/extstream-metadata.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              data = json.load(handle)
+          missing = []
+          for package in sorted(data["packages"], key=lambda item: (item["name"], item["version"])):
+              license_id = package.get("license")
+              license_file = package.get("license_file")
+              print(f'{package["name"]} {package["version"]}: {license_id or "(no SPDX expression)"}')
+              if not license_id:
+                  print(f'  license file: {license_file or "(none)"}')
+                  missing.append(package["name"])
+          if missing:
+              raise SystemExit("Manual license review required: " + ", ".join(missing))
+          PY

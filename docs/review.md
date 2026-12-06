@@ -28,3 +28,9 @@ The manifest has five direct dependencies; the lockfile has 104 package entries 
 - Exercise live GitHub discovery and representative real GNOME ZIPs. Verify rate limits, redirects, timeouts, resource bounds and the download trust boundary before adding remote package retrieval.
 - Validate GNOME integration and filesystem recovery as documented in [gnome-integration.md](gnome-integration.md) before implementing or shipping installation.
 - Add deterministic fault and adversarial tests where new trust boundaries are introduced. No performance or security certification is implied by passing the current test suite.
+
+## Review follow-up
+
+The locked [CI run 47625828860](https://github.com/Vyachean/extstream/actions/runs/47625828860) passed formatting, Clippy, 24 tests, build and Rust 1.89.0 tests. The advisory job was not yet complete when checked.
+
+The follow-up adds an expanded-size rejection test, a truncated-archive sweep, a separate network integration job (not a unit-test dependency), and a lockfile license inventory. The live integration job uses two public upstream repositories and two pinned release assets, with expected SHA-256 claims from their GitHub release metadata: [Layout-aware App Search v0.1.0](https://github.com/Vyachean/gnome-extension-transcode-searchapp/releases/tag/v0.1.0) and [AppIndicator v66](https://github.com/ubuntu/gnome-shell-extension-appindicator/releases/tag/v66). Their upstream metadata declares GNOME 51. The CI downloads are test setup only, not the Extstream downloader, and no extension is extracted or executed. Network-dependent smoke tests can fail due to external availability or asset changes; investigate rather than weakening the checks. The license inventory is input to a manual review, not a compatibility verdict. No claim of successful integration or completed license review is made until results are inspected.

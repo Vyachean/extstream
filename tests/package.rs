@@ -217,3 +217,31 @@ fn rejects_archive_over_compressed_limit() {
     let bytes = vec![0; extstream::package::MAX_ARCHIVE_BYTES as usize + 1];
     assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_err());
 }
+
+#[test]
+fn rejects_expanded_archive_over_limit() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    writer.start_file("metadata.json", options).unwrap();
+    writer.write_all(META.as_bytes()).unwrap();
+    writer.start_file("extension.js", options).unwrap();
+    writer.write_all(b"x").unwrap();
+    writer.start_file("large.bin", options).unwrap();
+    let chunk = vec![0u8; 1024 * 1024];
+    for _ in 0..129 {
+        writer.write_all(&chunk).unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    assert!(bytes.len() < 1024 * 1024);
+    let error = validate(&bytes, digest(&bytes), &uuid(), 51).unwrap_err();
+    assert_eq!(error.to_string(), "ZIP expanded size limit exceeded");
+}
+
+#[test]
+fn rejects_truncated_archives_without_panicking() {
+    let bytes = basic(META);
+    for length in 0..bytes.len() {
+        let truncated = &bytes[..length];
+        assert!(validate(truncated, digest(truncated), &uuid(), 51).is_err());
+    }
+}
