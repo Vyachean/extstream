@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
   schedule:
     - cron: '23 6 * * 1'
@@ -11,11 +12,19 @@ on:
 permissions:
   contents: read
 
+# Only obsolete PR runs are cancelled. Push CI authorizes releases, so
+# manual/scheduled runs must not cancel a main push or a full manual check.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 defaults:
   run:
     shell: bash
 
 jobs:
+  # Draft PRs run the fast Rust and local integration jobs. All other
+  # events (including manual dispatch and ready_for_review) run every job.
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -36,9 +45,9 @@ jobs:
       # Reuse the already tested binary for real-host diagnostics. This is
       # not a release build and must never be published as a release.
       - name: Package host-test binary
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+        if: github.event_name != 'pull_request' || !github.event.pull_request.draft || github.event.pull_request.head.repo.id == github.event.repository.id
         env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           out="$RUNNER_TEMP/extstream-host-test"
           mkdir -p "$out"
@@ -48,7 +57,7 @@ jobs:
           (cd "$out" && sha256sum extstream > SHA256SUMS)
           tar -C "$out" -czf "$RUNNER_TEMP/extstream-host-test.tar.gz" extstream BUILD_COMMIT PR_HEAD SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+        if: github.event_name != 'pull_request' || !github.event.pull_request.draft || github.event.pull_request.head.repo.id == github.event.repository.id
         with:
           name: extstream-host-test-x86_64
           path: ${{ runner.temp }}/extstream-host-test.tar.gz
@@ -56,6 +65,7 @@ jobs:
           retention-days: 7
 
   msrv:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -66,13 +76,21 @@ jobs:
       - run: cargo +1.89.0 test --locked
 
   advisories:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cache pinned cargo-audit executable
+        id: audit-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-cargo-audit-0.23.0-v1
       - run: cargo +stable install cargo-audit --version 0.23.0 --locked
+        if: steps.audit-cache.outputs.cache-hit != 'true'
       - run: cargo audit --deny warnings
 
   integration:
@@ -109,6 +127,7 @@ jobs:
           fi
 
   filesystems:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -121,6 +140,7 @@ jobs:
         run: bash scripts/test-filesystems.sh
 
   gnome_51:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -158,13 +178,20 @@ jobs:
           retention-days: 7
 
   live_packages:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: rust
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          persist-credentials: false
-      - run: cargo +stable build --locked
+          name: extstream-host-test-x86_64
+          path: ${{ runner.temp }}
+      - name: Reuse exact-revision CI binary
+        run: |
+          mkdir -p target/debug
+          tar -xzf "$RUNNER_TEMP/extstream-host-test.tar.gz" -C target/debug
+          (cd target/debug && sha256sum -c SHA256SUMS && test "$(cat BUILD_COMMIT)" = "$GITHUB_SHA")
       - name: Verify two pinned upstream release bundles through Extstream
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
@@ -173,13 +200,20 @@ jobs:
           target/debug/extstream verify-release https://github.com/ubuntu/gnome-shell-extension-appindicator 8378160 4604537 393482661 580677086 sha256:f2b17c7c5590f729853cd353f20a9e59b6e0c32e9c0a561976e09f5a97487730 appindicatorsupport@rgcjonas.gmail.com 51
 
   live_tracking:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: rust
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          persist-credentials: false
-      - run: cargo +stable build --locked
+          name: extstream-host-test-x86_64
+          path: ${{ runner.temp }}
+      - name: Reuse exact-revision CI binary
+        run: |
+          mkdir -p target/debug
+          tar -xzf "$RUNNER_TEMP/extstream-host-test.tar.gz" -C target/debug
+          (cd target/debug && sha256sum -c SHA256SUMS && test "$(cat BUILD_COMMIT)" = "$GITHUB_SHA")
       - name: Register and forget a real source in isolated state
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
@@ -197,13 +231,20 @@ jobs:
           target/debug/extstream list | grep -F 'No registered sources.'
 
   live_discovery:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: rust
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          persist-credentials: false
-      - run: cargo +stable build --locked
+          name: extstream-host-test-x86_64
+          path: ${{ runner.temp }}
+      - name: Reuse exact-revision CI binary
+        run: |
+          mkdir -p target/debug
+          tar -xzf "$RUNNER_TEMP/extstream-host-test.tar.gz" -C target/debug
+          (cd target/debug && sha256sum -c SHA256SUMS && test "$(cat BUILD_COMMIT)" = "$GITHUB_SHA")
       - name: Live read-only discovery
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
@@ -228,6 +269,7 @@ jobs:
           target/debug/extstream catalog-status transcode-appsearch@vyachean.github.io | grep -F ': not found in official GNOME catalog'
 
   licenses:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
