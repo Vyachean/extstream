@@ -628,9 +628,7 @@ export default class Fixture extends Extension {
     assert_eq!(registry.list().unwrap(), vec![source.clone()]);
     fs::remove_dir(pending).unwrap();
     let output = run(&["rollback", uuid.as_str()], b"y\n", true, true);
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Official catalog status unknown")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Official catalog status unknown"));
     assert_eq!(
         fs::read(layout.destination.join("version.txt")).unwrap(),
         [1]
