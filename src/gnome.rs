@@ -583,7 +583,8 @@ mod tests {
 
     #[test]
     fn adoption_entrypoint_must_be_nonempty_regular_file() {
-        let path = std::env::temp_dir().join(format!("extstream-entrypoint-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("extstream-entrypoint-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
