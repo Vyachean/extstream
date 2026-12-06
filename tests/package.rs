@@ -288,6 +288,8 @@ impl Drop for Workspace {
 #[test]
 fn stage_preserves_validated_bytes_and_normalizes_permissions() {
     let workspace = Workspace::new();
+    // Linux directories can inherit setgid even when mkdir requests 0700.
+    fs::set_permissions(&workspace.0, fs::Permissions::from_mode(0o2700)).unwrap();
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().unix_permissions(0o644);
     writer.start_file("nested/data", options).unwrap();
@@ -319,7 +321,7 @@ fn stage_preserves_validated_bytes_and_normalizes_permissions() {
         ("bin/helper", 0o700),
     ] {
         assert_eq!(
-            fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o777,
+            fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o7777,
             mode
         );
     }
@@ -333,6 +335,16 @@ fn stage_rejects_invalid_package_before_creating_candidate() {
     let bytes = basic(META);
     assert!(stage(&bytes, digest(b"wrong"), &uuid(), 51, &workspace.0).is_err());
     assert!(stage(&bytes, digest(&bytes), &uuid(), 50, &workspace.0).is_err());
+    assert!(
+        stage(
+            &bytes,
+            digest(&bytes),
+            &"other@example.org".parse().unwrap(),
+            51,
+            &workspace.0,
+        )
+        .is_err()
+    );
     let mut hostile = bundle(&[
         ("metadata.json", META.as_bytes()),
         ("extension.js", b"x"),
@@ -376,7 +388,8 @@ fn stage_bounds_implicit_directories_before_creating_candidate() {
         writer.write_all(b"x").unwrap();
     }
     let bytes = writer.finish().unwrap().into_inner();
-    assert!(validate(&bytes, digest(&bytes), &uuid(), 51).is_ok());
+    let error = validate(&bytes, digest(&bytes), &uuid(), 51).unwrap_err();
+    assert_eq!(error.to_string(), "Too many staged filesystem entries");
     let error = stage(&bytes, digest(&bytes), &uuid(), 51, &workspace.0).unwrap_err();
     assert_eq!(error.to_string(), "Too many staged filesystem entries");
     assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);

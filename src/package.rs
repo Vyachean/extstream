@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Cursor, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -100,6 +100,16 @@ pub(crate) fn inspect(
     expected_uuid: Option<&ExtensionUuid>,
     gnome_major: u32,
 ) -> Result<PackageInfo, PackageError> {
+    inspect_with_layout(bytes, expected_digest, expected_uuid, gnome_major)
+        .map(|(info, _)| info)
+}
+
+fn inspect_with_layout(
+    bytes: &[u8],
+    expected_digest: Sha256Digest,
+    expected_uuid: Option<&ExtensionUuid>,
+    gnome_major: u32,
+) -> Result<(PackageInfo, BTreeSet<PathBuf>), PackageError> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(PackageError::Invalid(
             "Package exceeds compressed size limit or is empty",
@@ -226,14 +236,25 @@ pub(crate) fn inspect(
         expanded += read;
     }
 
-    // Check every ancestor; a regular file must not also be a directory.
-    for path in paths.keys() {
-        let mut ancestor = path.as_str();
-        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+    // Use the same bounded filesystem layout for validation and staging.
+    // Include implicit parents and reject file/directory conflicts.
+    let files = paths.values().filter(|directory| !**directory).count();
+    let mut directories = BTreeSet::new();
+    for (path, is_directory) in &paths {
+        let mut directory = if *is_directory {
+            Some(path.as_str())
+        } else {
+            path.rsplit_once('/').map(|(parent, _)| parent)
+        };
+        while let Some(parent) = directory {
             if paths.get(parent) == Some(&false) {
                 return Err(PackageError::Invalid("ZIP file/directory conflict"));
             }
-            ancestor = parent;
+            directories.insert(PathBuf::from(parent));
+            if files + directories.len() > MAX_ENTRIES {
+                return Err(PackageError::Invalid("Too many staged filesystem entries"));
+            }
+            directory = parent.rsplit_once('/').map(|(parent, _)| parent);
         }
     }
 
@@ -263,13 +284,16 @@ pub(crate) fn inspect(
         ));
     }
 
-    Ok(PackageInfo {
-        uuid,
-        name: meta.name,
-        shell_versions: meta.shell_versions,
-        entries: count,
-        expanded_bytes: expanded,
-    })
+    Ok((
+        PackageInfo {
+            uuid,
+            name: meta.name,
+            shell_versions: meta.shell_versions,
+            entries: count,
+            expanded_bytes: expanded,
+        },
+        directories,
+    ))
 }
 
 /// Validate the exact bytes and extract only into a new private candidate.
@@ -298,41 +322,12 @@ pub fn stage(
     }
     // No filesystem changes until full validation, including the digest,
     // CRCs, header consistency, metadata and all expanded bytes, has passed.
-    let info = validate(bytes, digest, uuid, gnome_major)?;
+    let (info, directories) = inspect_with_layout(bytes, digest, Some(uuid), gnome_major)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut directories = BTreeSet::new();
-    let mut files = 0usize;
-    // Bound implicit directories as well as explicit ZIP entries. Collect
-    // parents before any writes, so file order in the ZIP is irrelevant.
-    for index in 0..archive.len() {
-        let entry = archive.by_index(index)?;
-        let name = std::str::from_utf8(entry.name_raw())
-            .map_err(|_| PackageError::Invalid("ZIP paths must be UTF-8"))?;
-        let path = Path::new(safe_path(name, entry.is_dir())?);
-        let mut parent = if entry.is_dir() {
-            Some(path)
-        } else {
-            files += 1;
-            path.parent()
-        };
-        while let Some(directory) = parent.filter(|path| !path.as_os_str().is_empty()) {
-            directories.insert(directory.to_path_buf());
-            if files + directories.len() > MAX_ENTRIES {
-                return Err(PackageError::Invalid("Too many staged filesystem entries"));
-            }
-            parent = directory.parent();
-        }
-        if files + directories.len() > MAX_ENTRIES {
-            return Err(PackageError::Invalid("Too many staged filesystem entries"));
-        }
-    }
-
     let candidate = workspace.join("candidate");
-    DirBuilder::new().mode(0o700).create(&candidate)?;
+    create_private_directory(&candidate)?;
     for directory in &directories {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(candidate.join(directory))?;
+        create_private_directory(&candidate.join(directory))?;
     }
     let mut expanded = 0u64;
     for index in 0..archive.len() {
@@ -365,6 +360,7 @@ pub fn stage(
             return Err(PackageError::Invalid("Staged entry size mismatch"));
         }
         expanded += written;
+        output.set_permissions(fs::Permissions::from_mode(mode))?;
         output.sync_all()?;
     }
     if expanded != info.expanded_bytes {
@@ -377,6 +373,14 @@ pub fn stage(
     File::open(&candidate)?.sync_all()?;
     File::open(workspace)?.sync_all()?;
     Ok(info)
+}
+
+// New paths only, inside the trusted workspace. Normalize inherited setgid
+// and restrictive umasks without ever granting group or other access.
+fn create_private_directory(path: &Path) -> Result<(), PackageError> {
+    DirBuilder::new().mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 fn safe_path(name: &str, directory: bool) -> Result<&str, PackageError> {

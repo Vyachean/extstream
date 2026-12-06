@@ -80,7 +80,7 @@ Validate a local archive using an explicitly selected digest, UUID and stable GN
 cargo run --locked -- verify-package extension.zip sha256:YOUR_64_HEX_DIGEST extension@example.org 51
 ```
 
-Validation reads the archive without extracting files or running extension code. It checks SHA-256, ZIP structure, paths and entry types, bounded decompression (32 MiB archive, 128 MiB expanded, 4096 entries), root metadata and extension.js, UUID and exact stable GNOME major compatibility. A matching digest does not prove publisher authenticity or safe extension behavior. Rust 1.89 is the declared minimum and is tested with the locked Linux dependency graph in CI.
+Validation reads the archive without extracting files or running extension code. It checks SHA-256, ZIP structure, paths and entry types, bounded decompression (32 MiB archive, 128 MiB expanded, 4096 archive entries and 4096 filesystem entries including implicit directories), root metadata and extension.js, UUID and exact stable GNOME major compatibility. A matching digest does not prove publisher authenticity or safe extension behavior. Rust 1.89 is the declared minimum and is tested with the locked Linux dependency graph in CI.
 
 See the [design and roadmap](docs/design.md), [contribution guidelines](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
