@@ -416,7 +416,7 @@ fn preview_install(uuid: &OsStr, update: bool) -> Result<(), Box<dyn std::error:
         "GNOME major: {major}; destination: {:?}",
         layout.destination
     );
-    report_package(&verified.package);
+    let _ = report_package(&verified.package);
     println!("Dry run only; no extension files or tracking state changed.");
     println!("Session safety and transaction authorization are not established.");
     Ok(())

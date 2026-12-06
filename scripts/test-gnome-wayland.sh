@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# CI only. Run a real compositor on its own bus and private XDG directories.
+# No writes to the runner's real GNOME settings or extension directories.
+set -euo pipefail
+binary="$(realpath "$1")"
+logs="${RUNNER_TEMP:?CI runner required}/extstream-gnome-logs"
+mkdir -p "$logs"
+root="$(mktemp -d "$HOME/.extstream-gnome-ci.XXXXXX")"
+trap 'rm -rf -- "$root"' EXIT
+export HOME="$root/home"
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_STATE_HOME="$HOME/.local/state"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_RUNTIME_DIR="$root/run"
+export XDG_DATA_DIRS=/usr/local/share:/usr/share
+export XDG_SESSION_TYPE=wayland
+export GNOME_SHELL_SESSION_MODE=user
+export LIBGL_ALWAYS_SOFTWARE=1
+export GDK_BACKEND=wayland
+export WAYLAND_DISPLAY=extstream-ci
+unset DISPLAY DBUS_SESSION_BUS_ADDRESS
+mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+uuid=extstream-test@example.org
+major="$(gnome-shell --version | awk '{print $3}' | cut -d. -f1)"
+[[ "$major" =~ ^[0-9]+$ ]]
+(( major >= 45 ))
+gnome-shell --version | tee "$logs/version.txt"
+findmnt -T "$XDG_DATA_HOME" -no FSTYPE | tee "$logs/filesystem.txt"
+fixture="$XDG_DATA_HOME/gnome-shell/extensions/$uuid"
+mkdir -p "$fixture"
+printf '{"uuid":"%s","name":"Extstream CI fixture","description":"Local test only","shell-version":["%s"],"version":1}\n' "$uuid" "$major" > "$fixture/metadata.json"
+cat > "$fixture/extension.js" <<'JS'
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Fixture extends Extension {
+    enable() {}
+    disable() {}
+}
+JS
+cat > "$fixture/prefs.js" <<'JS'
+import Adw from 'gi://Adw';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        window.add(new Adw.PreferencesPage({title: 'Extstream CI'}));
+    }
+}
+JS
+export binary logs uuid
+dbus-run-session -- bash -euo pipefail <<'SESSION'
+gsettings set org.gnome.shell disable-user-extensions false
+gsettings set org.gnome.shell enabled-extensions "['$uuid']"
+before="$(gsettings get org.gnome.shell enabled-extensions)"
+dbus-update-activation-environment HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR XDG_DATA_DIRS XDG_SESSION_TYPE WAYLAND_DISPLAY GDK_BACKEND
+gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY" > "$logs/shell.log" 2>&1 &
+shell_pid=$!
+cleanup() {
+    kill "$shell_pid" 2>/dev/null || true
+    wait "$shell_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+# Require the real Shell bus interface and an activated extension.
+ready=false
+for ((attempt=0; attempt<60; attempt++)); do
+    kill -0 "$shell_pid"
+    if busctl --user --timeout=2s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$uuid" 2>/dev/null | grep -q "$uuid" &&
+       gnome-extensions info "$uuid" 2>/dev/null | grep -Eq 'State: (ACTIVE|ENABLED)'; then
+        ready=true
+        break
+    fi
+    sleep 1
+done
+test "$ready" = true
+"$binary" doctor "$uuid" > "$logs/active.txt" 2>&1 || true
+cat "$logs/active.txt"
+grep -F 'Shell/preferences bus services present: true' "$logs/active.txt"
+grep -F 'Shell/GJS processes present: true' "$logs/active.txt"
+grep -F 'Shell state: active' "$logs/active.txt"
+grep -F 'Offline session candidate: false' "$logs/active.txt"
+test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
+# Open real extension preferences on the isolated Wayland compositor.
+gnome-extensions prefs "$uuid"
+ready=false
+for ((attempt=0; attempt<30; attempt++)); do
+    if busctl --user --no-pager list | grep -F 'org.gnome.Shell.Extensions' > /dev/null; then
+        ready=true
+        break
+    fi
+    sleep 1
+done
+test "$ready" = true
+"$binary" doctor "$uuid" > "$logs/preferences.txt" 2>&1 || true
+grep -F 'Offline session candidate: false' "$logs/preferences.txt"
+test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
+# Shutdown is not a logind logout. This checks actual Shell disappearance only.
+cleanup
+"$binary" doctor "$uuid" > "$logs/stopped.txt" 2>&1 || true
+grep -F 'Running GNOME Shell: unknown' "$logs/stopped.txt"
+test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
+SESSION

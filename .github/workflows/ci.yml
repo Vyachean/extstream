@@ -106,6 +106,28 @@ jobs:
             exit 1
           fi
 
+  gnome_wayland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --locked
+      - name: Install real GNOME Shell and software renderer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-shell gnome-session-bin dbus-x11 libgl1-mesa-dri gir1.2-adw-1
+      - name: Exercise GNOME Wayland diagnostics
+        run: bash scripts/test-gnome-wayland.sh "$PWD/target/debug/extstream"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gnome-wayland-diagnostics
+          path: ${{ runner.temp }}/extstream-gnome-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
   live_packages:
     runs-on: ubuntu-latest
     timeout-minutes: 10
