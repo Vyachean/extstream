@@ -169,13 +169,18 @@ if [[ "$phase" == after ]]; then
     grep -F 'Previous tree is recorded' "$HOME/remove-refusal.txt"
     mv "$XDG_DATA_HOME/extstream/$local_update/previous" "$HOME/retained-ci-backup"
     "$HOME/extstream" remove "$local_update" --backup-moved
-    printf 'y\n' | "$HOME/extstream" add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
+    # Scope the credential to the API calls, not the compositor or user bus.
+    test -s "$HOME/.extstream-ci-token"
+    live_extstream() {
+        EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" "$HOME/extstream" "$@"
+    }
+    printf 'y\n' | live_extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
     "$HOME/extstream" list > "$HOME/before-adoption.txt"
     grep -F "$local_update" "$HOME/before-adoption.txt"
-    printf 'n\n' | "$HOME/extstream" adopt "$local_update"
+    printf 'n\n' | live_extstream adopt "$local_update"
     "$HOME/extstream" list > "$HOME/cancelled-adoption.txt"
     cmp "$HOME/before-adoption.txt" "$HOME/cancelled-adoption.txt"
-    printf 'y\n' | "$HOME/extstream" adopt "$local_update"
+    printf 'y\n' | live_extstream adopt "$local_update"
     "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
     "$HOME/extstream" doctor "$local_update" > "$HOME/adoption-doctor.txt" 2>&1 || true
     cat "$HOME/adoption-doctor.txt"
