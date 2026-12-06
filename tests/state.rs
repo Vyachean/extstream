@@ -186,7 +186,11 @@ fn invalid_persisted_identity_and_oversized_state_fail_closed() {
     let oversized = vec![b' '; 256 * 1024 + 1];
     private_write(&temp.state(), &oversized);
     assert!(registry.list().is_err());
-    assert!(registry.remove(&"one@example.org".parse().unwrap()).is_err());
+    assert!(
+        registry
+            .remove(&"one@example.org".parse().unwrap())
+            .is_err()
+    );
     assert_eq!(fs::read(temp.state()).unwrap(), oversized);
 }
 

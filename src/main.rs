@@ -255,7 +255,10 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
     let info = verified.package;
     println!("Verified release: {:?}", verified.release_tag);
     println!("Verified archive: {:?} ({})", info.name, info.uuid);
-    println!("Asset: {:?}; SHA-256: {}", verified.asset_name, asset.digest);
+    println!(
+        "Asset: {:?}; SHA-256: {}",
+        verified.asset_name, asset.digest
+    );
     println!(
         "Integrity checked; publisher authenticity and extension code safety are not established."
     );

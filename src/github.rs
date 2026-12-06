@@ -269,7 +269,10 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
 
 /// Check an explicitly selected release and asset against a fresh API response.
 /// Neither a different release nor a changed digest is silently accepted.
-fn selected_asset(release: &Release, expected: AssetIdentity) -> Result<&ZipCandidate, DiscoveryError> {
+fn selected_asset(
+    release: &Release,
+    expected: AssetIdentity,
+) -> Result<&ZipCandidate, DiscoveryError> {
     if release.id != expected.release_id {
         return Err(DiscoveryError::Invalid("Release identity mismatch"));
     }
@@ -338,17 +341,23 @@ fn retrieve_release(
         .map_err(DiscoveryError::Package)?;
     let after = parse_release(&get(&agent, &release_path)?)?;
     if !same_selection(&before, &after, asset)? {
-        return Err(DiscoveryError::Invalid("Selected release or asset metadata changed"));
+        return Err(DiscoveryError::Invalid(
+            "Selected release or asset metadata changed",
+        ));
     }
     check_repository(&agent, &path, repository)?;
     Ok(VerifiedRelease {
         package: info,
-        release_tag: before.tag,
         asset_name: selected.name.clone(),
+        release_tag: before.tag,
     })
 }
 
-fn same_selection(before: &Release, after: &Release, asset: AssetIdentity) -> Result<bool, DiscoveryError> {
+fn same_selection(
+    before: &Release,
+    after: &Release,
+    asset: AssetIdentity,
+) -> Result<bool, DiscoveryError> {
     Ok(before.tag == after.tag && selected_asset(before, asset)? == selected_asset(after, asset)?)
 }
 
