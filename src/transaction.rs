@@ -744,10 +744,8 @@ mod tests {
             "intent-remove",
             "intent-final-sync",
         ] {
-            let root = std::env::temp_dir().join(format!(
-                "extstream-fault-{}-{point}",
-                std::process::id()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("extstream-fault-{}-{point}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
             struct Cleanup(PathBuf);
             impl Drop for Cleanup {

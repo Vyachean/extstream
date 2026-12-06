@@ -9,8 +9,15 @@ if id extstream-ci >/dev/null 2>&1; then
     exit 1
 fi
 sudo useradd --create-home --shell /bin/bash extstream-ci
+sudo chmod 0700 /home/extstream-ci
 cleanup() {
     sudo loginctl terminate-user extstream-ci || true
+    for attempt in {1..20}; do
+        if ! sudo loginctl show-user extstream-ci >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
     sudo userdel --remove extstream-ci || true
 }
 trap cleanup EXIT
@@ -26,12 +33,18 @@ systemctl --user is-system-running || true
 # its real user manager. Do not alter the production authorization checks.
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_STATE_HOME="$HOME/.local/state"
-export XDG_DATA_DIRS=/usr/local/share:/usr/share
+# Use only the distro's system GNOME directory in this disposable login.
+# Runner-provisioned /usr/local may be writable by the runner's group.
+export XDG_DATA_DIRS=/usr/share
+mkdir -p "$XDG_DATA_HOME"
+namei -l "$XDG_DATA_HOME" /usr/share/gnome-shell/extensions /usr/local/share/gnome-shell/extensions || true
 systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS
-if XDG_DATA_HOME="$HOME/conflicting-data" "$HOME/extstream" rollback test@example.org; then
+if XDG_DATA_HOME="$HOME/conflicting-data" "$HOME/extstream" rollback test@example.org > "$HOME/mismatch.txt" 2>&1; then
     echo "Unexpected authorization with mismatched XDG environment"
     exit 1
 fi
+cat "$HOME/mismatch.txt"
+grep -F 'TTY and systemd user manager XDG_DATA_HOME differ' "$HOME/mismatch.txt"
 "$HOME/host-test" --ignored --exact host_tty_rollback_and_recover --nocapture
 touch "$HOME/host-test-passed"
 exit 0

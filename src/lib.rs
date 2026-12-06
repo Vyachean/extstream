@@ -26,7 +26,6 @@ pub(crate) fn https_agent() -> ureq::Agent {
         .new_agent()
 }
 
-
 // Error injection is available only in unit-test builds. It cannot be
 // enabled by environment variables or arguments to the production binary.
 #[cfg(test)]
