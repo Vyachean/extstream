@@ -507,3 +507,54 @@ fn scheduled_checks_use_weekly_source_age_and_bounded_backoff() {
         1
     );
 }
+
+#[test]
+fn interrupted_notification_remains_due_without_forgetting_other_sources() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let a = pinned_source();
+    let mut b = a.clone();
+    b.uuid = "other@example.org".parse().unwrap();
+    let sources = [a.clone(), b.clone()];
+    let now = 100_000;
+    let batch = check_batch(&sources, None, |source| {
+        let mut asset = source.accepted_asset;
+        asset.release_id = 79.try_into().unwrap();
+        asset.asset_id = 57.try_into().unwrap();
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v1.3".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    let mut completed = BackgroundState::default();
+    let pending = completed.observe(&sources, &batch).unwrap();
+    completed
+        .record_attempts(&sources, &batch, now, None)
+        .unwrap();
+    let mut retry = completed.clone();
+    retry.defer_notification(&pending[..1], now);
+    let mut restored: BackgroundState =
+        serde_json::from_slice(&serde_json::to_vec(&retry).unwrap()).unwrap();
+    assert!(restored.due(&sources, now + 1799, 168).unwrap().is_empty());
+    assert_eq!(
+        restored.due(&sources, now + 1800, 168).unwrap(),
+        vec![
+            sources
+                .iter()
+                .find(|source| source.uuid == pending[0].uuid)
+                .unwrap()
+                .clone()
+        ]
+    );
+    completed.acknowledge(&pending);
+    assert!(
+        completed
+            .due(&sources, now + 1800, 168)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(restored.prune(&[a]));
+    assert!(!restored.prune(&sources[..1]));
+}

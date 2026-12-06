@@ -149,6 +149,16 @@ impl BackgroundState {
         Ok(())
     }
 
+    /// Prune forgotten sources even when no remaining source is due.
+    pub fn prune(&mut self, sources: &[Source]) -> bool {
+        let before = self.checked.len() + self.notified.len();
+        self.checked
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        self.notified
+            .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
+        self.checked.len() + self.notified.len() != before
+    }
+
     /// Choose only due sources. A new registration or changed accepted pin
     /// is due immediately. Backwards clock steps must not defer indefinitely.
     pub fn due(

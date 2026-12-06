@@ -186,6 +186,7 @@ if [[ "$phase" == after ]]; then
     cat "$HOME/adoption-doctor.txt"
     grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/adoption-doctor.txt"
     grep -F 'Shell state: active' "$HOME/adoption-doctor.txt"
+    bash "$HOME/background-host-test"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/adopt-enabled-before.txt" -
     test -f "$HOME/retained-ci-backup/version.txt"
     "$HOME/extstream" remove "$local_update"

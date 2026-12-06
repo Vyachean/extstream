@@ -883,8 +883,12 @@ fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error
     let session = registry.background()?;
     let mut state = session.load()?;
     let sources = registry.list()?;
+    let pruned = state.prune(&sources);
     let due = state.due(&sources, unix_now()?, interval_hours)?;
     if due.is_empty() && !sources.is_empty() {
+        if pruned {
+            session.save(&state)?;
+        }
         println!("No background checks due or checks deferred; no network requests.");
         return Ok(());
     }
@@ -914,18 +918,19 @@ fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error
     let now = unix_now()?;
     let pending = state.observe(&sources, &batch)?;
     state.record_attempts(&sources, &batch, now, checker.retry_at())?;
-    // Advance the cursor even if the desktop service is unavailable. Never
-    // record a notification as delivered before the service acknowledges it.
-    session.save(&state)?;
-    if !pending.is_empty() {
+    // Persist a retryable state BEFORE delivery. A killed process or failed
+    // acknowledgement save must not postpone an undelivered candidate for a
+    // full normal interval. Success replaces it with the completed state.
+    if pending.is_empty() {
+        session.save(&state)?;
+    } else {
+        let mut retry = state.clone();
+        retry.defer_notification(&pending, now);
+        session.save(&retry)?;
         for candidate in &pending {
             println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
         }
-        if let Err(error) = gnome::notify_candidates(pending.len()) {
-            state.defer_notification(&pending, now);
-            session.save(&state)?;
-            return Err(error.into());
-        }
+        gnome::notify_candidates(pending.len())?;
         println!("Desktop notification service acknowledged the candidate summary.");
         state.acknowledge(&pending);
         session.save(&state)?;
