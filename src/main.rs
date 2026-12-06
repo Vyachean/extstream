@@ -424,6 +424,7 @@ fn install_source(
     );
     let _ = report_package(&verified.package);
     println!("Upstream release notes: {}/releases", target.repository.url);
+    print_release_notes(verified.notes.as_deref());
     if dry_run {
         println!("Dry run only; no extension files or tracking state changed.");
         println!("Session safety and transaction authorization are not established.");
@@ -436,7 +437,7 @@ fn install_source(
     }
     let guard = registry.transaction()?;
     ensure_current(&registry, &guard, &source)?;
-    github::recheck_registered(&target)?;
+    github::recheck_registered(&target, verified.notes.as_deref())?;
     authorize_layout(&uuid, &layout, major)?;
     layout.allocate(&uuid)?;
     authorize_layout(&uuid, &layout, major)?;
@@ -452,6 +453,22 @@ fn install_source(
     authorize_layout(&uuid, &layout, major)?;
     transaction::begin(&guard, &intent)?;
     complete_transaction(&guard, &intent, &layout, major)
+}
+
+fn print_release_notes(notes: Option<&str>) {
+    let Some(notes) = notes.filter(|notes| !notes.trim().is_empty()) else {
+        println!("No release notes supplied.");
+        return;
+    };
+    // Quote upstream text; escape terminal controls, formatting and bidi
+    // characters via Debug. Never interpret notes as commands or markup.
+    println!("Release notes (upstream, untrusted text):");
+    for line in notes.lines().take(100) {
+        println!("  {:?}", line.chars().take(300).collect::<String>());
+    }
+    if notes.lines().count() > 100 || notes.lines().any(|line| line.chars().count() > 300) {
+        println!("Notes truncated; review the full upstream release before approving.");
+    }
 }
 
 fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {

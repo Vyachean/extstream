@@ -579,6 +579,7 @@ pub struct VerifiedRelease {
     pub package: PackageInfo,
     pub release_tag: String,
     pub asset_name: String,
+    pub notes: Option<String>,
 }
 
 /// Retrieve exactly the approved pin, retaining the verified bytes for staging.
@@ -602,15 +603,22 @@ pub fn download_registered(
 }
 
 /// Recheck the exact approved remote identity after interactive consent.
-pub fn recheck_registered(source: &Source) -> Result<(), DiscoveryError> {
+pub fn recheck_registered(
+    source: &Source,
+    approved_notes: Option<&str>,
+) -> Result<(), DiscoveryError> {
     let agent = crate::https_agent();
     let path = repository_path(&source.repository.url);
     check_repository(&agent, &path, &source.repository)?;
-    let release = parse_release(&get(
+    let response = get(
         &agent,
         &format!("{path}/releases/{}", source.accepted_asset.release_id),
-    )?)?;
+    )?;
+    let release = parse_release(&response)?;
     let selected = selected_asset(&release, source.accepted_asset)?;
+    if release_notes(&response)?.as_deref() != approved_notes {
+        return Err(DiscoveryError::Invalid("Approved release notes changed"));
+    }
     if release.tag != source.release_tag || selected.name != source.asset_name {
         return Err(DiscoveryError::Invalid("Approved release identity changed"));
     }
@@ -667,7 +675,9 @@ fn retrieve_release(
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
     check_repository(&agent, &path, repository)?;
-    let before = parse_release(&get(&agent, &release_path)?)?;
+    let response = get(&agent, &release_path)?;
+    let before = parse_release(&response)?;
+    let notes = release_notes(&response)?;
     let selected = selected_asset(&before, asset)?;
     let bytes = download(
         &agent,
@@ -676,8 +686,9 @@ fn retrieve_release(
     )?;
     let info = package::inspect(&bytes, asset.digest, uuid, gnome_major)
         .map_err(DiscoveryError::Package)?;
-    let after = parse_release(&get(&agent, &release_path)?)?;
-    if !same_selection(&before, &after, asset)? {
+    let response = get(&agent, &release_path)?;
+    let after = parse_release(&response)?;
+    if !same_selection(&before, &after, asset)? || release_notes(&response)? != notes {
         return Err(DiscoveryError::Invalid(
             "Selected release or asset metadata changed",
         ));
@@ -688,9 +699,22 @@ fn retrieve_release(
             package: info,
             asset_name: selected.name.clone(),
             release_tag: before.tag,
+            notes,
         },
         bytes,
     ))
+}
+
+fn release_notes(data: &[u8]) -> Result<Option<String>, DiscoveryError> {
+    if data.len() as u64 > MAX_RESPONSE {
+        return Err(DiscoveryError::Invalid("Release notes response exceeds limit"));
+    }
+    #[derive(Deserialize)]
+    struct Notes {
+        body: Option<String>,
+    }
+    let raw: Notes = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
+    Ok(raw.body)
 }
 
 fn same_selection(

@@ -353,10 +353,29 @@ impl Registry {
 
     fn lock(&self) -> Result<File, StateError> {
         if !self.check_directory()? {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.directory)?;
+            let mut missing = Vec::new();
+            for path in self.directory.ancestors() {
+                match fs::metadata(path) {
+                    Ok(meta) if meta.is_dir() => break,
+                    Ok(_) => return Err(StateError::Invalid("Registry ancestor is not a directory")),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for path in missing.into_iter().rev() {
+                match DirBuilder::new().mode(0o700).create(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+                let meta = fs::symlink_metadata(path)?;
+                if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
+                    return Err(StateError::Invalid("Unexpected created registry ancestor"));
+                }
+                File::open(path)?.sync_all()?;
+                File::open(path.parent().ok_or(StateError::Invalid("Missing registry parent"))?)?
+                    .sync_all()?;
+            }
         }
         if !self.check_directory()? {
             return Err(StateError::Invalid("Registry directory is unavailable"));

@@ -696,7 +696,10 @@ fn host_tty_live_github() {
         .unwrap();
     run(&["update", uuid.as_str()], b"y\n");
     assert!(!marker.exists());
-    assert_eq!(fingerprint_installed(&layout.destination).unwrap(), verified);
+    assert_eq!(
+        fingerprint_installed(&layout.destination).unwrap(),
+        verified
+    );
     assert_eq!(
         registry.list().unwrap()[0]
             .previous
@@ -707,6 +710,9 @@ fn host_tty_live_github() {
     );
     run(&["rollback", uuid.as_str()], b"y\n");
     assert_eq!(fs::read(marker).unwrap(), b"local fixture");
-    assert_eq!(fingerprint_installed(&layout.previous(&uuid)).unwrap(), verified);
+    assert_eq!(
+        fingerprint_installed(&layout.previous(&uuid)).unwrap(),
+        verified
+    );
     assert!(registry.pending_intent().unwrap().is_none());
 }
