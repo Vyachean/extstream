@@ -530,6 +530,16 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        match paths.installation_layout(&uuid) {
+            Ok(layout) => {
+                println!("Planned destination: {:?}", layout.destination);
+                println!("Planned workspace parent: {:?}", layout.workspace_parent);
+            }
+            Err(error) => {
+                println!("Installation layout unavailable: {error}");
+                incomplete = true;
+            }
+        }
         match Registry::open_default().and_then(|registry| registry.list()) {
             Ok(sources) => {
                 let recorded = sources
