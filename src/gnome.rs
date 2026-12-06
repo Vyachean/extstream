@@ -898,16 +898,15 @@ pub fn installed_status(
     if path.file_name() != Some(OsStr::new(uuid.as_str())) {
         return Err(DiagnosticError("Installed path does not match UUID"));
     }
-    if let Some(record) = recorded {
-        if record.path != path
+    if recorded.is_some_and(|record| {
+        record.path != path
             && !checked_directory(&path, true)
                 .and_then(|resolved| {
                     checked_directory(&record.path, true).map(|recorded| resolved == recorded)
                 })
                 .unwrap_or(false)
-        {
-            return Ok(InstalledStatus::PathMismatch);
-        }
+    }) {
+        return Ok(InstalledStatus::PathMismatch);
     }
     match presence(&path).map_err(|_| DiagnosticError("Cannot inspect installed path"))? {
         Presence::Missing => Ok(if recorded.is_some() {
