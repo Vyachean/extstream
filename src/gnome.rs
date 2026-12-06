@@ -425,10 +425,8 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
         for entry in environment {
             let entry = entry.as_str().ok_or_else(invalid_reply)?;
             if let Some((name, data)) = entry.split_once('=') {
-                if name == key {
-                    if value.replace(OsStr::new(data)).is_some() {
-                        return Err(invalid_reply());
-                    }
+                if name == key && value.replace(OsStr::new(data)).is_some() {
+                    return Err(invalid_reply());
                 }
             } else {
                 return Err(invalid_reply());
