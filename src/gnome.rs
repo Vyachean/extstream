@@ -292,11 +292,21 @@ fn parse_running_extension(
         pending_update: optional_bool("hasUpdate")?,
         version: info
             .get("version")
-            .map(|value| variant(value, "d")?.as_number().cloned().ok_or_else(invalid_reply))
+            .map(|value| {
+                variant(value, "d")?
+                    .as_number()
+                    .cloned()
+                    .ok_or_else(invalid_reply)
+            })
             .transpose()?,
         version_name: info
             .get("version-name")
-            .map(|value| variant(value, "s")?.as_str().map(str::to_owned).ok_or_else(invalid_reply))
+            .map(|value| {
+                variant(value, "s")?
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(invalid_reply)
+            })
             .transpose()?,
     }))
 }

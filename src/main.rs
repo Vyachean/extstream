@@ -498,7 +498,10 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
                 if info.system || info.pending_update == Some(true) {
                     println!("Conflict: Shell reports system ownership or a pending update");
                 }
-                if info.state == "unknown" || info.enabled.is_none() || info.pending_update.is_none() {
+                if info.state == "unknown"
+                    || info.enabled.is_none()
+                    || info.pending_update.is_none()
+                {
                     incomplete = true;
                 }
             }
