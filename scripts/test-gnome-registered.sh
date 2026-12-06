@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # CI-only headless Wayland session registered by real PAM/logind. This is
 # not a GDM/seat test. The user, XDG paths and normal bus match the tty test.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 test "$(id -un)" = extstream-ci
 test "$HOME" = /home/extstream-ci
 phase="$1"
 test "$phase" = before || test "$phase" = after
+# Journald can drop bursts of output; retain the complete fixture transcript
+# and failing command even when the service exits before a success marker.
+exec > "$HOME/registered-$phase-test.log" 2>&1
+trap 'printf "Graphical fixture failed: status=%s line=%s command=%s\n" "$?" "$LINENO" "$BASH_COMMAND" >&2' ERR
 loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p User
 test "$(loginctl show-session "$XDG_SESSION_ID" -p Type --value)" = wayland
 test "$(loginctl show-session "$XDG_SESSION_ID" -p Remote --value)" = no
@@ -157,15 +161,20 @@ if [[ "$phase" == after ]]; then
     # Exercise real CLI adoption and forgetting a recorded backup after
     # re-login, without ever activating the downloaded GitHub package.
     gsettings get org.gnome.shell enabled-extensions > "$HOME/adopt-enabled-before.txt"
-    if "$HOME/extstream" remove "$local_update"; then
+    if "$HOME/extstream" remove "$local_update" > "$HOME/remove-refusal.txt" 2>&1; then
         echo "Unexpected removal while a backup is recorded"
         exit 1
     fi
+    cat "$HOME/remove-refusal.txt"
+    grep -F 'Previous tree is recorded' "$HOME/remove-refusal.txt"
     mv "$XDG_DATA_HOME/extstream/$local_update/previous" "$HOME/retained-ci-backup"
     "$HOME/extstream" remove "$local_update" --backup-moved
     printf 'y\n' | "$HOME/extstream" add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
+    "$HOME/extstream" list > "$HOME/before-adoption.txt"
+    grep -F "$local_update" "$HOME/before-adoption.txt"
     printf 'n\n' | "$HOME/extstream" adopt "$local_update"
-    "$HOME/extstream" list | grep -F "$local_update"
+    "$HOME/extstream" list > "$HOME/cancelled-adoption.txt"
+    cmp "$HOME/before-adoption.txt" "$HOME/cancelled-adoption.txt"
     printf 'y\n' | "$HOME/extstream" adopt "$local_update"
     "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
     "$HOME/extstream" doctor "$local_update" > "$HOME/adoption-doctor.txt" 2>&1 || true

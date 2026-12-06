@@ -53,11 +53,21 @@ run_logged_unit() {
     return "$status"
 }
 graphical() {
+    local phase="$1" status=0
     run_logged_unit "extstream-graphical-$1" "$logs/registered-$1.txt" \
         --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=300 \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
-        /bin/bash /home/extstream-ci/graphical-test "$1" || return $?
-    test -f "/home/extstream-ci/registered-$1-passed"
+        /bin/bash /home/extstream-ci/graphical-test "$phase" || status=$?
+    local transcript="/home/extstream-ci/registered-$phase-test.log"
+    if [[ -f "$transcript" ]]; then
+        cat "$transcript" >> "$logs/registered-$phase.txt"
+        cat "$transcript"
+    else
+        echo "Missing graphical fixture transcript: $phase"
+        return 1
+    fi
+    test "$status" = 0 || return "$status"
+    test -f "/home/extstream-ci/registered-$phase-passed"
 }
 graphical_before=0
 graphical before || graphical_before=$?
