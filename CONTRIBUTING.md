@@ -1,6 +1,6 @@
 # Contributing
 
-Extstream is in early planning. Discuss substantial changes in an issue before implementing them, especially changes to source trust, installation, or recovery.
+Extstream is in early development. Discuss substantial changes in an issue before implementing them, especially changes to source trust, installation, or recovery.
 
 ## Development principles
 
@@ -9,6 +9,6 @@ Extstream is in early planning. Discuss substantial changes in an issue before i
 - Add regression tests for bug fixes and tests for new behavior.
 - Treat all upstream metadata, archives and local paths as untrusted.
 - Do not include credentials, private extension data, or unrelated changes in contributions.
-- Once the Rust project exists, run formatting, Clippy and tests before submitting changes.
+- Run locked formatting, Clippy, tests and the minimum Rust version checks before submitting changes; follow AGENTS.md for the full review gate.
 
 Contributions are licensed under the project's MIT license. See [SECURITY.md](SECURITY.md) for vulnerability reporting.

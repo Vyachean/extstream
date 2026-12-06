@@ -22,6 +22,7 @@ pub enum DiscoveryError {
     Network(Box<ureq::Error>),
     AssetTransport,
     Http(u16),
+    RateLimited,
     Json(serde_json::Error),
     Package(PackageError),
     Invalid(&'static str),
@@ -33,7 +34,8 @@ impl fmt::Display for DiscoveryError {
             Self::Network(_) => f.write_str("GitHub request failed (network or TLS error)"),
             Self::AssetTransport => f.write_str("Asset download failed or exceeded its size limit"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
-            Self::Http(403 | 429) => f.write_str("GitHub request forbidden or rate limited"),
+            Self::RateLimited => f.write_str("GitHub API rate limit reached; stop checking and retry later"),
+            Self::Http(403) => f.write_str("GitHub request forbidden (possibly a secondary rate limit)"),
             Self::Http(300..=399) => {
                 f.write_str("GitHub redirected the request; check the source URL")
             }
@@ -159,7 +161,7 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
         ));
     }
     let raw: ReleaseResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
-    if raw.draft || raw.prerelease || raw.tag_name.is_empty() {
+    if raw.draft || raw.prerelease || raw.tag_name.is_empty() || raw.tag_name.len() > 1024 || raw.tag_name.chars().any(char::is_control) {
         return Err(DiscoveryError::Invalid(
             "Expected a published stable release with a tag",
         ));
@@ -167,6 +169,7 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
 
     let mut seen = HashSet::new();
     let mut assets = Vec::new();
+    let mut names = HashSet::new();
     for asset in raw.assets {
         if !seen.insert(asset.id) {
             return Err(DiscoveryError::Invalid("Duplicate release asset ID"));
@@ -181,6 +184,9 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
         // Display labels are never filesystem paths or URL components.
         if !valid_asset_name(&asset.name) {
             return Err(DiscoveryError::Invalid("Invalid ZIP asset name"));
+        }
+        if !names.insert(asset.name.clone()) {
+            return Err(DiscoveryError::Invalid("Duplicate ZIP asset name"));
         }
         let digest = asset
             .digest
@@ -257,7 +263,7 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     if response.status().as_u16() != 200 {
-        return Err(DiscoveryError::Http(response.status().as_u16()));
+        return Err(api_error(response.status().as_u16(), response.headers()));
     }
     response
         .body_mut()
@@ -265,6 +271,16 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         .limit(MAX_RESPONSE)
         .read_to_vec()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))
+}
+
+fn api_error(code: u16, headers: &ureq::http::HeaderMap) -> DiscoveryError {
+    // A successful request with remaining=0 is still a valid response.
+    // A caller performing a batch must stop on RateLimited (or 403).
+    if code == 429 || (code == 403 && (headers.get("x-ratelimit-remaining").is_some_and(|value| value == "0") || headers.contains_key("retry-after"))) {
+        DiscoveryError::RateLimited
+    } else {
+        DiscoveryError::Http(code)
+    }
 }
 
 /// Check an explicitly selected release and asset against a fresh API response.
@@ -435,6 +451,18 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_is_distinguished_from_forbidden() {
+        let mut headers = ureq::http::HeaderMap::new();
+        assert!(matches!(api_error(403, &headers), DiscoveryError::Http(403)));
+        assert!(matches!(api_error(429, &headers), DiscoveryError::RateLimited));
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert!(matches!(api_error(403, &headers), DiscoveryError::RateLimited));
+        headers.clear();
+        headers.insert("retry-after", "60".parse().unwrap());
+        assert!(matches!(api_error(403, &headers), DiscoveryError::RateLimited));
+    }
 
     #[test]
     fn redirects_are_exact_https_cdn_authorities_only() {

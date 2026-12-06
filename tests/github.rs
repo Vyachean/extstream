@@ -108,3 +108,15 @@ fn rejects_oversized_api_documents_before_parsing() {
     assert!(parse_repository(&source(), &oversized).is_err());
     assert!(parse_release(&oversized).is_err());
 }
+
+#[test]
+fn rejects_duplicate_zip_names_and_invalid_tags() {
+    let mut duplicate = asset();
+    duplicate["id"] = json!(57);
+    assert!(parse_release(&bytes(&release(vec![asset(), duplicate]))).is_err());
+    for tag in ["", "bad\nversion", &"a".repeat(1025)] {
+        let mut data = release(vec![asset()]);
+        data["tag_name"] = json!(tag);
+        assert!(parse_release(&bytes(&data)).is_err());
+    }
+}

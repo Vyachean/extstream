@@ -2,6 +2,8 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::ExitCode;
 
 use extstream::source::{
@@ -26,6 +28,12 @@ verify-package validates a local archive; verify-release downloads the exact sel
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if nix::unistd::geteuid().is_root()
+        && !matches!(args.as_slice(), [arg] if arg == "--help" || arg == "-h" || arg == "--version")
+    {
+        eprintln!("Extstream must not run as root.");
+        return ExitCode::FAILURE;
+    }
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
         [command, uuid] if command == "remove" => run(remove_source(uuid)),
@@ -147,15 +155,13 @@ fn main() -> ExitCode {
                 eprintln!("Invalid digest, UUID or GNOME major.");
                 return ExitCode::from(2);
             };
-            let mut bytes = Vec::new();
-            let result = std::fs::File::open(path).and_then(|file| {
-                file.take(package::MAX_ARCHIVE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-            });
-            if let Err(error) = result {
-                eprintln!("Cannot read ZIP: {error}");
-                return ExitCode::FAILURE;
-            }
+            let bytes = match read_package(Path::new(path)) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!("Cannot read ZIP: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match package::validate(&bytes, digest, &uuid, major) {
                 Ok(info) => report_package(&info),
                 Err(error) => {
@@ -298,4 +304,35 @@ fn remove_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     Registry::open_default()?.remove(&uuid)?;
     println!("Source removed; extension files and settings unchanged.");
     Ok(())
+}
+
+fn read_package(path: &Path) -> io::Result<Vec<u8>> {
+    // Reject special files before opening; nonblocking/no-follow also protect
+    // against a final-component replacement between metadata and open.
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular ZIP file"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > package::MAX_ARCHIVE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular ZIP file within the size limit"));
+    }
+    let mut bytes = Vec::new();
+    file.take(package::MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_package_reader_refuses_special_files() {
+        assert!(read_package(Path::new("/dev/zero")).is_err());
+        assert!(read_package(Path::new("/dev/null")).is_err());
+        assert!(read_package(Path::new("/")).is_err());
+    }
 }
