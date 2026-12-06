@@ -1073,12 +1073,7 @@ fn check_entrypoint(path: &Path) -> Result<(), DiagnosticError> {
 /// Create a read-only snapshot for explicit adoption. Not a mutation gate.
 pub fn adoption_snapshot(uuid: &ExtensionUuid) -> Result<InstalledIdentity, DiagnosticError> {
     let paths = ExtensionPaths::resolve(uuid)?;
-    check_ownership(
-        &paths,
-        catalog_status(uuid),
-        running_extension(uuid),
-        false,
-    )?;
+    check_ownership(&paths, catalog_status(uuid), running_extension(uuid), false)?;
     let path = paths.installation_layout(uuid)?.destination;
     installed_metadata(&path, uuid)?;
     check_entrypoint(&path)?;

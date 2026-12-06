@@ -524,7 +524,9 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
         println!("Dry run only; no extension files or tracking state changed.");
         return Ok(());
     }
-    println!("Rollback may proceed if remote catalog status is unknown; known listings still block it.");
+    println!(
+        "Rollback may proceed if remote catalog status is unknown; known listings still block it."
+    );
     if !prompt("Exchange the installed and previous trees? [y/N] ")?.eq_ignore_ascii_case("y") {
         println!("Cancelled; no extension files changed.");
         return Ok(());
@@ -586,7 +588,9 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     let major = operation_major(false)?;
     if intent.operation == transaction::Operation::Rollback {
-        println!("Rollback may proceed if remote catalog status is unknown; known listings still block it.");
+        println!(
+            "Rollback may proceed if remote catalog status is unknown; known listings still block it."
+        );
     }
     if !prompt("Resume this recorded transaction? [y/N] ")?.eq_ignore_ascii_case("y") {
         println!("Cancelled; journal and all trees preserved.");
@@ -672,7 +676,9 @@ fn check_operation_ownership(
     let unknown = catalog.is_err();
     gnome::check_ownership(paths, catalog, running, allow_unknown_catalog)?;
     if unknown {
-        eprintln!("Official catalog status unknown; only the recorded local rollback is authorized.");
+        eprintln!(
+            "Official catalog status unknown; only the recorded local rollback is authorized."
+        );
     }
     Ok(())
 }

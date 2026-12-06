@@ -154,6 +154,30 @@ if [[ "$phase" == after ]]; then
         sleep 2
     done
     test "$ready" = true
+    # Exercise real CLI adoption and forgetting a recorded backup after
+    # re-login, without ever activating the downloaded GitHub package.
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/adopt-enabled-before.txt"
+    if "$HOME/extstream" remove "$local_update"; then
+        echo "Unexpected removal while a backup is recorded"
+        exit 1
+    fi
+    mv "$XDG_DATA_HOME/extstream/$local_update/previous" "$HOME/retained-ci-backup"
+    "$HOME/extstream" remove "$local_update" --backup-moved
+    printf 'y\n' | "$HOME/extstream" add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
+    printf 'n\n' | "$HOME/extstream" adopt "$local_update"
+    "$HOME/extstream" list | grep -F "$local_update"
+    printf 'y\n' | "$HOME/extstream" adopt "$local_update"
+    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    "$HOME/extstream" doctor "$local_update" > "$HOME/adoption-doctor.txt" 2>&1 || true
+    cat "$HOME/adoption-doctor.txt"
+    grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/adoption-doctor.txt"
+    grep -F 'Shell state: active' "$HOME/adoption-doctor.txt"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/adopt-enabled-before.txt" -
+    test -f "$HOME/retained-ci-backup/version.txt"
+    "$HOME/extstream" remove "$local_update"
+    "$HOME/extstream" list | grep -F 'No registered sources.'
+    test -f "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt"
+    test -f "$HOME/retained-ci-backup/version.txt"
 fi
 touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"
