@@ -562,6 +562,19 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     println!("Candidate: {:?}", intent.candidate);
     println!("Previous: {:?}", intent.previous);
     println!("Observed recovery state: {action:?}");
+    println!("Source: {}", intent.after.repository.url);
+    println!(
+        "Repository ID: {}; owner ID: {}",
+        intent.after.repository.repository_id, intent.after.repository.owner_id
+    );
+    println!(
+        "Before: {}",
+        recovery_identity(intent.before.installed.as_ref())
+    );
+    println!(
+        "Target: {}",
+        recovery_identity(intent.after.installed.as_ref())
+    );
     if action == Recovery::Conflict {
         return Err("Transaction identity conflict; preserve all trees".into());
     }
@@ -594,6 +607,21 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     complete_transaction(&guard, &intent, &layout, major)
+}
+
+// The accepted source pin can differ from the actual rollback target.
+fn recovery_identity(identity: Option<&extstream::state::InstalledIdentity>) -> String {
+    let Some(identity) = identity else {
+        return "No recorded installation".into();
+    };
+    let provenance = match identity.asset {
+        Some(asset) => format!(
+            "release ID {}; asset ID {}; archive {}",
+            asset.release_id, asset.asset_id, asset.digest
+        ),
+        None => "adopted local files; release provenance unverified".into(),
+    };
+    format!("tree {}; {provenance}", identity.fingerprint)
 }
 
 fn check_compatible_tree(
@@ -1045,6 +1073,30 @@ fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_identity_distinguishes_adopted_and_verified_trees() {
+        let mut identity = extstream::state::InstalledIdentity {
+            path: "/home/test/extension".into(),
+            fingerprint: Sha256Digest::from_bytes([1; 32]),
+            asset: None,
+        };
+        assert_eq!(recovery_identity(None), "No recorded installation");
+        let adopted = recovery_identity(Some(&identity));
+        assert!(adopted.contains("release provenance unverified"));
+        assert!(adopted.contains(&identity.fingerprint.to_string()));
+        let asset = AssetIdentity {
+            release_id: 7.try_into().unwrap(),
+            asset_id: 8.try_into().unwrap(),
+            digest: Sha256Digest::from_bytes([2; 32]),
+        };
+        identity.asset = Some(asset);
+        let verified = recovery_identity(Some(&identity));
+        assert!(verified.contains("release ID 7; asset ID 8"));
+        assert!(verified.contains(&identity.fingerprint.to_string()));
+        assert!(verified.contains(&asset.digest.to_string()));
+        assert!(!verified.contains("unverified"));
+    }
 
     #[test]
     fn local_package_reader_refuses_special_files() {
