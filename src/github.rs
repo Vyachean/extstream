@@ -1,5 +1,6 @@
 //! Read-only GitHub release discovery and verified package retrieval.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
@@ -9,8 +10,11 @@ use ureq::http::Uri;
 
 use crate::package::{self, MAX_ARCHIVE_BYTES, PackageError, PackageInfo};
 use crate::source::{
-    AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest, valid_asset_name,
+    AssetChange, AssetIdentity, ExtensionUuid, RepositoryChange, RepositoryIdentity, RepositoryUrl,
+    Sha256Digest, valid_asset_name,
 };
+
+use crate::state::Source;
 
 const API: &str = "https://api.github.com";
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
@@ -21,6 +25,7 @@ pub enum DiscoveryError {
     AssetTransport,
     Http(u16),
     RateLimited,
+    BudgetExhausted,
     Json(serde_json::Error),
     Package(PackageError),
     Invalid(&'static str),
@@ -34,6 +39,9 @@ impl fmt::Display for DiscoveryError {
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
             Self::RateLimited => {
                 f.write_str("GitHub API rate limit reached; stop checking and retry later")
+            }
+            Self::BudgetExhausted => {
+                f.write_str("Check request budget exhausted; check remaining sources separately")
             }
             Self::Http(403) => {
                 f.write_str("GitHub request forbidden (possibly a secondary rate limit)")
@@ -227,6 +235,185 @@ pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release),
     Ok((repository, release))
 }
 
+const CHECK_REQUEST_BUDGET: u32 = 60;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckStatus {
+    Unchanged,
+    NewerTag,
+    OlderTag,
+    ReviewVersion,
+    ReleaseChanged,
+    RepositoryChanged(RepositoryChange),
+    AssetUnavailable,
+    AssetAmbiguous,
+    DigestUnavailable,
+}
+
+impl fmt::Display for CheckStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unchanged => f.write_str("No release metadata changes"),
+            Self::NewerTag => f.write_str("Candidate: newer numeric tag (package not verified)"),
+            Self::OlderTag => f.write_str("Blocked: older numeric tag"),
+            Self::ReviewVersion => {
+                f.write_str("Review required: version order is unknown or equal")
+            }
+            Self::ReleaseChanged => {
+                f.write_str("Review required: accepted release metadata changed")
+            }
+            Self::RepositoryChanged(change) => match change {
+                RepositoryChange::Renamed => f.write_str("Blocked: repository renamed"),
+                RepositoryChange::OwnershipChanged => {
+                    f.write_str("Blocked: repository owner changed")
+                }
+                RepositoryChange::DifferentRepository => {
+                    f.write_str("Blocked: different repository")
+                }
+                RepositoryChange::Unchanged => f.write_str("Unexpected repository status"),
+            },
+            Self::AssetUnavailable => f.write_str("Blocked: tracked ZIP name is unavailable"),
+            Self::AssetAmbiguous => f.write_str("Blocked: tracked ZIP name is ambiguous"),
+            Self::DigestUnavailable => f.write_str("Blocked: published SHA-256 is unavailable"),
+        }
+    }
+}
+
+/// Compare only plain numeric tags with the same prefix and component count:
+/// 1, 1.2, 1.2.3, v1, v1.2, v1.2.3. No prerelease/build metadata, leading
+/// zeros, arbitrary prefixes or mixed tag conventions. No version inference
+/// from GitHub release IDs or publication dates.
+fn compare_tags(current: &str, candidate: &str) -> Option<Ordering> {
+    fn parse(tag: &str) -> Option<(bool, Vec<u64>)> {
+        let (prefix, version) = tag.strip_prefix('v').map_or((false, tag), |v| (true, v));
+        let parts: Vec<_> = version.split('.').collect();
+        if !(1..=3).contains(&parts.len()) {
+            return None;
+        }
+        let numbers = parts
+            .into_iter()
+            .map(|part| {
+                if part.is_empty()
+                    || !part.bytes().all(|byte| byte.is_ascii_digit())
+                    || (part.len() > 1 && part.starts_with('0'))
+                {
+                    return None;
+                }
+                part.parse::<u64>().ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((prefix, numbers))
+    }
+    let (current_prefix, current) = parse(current)?;
+    let (candidate_prefix, candidate) = parse(candidate)?;
+    if current_prefix != candidate_prefix || current.len() != candidate.len() {
+        return None;
+    }
+    Some(candidate.cmp(&current))
+}
+
+/// Compare the latest observed release to the accepted source baseline,
+/// never to an inferred installed version. Identity and tampering checks
+/// take precedence over tag ordering.
+pub fn classify_check(
+    source: &Source,
+    observed: &RepositoryIdentity,
+    release: &Release,
+) -> CheckStatus {
+    let change = source.repository.compare(observed);
+    if change != RepositoryChange::Unchanged {
+        return CheckStatus::RepositoryChanged(change);
+    }
+    let mut matches = release
+        .assets
+        .iter()
+        .filter(|asset| asset.name == source.asset_name);
+    let Some(asset) = matches.next() else {
+        return CheckStatus::AssetUnavailable;
+    };
+    if matches.next().is_some() {
+        return CheckStatus::AssetAmbiguous;
+    }
+    let Some(identity) = asset.identity(release.id) else {
+        return CheckStatus::DigestUnavailable;
+    };
+    match source.accepted_asset.compare(&identity) {
+        AssetChange::Unchanged if release.tag == source.release_tag => CheckStatus::Unchanged,
+        AssetChange::Unchanged | AssetChange::ChangedWithinRelease => CheckStatus::ReleaseChanged,
+        AssetChange::DifferentRelease if identity.asset_id == source.accepted_asset.asset_id => {
+            CheckStatus::ReleaseChanged
+        }
+        AssetChange::DifferentRelease => match compare_tags(&source.release_tag, &release.tag) {
+            Some(Ordering::Greater) => CheckStatus::NewerTag,
+            Some(Ordering::Less) => CheckStatus::OlderTag,
+            _ => CheckStatus::ReviewVersion,
+        },
+    }
+}
+
+#[derive(Debug)]
+pub struct CheckResult {
+    pub status: CheckStatus,
+    pub latest_tag: Option<String>,
+}
+
+/// A single bounded read-only check run. Reuses one HTTPS connection pool.
+/// Do not cache or mutate source pins. Successful quota headers can stop the
+/// next request before it would exceed the observed remaining quota.
+pub struct Checker {
+    agent: ureq::Agent,
+    budget: u32,
+    remaining: Option<u32>,
+}
+
+impl Checker {
+    pub fn new() -> Self {
+        Self {
+            agent: crate::https_agent(),
+            budget: CHECK_REQUEST_BUDGET,
+            remaining: None,
+        }
+    }
+
+    pub fn check(&mut self, source: &Source) -> Result<CheckResult, DiscoveryError> {
+        let path = repository_path(&source.repository.url);
+        let before = parse_repository(&source.repository.url, &self.get(&path)?)?;
+        let change = source.repository.compare(&before);
+        if change != RepositoryChange::Unchanged {
+            return Ok(CheckResult {
+                status: CheckStatus::RepositoryChanged(change),
+                latest_tag: None,
+            });
+        }
+        let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
+        let after = parse_repository(&source.repository.url, &self.get(&path)?)?;
+        let status = classify_check(source, &after, &release);
+        let latest_tag = if matches!(status, CheckStatus::RepositoryChanged(_)) {
+            None
+        } else {
+            Some(release.tag)
+        };
+        Ok(CheckResult { status, latest_tag })
+    }
+
+    fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
+        if self.remaining == Some(0) {
+            return Err(DiscoveryError::RateLimited);
+        }
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .ok_or(DiscoveryError::BudgetExhausted)?;
+        get_with_quota(&self.agent, url, Some(&mut self.remaining))
+    }
+}
+
+impl Default for Checker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn repository_path(source: &RepositoryUrl) -> String {
     format!("{API}/repos/{}/{}", source.owner(), source.repository())
 }
@@ -244,6 +431,14 @@ fn check_repository(
 }
 
 fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
+    get_with_quota(agent, url, None)
+}
+
+fn get_with_quota(
+    agent: &ureq::Agent,
+    url: &str,
+    remaining: Option<&mut Option<u32>>,
+) -> Result<Vec<u8>, DiscoveryError> {
     let mut response = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -254,6 +449,16 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         )
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
+    if let Some(remaining) = remaining {
+        let observed = response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u32>().ok());
+        if let Some(observed) = observed {
+            *remaining = Some(observed);
+        }
+    }
     if response.status().as_u16() != 200 {
         return Err(api_error(response.status().as_u16(), response.headers()));
     }
@@ -450,6 +655,23 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn exhausted_check_budget_stops_before_network_request() {
+        let mut checker = Checker::new();
+        checker.remaining = Some(0);
+        assert!(matches!(
+            checker.get("https://invalid.invalid/"),
+            Err(DiscoveryError::RateLimited)
+        ));
+        assert_eq!(checker.budget, CHECK_REQUEST_BUDGET);
+        checker.remaining = None;
+        checker.budget = 0;
+        assert!(matches!(
+            checker.get("https://invalid.invalid/"),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+    }
 
     #[test]
     fn rate_limit_is_distinguished_from_forbidden() {

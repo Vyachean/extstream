@@ -120,3 +120,127 @@ fn rejects_duplicate_zip_names_and_invalid_tags() {
         assert!(parse_release(&bytes(&data)).is_err());
     }
 }
+
+fn pinned_source() -> extstream::state::Source {
+    let repository = parse_repository(&source(), &bytes(&repository())).unwrap();
+    let release = parse_release(&bytes(&release(vec![asset()]))).unwrap();
+    extstream::state::Source {
+        uuid: "test@example.org".parse().unwrap(),
+        repository,
+        asset_name: release.assets[0].name.clone(),
+        release_tag: release.tag.clone(),
+        accepted_asset: release.assets[0].identity(release.id).unwrap(),
+    }
+}
+
+#[test]
+fn check_compares_identity_before_version() {
+    use extstream::github::{CheckStatus, classify_check};
+    use extstream::source::RepositoryChange;
+    let source = pinned_source();
+    let mut observed = source.repository.clone();
+    let mut release = parse_release(&bytes(&release(vec![asset()]))).unwrap();
+    assert_eq!(
+        classify_check(&source, &observed, &release),
+        CheckStatus::Unchanged
+    );
+    release.tag = "v1.3".into();
+    assert_eq!(
+        classify_check(&source, &observed, &release),
+        CheckStatus::ReleaseChanged
+    );
+    release.id = 79.try_into().unwrap();
+    release.assets[0].id = 57.try_into().unwrap();
+    assert_eq!(
+        classify_check(&source, &observed, &release),
+        CheckStatus::NewerTag
+    );
+    release.tag = "v1.1".into();
+    assert_eq!(
+        classify_check(&source, &observed, &release),
+        CheckStatus::OlderTag
+    );
+    observed.owner_id = 99.try_into().unwrap();
+    assert_eq!(
+        classify_check(&source, &observed, &release),
+        CheckStatus::RepositoryChanged(RepositoryChange::OwnershipChanged)
+    );
+    observed.repository_id = 99.try_into().unwrap();
+    assert_eq!(
+        classify_check(&source, &observed, &release),
+        CheckStatus::RepositoryChanged(RepositoryChange::DifferentRepository)
+    );
+}
+
+#[test]
+fn check_requires_exact_name_and_digest() {
+    use extstream::github::{CheckStatus, classify_check};
+    let source = pinned_source();
+    let mut release = parse_release(&bytes(&release(vec![asset()]))).unwrap();
+    release.assets[0].name = "other.zip".into();
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::AssetUnavailable
+    );
+    release.assets[0].name = source.asset_name.clone();
+    release.assets[0].digest = None;
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::DigestUnavailable
+    );
+    let duplicate = release.assets[0].clone();
+    release.assets.push(duplicate);
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::AssetAmbiguous
+    );
+}
+
+#[test]
+fn check_does_not_guess_version_order() {
+    use extstream::github::{CheckStatus, classify_check};
+    let source = pinned_source();
+    let mut release = parse_release(&bytes(&release(vec![asset()]))).unwrap();
+    release.id = 79.try_into().unwrap();
+    release.assets[0].id = 57.try_into().unwrap();
+    for tag in [
+        "v1.2",
+        "v1.2.1",
+        "1.3",
+        "v01.3",
+        "v1.3-beta",
+        "v1.3+build",
+        "release-2",
+        "v1.9999999999999999999999999999",
+    ] {
+        release.tag = tag.into();
+        assert_eq!(
+            classify_check(&source, &source.repository, &release),
+            CheckStatus::ReviewVersion,
+            "{tag}"
+        );
+    }
+    release.tag = "v1.10".into();
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::NewerTag
+    );
+}
+
+#[test]
+fn check_rejects_reused_asset_identity_and_same_release_digest_change() {
+    use extstream::github::{CheckStatus, classify_check};
+    let source = pinned_source();
+    let mut release = parse_release(&bytes(&release(vec![asset()]))).unwrap();
+    release.assets[0].digest = Some(format!("sha256:{}", "cd".repeat(32)).parse().unwrap());
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::ReleaseChanged
+    );
+    release.id = 79.try_into().unwrap();
+    release.tag = "v1.3".into();
+    assert_eq!(
+        classify_check(&source, &source.repository, &release),
+        CheckStatus::ReleaseChanged
+    );
+}

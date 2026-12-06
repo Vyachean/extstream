@@ -82,6 +82,9 @@ jobs:
           test ! -e "$XDG_STATE_HOME/extstream/state.json"
           printf 'y\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
           target/debug/extstream list | grep -F 'transcode-appsearch@vyachean.github.io'
+          cp "$XDG_STATE_HOME/extstream/state.json" "$XDG_STATE_HOME/before.json"
+          target/debug/extstream check transcode-appsearch@vyachean.github.io | grep -F 'No release metadata changes'
+          cmp "$XDG_STATE_HOME/before.json" "$XDG_STATE_HOME/extstream/state.json"
           target/debug/extstream remove transcode-appsearch@vyachean.github.io
           target/debug/extstream list | grep -F 'No registered sources.'
 
