@@ -11,7 +11,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::package::{self, MAX_ARCHIVE_BYTES, PackageError, PackageInfo};
 use crate::source::{
-    AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
+    AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest, valid_asset_name,
 };
 
 const API: &str = "https://api.github.com";
@@ -179,7 +179,7 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
             continue;
         }
         // Display labels are never filesystem paths or URL components.
-        if asset.name.contains(['/', '\\']) || asset.name.chars().any(char::is_control) {
+        if !valid_asset_name(&asset.name) {
             return Err(DiscoveryError::Invalid("Invalid ZIP asset name"));
         }
         let digest = asset
@@ -295,6 +295,17 @@ pub fn verify_release(
     uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, DiscoveryError> {
+    inspect_release(repository, asset, Some(uuid), gnome_major)
+}
+
+/// Registration may discover a UUID from the verified archive. The user must
+/// explicitly confirm the resulting identity before it becomes a local pin.
+pub fn inspect_release(
+    repository: &RepositoryIdentity,
+    asset: AssetIdentity,
+    uuid: Option<&ExtensionUuid>,
+    gnome_major: u32,
+) -> Result<PackageInfo, DiscoveryError> {
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
@@ -308,7 +319,7 @@ pub fn verify_release(
         &format!("{path}/releases/assets/{}", asset.asset_id),
         size,
     )?;
-    let info = package::validate(&bytes, asset.digest, uuid, gnome_major)
+    let info = package::inspect(&bytes, asset.digest, uuid, gnome_major)
         .map_err(DiscoveryError::Package)?;
     let observed = selected_size(&parse_release(&get(&agent, &release_path)?)?, asset)?;
     if observed != size {

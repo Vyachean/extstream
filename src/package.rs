@@ -84,6 +84,17 @@ pub fn validate(
     expected_uuid: &ExtensionUuid,
     gnome_major: u32,
 ) -> Result<PackageInfo, PackageError> {
+    inspect(bytes, expected_digest, Some(expected_uuid), gnome_major)
+}
+
+/// The registration workflow obtains the UUID from the validated archive,
+/// then displays it for explicit confirmation. Updates must pin the UUID.
+pub(crate) fn inspect(
+    bytes: &[u8],
+    expected_digest: Sha256Digest,
+    expected_uuid: Option<&ExtensionUuid>,
+    gnome_major: u32,
+) -> Result<PackageInfo, PackageError> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(PackageError::Invalid(
             "Package exceeds compressed size limit or is empty",
@@ -207,7 +218,7 @@ pub fn validate(
         .uuid
         .parse()
         .map_err(|_| PackageError::Invalid("Invalid extension UUID"))?;
-    if &uuid != expected_uuid {
+    if expected_uuid.is_some_and(|expected| expected != &uuid) {
         return Err(PackageError::Invalid("Extension UUID mismatch"));
     }
     if meta.name.trim().is_empty()

@@ -23,6 +23,12 @@ jobs:
         run: |
           rustup update stable
           rustup component add --toolchain stable rustfmt clippy
+      - name: Formatting diagnostic
+        run: |
+          cargo +stable fmt
+          echo EXTSTREAM_FORMAT_BEGIN
+          git diff -- src tests
+          echo EXTSTREAM_FORMAT_END
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
@@ -64,6 +70,14 @@ jobs:
         run: |
           target/debug/extstream verify-release https://github.com/Vyachean/gnome-extension-transcode-searchapp 1238782084 66068072 470984917 839934070 sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19 transcode-appsearch@vyachean.github.io 51
           target/debug/extstream verify-release https://github.com/ubuntu/gnome-shell-extension-appindicator 8378160 4604537 393482661 580677086 sha256:f2b17c7c5590f729853cd353f20a9e59b6e0c32e9c0a561976e09f5a97487730 appindicatorsupport@rgcjonas.gmail.com 51
+
+      - name: Register and forget a real source in isolated state
+        run: |
+          export XDG_STATE_HOME="$(mktemp -d)"
+          printf 'y\n' | target/debug/extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp 51
+          target/debug/extstream list | grep -F 'transcode-appsearch@vyachean.github.io'
+          target/debug/extstream remove transcode-appsearch@vyachean.github.io
+          target/debug/extstream list | grep -F 'No registered sources.'
 
   licenses:
     runs-on: ubuntu-latest

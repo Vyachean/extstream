@@ -1,0 +1,139 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use extstream::source::{AssetIdentity, RepositoryIdentity};
+use extstream::state::{Registry, Source, StateError};
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!("extstream-state-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    fn registry(&self) -> Registry {
+        Registry::new(self.0.join("extstream")).unwrap()
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.join("extstream/state.json")
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn source(uuid: &str) -> Source {
+    Source {
+        uuid: uuid.parse().unwrap(),
+        repository: RepositoryIdentity {
+            repository_id: 1.try_into().unwrap(),
+            owner_id: 2.try_into().unwrap(),
+            url: "https://github.com/example/extension".parse().unwrap(),
+        },
+        asset_name: "extension.zip".into(),
+        release_tag: "v1".into(),
+        accepted_asset: AssetIdentity {
+            release_id: 3.try_into().unwrap(),
+            asset_id: 4.try_into().unwrap(),
+            digest: format!("sha256:{}", "ab".repeat(32)).parse().unwrap(),
+        },
+    }
+}
+
+fn private_write(path: &Path, data: &[u8]) {
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).unwrap();
+    file.write_all(data).unwrap();
+}
+
+#[test]
+fn roundtrip_and_remove_preserve_other_sources() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    assert!(registry.list().unwrap().is_empty());
+    assert!(!temp.0.join("extstream").exists());
+    let first = source("one@example.org");
+    let second = source("two@example.org");
+    registry.add(first.clone()).unwrap();
+    registry.add(second.clone()).unwrap();
+    assert_eq!(temp.registry().list().unwrap(), vec![first.clone(), second.clone()]);
+    assert_eq!(fs::metadata(temp.state()).unwrap().permissions().mode() & 0o777, 0o600);
+    registry.remove(&first.uuid).unwrap();
+    assert_eq!(registry.list().unwrap(), vec![second]);
+    assert!(matches!(registry.remove(&first.uuid), Err(StateError::NotRegistered)));
+}
+
+#[test]
+fn duplicate_registration_does_not_replace_pin() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let original = source("one@example.org");
+    registry.add(original.clone()).unwrap();
+    let mut changed = original.clone();
+    changed.repository.owner_id = 99.try_into().unwrap();
+    assert!(matches!(registry.add(changed), Err(StateError::AlreadyRegistered)));
+    assert_eq!(registry.list().unwrap(), vec![original]);
+}
+
+#[test]
+fn corrupt_or_unknown_schema_is_not_overwritten() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let original = source("one@example.org");
+    registry.add(original.clone()).unwrap();
+    for data in [b"broken json".as_slice(), br#"{"version":2,"sources":[]}"#] {
+        private_write(&temp.state(), data);
+        assert!(registry.list().is_err());
+        assert!(registry.add(original.clone()).is_err());
+        assert_eq!(fs::read(temp.state()).unwrap(), data);
+    }
+}
+
+#[test]
+fn lock_contention_and_stale_temp_are_safe() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let first = source("one@example.org");
+    let second = source("two@example.org");
+    registry.add(first.clone()).unwrap();
+    let lock = File::open(temp.0.join("extstream/state.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(matches!(registry.add(second.clone()), Err(StateError::Busy)));
+    drop(lock);
+    private_write(&temp.0.join("extstream/state.json.tmp"), b"interrupted write");
+    registry.add(second.clone()).unwrap();
+    assert_eq!(registry.list().unwrap(), vec![first, second]);
+}
+
+#[test]
+fn refuses_symlinked_state_and_temp_without_touching_target() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let first = source("one@example.org");
+    registry.add(first.clone()).unwrap();
+    let outside = temp.0.join("outside");
+    private_write(&outside, b"keep");
+    let pending = temp.0.join("extstream/state.json.tmp");
+    symlink(&outside, &pending).unwrap();
+    assert!(registry.add(source("two@example.org")).is_err());
+    assert_eq!(registry.list().unwrap(), vec![first]);
+    fs::remove_file(temp.state()).unwrap();
+    symlink(&outside, temp.state()).unwrap();
+    assert!(registry.list().is_err());
+    assert!(registry.remove(&"one@example.org".parse().unwrap()).is_err());
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+}
