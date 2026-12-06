@@ -661,7 +661,8 @@ export default class Fixture extends Extension {
 #[ignore = "requires GNOME 51 in disposable real host tty; exercised by Fedora CI"]
 fn host_tty_live_github() {
     use extstream::gnome;
-    use extstream::state::{InstalledIdentity, Registry};
+    use extstream::source::AssetIdentity;
+    use extstream::state::Registry;
     use std::process::{Command, Stdio};
 
     let binary = std::env::var_os("EXTSTREAM_HOST_TEST_BINARY").expect("CI host binary");
@@ -672,8 +673,8 @@ fn host_tty_live_github() {
         PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
         home.join("live/share")
     );
-    let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
-    let url = "https://github.com/Vyachean/gnome-extension-transcode-searchapp";
+    let uuid: ExtensionUuid = "mediashell@wstxda.github.com".parse().unwrap();
+    let url = "https://github.com/WSTxda/MediaShell";
     let run = |args: &[&str], answer: &[u8]| {
         let mut child = Command::new(&binary)
             .args(args)
@@ -691,61 +692,70 @@ fn host_tty_live_github() {
     let registry = Registry::open_default().unwrap();
     assert!(registry.list().unwrap().is_empty());
     run(&["add", url, "51"], b"y\n");
-    let registered = registry.list().unwrap().pop().unwrap();
+    let latest = registry.list().unwrap().pop().unwrap();
+    assert_eq!(latest.uuid, uuid);
+    assert_eq!(latest.repository.repository_id.get(), 1264563604);
+    assert_eq!(latest.repository.owner_id.get(), 37253994);
+    assert_eq!(
+        latest.asset_name,
+        "mediashell@wstxda.github.com.shell-extension.zip"
+    );
+    // Simulate a registry created when 3.0.1 was the current stable
+    // release. The actual CLI still verifies its exact public GitHub pin,
+    // archive, catalog absence and normal host gates before installation.
+    // MediaShell 3.0.1 and 3.0.2 both declare GNOME 51 compatibility.
+    registry.remove(&uuid).unwrap();
+    let mut historical = latest.clone();
+    historical.release_tag = "3.0.1".into();
+    historical.accepted_asset = AssetIdentity {
+        release_id: 421082236.try_into().unwrap(),
+        asset_id: 666763048.try_into().unwrap(),
+        digest: "sha256:70bdaf27606463c7f8f5ba651d16d77c987dbc9367d89c14a4dc1979803788ae"
+            .parse()
+            .unwrap(),
+    };
+    assert_ne!(latest.accepted_asset, historical.accepted_asset);
+    registry.add(historical.clone()).unwrap();
     let layout = gnome::ExtensionPaths::resolve(&uuid)
         .unwrap()
         .installation_layout(&uuid)
         .unwrap();
     run(&["install", uuid.as_str()], b"n\n");
     assert!(!layout.destination.exists());
+    assert_eq!(registry.list().unwrap(), vec![historical.clone()]);
     run(&["install", uuid.as_str()], b"y\n");
     let installed = registry.list().unwrap().pop().unwrap();
-    assert_eq!(installed.accepted_asset, registered.accepted_asset);
-    assert!(installed.installed.is_some());
+    assert_eq!(installed.accepted_asset, historical.accepted_asset);
+    let old = installed.installed.as_ref().unwrap();
+    assert_eq!(old.asset, Some(historical.accepted_asset));
     let verified = fingerprint_installed(&layout.destination).unwrap();
-    assert_eq!(
-        installed.installed.as_ref().unwrap().fingerprint,
-        Sha256Digest::from_bytes(verified)
-    );
-    // The source has only one stable release today. Seed an explicitly
-    // adopted local tree to exercise update to the accepted real GitHub pin.
-    // Do not fabricate a second published stable version.
-    registry.remove(&uuid).unwrap();
-    let marker = layout.destination.join("extstream-ci-local-marker");
-    fs::write(&marker, b"local fixture").unwrap();
-    run(&["add", url, "51"], b"y\n");
-    let source = registry.list().unwrap().pop().unwrap();
-    assert_eq!(source.accepted_asset, installed.accepted_asset);
-    let local = Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
-    registry
-        .adopt(
-            &source,
-            InstalledIdentity {
-                path: layout.destination.clone(),
-                fingerprint: local,
-                asset: None,
-            },
-        )
-        .unwrap();
+    assert_eq!(old.fingerprint, Sha256Digest::from_bytes(verified));
+
     run(&["update", uuid.as_str()], b"y\n");
-    assert!(!marker.exists());
+    let updated = registry.list().unwrap().pop().unwrap();
+    assert_eq!(updated.release_tag, latest.release_tag);
+    assert_eq!(updated.accepted_asset, latest.accepted_asset);
+    assert_eq!(updated.previous.as_ref(), Some(old));
+    let new = updated.installed.as_ref().unwrap();
+    assert_eq!(new.asset, Some(latest.accepted_asset));
+    assert_ne!(new.fingerprint, old.fingerprint);
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+        new.fingerprint
+    );
+
+    run(&["rollback", uuid.as_str()], b"y\n");
+    let restored = registry.list().unwrap().pop().unwrap();
+    assert_eq!(restored.accepted_asset, latest.accepted_asset);
+    assert_eq!(restored.installed.as_ref(), Some(old));
+    assert_eq!(restored.previous.as_ref(), Some(new));
     assert_eq!(
         fingerprint_installed(&layout.destination).unwrap(),
         verified
     );
     assert_eq!(
-        registry.list().unwrap()[0]
-            .previous
-            .as_ref()
-            .unwrap()
-            .fingerprint,
-        local
-    );
-    run(&["rollback", uuid.as_str()], b"y\n");
-    assert_eq!(fs::read(marker).unwrap(), b"local fixture");
-    assert_eq!(
-        fingerprint_installed(&layout.previous(&uuid)).unwrap(),
-        verified
+        Sha256Digest::from_bytes(fingerprint_installed(&layout.previous(&uuid)).unwrap()),
+        new.fingerprint
     );
     assert!(registry.pending_intent().unwrap().is_none());
 }
