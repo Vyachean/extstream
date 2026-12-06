@@ -249,3 +249,54 @@ fn rejects_linked_destination_and_parent_components_before_creating_workspace() 
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
     assert!(fingerprint_candidate(&destination.join("../extensions")).is_err());
 }
+
+#[test]
+fn rejects_auxiliary_only_schema_inputs_without_invoking_compiler() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    for (index, name) in ["schemas/test.enums.xml", "schemas/10-test.gschema.override"]
+        .into_iter()
+        .enumerate()
+    {
+        let bytes = bundle(&[(name, b"invalid")]);
+        let error = prepare(
+            &bytes,
+            digest(&bytes),
+            &uuid(),
+            51,
+            &temp.0.join(format!("aux-{index}")),
+            &destination,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Schema auxiliary inputs require source XML"
+        );
+    }
+    let bytes = bundle(&[("schemas/test.enums.xml/data", b"x")]);
+    let error = prepare(
+        &bytes,
+        digest(&bytes),
+        &uuid(),
+        51,
+        &temp.0.join("directory-input"),
+        &destination,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Schema inputs must be regular files");
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+fn fingerprint_rejects_oversized_candidate_without_reading_payload() {
+    let temp = Temp::new();
+    let root = temp.destination();
+    let path = root.join("oversized");
+    let file = fs::File::create(&path).unwrap();
+    file.set_permissions(Permissions::from_mode(0o600)).unwrap();
+    file.set_len(128 * 1024 * 1024 + 1).unwrap();
+    assert_eq!(
+        fingerprint_candidate(&root).unwrap_err().to_string(),
+        "Candidate byte limit exceeded"
+    );
+}

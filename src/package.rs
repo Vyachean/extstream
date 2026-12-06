@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Cursor, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -295,6 +295,17 @@ fn inspect_with_layout(
     ))
 }
 
+// Normalize trailing separators and dot components before lstat; never
+// reinterpret a parent component through a potentially linked ancestor.
+pub(crate) fn normalized_absolute(path: &Path) -> Result<PathBuf, PackageError> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(PackageError::Invalid(
+            "Expected an absolute path without parent components",
+        ));
+    }
+    Ok(path.components().collect())
+}
+
 /// Validate the exact bytes and extract only into a new private candidate.
 /// The caller must allocate an owner-only workspace on the intended filesystem,
 /// outside all GNOME-scanned directories, with trusted ancestors and no other
@@ -313,7 +324,8 @@ pub fn stage(
             "Expected a non-root private staging workspace",
         ));
     }
-    let meta = fs::symlink_metadata(workspace)?;
+    let workspace = normalized_absolute(workspace)?;
+    let meta = fs::symlink_metadata(&workspace)?;
     if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(PackageError::Invalid(
             "Staging workspace must be private and owned by this user",

@@ -367,7 +367,12 @@ fn stage_refuses_existing_symlink_and_insecure_workspace() {
     assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
     let link = workspace.0.join("link");
     symlink(&outside.0, &link).unwrap();
-    assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &link).is_err());
+    for path in [link.clone(), link.join(""), link.join(".")] {
+        assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &path).is_err());
+    }
+    let parent_component = outside.0.join("..").join(outside.0.file_name().unwrap());
+    assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &parent_component).is_err());
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
     fs::set_permissions(&outside.0, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(stage(&bytes, digest(&bytes), &uuid(), 51, &outside.0).is_err());
 }

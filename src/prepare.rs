@@ -3,13 +3,15 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::package::{self, MAX_ENTRIES, MAX_EXPANDED_BYTES, PackageError, PackageInfo};
+use crate::package::{
+    self, MAX_ENTRIES, MAX_EXPANDED_BYTES, PackageError, PackageInfo, normalized_absolute,
+};
 use crate::source::{ExtensionUuid, Sha256Digest};
 
 #[derive(Debug)]
@@ -21,17 +23,6 @@ pub struct PreparedPackage {
 
 fn invalid(message: &'static str) -> PackageError {
     PackageError::Invalid(message)
-}
-
-// Normalize trailing separators and dot components before lstat; never
-// reinterpret a parent component through a potentially linked ancestor.
-fn normalized_absolute(path: &Path) -> Result<PathBuf, PackageError> {
-    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-        return Err(invalid(
-            "Expected an absolute path without parent components",
-        ));
-    }
-    Ok(path.components().collect())
 }
 
 fn owned_directory(path: &Path, private: bool) -> Result<Metadata, PackageError> {
@@ -106,17 +97,19 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
         Ok(_) => {}
     }
     let mut has_xml = false;
-    let mut has_override = false;
+    let mut has_auxiliary = false;
     for item in fs::read_dir(&schemas)? {
         let item = item?;
         let name = item.file_name();
         let name = name.as_bytes();
-        if name.ends_with(b".gschema.xml") || name.ends_with(b".gschema.override") {
+        let is_schema = name.ends_with(b".gschema.xml");
+        let is_auxiliary = name.ends_with(b".gschema.override") || name.ends_with(b".enums.xml");
+        if is_schema || is_auxiliary {
             if !item.file_type()?.is_file() {
                 return Err(invalid("Schema inputs must be regular files"));
             }
-            has_xml |= name.ends_with(b".gschema.xml");
-            has_override |= name.ends_with(b".gschema.override");
+            has_xml |= is_schema;
+            has_auxiliary |= is_auxiliary;
         }
     }
     let compiled = schemas.join("gschemas.compiled");
@@ -127,8 +120,8 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
         Err(error) => return Err(error.into()),
     }
     if !has_xml {
-        return if has_override {
-            Err(invalid("Schema overrides require source XML"))
+        return if has_auxiliary {
+            Err(invalid("Schema auxiliary inputs require source XML"))
         } else {
             Ok(())
         };
