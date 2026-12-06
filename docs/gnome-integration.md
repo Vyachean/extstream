@@ -1,6 +1,6 @@
 # GNOME integration and release safety
 
-Status: source review completed on 2026-12-06; no GNOME desktop or filesystem fault-injection tests have been run. The following decisions define the implementation direction, not verified runtime guarantees.
+Status: source review completed on 2026-12-06. The v0.1.0 read-only CLI was installed through Homebrew on Bluefin x86-64, and both general and per-UUID diagnostics worked on GNOME 51.1. Mutation and filesystem fault-injection tests have not been run. The following decisions define the implementation direction, not verified runtime guarantees.
 
 ## Upstream evidence
 
@@ -65,10 +65,14 @@ The following are required before calling installation/recovery supported:
 | Distribution | Test clean mutable GNOME and Bluefin host with user-local install, no root, no layering; test x86-64 and arm64 before advertising support. |
 | UX | Show verification level, source conflicts and activation pending separately; no notification spam or surprise activation; remove tracking without uninstall. |
 
-Implementation can proceed with pure Rust domain types, fixture-driven GitHub discovery and validation independently of the unresolved runtime tests. Do not ship the mutation backend until the relevant gates pass. No runtime evidence is available yet for GNOME 51, Bluefin, catalog API deployment or crash durability.
+Implementation can proceed with pure Rust domain types, fixture-driven GitHub discovery and validation independently of the unresolved runtime tests. Do not ship the mutation backend until the relevant gates pass. Read-only runtime evidence is now available for GNOME 51.1 and Bluefin; mutation, activation, offline-session and crash durability tests remain outstanding.
 
 ## 6. Diagnostic implementation
 
 The read-only doctor commands use the running org.gnome.Shell service directly (no service activation), via systemd busctl JSON output with bounded response and a five-second D-Bus request timeout. This avoids parsing translated CLI output and adding a Rust D-Bus stack. The interface and numeric types/states are based on the pinned [D-Bus interface](https://github.com/GNOME/gnome-shell/blob/29ce2aaacbdd3f0b9eee8418a931487ca39289d0/data/dbus-interfaces/org.gnome.Shell.Extensions.xml) and [serialization implementation](https://github.com/GNOME/gnome-shell/blob/29ce2aaacbdd3f0b9eee8418a931487ca39289d0/js/misc/extensionUtils.js). Pending paths follow [collectFromDatadirs](https://github.com/GNOME/gnome-shell/blob/29ce2aaacbdd3f0b9eee8418a931487ca39289d0/js/misc/fileUtils.js) across user and system data directories. Disk metadata is read with a size bound and final-component symlink/type checks. A catalog lookup for an explicit UUID is read-only; doctor without UUID sends no catalog requests.
 
-Diagnostics cannot authorize replacement. The process XDG environment may differ from Shell's, Shell can omit broken/unloaded extensions, session state may change immediately, and a path snapshot cannot exclude external writers or parent-path races. Actual GNOME Wayland and Bluefin checks, installed fingerprints, session/preference process safety and filesystem recovery remain mandatory before shipping mutation operations. CI without a running Shell verifies unknown handling, not a real desktop.
+Diagnostics cannot authorize replacement. The process XDG environment may differ from Shell's, Shell can omit broken/unloaded extensions, session state may change immediately, and a path snapshot cannot exclude external writers or parent-path races. Actual GNOME/Bluefin read-only checks are confirmed. Wayland mutation experiments, installed fingerprints, session/preference process safety and filesystem recovery remain mandatory before shipping mutation operations. CI without a running Shell verifies unknown handling, not a real desktop.
+
+## 7. Private staging (development only)
+
+The first backend step validates the exact archive bytes and creates a new owner-only candidate directory in a caller-provided private workspace. It bounds implicit directory count as well as archive entries, creates files exclusively, normalizes modes and syncs files and directories. No extension files, settings or registry state are modified by this step. The caller must provide a trusted, same-filesystem workspace outside all GNOME scan paths; the staging helper is not a standalone installer or a path authorization boundary. A failed I/O operation can leave an incomplete candidate; do not use it or automatically delete an unrecognized tree. Schema compilation, fingerprints, journal/atomic exchange, recovery, coordination with the source registry and actual session safety are next gates. No mutation CLI is exposed.

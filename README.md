@@ -4,7 +4,39 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** Early development. Extstream is not yet available for installation. The prototype can inspect upstream release metadata, retrieve explicitly selected assets, validate ZIP bundles, register sources and check release candidates, but cannot install or update extensions.
+> **Status:** [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) is available for Linux. It can inspect GNOME, validate release bundles, register sources and check release candidates. It cannot install, update or roll back extensions yet.
+
+## Quick start
+
+Install the CLI with [Homebrew](https://brew.sh/) (Linux; tested on Bluefin x86-64 with GNOME 51.1):
+
+```sh
+brew tap vyachean/extstream https://github.com/Vyachean/extstream
+brew install vyachean/extstream/extstream
+extstream --version
+extstream doctor
+```
+
+Track an independently distributed extension by its GitHub repository URL. For example, Transcode App Search:
+
+```sh
+extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp
+extstream list
+extstream check
+```
+
+Review the UUID, selected ZIP and digest before confirming. Extstream detects the running GNOME major; supply it explicitly as the second argument if necessary. The upstream must publish a stable release with a compatible ZIP asset and SHA-256 digest; raw source archives are not supported. UUIDs listed in the official GNOME catalog are rejected.
+
+Inspect a specific extension or stop tracking it:
+
+```sh
+extstream doctor transcode-appsearch@vyachean.github.io
+extstream remove transcode-appsearch@vyachean.github.io
+```
+
+`add` records a verified source and release baseline; it does not install the extension. `check` compares against that baseline, not installed files. `remove` only removes tracking. No account or token is needed for normal public-source use.
+
+Update Extstream itself with `brew update && brew upgrade vyachean/extstream/extstream`. For manual binaries and checksums, see [Releases](https://github.com/Vyachean/extstream/releases). For all commands, run `extstream --help`.
 
 ## Why Extstream?
 
@@ -18,7 +50,7 @@ GNOME extensions can be distributed outside the official catalog, but keeping in
 - Review and install updates explicitly, with recovery of the previous extension files.
 - Continue using GNOME's existing tools to enable, disable and configure extensions.
 
-The first release will focus on GitHub Releases and user-installed extensions. A CLI is planned first, with a native GTK4/libadwaita interface considered after the core is stable.
+The first release will focus on GitHub Releases and user-installed extensions. The preview CLI is available now; a native GTK4/libadwaita interface is considered after the core is stable.
 
 ## Design principles
 
@@ -80,7 +112,7 @@ The first command reports the running GNOME version and UUIDs reported by Shell.
 
 ## Preview distribution
 
-Preview releases are built and published automatically after successful main CI for an unpublished version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). Do not attempt Homebrew installation until a preview release is published and its generated formula has been reviewed and merged.
+Preview releases are built and published automatically after successful main CI for an unpublished version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). The v0.1.0 formula has been reviewed, merged and tested on Bluefin x86-64. Native ARM64 CI builds passed; a real ARM64 host and upgrade from a previous version remain untested.
 
 ## License
 
