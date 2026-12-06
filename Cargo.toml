@@ -1,0 +1,11 @@
+[package]
+name = "extstream"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Independent extension updater for GNOME"
+repository = "https://github.com/Vyachean/extstream"
+publish = false
+
+[dependencies]
