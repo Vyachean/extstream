@@ -415,11 +415,7 @@ fn checked_directory(path: &Path, aliases: bool) -> Result<PathBuf, DiagnosticEr
     resolve_directory(path, aliases, 0)
 }
 
-fn resolve_directory(
-    path: &Path,
-    aliases: bool,
-    depth: usize,
-) -> Result<PathBuf, DiagnosticError> {
+fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf, DiagnosticError> {
     if depth > 16 {
         return Err(DiagnosticError("Too many directory aliases"));
     }
@@ -446,7 +442,9 @@ fn resolve_directory(
                 };
                 resolved = resolve_directory(&target, true, depth + 1)?;
                 if !fs::symlink_metadata(&resolved).is_ok_and(|meta| trusted_directory(&meta)) {
-                    return Err(DiagnosticError("Missing or untrusted directory alias target"));
+                    return Err(DiagnosticError(
+                        "Missing or untrusted directory alias target",
+                    ));
                 }
             }
             Ok(_) => return Err(DiagnosticError("Untrusted directory or unexpected link")),
