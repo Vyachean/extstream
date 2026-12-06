@@ -22,6 +22,12 @@ jobs:
         run: |
           rustup update stable
           rustup component add --toolchain stable rustfmt clippy
+      - name: Formatting diagnostic
+        run: |
+          cargo +stable fmt
+          echo EXTSTREAM_FORMAT_BEGIN
+          git diff -- src tests
+          echo EXTSTREAM_FORMAT_END
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
@@ -59,15 +65,10 @@ jobs:
         run: |
           target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp
           target/debug/extstream discover https://github.com/ubuntu/gnome-shell-extension-appindicator
-      - name: Validate two pinned upstream release bundles
+      - name: Verify two pinned upstream release bundles through Extstream
         run: |
-          set -eu
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 33554432 -o "$work/transcode.zip" 'https://github.com/Vyachean/gnome-extension-transcode-searchapp/releases/download/v0.1.0/transcode-appsearch.shell-extension.zip'
-          target/debug/extstream verify-package "$work/transcode.zip" sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19 transcode-appsearch@vyachean.github.io 51
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 33554432 -o "$work/appindicator.zip" 'https://github.com/ubuntu/gnome-shell-extension-appindicator/releases/download/v66/appindicatorsupport%40rgcjonas.gmail.com.zip'
-          target/debug/extstream verify-package "$work/appindicator.zip" sha256:f2b17c7c5590f729853cd353f20a9e59b6e0c32e9c0a561976e09f5a97487730 appindicatorsupport@rgcjonas.gmail.com 51
+          target/debug/extstream verify-release https://github.com/Vyachean/gnome-extension-transcode-searchapp 1238782084 66068072 470984917 839934070 sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19 transcode-appsearch@vyachean.github.io 51
+          target/debug/extstream verify-release https://github.com/ubuntu/gnome-shell-extension-appindicator 8378160 4604537 393482661 580677086 sha256:f2b17c7c5590f729853cd353f20a9e59b6e0c32e9c0a561976e09f5a97487730 appindicatorsupport@rgcjonas.gmail.com 51
 
   licenses:
     runs-on: ubuntu-latest

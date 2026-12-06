@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::process::ExitCode;
 
-use extstream::source::{ExtensionUuid, RepositoryUrl, Sha256Digest};
+use extstream::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest};
 use extstream::{github, package};
 
 const USAGE: &str = "\
@@ -11,10 +12,11 @@ Usage:
   extstream inspect-source <GITHUB_URL>
   extstream discover <GITHUB_URL>
   extstream verify-package <ZIP> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
+  extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream --version
 
 All commands are read-only. GitHub URLs must be HTTPS repository URLs.
-verify-package validates a local archive against the supplied digest, UUID and major.";
+verify-package validates a local archive; verify-release downloads the exact selected asset into memory.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -70,6 +72,27 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [command, url, repo, owner, release, asset, digest, uuid, major]
+            if command == "verify-release" =>
+        {
+            let params = (
+                parse(url), parse(repo), parse(owner), parse(release), parse(asset),
+                parse(digest), parse(uuid), parse(major),
+            );
+            let (Some(url), Some(repository_id), Some(owner_id), Some(release_id), Some(asset_id), Some(digest), Some(uuid), Some(major)) = params else {
+                eprintln!("Invalid repository, release, asset, digest, UUID or GNOME major.\\n{USAGE}");
+                return ExitCode::from(2);
+            };
+            let repository = RepositoryIdentity { repository_id, owner_id, url };
+            let asset = AssetIdentity { release_id, asset_id, digest };
+            match github::verify_release(&repository, asset, &uuid, major) {
+                Ok(info) => report_package(&info),
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [command, path, digest, uuid, major] if command == "verify-package" => {
             let parameters = (
                 digest.to_str().and_then(|s| s.parse::<Sha256Digest>().ok()),
@@ -90,16 +113,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             match package::validate(&bytes, digest, &uuid, major) {
-                Ok(info) => {
-                    println!(
-                        "Validated package {:?} ({}, {} entries, {} expanded bytes)",
-                        info.name, info.uuid, info.entries, info.expanded_bytes
-                    );
-                    println!(
-                        "Digest matches; publisher authenticity and extension code safety are not established."
-                    );
-                    ExitCode::SUCCESS
-                }
+                Ok(info) => report_package(&info),
                 Err(error) => {
                     eprintln!("{error}");
                     ExitCode::FAILURE
@@ -111,4 +125,19 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn parse<T: std::str::FromStr>(value: &OsStr) -> Option<T> {
+    value.to_str()?.parse().ok()
+}
+
+fn report_package(info: &package::PackageInfo) -> ExitCode {
+    println!(
+        "Validated package {:?} ({}, {} entries, {} expanded bytes)",
+        info.name, info.uuid, info.entries, info.expanded_bytes
+    );
+    println!(
+        "Digest matches; publisher authenticity and extension code safety are not established."
+    );
+    ExitCode::SUCCESS
 }
