@@ -16,8 +16,8 @@ use zip::{CompressionMethod, ZipArchive};
 use crate::source::{ExtensionUuid, Sha256Digest};
 
 pub const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_EXPANDED_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_ENTRIES: usize = 4096;
+pub(crate) const MAX_EXPANDED_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_ENTRIES: usize = 4096;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug)]

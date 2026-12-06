@@ -204,3 +204,48 @@ fn fingerprint_rejects_file_and_symlink_roots_and_hardlinks() {
     fs::hard_link(&path, root.join("second")).unwrap();
     assert!(fingerprint_candidate(&root).is_err());
 }
+
+#[test]
+fn rejects_linked_destination_and_parent_components_before_creating_workspace() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    let link = temp.0.join("linked-destination");
+    symlink(&destination, &link).unwrap();
+    let bytes = bundle(&[]);
+    let workspace = temp.0.join("fresh");
+    for invalid_destination in [
+        link.join(""),
+        link.join("."),
+        destination.join("../extensions"),
+    ] {
+        assert!(
+            prepare(
+                &bytes,
+                digest(&bytes),
+                &uuid(),
+                51,
+                &workspace,
+                &invalid_destination,
+            )
+            .is_err()
+        );
+        assert!(!workspace.exists());
+    }
+    let linked_parent = temp.0.join("linked-parent");
+    let parent = temp.0.join("private");
+    DirBuilder::new().mode(0o700).create(&parent).unwrap();
+    symlink(&parent, &linked_parent).unwrap();
+    assert!(
+        prepare(
+            &bytes,
+            digest(&bytes),
+            &uuid(),
+            51,
+            &linked_parent.join("fresh"),
+            &destination,
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    assert!(fingerprint_candidate(&destination.join("../extensions")).is_err());
+}

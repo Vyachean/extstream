@@ -3,17 +3,14 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::package::{self, PackageError, PackageInfo};
+use crate::package::{self, MAX_ENTRIES, MAX_EXPANDED_BYTES, PackageError, PackageInfo};
 use crate::source::{ExtensionUuid, Sha256Digest};
-
-const MAX_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_ENTRIES: usize = 4096;
 
 #[derive(Debug)]
 pub struct PreparedPackage {
@@ -24,6 +21,15 @@ pub struct PreparedPackage {
 
 fn invalid(message: &'static str) -> PackageError {
     PackageError::Invalid(message)
+}
+
+// Normalize trailing separators and dot components before lstat; never
+// reinterpret a parent component through a potentially linked ancestor.
+fn normalized_absolute(path: &Path) -> Result<PathBuf, PackageError> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid("Expected an absolute path without parent components"));
+    }
+    Ok(path.components().collect())
 }
 
 fn owned_directory(path: &Path, private: bool) -> Result<Metadata, PackageError> {
@@ -51,12 +57,11 @@ pub fn prepare(
     workspace: &Path,
     destination_parent: &Path,
 ) -> Result<PreparedPackage, PackageError> {
-    if nix::unistd::geteuid().is_root()
-        || !workspace.is_absolute()
-        || !destination_parent.is_absolute()
-    {
-        return Err(invalid("Expected non-root preparation with absolute paths"));
+    if nix::unistd::geteuid().is_root() {
+        return Err(invalid("Extstream must not run as root"));
     }
+    let workspace = normalized_absolute(workspace)?;
+    let destination_parent = normalized_absolute(destination_parent)?;
     let parent = workspace
         .parent()
         .ok_or_else(|| invalid("Invalid workspace"))?;
@@ -64,9 +69,9 @@ pub fn prepare(
         .file_name()
         .ok_or_else(|| invalid("Invalid workspace"))?;
     let parent_meta = owned_directory(parent, true)?;
-    let destination_meta = owned_directory(destination_parent, false)?;
+    let destination_meta = owned_directory(&destination_parent, false)?;
     let workspace = fs::canonicalize(parent)?.join(name);
-    let destination = fs::canonicalize(destination_parent)?;
+    let destination = fs::canonicalize(&destination_parent)?;
     if parent_meta.dev() != destination_meta.dev()
         || workspace.starts_with(&destination)
         || destination.starts_with(&workspace)
@@ -166,7 +171,7 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
         }
     }
     let meta = fs::symlink_metadata(&compiled)?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BYTES {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_EXPANDED_BYTES {
         return Err(invalid("Invalid compiled schema output"));
     }
     fs::set_permissions(compiled, Permissions::from_mode(0o600))?;
@@ -178,10 +183,10 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
 /// Sync the same tree before returning. Not an installed-tree scanner or a
 /// race-free proof against writers with access to the workspace.
 pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
-    let root: PathBuf = root.components().collect();
-    if !root.is_absolute() {
-        return Err(invalid("Candidate path must be absolute"));
+    if nix::unistd::geteuid().is_root() {
+        return Err(invalid("Extstream must not run as root"));
     }
+    let root = normalized_absolute(root)?;
     owned_directory(&root, true)?;
     let mut hash = Sha256::new();
     hash.update(b"extstream-candidate-v1\0");
@@ -238,7 +243,7 @@ fn visit(
         }
         File::open(path)?.sync_all()?;
     } else if meta.is_file() && matches!(mode, 0o600 | 0o700) && meta.nlink() == 1 {
-        let remaining = MAX_BYTES - budget.bytes;
+        let remaining = MAX_EXPANDED_BYTES - budget.bytes;
         if meta.len() > remaining {
             return Err(invalid("Candidate byte limit exceeded"));
         }
