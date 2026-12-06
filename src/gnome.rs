@@ -404,7 +404,7 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
     {
         return Err(DiagnosticError("Use the normal host user and system buses"));
     }
-    if !offline_session_candidate()? {
+    if !local_tty_session()? || !offline_session_candidate()? {
         return Err(DiagnosticError(
             "Log out of GNOME, close preferences and use a local tty session",
         ));
@@ -467,17 +467,57 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
         .map_err(|_| DiagnosticError("Cannot wait for host GNOME version"))?
         .success()
     {
-        return Err(DiagnosticError("Cannot establish installed host GNOME version"));
+        return Err(DiagnosticError(
+            "Cannot establish installed host GNOME version",
+        ));
     }
     let version = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|version| version.trim().strip_prefix("GNOME Shell "))
         .and_then(stable_major)
         .ok_or(DiagnosticError("Stable host GNOME major not established"))?;
-    if !offline_session_candidate()? {
-        return Err(DiagnosticError("GNOME session changed during authorization"));
+    if !local_tty_session()? || !offline_session_candidate()? {
+        return Err(DiagnosticError(
+            "GNOME session changed during authorization",
+        ));
     }
     Ok(version)
+}
+
+fn local_tty_session() -> Result<bool, DiagnosticError> {
+    const LOGIN: &str = "org.freedesktop.login1";
+    let reply = bus_call(
+        "--system",
+        LOGIN,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "GetSessionByPID",
+        &["u", &std::process::id().to_string()],
+    )?;
+    let path = single_reply(&reply, "o")?
+        .as_str()
+        .ok_or_else(invalid_reply)?;
+    if !path.starts_with("/org/freedesktop/login1/session/") || path.len() > 256 {
+        return Err(invalid_reply());
+    }
+    let property = |name: &str| {
+        bus_call(
+            "--system",
+            LOGIN,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &["ss", "org.freedesktop.login1.Session", name],
+        )
+    };
+    let kind = property("Type")?;
+    let remote = property("Remote")?;
+    let tty = property("TTY")?;
+    Ok(variant(single_reply(&kind, "v")?, "s")?.as_str() == Some("tty")
+        && variant(single_reply(&remote, "v")?, "b")?.as_bool() == Some(false)
+        && variant(single_reply(&tty, "v")?, "s")?
+            .as_str()
+            .is_some_and(|tty| !tty.is_empty()))
 }
 
 fn parse_shell_version(reply: &Value) -> Result<String, DiagnosticError> {
@@ -878,7 +918,10 @@ impl InstallationLayout {
     /// Caller holds the registry lock and has established offline eligibility.
     pub fn allocate(&self, uuid: &ExtensionUuid) -> Result<(), Box<dyn std::error::Error>> {
         self.check_workspace(uuid)?;
-        let extensions = self.destination.parent().ok_or("Missing extension parent")?;
+        let extensions = self
+            .destination
+            .parent()
+            .ok_or("Missing extension parent")?;
         let shell = extensions.parent().ok_or("Missing Shell directory")?;
         for (path, private) in [
             (shell.to_owned(), false),

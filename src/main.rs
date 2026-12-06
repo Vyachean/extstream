@@ -478,16 +478,17 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
     }
     check_operation_ownership(&paths, &uuid, dry_run)?;
     let previous = layout.previous(&uuid);
-    let metadata = gnome::installed_metadata(&previous, &uuid)?;
-    if !metadata.shell_versions.contains(&major.to_string()) {
-        return Err("Previous tree does not explicitly support the running GNOME major".into());
-    }
+    check_compatible_tree(&previous, &uuid, major)?;
     let intent = extstream::transaction::rollback_intent(
         &source,
         &layout.staging(&uuid).join("candidate"),
         &previous,
     )?;
-    let installed = intent.after.installed.as_ref().ok_or("No previous identity")?;
+    let installed = intent
+        .after
+        .installed
+        .as_ref()
+        .ok_or("No previous identity")?;
     println!("Rollback target fingerprint: {}", installed.fingerprint);
     println!("Rollback target provenance: {:?}", installed.asset);
     if dry_run {
@@ -544,7 +545,33 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     if guard.pending()?.as_ref() != Some(&intent) {
         return Err("Pending transaction changed; review recovery again".into());
     }
+    authorize_layout(uuid, &layout, major)?;
+    let action = transaction::inspect_recovery(&registry, &intent)?;
+    if action == Recovery::Conflict {
+        return Err("Transaction identity conflict; preserve all trees".into());
+    }
+    let target = if action == Recovery::NotApplied {
+        match intent.operation {
+            transaction::Operation::Rollback => &intent.previous,
+            transaction::Operation::Replace | transaction::Operation::Refresh => &intent.candidate,
+        }
+    } else {
+        &layout.destination
+    };
+    check_compatible_tree(target, uuid, major)?;
     complete_transaction(&guard, &intent, &layout, major)
+}
+
+fn check_compatible_tree(
+    path: &Path,
+    uuid: &ExtensionUuid,
+    major: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let metadata = gnome::installed_metadata(path, uuid)?;
+    if !metadata.shell_versions.contains(&major.to_string()) {
+        return Err("Transaction target does not explicitly support the host GNOME major".into());
+    }
+    Ok(())
 }
 
 fn operation_major(dry_run: bool) -> Result<u32, Box<dyn std::error::Error>> {

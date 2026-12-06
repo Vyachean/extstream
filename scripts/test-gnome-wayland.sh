@@ -80,6 +80,14 @@ grep -F 'Shell/preferences bus services present: true' "$logs/active.txt"
 grep -F 'Shell/GJS processes present: true' "$logs/active.txt"
 grep -F 'Shell state: active' "$logs/active.txt"
 grep -F 'Offline session candidate: false' "$logs/active.txt"
+for operation in install update rollback; do
+    if "$binary" "$operation" "$uuid" > "$logs/refused-$operation.txt" 2>&1; then
+        echo "Unexpected write authorization in graphical test"
+        exit 1
+    fi
+    grep -F 'Use the normal host user and system buses' "$logs/refused-$operation.txt"
+done
+test ! -e "$XDG_STATE_HOME/extstream"
 test "$before" = "$(gsettings get org.gnome.shell enabled-extensions)"
 # Open real extension preferences on the isolated Wayland compositor.
 gnome-extensions prefs "$uuid"

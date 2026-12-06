@@ -477,3 +477,144 @@ fn preparation_preserves_nonempty_staging_without_an_intent() {
     assert_eq!(fs::read(staging.join("unrecognized")).unwrap(), b"preserve");
     assert!(!staging.join("candidate").exists());
 }
+
+
+// This runs only in a disposable, real PAM/logind login created by CI.
+// The helper seeds local verified fixture identities; actual rollback and
+// recovery must use the unmodified production CLI and its normal host gate.
+#[test]
+#[ignore = "requires a disposable real host tty; exercised by GNOME CI"]
+fn host_tty_rollback_and_recover() {
+    use extstream::gnome;
+    use extstream::source::{AssetIdentity, RepositoryIdentity};
+    use extstream::state::{Registry, Source};
+    use extstream::transaction::{Recovery, advance, begin, prepare_replacement, rollback_intent};
+    use std::process::{Command, Stdio};
+
+    let binary = std::env::var_os("EXTSTREAM_HOST_TEST_BINARY").expect("CI host binary");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let major = gnome::offline_major().expect("actual local tty must be authorized");
+    let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
+    fs::create_dir_all(home.join(".local/share")).unwrap();
+    let layout = gnome::ExtensionPaths::resolve(&uuid)
+        .unwrap()
+        .installation_layout(&uuid)
+        .unwrap();
+    layout.allocate(&uuid).unwrap();
+    let staging = layout.staging(&uuid);
+    let previous = layout.previous(&uuid);
+    let candidate = staging.join("candidate");
+    let mut source = Source {
+        uuid: uuid.clone(),
+        repository: RepositoryIdentity {
+            repository_id: 1.try_into().unwrap(),
+            owner_id: 2.try_into().unwrap(),
+            url: "https://github.com/test/fixture".parse().unwrap(),
+        },
+        asset_name: "fixture.zip".into(),
+        release_tag: "v1".into(),
+        accepted_asset: AssetIdentity {
+            release_id: 1.try_into().unwrap(),
+            asset_id: 1.try_into().unwrap(),
+            digest: Sha256Digest::from_bytes([0; 32]),
+        },
+        installed: None,
+        previous: None,
+    };
+    let make_zip = |version: u8| {
+        let metadata = format!(
+            r#"{{"uuid":"{uuid}","name":"Fixture","description":"Fixture","shell-version":["{major}"],"version":{version}}}"#
+        );
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("metadata.json", metadata.as_bytes()),
+            ("extension.js", b"x".as_slice()),
+            ("version.txt", &[version]),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let first = make_zip(1);
+    source.accepted_asset.digest = digest(&first);
+    let registry = Registry::open_default().unwrap();
+    assert!(registry.list().unwrap().is_empty());
+    registry.add(source.clone()).unwrap();
+    for version in 1..=2 {
+        let bytes = make_zip(version);
+        let mut target = source.clone();
+        target.release_tag = format!("v{version}");
+        target.accepted_asset = AssetIdentity {
+            release_id: u64::from(version).try_into().unwrap(),
+            asset_id: u64::from(version).try_into().unwrap(),
+            digest: digest(&bytes),
+        };
+        let guard = registry.transaction().unwrap();
+        let intent = prepare_replacement(
+            &source,
+            &target,
+            &bytes,
+            major,
+            &layout.destination,
+            &staging,
+            &previous,
+        )
+        .unwrap();
+        begin(&guard, &intent).unwrap();
+        for _ in 0..6 {
+            if advance(&guard, true).unwrap() == Recovery::Finish {
+                break;
+            }
+        }
+        assert!(guard.pending().unwrap().is_none());
+        source = intent.after;
+    }
+    let enabled = || {
+        let result = Command::new("/usr/bin/gsettings")
+            .args(["get", "org.gnome.shell", "enabled-extensions"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        result.stdout
+    };
+    let before_settings = enabled();
+    let run = |args: &[&str], answer: &[u8], success: bool| {
+        let mut child = Command::new(&binary)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        let output = child.wait_with_output().unwrap();
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.status.success(), success);
+    };
+    run(&["rollback", uuid.as_str()], b"n\n", true);
+    assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+    run(&["rollback", uuid.as_str()], b"y\n", true);
+    assert_eq!(fs::read(layout.destination.join("version.txt")).unwrap(), [1]);
+    assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [2]);
+    let rolled_back = registry.list().unwrap().pop().unwrap();
+    let intent = rollback_intent(&rolled_back, &candidate, &previous).unwrap();
+    {
+        let guard = registry.transaction().unwrap();
+        begin(&guard, &intent).unwrap();
+        assert_eq!(advance(&guard, true).unwrap(), Recovery::NotApplied);
+    }
+    // Stop after the actual exchange, before registry commit.
+    assert!(registry.pending_intent().unwrap().is_some());
+    run(&["recover", "--dry-run"], b"", true);
+    run(&["recover"], b"n\n", true);
+    assert!(registry.pending_intent().unwrap().is_some());
+    run(&["recover"], b"y\n", true);
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert_eq!(registry.list().unwrap(), vec![intent.after]);
+    assert_eq!(fs::read(layout.destination.join("version.txt")).unwrap(), [2]);
+    assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [1]);
+    assert_eq!(enabled(), before_settings);
+}

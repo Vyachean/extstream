@@ -69,6 +69,8 @@ fn mutation_refuses_unestablished_host_bus() {
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&result.stderr).contains("normal host user and system buses"));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("normal host user and system buses")
+        );
     }
 }
