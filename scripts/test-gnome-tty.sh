@@ -59,7 +59,7 @@ run_logged_unit() {
 graphical() {
     local phase="$1" status=0
     run_logged_unit "extstream-graphical-$1" "$logs/registered-$1.txt" \
-        --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=300 \
+        --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=600 \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
         /bin/bash /home/extstream-ci/graphical-test "$phase" || status=$?
     local transcript="/home/extstream-ci/registered-$phase-test.log"

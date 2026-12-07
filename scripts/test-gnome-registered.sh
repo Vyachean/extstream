@@ -334,6 +334,130 @@ PY
         sleep 1
     done
     test "$ready" = true
+    # Both production delivery modes against an actual older verified release.
+    # Do not execute downloaded code; all downloaded trees are moved out of
+    # GNOME scan roots before this phase exits.
+    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+        "$HOME/host-test" --ignored --exact host_seed_historical_delivery --nocapture
+    registry="$XDG_STATE_HOME/extstream/state.json"
+    queue="$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    background="$XDG_STATE_HOME/extstream/background.json"
+    historical_snapshot() {
+        find "$installed" -type f -print0 | sort -z | xargs -0 sha256sum
+    }
+    historical_snapshot > "$HOME/native-history.sha256"
+    live_extstream background-reset
+    live_extstream background-check
+    test ! -e "$queue"
+    action_token="$(python3 - "$background" "$local_update" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert len(data["actions"]) == 1 and data["actions"][0]["uuid"] == sys.argv[2]
+print(data["actions"][0]["token"])
+PY
+)"
+    # Test-only scoped read credential for the actual installed GJS handler.
+    # Do not put the credential into the compositor, manager environment,
+    # notification target, service descriptor or diagnostic output.
+    cat > "$HOME/extstream-action-ci" <<'SH'
+#!/bin/bash
+set -euo pipefail
+export EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")"
+exec "$HOME/extstream" "$@"
+SH
+    chmod 0700 "$HOME/extstream-action-ci"
+    service_descriptor="$XDG_DATA_HOME/dbus-1/services/$app_id.service"
+    sed -i "s| $HOME/extstream$| $HOME/extstream-action-ci|" "$service_descriptor"
+    grep -F " $HOME/extstream-action-ci" "$service_descriptor"
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.ReloadConfig
+    gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
+        --method org.freedesktop.Application.ActivateAction update "[<'$action_token'>]" "{}"
+    ready=false
+    for ((attempt=0; attempt<90; attempt++)); do
+        if test -f "$queue/metadata.json" &&
+            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+                python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    sha256sum -c "$HOME/native-history.sha256"
+    python3 - "$registry" "$background" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state["sources"][0]["release_tag"] == "v0.1.0"
+assert len(state["deliveries"]) == 1
+assert state["deliveries"][0]["target"]["release_tag"] != "v0.1.0"
+assert not json.load(open(sys.argv[2])).get("actions")
+PY
+    if live_extstream notification-update "$action_token"; then
+        echo "Unexpected replay of consumed notification action"
+        exit 1
+    fi
+    "$HOME/extstream" update "$local_update"
+    echo "Valid notification action delivered exact release; replay refused"
+    mv "$queue" "$HOME/native-notify-delivered"
+
+    # Reset only the disposable registry to the same verified old baseline.
+    # The timer, generated unit and production CLI now exercise auto mode.
+    cp "$HOME/native-historical-registry.json" "$registry"
+    live_extstream background-reset
+    printf 'y\n' | live_extstream mode "$local_update" auto
+    units="$XDG_CONFIG_HOME/systemd/user"
+    mkdir "$units/extstream-check.service.d" "$units/extstream-check.timer.d"
+    printf 'EXTSTREAM_GITHUB_TOKEN=%s\n' "$(cat "$HOME/.extstream-ci-token")" > "$HOME/native-auto-credential"
+    chmod 0600 "$HOME/native-auto-credential"
+    cat > "$units/extstream-check.service.d/ci.conf" <<UNIT
+[Service]
+EnvironmentFile=$HOME/native-auto-credential
+StandardOutput=append:$HOME/native-auto.log
+StandardError=append:$HOME/native-auto.log
+UNIT
+    cat > "$units/extstream-check.timer.d/ci.conf" <<'UNIT'
+[Timer]
+OnStartupSec=
+OnCalendar=
+OnActiveSec=1s
+RandomizedDelaySec=0
+AccuracySec=1s
+UNIT
+    systemctl --user daemon-reload
+    systemctl --user start extstream-check.timer
+    ready=false
+    for ((attempt=0; attempt<90; attempt++)); do
+        if test -f "$queue/metadata.json" &&
+            test "$(systemctl --user show extstream-check.service -p ActiveState --value)" = inactive; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    systemctl --user stop extstream-check.timer
+    cat "$HOME/native-auto.log"
+    test "$ready" = true
+    test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+    sha256sum -c "$HOME/native-history.sha256"
+    python3 - "$registry" "$background" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state["sources"][0]["release_tag"] == "v0.1.0"
+assert len(state["deliveries"]) == 1
+assert state["deliveries"][0]["target"]["release_tag"] != "v0.1.0"
+assert not json.load(open(sys.argv[2])).get("actions")
+PY
+    diff -r "$HOME/native-notify-delivered" "$queue"
+    echo "Timer automatically delivered same verified package without notification approval"
+    mv "$queue" "$HOME/native-auto-delivered"
+    mv "$installed" "$HOME/native-historical-preserved"
+    mv "$HOME/native-latest-saved" "$installed"
+    cp "$HOME/native-original-registry.json" "$registry"
+    live_extstream background-reset
+    rm "$HOME/native-auto-credential" "$units/extstream-check.service.d/ci.conf" \
+        "$units/extstream-check.timer.d/ci.conf" "$HOME/extstream-action-ci"
+    rmdir "$units/extstream-check.service.d" "$units/extstream-check.timer.d"
     rm "$XDG_CONFIG_HOME/systemd/user/extstream-check.service" "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer" \
         "$XDG_DATA_HOME/applications/$app_id.desktop" "$XDG_DATA_HOME/dbus-1/services/$app_id.service" \
         "$XDG_DATA_HOME/extstream-notifications/handler.js"

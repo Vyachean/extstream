@@ -233,6 +233,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn setup_migrates_only_known_files_and_never_overwrites_custom_content() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "extstream-setup-test-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let file = root.join("extstream-check.service");
+        let old = include_str!("../contrib/systemd/extstream-check.service").as_bytes();
+        let new = b"new known service";
+        install_file(&file, old, None).unwrap();
+        install_file(&file, new, Some(old)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), new);
+        install_file(&file, new, Some(old)).unwrap();
+        fs::write(&file, b"custom user service").unwrap();
+        assert!(install_file(&file, new, Some(old)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"custom user service");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
     fn command_paths_are_unambiguous() {
         assert!(command_path(Path::new("/home/user/.local/bin/extstream")).is_ok());
         for path in [
