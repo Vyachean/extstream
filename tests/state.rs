@@ -750,10 +750,7 @@ fn portable_export_compacts_at_registry_size_boundary() {
     assert_eq!(remaining, 0);
     assert_eq!(internal(&sources), MAX_PORTABLE_BYTES as usize - 1);
     let registry = Temp::new();
-    registry
-        .registry()
-        .import_verified(&[], &sources)
-        .unwrap();
+    registry.registry().import_verified(&[], &sources).unwrap();
     let config = PortableConfig::from_sources(&sources);
     assert!(serde_json::to_vec_pretty(&config).unwrap().len() >= MAX_PORTABLE_BYTES as usize);
     let bytes = config.encode().unwrap();
