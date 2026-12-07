@@ -27,7 +27,8 @@ jobs:
   # Draft PRs run the fast Rust and local integration jobs. All other
   # events (including manual dispatch and ready_for_review) run every job.
   rust:
-    runs-on: ubuntu-latest
+    # Same runner ABI as the consumers of the tested CLI and test harness.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,22 +44,37 @@ jobs:
       - run: cargo +stable test --locked
         if: success() || failure()
       - run: cargo +stable build --locked
-      # Reuse the already tested binary for real-host diagnostics. This is
-      # not a release build and must never be published as a release.
-      - name: Package host-test binary
-        if: github.event_name != 'pull_request' || !github.event.pull_request.draft || github.event.pull_request.head.repo.id == github.event.repository.id
+      # Reuse the already tested CLI and prepare harness. They are debug
+      # artifacts from this run only, never release candidates.
+      - name: Package host-test binaries
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           out="$RUNNER_TEMP/extstream-host-test"
           mkdir -p "$out"
           install -m 0755 target/debug/extstream "$out/extstream"
+          cargo +stable test --locked --test prepare --no-run --message-format=json > "$RUNNER_TEMP/host-test-build.json"
+          python3 - "$RUNNER_TEMP/host-test-build.json" "$out/prepare-test" <<'PY'
+          import json, shutil, sys
+          from pathlib import Path
+          executables = [
+              message["executable"]
+              for line in Path(sys.argv[1]).read_text().splitlines()
+              if (message := json.loads(line)).get("reason") == "compiler-artifact"
+              and message.get("target", {}).get("name") == "prepare"
+              and message.get("executable")
+          ]
+          if len(executables) != 1:
+              raise SystemExit("Expected exactly one host fixture executable")
+          shutil.copy2(executables[0], sys.argv[2])
+          PY
+          test -x "$out/prepare-test"
           git rev-parse HEAD > "$out/BUILD_COMMIT"
+          test "$(cat "$out/BUILD_COMMIT")" = "$GITHUB_SHA"
           printf '%s\n' "$PR_HEAD" > "$out/PR_HEAD"
-          (cd "$out" && sha256sum extstream > SHA256SUMS)
-          tar -C "$out" -czf "$RUNNER_TEMP/extstream-host-test.tar.gz" extstream BUILD_COMMIT PR_HEAD SHA256SUMS
+          (cd "$out" && sha256sum extstream prepare-test BUILD_COMMIT PR_HEAD > SHA256SUMS)
+          tar -C "$out" -czf "$RUNNER_TEMP/extstream-host-test.tar.gz" extstream prepare-test BUILD_COMMIT PR_HEAD SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name != 'pull_request' || !github.event.pull_request.draft || github.event.pull_request.head.repo.id == github.event.repository.id
         with:
           name: extstream-host-test-x86_64
           path: ${{ runner.temp }}/extstream-host-test.tar.gz
@@ -95,13 +111,19 @@ jobs:
       - run: cargo audit --deny warnings
 
   integration:
-    runs-on: ubuntu-latest
+    needs: rust
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          persist-credentials: false
-      - run: cargo +stable build --locked
+          name: extstream-host-test-x86_64
+          path: ${{ runner.temp }}
+      - name: Reuse exact-revision CI binaries
+        run: |
+          mkdir -p target/debug
+          tar -xzf "$RUNNER_TEMP/extstream-host-test.tar.gz" -C target/debug
+          (cd target/debug && sha256sum -c SHA256SUMS && test "$(cat BUILD_COMMIT)" = "$GITHUB_SHA")
       - name: GNOME diagnostics without a running Shell
         run: |
           dbus-run-session -- bash -euo pipefail -c '
@@ -119,7 +141,7 @@ jobs:
         run: |
           test -x /usr/bin/prlimit
           test -x /usr/bin/glib-compile-schemas
-          cargo +stable test --locked --test prepare real_schema_compilation -- --ignored
+          target/debug/prepare-test --ignored --exact real_schema_compilation_replaces_precompiled_data_and_rejects_invalid_xml
       - name: Reject privileged execution
         run: |
           if sudo -n target/debug/extstream list; then
@@ -149,22 +171,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo +stable build --locked
-      - name: Build host lifecycle fixture
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: extstream-host-test-x86_64
+          path: ${{ runner.temp }}
+      - name: Reuse exact-revision CI binaries
         run: |
-          cargo +stable test --locked --test prepare --no-run --message-format=json > "$RUNNER_TEMP/host-test-build.json"
-          python3 - "$RUNNER_TEMP/host-test-build.json" <<'PY'
-          import json, sys
-          from pathlib import Path
-          for line in Path(sys.argv[1]).read_text().splitlines():
-              message = json.loads(line)
-              if message.get("reason") == "compiler-artifact" and message.get("target", {}).get("name") == "prepare" and message.get("executable"):
-                  print(message["executable"])
-                  Path(sys.argv[1] + ".executable").write_text(message["executable"])
-                  break
-          else:
-              raise SystemExit("Missing host fixture executable")
-          PY
+          mkdir -p target/debug
+          tar -xzf "$RUNNER_TEMP/extstream-host-test.tar.gz" -C target/debug
+          (cd target/debug && sha256sum -c SHA256SUMS && test "$(cat BUILD_COMMIT)" = "$GITHUB_SHA")
       - name: Install VM tooling
         run: |
           sudo apt-get update
@@ -183,7 +198,7 @@ jobs:
       - name: Run GNOME 51 on a Fedora 45 VM
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$(cat "$RUNNER_TEMP/host-test-build.json.executable")"
+        run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$PWD/target/debug/prepare-test"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -195,7 +210,7 @@ jobs:
   live_packages:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: rust
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
@@ -217,7 +232,7 @@ jobs:
   live_tracking:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: rust
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
@@ -298,7 +313,7 @@ jobs:
   live_discovery:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: rust
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
