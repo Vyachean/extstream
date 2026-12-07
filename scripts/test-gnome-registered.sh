@@ -6,7 +6,7 @@ umask 077
 test "$(id -un)" = extstream-ci
 test "$HOME" = /home/extstream-ci
 phase="$1"
-test "$phase" = before || test "$phase" = after
+test "$phase" = before || test "$phase" = after || test "$phase" = again
 # Journald can drop bursts of output; retain the complete fixture transcript
 # and failing command even when the service exits before a success marker.
 exec > "$HOME/registered-$phase-test.log" 2>&1
@@ -271,7 +271,7 @@ JS
     gsettings set org.gnome.shell enabled-extensions "['$sentinel']"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-tty.txt"
     gsettings get org.gnome.shell disable-user-extensions > "$HOME/disabled-before-tty.txt"
-else
+elif [[ "$phase" == after ]]; then
     # Assert unchanged settings across logout, real tty transactions and
     # re-login BEFORE enabling the local synthetic update fixture.
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-after-tty.txt"
@@ -283,6 +283,9 @@ else
     # path. Only the in-tree synthetic fixture is executed by Shell.
     rm -f "$XDG_DATA_HOME/extstream-ci-active-version"
     gsettings set org.gnome.shell enabled-extensions "['$sentinel', '$local_update']"
+else
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-enabled-after.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 fi
 # Research fixture: GNOME's GTK notification path delegates app.* actions
 # to a D-Bus activatable desktop application. This is only a synthetic
@@ -1170,6 +1173,21 @@ PY
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test -f "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt"
     test -f "$HOME/retained-ci-backup/version.txt"
+fi
+if [[ "$phase" == again ]]; then
+    test ! -e "$native_pending"
+    grep -Fx 'prepared version 3' "$fixture/native-update-marker"
+    python3 - "$fixture/metadata.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["version"] == 3
+PY
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 3'
+    XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=again \
+        "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-enabled-after.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
+    echo "Second pending update applied and reconciled at ordinary Shell startup"
 fi
 touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"
