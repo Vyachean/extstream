@@ -247,10 +247,8 @@ mod tests {
 
     #[test]
     fn sync_absent_delivery_parent_without_creating_directories() {
-        let root = std::env::temp_dir().join(format!(
-            "extstream-delivery-sync-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("extstream-delivery-sync-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
