@@ -97,6 +97,15 @@ pub struct Source {
     pub previous: Option<InstalledIdentity>,
 }
 
+impl Source {
+    /// Recorded provenance only; delivery must still verify the local tree.
+    pub fn has_verified_baseline(&self) -> bool {
+        self.installed
+            .as_ref()
+            .is_some_and(|installed| installed.asset == Some(self.accepted_asset))
+    }
+}
+
 /// A recorded local tree, distinct from a checked release baseline. A missing
 /// asset means explicitly adopted files with unverified release provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,8 +638,10 @@ impl Registry {
                 "Source changed; review permission again",
             ));
         }
-        if enabled && expected.installed.is_none() {
-            return Err(StateError::Invalid("Install or adopt the extension first"));
+        if enabled && !expected.has_verified_baseline() {
+            return Err(StateError::Invalid(
+                "Automatic updates require a verified installed baseline; run update first",
+            ));
         }
         if data.automatic.contains(&expected.uuid) != enabled {
             data.automatic.retain(|uuid| uuid != &expected.uuid);
