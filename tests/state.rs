@@ -619,7 +619,9 @@ fn portable_roundtrip_excludes_local_identity_and_preserves_existing_state() {
             .select(&"missing@example.org".parse().unwrap())
             .is_err()
     );
-    selected.select(&"two@example.org".parse().unwrap()).unwrap();
+    selected
+        .select(&"two@example.org".parse().unwrap())
+        .unwrap();
     assert_eq!(selected.new_sources(&[first]).unwrap().len(), 1);
 }
 
@@ -707,7 +709,55 @@ fn portable_import_is_atomic_and_refuses_stale_snapshot_or_local_identity() {
     );
     assert_eq!(fs::read(temp.state()).unwrap(), after);
     registry
-        .import_verified(&[first.clone(), third.clone()], std::slice::from_ref(&second))
+        .import_verified(
+            &[first.clone(), third.clone()],
+            std::slice::from_ref(&second),
+        )
         .unwrap();
     assert_eq!(registry.list().unwrap(), vec![first, third, second]);
+}
+
+#[test]
+fn portable_export_compacts_at_registry_size_boundary() {
+    use extstream::state::{MAX_PORTABLE_BYTES, PortableConfig};
+
+    // Fill a valid registry to its byte limit using bounded, valid release
+    // tags. The portable format marker adds bytes to the pretty envelope.
+    let mut sources: Vec<_> = (0..256)
+        .map(|index| {
+            let mut entry = source(&format!("source-{index:03}@example.org"));
+            entry.release_tag = "x".repeat(900);
+            entry
+        })
+        .collect();
+    let internal = |entries: &[Source]| {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "sources": entries,
+        }))
+        .unwrap()
+        .len()
+    };
+    while internal(&sources) >= MAX_PORTABLE_BYTES as usize {
+        sources.pop().unwrap();
+    }
+    let mut remaining = MAX_PORTABLE_BYTES as usize - 1 - internal(&sources);
+    for entry in &mut sources {
+        let extra = remaining.min(1024 - entry.release_tag.len());
+        entry.release_tag.push_str(&"x".repeat(extra));
+        remaining -= extra;
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(internal(&sources), MAX_PORTABLE_BYTES as usize - 1);
+    let registry = Temp::new();
+    registry
+        .registry()
+        .import_verified(&[], &sources)
+        .unwrap();
+    let config = PortableConfig::from_sources(&sources);
+    assert!(serde_json::to_vec_pretty(&config).unwrap().len() >= MAX_PORTABLE_BYTES as usize);
+    let bytes = config.encode().unwrap();
+    assert!(bytes.len() <= MAX_PORTABLE_BYTES as usize);
+    assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
+    assert_eq!(PortableConfig::decode(&bytes).unwrap(), config);
 }

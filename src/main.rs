@@ -50,9 +50,7 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources()),
         [arg] if arg == "export" => run(export_sources()),
-        [command, path] if command == "import" => {
-            run(import_sources(Path::new(path), None, None))
-        }
+        [command, path] if command == "import" => run(import_sources(Path::new(path), None, None)),
         [command, path, major] if command == "import" => {
             run(import_sources(Path::new(path), Some(major), None))
         }

@@ -256,17 +256,33 @@ jobs:
           target/debug/extstream export > "$XDG_STATE_HOME/sources.json"
           target/debug/extstream remove transcode-appsearch@vyachean.github.io
           target/debug/extstream export > "$XDG_STATE_HOME/empty.json"
-          printf 'n\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
-          target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
-          printf 'y\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51 --uuid transcode-appsearch@vyachean.github.io
-          target/debug/extstream export | cmp "$XDG_STATE_HOME/sources.json" -
-          # Tampering with an otherwise valid pin must fail before writes.
+          # Tampered upstream identity with no local source must fail remote verification.
           python3 - "$XDG_STATE_HOME/sources.json" "$XDG_STATE_HOME/conflict.json" <<'PY'
           import json, pathlib, sys
           data = json.loads(pathlib.Path(sys.argv[1]).read_text())
           data["sources"][0]["repository"]["owner_id"] += 1
           pathlib.Path(sys.argv[2]).write_text(json.dumps(data))
           PY
+          if printf 'y\n' | target/debug/extstream import "$XDG_STATE_HOME/conflict.json" 51 > "$XDG_STATE_HOME/tamper.log" 2>&1; then
+            echo "Unexpected tampered source acceptance"
+            exit 1
+          fi
+          cat "$XDG_STATE_HOME/tamper.log"
+          grep -F 'Repository identity changed' "$XDG_STATE_HOME/tamper.log"
+          target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
+          # Offline failure must not turn into implicit trust or a partial import.
+          if printf 'y\n' | env -u EXTSTREAM_GITHUB_TOKEN HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 NO_PROXY= no_proxy= target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51 > "$XDG_STATE_HOME/offline.log" 2>&1; then
+            echo "Unexpected offline import acceptance"
+            exit 1
+          fi
+          cat "$XDG_STATE_HOME/offline.log"
+          grep -F 'GitHub request failed (network or TLS error)' "$XDG_STATE_HOME/offline.log"
+          target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
+          printf 'n\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
+          target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
+          printf 'y\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51 --uuid transcode-appsearch@vyachean.github.io
+          target/debug/extstream export | cmp "$XDG_STATE_HOME/sources.json" -
+          # A conflicting local pin must also fail before writes.
           if target/debug/extstream import "$XDG_STATE_HOME/conflict.json" 51; then
             echo "Unexpected conflict acceptance"
             exit 1

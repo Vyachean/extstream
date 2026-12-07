@@ -161,6 +161,16 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
         .unwrap();
     assert!(!result.status.success());
     assert!(!root.join("state").exists());
+    fs::write(&config, vec![b' '; 256 * 1024 + 1]).unwrap();
+    assert!(
+        !command()
+            .arg("import")
+            .arg(&config)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     fs::write(&config, b"{invalid").unwrap();
     assert!(
         !command()
