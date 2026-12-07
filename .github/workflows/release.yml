@@ -238,6 +238,26 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
           bash scripts/test-release-install.sh "$version" "$SOURCE_SHA" "$PWD/dist"
+      - name: Verify and install the exact published Homebrew formula
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/homebrew-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
+          tag="v$version"
+          published_commit=$(git ls-remote --refs origin "refs/tags/$tag" | cut -f1)
+          [[ "$published_commit" =~ ^[0-9a-f]{40}$ ]]
+          published="$RUNNER_TEMP/extstream-published"
+          mkdir "$published"
+          gh release download "$tag" --dir "$published" --pattern 'extstream.rb' --pattern 'SHA256SUMS' --pattern '*.tar.gz'
+          cp "$published/SHA256SUMS" "$RUNNER_TEMP/published-sums"
+          cp "$published/extstream.rb" "$RUNNER_TEMP/published-formula"
+          python3 scripts/release.py "$version" "$published" --commit "$published_commit"
+          cmp "$RUNNER_TEMP/published-sums" "$published/SHA256SUMS"
+          cmp "$RUNNER_TEMP/published-formula" "$published/extstream.rb"
+          cmp Formula/extstream.rb "$published/extstream.rb"
+          ruby -c Formula/extstream.rb
+          bash scripts/test-release-install.sh "$version" "$published_commit" "$published" published
 
   publish:
     needs: [plan, assemble, installation]

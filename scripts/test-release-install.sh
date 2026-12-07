@@ -6,6 +6,12 @@ test "${GITHUB_ACTIONS:-}" = true
 version="${1:?version}"
 commit="${2:?commit}"
 dist="${3:?absolute artifact directory}"
+mode="${4:-local}"
+case "$mode" in
+    local) ;;
+    published) test "$version" != "0.1.0" ;;
+    *) echo "Unknown installation test mode" >&2; exit 1 ;;
+esac
 arch="$(uname -m)"
 root="$(mktemp -d "$HOME/.extstream-release-test.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
@@ -98,13 +104,16 @@ check_candidate "$root/bin/extstream"
 echo "Native archive clean install and preview replacement passed ($arch)"
 
 # Use the preinstalled Homebrew on the disposable Ubuntu 24.04 runner.
-# Create a private local tap; change only source URLs to checked local
-# archives. For an unreleased same-version build, a test-only formula
-# revision exercises brew upgrade without changing Cargo or release metadata.
+# Create a private local tap. Local preparation uses checked local archives;
+# published mode retains the actual HTTPS URLs and uses a fresh download
+# cache. A same-version preview uses a test-only formula revision.
 brew=/home/linuxbrew/.linuxbrew/bin/brew
 test -x "$brew"
 eval "$("$brew" shellenv)"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1
+if [[ "$mode" = published ]]; then
+    export HOMEBREW_CACHE="$root/brew-cache"
+fi
 tap=extstream-ci/fixture
 qualified="$tap/extstream"
 test -z "$(brew list --formula | grep -x extstream || true)"
@@ -114,7 +123,7 @@ if brew tap | grep -Fxq "$tap"; then
 fi
 mkdir -p "$root/tap/Formula"
 git -C "$root/tap" init -q
-PYTHONPATH=scripts python3 - "$root/tap/Formula/extstream.rb" "$root/preview" <<'PY'
+PYTHONPATH=scripts python3 - "$root/tap/Formula/extstream.rb" "$root/preview" "$mode" <<'PY'
 import sys
 from pathlib import Path
 from release import formula, REPOSITORY
@@ -122,8 +131,10 @@ hashes = {
     "x86_64": "ce3af04397c6da744cca9119f3f5f98ad6e3adb9f6c74e416e395047ed32c70b",
     "aarch64": "1f818a8beab3fe3fe3f4ef57ea4892ca6b6fada856315d10ab330499aa01b6a7",
 }
-Path(sys.argv[1]).write_text(formula("0.1.0", hashes).replace(
-    f"{REPOSITORY}/releases/download/v0.1.0", Path(sys.argv[2]).as_uri()))
+text = formula("0.1.0", hashes)
+if sys.argv[3] == "local":
+    text = text.replace(f"{REPOSITORY}/releases/download/v0.1.0", Path(sys.argv[2]).as_uri())
+Path(sys.argv[1]).write_text(text)
 PY
 git -C "$root/tap" add Formula/extstream.rb
 git -C "$root/tap" -c user.name=CI -c user.email=ci@example.invalid commit -qm preview
@@ -136,14 +147,15 @@ cmp "$root/preview/BUILD-INFO.txt" "$preview_prefix/share/extstream/BUILD-INFO.t
 state="$root/brew-state"
 seed_preview "$preview_prefix/bin/extstream"
 formula_path="$(brew --repo "$tap")/Formula/extstream.rb"
-python3 - "$dist/extstream.rb" "$formula_path" "$dist" "$version" <<'PY'
+python3 - "$dist/extstream.rb" "$formula_path" "$dist" "$version" "$mode" <<'PY'
 import sys
 from pathlib import Path
-source, target, dist, version = sys.argv[1:]
+source, target, dist, version, mode = sys.argv[1:]
 text = Path(source).read_text()
 base = f"https://github.com/Vyachean/extstream/releases/download/v{version}"
 assert text.count(base) == 2
-text = text.replace(base, Path(dist).as_uri())
+if mode == "local":
+    text = text.replace(base, Path(dist).as_uri())
 if version == "0.1.0":
     text = text.replace('  version "0.1.0"\n', '  version "0.1.0"\n  revision 1\n')
 Path(target).write_text(text)
@@ -174,4 +186,4 @@ run_cli "$prefix/bin/extstream" list | grep -F 'No registered sources.'
 test ! -e "$state"
 brew uninstall --force "$qualified"
 brew untap "$tap"
-echo "Homebrew clean install, preview upgrade and state preservation passed ($arch)"
+echo "Homebrew clean install, preview upgrade and state preservation passed ($arch, $mode URLs)"
