@@ -196,6 +196,13 @@ jobs:
           else
             echo "KVM device unavailable; the VM script will use TCG."
           fi
+      # Cache only the pristine public image, never a booted guest.
+      # The VM script checks the pinned digest even on an exact cache hit.
+      - name: Cache pinned Fedora base image
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/extstream-fedora-base
+          key: ${{ runner.os }}-${{ runner.arch }}-fedora-base-${{ hashFiles('scripts/fetch-fedora-ci-image.sh') }}
       - name: Run GNOME 51 on a Fedora 45 VM
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
