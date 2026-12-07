@@ -14,7 +14,9 @@ The opt-in runner builds the existing library in locked release mode and invokes
 - Registry: four or 256 synthetic sources; long tags in the large fixture approach the byte cap. Measure one library-level atomic write and ten list/export cycles, excluding network validation and CLI import batching.
 - GNU time reports whole-process peak RSS in KiB and wall seconds; internal elapsed values use a monotonic clock in milliseconds. Build, fixture generation and cleanup are not included. Two fresh-directory trials are not controlled cold/warm-cache experiments. Filesystem, CPU, architecture, kernel, compiler and exact Git commit are printed. Compare like environments only.
 
-The dedicated Performance baseline workflow runs when the measurement files change or on manual dispatch. Keep results with the run/commit rather than enforce a flaky timing threshold. Real GNOME 51 host checks run separately in CI; their debug-build timings are not release-mode or network-free measurements. ## Recorded baseline (2026-12-07)
+The dedicated Performance baseline workflow runs when the measurement files change or on manual dispatch. Keep results with the run/commit rather than enforce a flaky timing threshold. Real GNOME 51 host checks run separately in CI; their debug-build timings are not release-mode or network-free measurements.
+
+## Recorded baseline (2026-12-07)
 
 [Performance run 47759557419](https://github.com/Vyachean/extstream/actions/runs/47759557419), PR head `40b49f9083157c8d3aaad9ae9fa338688f3023b6`, tested checkout merge `8454cd0`. Ubuntu 24.04 runner, Linux 7.0.0-1018-aws x86-64, four logical CPUs, Intel Xeon 6975P-C, filesystem type reported by stat as ext2/ext3 (does not identify exact ext variant), Rust 1.89.0. Two trials; ranges below are observed min/max, not percentiles or guaranteed latency.
 

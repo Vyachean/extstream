@@ -13,6 +13,6 @@ Changes from v0.1.0 (read-only preview). This document describes the version, no
 
 ## Upgrading from v0.1.0
 
-Read the [CLI and state contract](cli-contract.md). Stop all Extstream processes and any optional timer/service, preserve a private copy of the old source registry, and replace the binary using a checked release archive or the published Homebrew formula when updated. The old source-only registry is read without migration writes or implicit adoption. Export is available in 1.0. Do not downgrade to the preview once mutation-capable state exists or recovery is pending. Neither upgrading nor removing the binary installs or removes extensions.
+Read the [CLI and state contract](cli-contract.md). Stop all Extstream processes and any optional timer/service, preserve a private copy of the old source registry, and replace the binary using a checked release archive or the published Homebrew formula. The old source-only registry is read without migration writes or implicit adoption. Export is available in 1.0. Do not downgrade to the preview once mutation-capable state exists or recovery is pending. Neither upgrading nor removing the binary installs or removes extensions.
 
 See [README](../README.md), [compatibility](compatibility.md), [security](../SECURITY.md) and [release workflow](releasing.md). Extension code runs with your user privileges; validation and a matching upstream digest are not a security audit or publisher authentication.

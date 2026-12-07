@@ -4,7 +4,7 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Version scope:** This source tree describes Extstream 1.0.0, including explicit offline installation, updates, rollback, recovery, background checks and portable configuration. See [Releases](https://github.com/Vyachean/extstream/releases) for actual publication status and use `extstream --version` to identify your installed binary. The earlier [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) can inspect GNOME, validate packages, register sources and check candidates, but cannot install, update or roll back extensions. See [1.0 changes](docs/changes-1.0.md) and the [compatibility matrix](docs/compatibility.md).
+> **Version scope:** Extstream 1.0.0 is the first stable release, including explicit offline installation, updates, rollback, recovery, background checks and portable configuration. See [Releases](https://github.com/Vyachean/extstream/releases) for published versions and use `extstream --version` to identify your installed binary. The earlier [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) can inspect GNOME, validate packages, register sources and check candidates, but cannot install, update or roll back extensions. See [1.0 changes](docs/changes-1.0.md) and the [compatibility matrix](docs/compatibility.md).
 
 ## Supported GNOME versions
 
@@ -46,7 +46,7 @@ Before upgrading Extstream itself, stop its optional timer/service and finish pe
 
 GNOME extensions can be distributed outside the official catalog, but keeping independently distributed extensions up to date often requires manual downloads or project-specific scripts. Extstream aims to provide a single, lightweight, user-controlled alternative.
 
-## Planned experience
+## Features
 
 - Add a GitHub repository URL and select an extension release asset if needed.
 - Track installed extensions and check for compatible upstream releases.
@@ -73,7 +73,7 @@ Publish ordinary GNOME extension ZIPs in GitHub Releases with a consistent asset
 
 ## Development
 
-The current prototype supports local URL validation and GitHub release discovery:
+The CLI supports local URL validation and GitHub release discovery:
 
 ```sh
 cargo run --locked -- inspect-source https://github.com/owner/repository
@@ -152,7 +152,7 @@ If interrupted, inspect `extstream recover --dry-run` and use `extstream recover
 
 ## Distribution
 
-Release preparation builds and tests native artifacts on ready PRs. Publication requires an explicit maintainer-authorized workflow dispatch for the exact tested main revision and version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). The v0.1.0 formula has been reviewed, merged and tested on Bluefin x86-64. Native x86-64 and ARM64 archive and Homebrew installation/upgrade tests passed for the preceding development candidate; see the compatibility matrix for version-specific evidence. ARM64 GNOME runtime and physical-host mutation are not certified. The tap formula continues to select its published version until its separate update PR is merged.
+Release preparation builds and tests native artifacts on ready PRs. Publication requires an explicit maintainer-authorized workflow dispatch for the exact tested main revision and version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). The v1.0.0 formula is published and merged. Native x86-64 and ARM64 clean installation and upgrade from v0.1.0 passed using the actual published archives and Homebrew HTTPS URLs. A real Bluefin x86-64 upgrade and GNOME 51.1 read-only diagnostic were also confirmed. See the compatibility matrix for version-specific evidence. ARM64 GNOME runtime and physical-host mutation are not certified.
 
 ## License
 
