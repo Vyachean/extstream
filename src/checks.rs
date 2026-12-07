@@ -102,27 +102,21 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
-    let mut waiting = Vec::new();
-    let mut reconciled = 0;
-    for source in registry.list()? {
-        if let Some(record) = registry.pending_delivery(&source.uuid)? {
-            if reconciled < 10 {
-                reconciled += 1;
-                if let Err(error) = super::update::report_pending(&registry, &record, false) {
-                    eprintln!("{}: {error}", source.uuid);
-                }
-            }
-            if registry.pending_delivery(&source.uuid)?.is_some() {
-                waiting.push(source.uuid);
-            }
+    let records = registry.pending_deliveries()?;
+    let reconciliations = state.reconciliation_batch(&records);
+    let reconciled = !reconciliations.is_empty();
+    for record in reconciliations {
+        if let Err(error) = super::update::report_pending(&registry, &record, false) {
+            eprintln!("{}: {error}", record.before.uuid);
         }
     }
+    let waiting = registry.pending_deliveries()?;
     let sources = registry.list()?;
     let pruned = state.prune(&sources);
     let mut due = state.due(&sources, unix_now()?, interval_hours)?;
-    due.retain(|source| !waiting.contains(&source.uuid));
+    due.retain(|source| !waiting.iter().any(|record| record.before.uuid == source.uuid));
     if due.is_empty() && !sources.is_empty() {
-        if pruned {
+        if pruned || reconciled {
             session.save(&state)?;
         }
         println!("No background checks due or checks deferred; no network requests.");
@@ -198,6 +192,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         for candidate in &pending {
             println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
         }
+        let mut remaining = pending.clone();
         let mut informational = Vec::new();
         for candidate in pending {
             let source = sources
@@ -214,15 +209,26 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
                 // state until the native notification call succeeds.
                 let action = state.prepare_action(source, &candidate)?;
                 let mut retry = state.clone();
-                retry.defer_notification(std::slice::from_ref(&candidate), now);
+                retry.defer_notification(&remaining, now);
                 session.save(&retry)?;
                 gnome::notify_update(&source.uuid, &candidate.tag, action.token)?;
                 state.acknowledge(std::slice::from_ref(&candidate));
+                remaining.retain(|item| item.uuid != candidate.uuid);
+                // Persist each acknowledgement without losing retry eligibility
+                // for any later item in this batch.
+                let mut retry = state.clone();
+                if !remaining.is_empty() {
+                    retry.defer_notification(&remaining, now);
+                }
+                session.save(&retry)?;
             } else {
                 informational.push(candidate);
             }
         }
         if !informational.is_empty() {
+            let mut retry = state.clone();
+            retry.defer_notification(&remaining, now);
+            session.save(&retry)?;
             gnome::notify_candidates(informational.len())?;
             println!("Desktop notification service acknowledged the candidate summary.");
             state.acknowledge(&informational);

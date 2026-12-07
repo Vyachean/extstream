@@ -89,6 +89,8 @@ struct Checked {
 pub struct BackgroundState {
     version: u32,
     cursor: Option<ExtensionUuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_cursor: Option<ExtensionUuid>,
     notified: Vec<Notified>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     actions: Vec<UpdateAction>,
@@ -107,6 +109,7 @@ impl Default for BackgroundState {
         Self {
             version: STATE_VERSION,
             cursor: None,
+            delivery_cursor: None,
             notified: Vec::new(),
             actions: Vec::new(),
             checked: Vec::new(),
@@ -117,6 +120,7 @@ impl Default for BackgroundState {
     }
 }
 
+#[derive(Clone)]
 pub struct Notification {
     pub uuid: ExtensionUuid,
     pub tag: String,
@@ -211,6 +215,27 @@ impl BackgroundState {
         Ok(())
     }
 
+    /// Rotate the independent reconciliation cursor even when the first
+    /// records remain pending or conflicting. No network work is involved.
+    pub fn reconciliation_batch(
+        &mut self,
+        records: &[crate::state::PendingDelivery],
+    ) -> Vec<crate::state::PendingDelivery> {
+        let mut ordered: Vec<_> = records.iter().collect();
+        ordered.sort_unstable_by(|a, b| a.before.uuid.as_str().cmp(b.before.uuid.as_str()));
+        let start = self.delivery_cursor.as_ref().map_or(0, |uuid| {
+            ordered.partition_point(|record| record.before.uuid.as_str() <= uuid.as_str())
+        });
+        let batch: Vec<_> = ordered.iter()
+            .skip(start)
+            .chain(ordered.iter().take(start))
+            .take(MAX_BATCH_SOURCES)
+            .map(|record| (**record).clone())
+            .collect();
+        self.delivery_cursor = batch.last().map(|record| record.before.uuid.clone());
+        batch
+    }
+
     /// Prune forgotten sources even when no remaining source is due.
     pub fn prune(&mut self, sources: &[Source]) -> bool {
         let before = self.checked.len() + self.notified.len() + self.actions.len();
@@ -218,12 +243,15 @@ impl BackgroundState {
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
         self.notified
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
-        self.actions.retain(|action| {
-            sources.iter().any(|source| {
+        let invalid: Vec<_> = self.actions.iter().filter(|action| {
+            !sources.iter().any(|source| {
                 source.uuid == action.uuid
                     && source_key(source).is_ok_and(|key| key == action.source)
             })
-        });
+        }).map(|action| action.uuid.clone()).collect();
+        for uuid in invalid {
+            self.revoke_action(&uuid);
+        }
         self.checked.len() + self.notified.len() + self.actions.len() != before
     }
 
@@ -405,14 +433,11 @@ impl BackgroundState {
     /// Invalidate notifications on explicit source removal/mode change and
     /// make the source due for a new notification if it is still registered.
     pub fn revoke_action(&mut self, uuid: &ExtensionUuid) -> bool {
-        let before = self.actions.len();
+        let before = self.actions.len() + self.notified.len() + self.checked.len();
         self.actions.retain(|entry| &entry.uuid != uuid);
-        if self.actions.len() == before {
-            return false;
-        }
         self.notified.retain(|entry| &entry.uuid != uuid);
         self.checked.retain(|entry| &entry.uuid != uuid);
-        true
+        self.actions.len() + self.notified.len() + self.checked.len() != before
     }
 
     /// Call only after the aggregate notification was successfully delivered.

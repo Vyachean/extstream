@@ -611,6 +611,53 @@ fn refuses_transaction_if_final_registry_would_exceed_size_limit() {
 }
 
 #[test]
+fn background_revoke_without_action_makes_source_due() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let tracked = source("one@example.org");
+    let sources = [tracked.clone()];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: Some("v1".into()),
+            candidate_asset: None,
+        })
+    });
+    state.record_attempts(&sources, &batch, 100, None).unwrap();
+    assert!(state.due(&sources, 101, 24).unwrap().is_empty());
+    assert!(state.revoke_action(&tracked.uuid));
+    assert_eq!(state.due(&sources, 101, 24).unwrap(), sources);
+    assert!(!state.revoke_action(&tracked.uuid));
+}
+
+#[test]
+fn notification_retry_keeps_all_unsent_sources_due() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let sources = [source("a@example.org"), source("b@example.org"), source("c@example.org")];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |source| {
+        let mut asset = source.accepted_asset;
+        asset.release_id = 10.try_into().unwrap();
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v2".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    let pending = state.observe(&sources, &batch).unwrap();
+    state.record_attempts(&sources, &batch, 100, None).unwrap();
+    state.acknowledge(&pending[..1]);
+    let mut retry = state.clone();
+    retry.defer_notification(&pending[1..], 100);
+    assert_eq!(retry.due(&sources, 1901, 168).unwrap(), sources[1..]);
+    assert_eq!(retry.observe(&sources, &batch).unwrap().len(), 2);
+}
+
+#[test]
 fn background_state_is_private_atomic_and_independently_locked() {
     use extstream::background::check_batch;
     use extstream::github::{CheckResult, CheckStatus};

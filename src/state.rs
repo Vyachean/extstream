@@ -642,6 +642,14 @@ impl Registry {
         Ok(())
     }
 
+    /// One bounded registry snapshot for periodic reconciliation.
+    pub fn pending_deliveries(&self) -> Result<Vec<PendingDelivery>, StateError> {
+        if !self.check_directory()? {
+            return Ok(Vec::new());
+        }
+        Ok(self.load()?.deliveries)
+    }
+
     /// Read-only lookup; portable exports intentionally omit delivery state.
     pub fn pending_delivery(
         &self,
