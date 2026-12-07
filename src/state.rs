@@ -543,6 +543,48 @@ impl Registry {
         self.save(&data)
     }
 
+    /// Replace only a reviewed source pin. Keep installed and previous
+    /// identities verbatim, and revoke unattended permission atomically.
+    /// The caller holds the background lock and verifies the remote evidence
+    /// and local installation before invoking this registry operation.
+    pub fn retrust(&self, expected: &Source, target: &Source) -> Result<(), StateError> {
+        if expected.installed.is_none()
+            || target.uuid != expected.uuid
+            || target.repository != expected.repository
+            || target.asset_name != expected.asset_name
+            || target.installed != expected.installed
+            || target.previous != expected.previous
+            || target.accepted_asset.release_id == expected.accepted_asset.release_id
+            || target.accepted_asset.asset_id == expected.accepted_asset.asset_id
+            || target.release_tag == expected.release_tag
+        {
+            return Err(StateError::Invalid("Invalid re-trust source transition"));
+        }
+        let _lock = self.lock()?;
+        self.require_no_intent()?;
+        let mut data = self.load()?;
+        if data
+            .deliveries
+            .iter()
+            .any(|record| record.before.uuid == expected.uuid)
+        {
+            return Err(StateError::Invalid(
+                "Native delivery pending; reconcile with update first",
+            ));
+        }
+        let source = data
+            .sources
+            .iter_mut()
+            .find(|source| source.uuid == expected.uuid)
+            .ok_or(StateError::NotRegistered)?;
+        if source != expected {
+            return Err(StateError::Invalid("Source changed; review re-trust again"));
+        }
+        *source = target.clone();
+        data.automatic.retain(|uuid| uuid != &expected.uuid);
+        self.save(&data)
+    }
+
     /// Forget tracking only. Never touch an extension's files or settings.
     pub fn remove(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
         self.remove_inner(uuid, false)

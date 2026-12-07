@@ -502,6 +502,27 @@ impl Checker {
         release_notes(&response)
     }
 
+    /// Require an unchanged public repository on both sides of the precise
+    /// historical release lookup. A repository 404, quota, malformed response,
+    /// transient transport error or changed asset is never absence evidence.
+    pub fn missing_pin(&mut self, source: &Source) -> Result<MissingPin, DiscoveryError> {
+        let path = repository_path(&source.repository.url);
+        self.check_repository(&path, &source.repository)?;
+        let evidence = match self.get(&format!(
+            "{path}/releases/{}",
+            source.accepted_asset.release_id
+        )) {
+            Err(DiscoveryError::Http(404)) => MissingPin::ReleaseUnavailable,
+            Err(error) => return Err(error),
+            Ok(data) => {
+                missing_historical_asset(source, &data)?;
+                MissingPin::AssetUnavailable
+            }
+        };
+        self.check_repository(&path, &source.repository)?;
+        Ok(evidence)
+    }
+
     pub fn download_pin(
         &mut self,
         source: &Source,
@@ -548,6 +569,34 @@ impl Checker {
             Some((&mut self.remaining, &mut self.retry_at, self.reserve)),
         )
     }
+}
+
+/// Absence evidence is deliberately separate from ordinary pin validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingPin {
+    ReleaseUnavailable,
+    AssetUnavailable,
+}
+
+/// Inspect the complete historical release response, not only ZIP candidates.
+/// A renamed, changed, unfinished, oversized or digest-less old asset is
+/// not proof that the approved asset disappeared.
+pub fn missing_historical_asset(source: &Source, data: &[u8]) -> Result<(), DiscoveryError> {
+    let release = parse_release(data)?;
+    if release.id != source.accepted_asset.release_id || release.tag != source.release_tag {
+        return Err(DiscoveryError::Invalid("Approved release identity changed"));
+    }
+    let raw: ReleaseResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
+    if raw
+        .assets
+        .iter()
+        .any(|asset| asset.id == source.accepted_asset.asset_id || asset.name == source.asset_name)
+    {
+        return Err(DiscoveryError::Invalid(
+            "Historical asset still present or replaced; re-trust refused",
+        ));
+    }
+    Ok(())
 }
 
 impl Default for Checker {

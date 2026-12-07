@@ -33,6 +33,7 @@ Usage:
   extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream add <GITHUB_URL> [GNOME_MAJOR]
   extstream adopt <UUID>
+  extstream retrust <UUID> [--dry-run]
   extstream install <GITHUB_URL | UUID> [--dry-run]
   extstream update [UUID] [--dry-run]
   extstream rollback <UUID> [--dry-run]
@@ -107,6 +108,10 @@ fn main() -> ExitCode {
             run(remove_source(uuid, true))
         }
         [command, uuid] if command == "adopt" => run(adopt_source(uuid)),
+        [command, uuid] if command == "retrust" => run(tracking::retrust_source(uuid, false)),
+        [command, uuid, option] if command == "retrust" && option == "--dry-run" => {
+            run(tracking::retrust_source(uuid, true))
+        }
         [command, url, option]
             if command == "install"
                 && option == "--dry-run"
