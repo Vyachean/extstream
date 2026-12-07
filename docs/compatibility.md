@@ -1,6 +1,6 @@
 # Compatibility and evidence
 
-This matrix describes evidence for the development revision, not a released stable 1.0 guarantee. The published v0.1.0 remains read-only. Compatibility follows actual host prerequisites, not a list of named distributions.
+This matrix describes evidence for 1.0 and its preceding development revision, not a blanket runtime guarantee. The v0.1.0 preview remains read-only. Compatibility follows actual host prerequisites, not a list of named distributions.
 
 | Area | Evidence / limitations |
 | --- | --- |
@@ -16,4 +16,4 @@ This matrix describes evidence for the development revision, not a released stab
 | Portable configuration | Real GitHub source roundtrip, cancellation, exact identity tamper and offline refusal, local conflicts, idempotence and unchanged data on failure. Import never installs. |
 | Distribution | v0.1.0 published archive/Homebrew evidence; development native archive assembly verified. Clean installation and upgrade from published v0.1.0 to the same-version development candidate (test-only formula revision) passed on both native CI architectures. Actual 1.0.0 version/tag and published formula still require release-specific checks. |
 
-Latest verified development revision: [CI 47759557300](https://github.com/Vyachean/extstream/actions/runs/47759557300) (10/10), [native preparation 47759557267](https://github.com/Vyachean/extstream/actions/runs/47759557267) (both native builds, assembly and both installation/upgrade jobs), and [performance baseline](performance.md) on PR head 40b49f9. Full final-revision checks remain mandatory after subsequent changes. See [GNOME integration](gnome-integration.md), [CLI contract](cli-contract.md), [security](../SECURITY.md) and [release guide](releasing.md). No independent security audit.
+Verified development stage: [CI 47760450446](https://github.com/Vyachean/extstream/actions/runs/47760450446) (10/10), [native preparation 47760450394](https://github.com/Vyachean/extstream/actions/runs/47760450394) (both native builds, assembly and both installation/upgrade jobs), and [performance baseline](performance.md) on PR head f925e9b, squash merged as c903484. Actual 1.0.0 artifacts require their own version-specific preparation and main CI. Full final-revision checks remain mandatory after subsequent changes. See [GNOME integration](gnome-integration.md), [CLI contract](cli-contract.md), [security](../SECURITY.md) and [release guide](releasing.md). No independent security audit.

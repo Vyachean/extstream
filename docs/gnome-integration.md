@@ -69,7 +69,7 @@ Implementation can proceed with pure Rust domain types, fixture-driven GitHub di
 
 ## 6. Implemented development backend
 
-The unreleased CLI implements registered source pins, adoption, install/update/rollback/recover, read-only previews and diagnostics. The released v0.1.0 remains read-only.
+The 1.0 CLI implements registered source pins, adoption, install/update/rollback/recover, read-only previews and diagnostics. The v0.1.0 preview remains read-only.
 
 - Diagnostics query the running Shell via bounded JSON busctl calls without service activation. Unknown is not absent. Installed metadata, Shell state, official catalog and recorded fingerprint are separate observations.
 - The workspace is outside all resolved Shell scan roots. Trusted XDG base aliases are resolved; managed symlinks and unsafe ancestry, system or pending collisions, and differing devices are refused. Private workspace and registry permissions are checked. The default registry writers share a canonical path and lock; retry flushes user-owned ancestor directories and the first non-user-owned parent.
