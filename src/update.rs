@@ -52,10 +52,20 @@ fn report_pending(
         delivery::reconcile(&guard, &layout, record)?
     };
     match observed {
-        DeliveryStatus::Pending => println!("{uuid}: {:?} delivered; GNOME update pending.", record.target.release_tag),
-        DeliveryStatus::Applied => println!("{uuid}: {:?} observed on disk.", record.target.release_tag),
-        DeliveryStatus::Prepared => return Err("Delivery interrupted before publication; prepared files preserved. Inspect doctor.".into()),
-        DeliveryStatus::Conflict => return Err("Native delivery conflict; preserve all files and inspect doctor.".into()),
+        DeliveryStatus::Pending => println!(
+            "{uuid}: {:?} delivered; GNOME update pending.",
+            record.target.release_tag
+        ),
+        DeliveryStatus::Applied => {
+            println!("{uuid}: {:?} observed on disk.", record.target.release_tag)
+        }
+        DeliveryStatus::Prepared => return Err(
+            "Delivery interrupted before publication; prepared files preserved. Inspect doctor."
+                .into(),
+        ),
+        DeliveryStatus::Conflict => {
+            return Err("Native delivery conflict; preserve all files and inspect doctor.".into());
+        }
     }
     Ok(())
 }
@@ -78,7 +88,10 @@ fn update_one(
     authorize(source, &layout, major)?;
     let (repository, release) = github::discover(&source.repository.url)?;
     if github::classify_check(source, &repository, &release) == github::CheckStatus::Unchanged
-        && source.installed.as_ref().is_some_and(|i| i.asset == Some(source.accepted_asset))
+        && source
+            .installed
+            .as_ref()
+            .is_some_and(|i| i.asset == Some(source.accepted_asset))
     {
         println!("{}: up to date.", source.uuid);
         return Ok(());
@@ -86,12 +99,17 @@ fn update_one(
     github::recheck_registered_identity(source)?;
     let target = github::update_target(source, &repository, &release)?;
     let (verified, bytes) = github::download_registered(&target, major)?;
-    println!("{}: {:?} -> {:?}, SHA-256 {}", source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest);
+    println!(
+        "{}: {:?} -> {:?}, SHA-256 {}",
+        source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
+    );
     if dry_run {
         println!("Dry run; no files or tracking state changed.");
         return Ok(());
     }
-    println!("GNOME applies delivered files; native ingestion is not transactional and creates no new rollback backup.");
+    println!(
+        "GNOME applies delivered files; native ingestion is not transactional and creates no new rollback backup."
+    );
     if !prompt("Deliver this verified update? [y/N] ")?.eq_ignore_ascii_case("y") {
         println!("Cancelled; no files or tracking state changed.");
         return Ok(());
@@ -110,8 +128,12 @@ fn update_one(
     layout.allocate(&source.uuid)?;
     let pending = layout.allocate_pending(&source.uuid)?;
     let prepared = prepare::prepare(
-        &bytes, target.accepted_asset.digest, &source.uuid, major,
-        &layout.staging(&source.uuid), pending.parent().ok_or("Missing pending parent")?,
+        &bytes,
+        target.accepted_asset.digest,
+        &source.uuid,
+        major,
+        &layout.staging(&source.uuid),
+        pending.parent().ok_or("Missing pending parent")?,
     )?;
     let record = PendingDelivery {
         before: source.clone(),
@@ -121,7 +143,10 @@ fn update_one(
     };
     authorize(source, &layout, major)?;
     delivery::publish(&guard, &layout, &record)?;
-    println!("{}: {:?} delivered; GNOME will apply the pending update when supported.", source.uuid, record.target.release_tag);
+    println!(
+        "{}: {:?} delivered; GNOME will apply the pending update when supported.",
+        source.uuid, record.target.release_tag
+    );
     Ok(())
 }
 
@@ -130,7 +155,11 @@ pub(super) fn update_sources(
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let major = gnome::graphical_major()?;
-    let registry = if dry_run { Registry::open_default()? } else { Registry::open_default_write()? };
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
     let mut sources = registry.list()?;
     if let Some(uuid) = uuid {
         let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
@@ -149,7 +178,10 @@ pub(super) fn update_sources(
         if let Err(error) = update_one(&registry, source, major, dry_run) {
             eprintln!("{}: {error}", source.uuid);
             failed += 1;
-            if error.downcast_ref::<github::DiscoveryError>().is_some_and(github::DiscoveryError::stops_batch) {
+            if error
+                .downcast_ref::<github::DiscoveryError>()
+                .is_some_and(github::DiscoveryError::stops_batch)
+            {
                 return Err("Update stopped due to GitHub or network error; retry later".into());
             }
         }

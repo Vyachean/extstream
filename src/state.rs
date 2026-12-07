@@ -500,8 +500,14 @@ impl Registry {
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;
-        if data.deliveries.iter().any(|d| d.before.uuid == expected.uuid) {
-            return Err(StateError::Invalid("Native delivery pending; reconcile with update first"));
+        if data
+            .deliveries
+            .iter()
+            .any(|d| d.before.uuid == expected.uuid)
+        {
+            return Err(StateError::Invalid(
+                "Native delivery pending; reconcile with update first",
+            ));
         }
         let source = data
             .sources
@@ -539,7 +545,9 @@ impl Registry {
             .find(|source| &source.uuid == uuid)
             .ok_or(StateError::NotRegistered)?;
         if data.deliveries.iter().any(|d| &d.before.uuid == uuid) {
-            return Err(StateError::Invalid("Native delivery pending; reconcile with update first"));
+            return Err(StateError::Invalid(
+                "Native delivery pending; reconcile with update first",
+            ));
         }
         if source.previous.is_some() {
             if !backup_moved {
@@ -841,7 +849,12 @@ impl RegistryTransaction<'_> {
 
     pub(crate) fn verify_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
         self.registry.require_no_intent()?;
-        if self.registry.pending_delivery(&delivery.before.uuid)?.as_ref() != Some(delivery) {
+        if self
+            .registry
+            .pending_delivery(&delivery.before.uuid)?
+            .as_ref()
+            != Some(delivery)
+        {
             return Err(StateError::Invalid("Pending delivery changed"));
         }
         Ok(())
@@ -851,7 +864,10 @@ impl RegistryTransaction<'_> {
         self.registry.require_no_intent()?;
         let mut data = self.registry.load()?;
         if !data.sources.iter().any(|source| delivery.valid_for(source))
-            || data.deliveries.iter().any(|d| d.before.uuid == delivery.before.uuid)
+            || data
+                .deliveries
+                .iter()
+                .any(|d| d.before.uuid == delivery.before.uuid)
         {
             return Err(StateError::Invalid("Source or pending delivery changed"));
         }
@@ -900,8 +916,14 @@ impl RegistryTransaction<'_> {
     pub(crate) fn record(&self, intent: &Intent, trees: Trees) -> Result<(), StateError> {
         self.registry.require_no_intent()?;
         let mut data = self.registry.load()?;
-        if data.deliveries.iter().any(|d| d.before.uuid == intent.before.uuid) {
-            return Err(StateError::Invalid("Native delivery pending; reconcile with update first"));
+        if data
+            .deliveries
+            .iter()
+            .any(|d| d.before.uuid == intent.before.uuid)
+        {
+            return Err(StateError::Invalid(
+                "Native delivery pending; reconcile with update first",
+            ));
         }
         let source = Self::source(&mut data, intent)?;
         if intent.classify(source, trees) != Recovery::NotApplied {

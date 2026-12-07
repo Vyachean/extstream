@@ -118,7 +118,9 @@ fn main() -> ExitCode {
             run(update::update_sources(None, true))
         }
         [command, uuid, option]
-            if command == "update" && option == "--dry-run" && extstream::gnome::shell_version().is_ok() =>
+            if command == "update"
+                && option == "--dry-run"
+                && extstream::gnome::shell_version().is_ok() =>
         {
             run(update::update_sources(Some(uuid), true))
         }

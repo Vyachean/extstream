@@ -203,16 +203,27 @@ fn host_native_delivery_fingerprint() {
             );
             for (name, bytes) in [
                 ("metadata.json", metadata.into_bytes()),
-                ("extension.js", fs::read(layout.destination.join("extension.js")).unwrap()),
-                ("prefs.js", fs::read(layout.destination.join("prefs.js")).unwrap()),
+                (
+                    "extension.js",
+                    fs::read(layout.destination.join("extension.js")).unwrap(),
+                ),
+                (
+                    "prefs.js",
+                    fs::read(layout.destination.join("prefs.js")).unwrap(),
+                ),
                 ("native-update-marker", b"prepared version 2\n".to_vec()),
                 ("assets/data", b"native nested asset\n".to_vec()),
             ] {
                 zip.start_file(name, SimpleFileOptions::default()).unwrap();
                 zip.write_all(&bytes).unwrap();
             }
-            zip.add_directory("assets/empty/", SimpleFileOptions::default()).unwrap();
-            zip.start_file("assets/executable", SimpleFileOptions::default().unix_permissions(0o755)).unwrap();
+            zip.add_directory("assets/empty/", SimpleFileOptions::default())
+                .unwrap();
+            zip.start_file(
+                "assets/executable",
+                SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .unwrap();
             zip.write_all(b"#!/bin/sh\n").unwrap();
             let bytes = zip.finish().unwrap().into_inner();
             let source = Source {
@@ -232,9 +243,16 @@ fn host_native_delivery_fingerprint() {
                 installed: None,
                 previous: None,
             };
-            registry.register_adopted(source, InstalledIdentity {
-                path: layout.destination.clone(), fingerprint: old, asset: None,
-            }).unwrap();
+            registry
+                .register_adopted(
+                    source,
+                    InstalledIdentity {
+                        path: layout.destination.clone(),
+                        fingerprint: old,
+                        asset: None,
+                    },
+                )
+                .unwrap();
             let source = registry.list().unwrap().pop().unwrap();
             let mut target = source.clone();
             target.release_tag = "v2".into();
@@ -247,16 +265,26 @@ fn host_native_delivery_fingerprint() {
             layout.allocate(&uuid).unwrap();
             let pending = layout.allocate_pending(&uuid).unwrap();
             let package = prepare(
-                &bytes, digest(&bytes), &uuid, 51,
-                &layout.staging(&uuid), pending.parent().unwrap(),
-            ).unwrap();
+                &bytes,
+                digest(&bytes),
+                &uuid,
+                51,
+                &layout.staging(&uuid),
+                pending.parent().unwrap(),
+            )
+            .unwrap();
             let record = PendingDelivery {
                 before: source.clone(),
                 target,
                 candidate: Sha256Digest::from_bytes(package.fingerprint),
-                delivered: Sha256Digest::from_bytes(fingerprint_delivery(&package.candidate).unwrap()),
+                delivered: Sha256Digest::from_bytes(
+                    fingerprint_delivery(&package.candidate).unwrap(),
+                ),
             };
-            assert_eq!(delivery::status(&layout, &record).unwrap(), DeliveryStatus::Prepared);
+            assert_eq!(
+                delivery::status(&layout, &record).unwrap(),
+                DeliveryStatus::Prepared
+            );
             // Competing pending directory must not be overwritten.
             fs::create_dir(&pending).unwrap();
             fs::write(pending.join("external"), b"preserve").unwrap();
@@ -266,22 +294,40 @@ fn host_native_delivery_fingerprint() {
             fs::remove_file(pending.join("external")).unwrap();
             fs::remove_dir(&pending).unwrap();
             delivery::publish(&guard, &layout, &record).unwrap();
-            assert_eq!(delivery::reconcile(&guard, &layout, &record).unwrap(), DeliveryStatus::Pending);
+            assert_eq!(
+                delivery::reconcile(&guard, &layout, &record).unwrap(),
+                DeliveryStatus::Pending
+            );
             assert_eq!(registry.list().unwrap(), vec![source]);
-            assert_eq!(registry.pending_delivery(&uuid).unwrap(), Some(record.clone()));
-            assert_eq!(Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()), old);
-            fs::write(record_file, format!("{}\n{}\n", record.candidate, record.delivered)).unwrap();
+            assert_eq!(
+                registry.pending_delivery(&uuid).unwrap(),
+                Some(record.clone())
+            );
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                old
+            );
+            fs::write(
+                record_file,
+                format!("{}\n{}\n", record.candidate, record.delivered),
+            )
+            .unwrap();
             println!("Native package published without touching installed files");
         }
         "after" => {
             let layout = paths.bookkeeping_layout(&uuid).unwrap();
             let record = registry.pending_delivery(&uuid).unwrap().unwrap();
-            let exact = Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
-            let delivered = Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination).unwrap());
+            let exact =
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
+            let delivered =
+                Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination).unwrap());
             assert_ne!(exact, record.candidate);
             assert_eq!(delivered, record.delivered);
             let guard = registry.transaction().unwrap();
-            assert_eq!(delivery::reconcile(&guard, &layout, &record).unwrap(), DeliveryStatus::Applied);
+            assert_eq!(
+                delivery::reconcile(&guard, &layout, &record).unwrap(),
+                DeliveryStatus::Applied
+            );
             let installed = registry.list().unwrap().pop().unwrap();
             assert_eq!(installed.release_tag, "v2");
             assert_eq!(installed.installed.unwrap().fingerprint, exact);

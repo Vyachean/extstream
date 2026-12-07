@@ -30,7 +30,11 @@ pub fn status(
     record: &PendingDelivery,
 ) -> Result<DeliveryStatus, Box<dyn std::error::Error>> {
     let uuid = &record.before.uuid;
-    let old = record.before.installed.as_ref().ok_or("Missing installed identity")?;
+    let old = record
+        .before
+        .installed
+        .as_ref()
+        .ok_or("Missing installed identity")?;
     if old.path != layout.destination {
         return Err("Recorded delivery path changed".into());
     }
@@ -45,7 +49,9 @@ pub fn status(
             return Ok(DeliveryStatus::Prepared);
         }
     }
-    if pending.is_none() && staged.is_none() && installed.is_some()
+    if pending.is_none()
+        && staged.is_none()
+        && installed.is_some()
         && Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination)?) == record.delivered
     {
         return Ok(DeliveryStatus::Applied);
@@ -71,7 +77,12 @@ pub fn publish(
         return Err("Prepared delivery identity conflict".into());
     }
     guard.record_delivery(record)?;
-    move_tree(&candidate, &layout.pending_path(uuid)?, record.candidate, None)?;
+    move_tree(
+        &candidate,
+        &layout.pending_path(uuid)?,
+        record.candidate,
+        None,
+    )?;
     Ok(())
 }
 
@@ -88,7 +99,13 @@ pub fn reconcile(
     let observed = status(layout, record)?;
     if observed == DeliveryStatus::Applied {
         let fingerprint = Sha256Digest::from_bytes(sync_installed(&layout.destination)?);
-        File::open(layout.destination.parent().ok_or("Missing installed parent")?)?.sync_all()?;
+        File::open(
+            layout
+                .destination
+                .parent()
+                .ok_or("Missing installed parent")?,
+        )?
+        .sync_all()?;
         if status(layout, record)? != DeliveryStatus::Applied
             || exact(&layout.destination)? != Some(fingerprint)
         {

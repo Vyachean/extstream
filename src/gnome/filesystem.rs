@@ -455,7 +455,10 @@ impl InstallationLayout {
     }
 
     /// Create only the native queue root, not a visible partial package.
-    pub fn allocate_pending(&self, uuid: &ExtensionUuid) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    pub fn allocate_pending(
+        &self,
+        uuid: &ExtensionUuid,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let pending = self.pending_path(uuid)?;
         let root = pending.parent().ok_or("Missing pending parent")?;
         match DirBuilder::new().mode(0o700).create(root) {

@@ -486,15 +486,23 @@ pub fn graphical_major() -> Result<u32, DiagnosticError> {
 /// conservative observation, not proof of Shell's internal application lookup.
 pub fn native_update_policy() -> Result<(), DiagnosticError> {
     let output = Command::new("/usr/bin/timeout")
-        .args(["--kill-after=1s", "5s", "/usr/bin/gsettings", "get",
-            "org.gnome.shell", "allow-extension-installation"])
+        .args([
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/gsettings",
+            "get",
+            "org.gnome.shell",
+            "allow-extension-installation",
+        ])
         .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .map_err(|_| DiagnosticError("Cannot inspect GNOME installation policy"))?;
     if !output.status.success() || output.stdout != b"true\n" {
-        return Err(DiagnosticError("GNOME extension installation is not allowed"));
+        return Err(DiagnosticError(
+            "GNOME extension installation is not allowed",
+        ));
     }
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|path| PathBuf::from(path).is_absolute())
@@ -504,12 +512,20 @@ pub fn native_update_policy() -> Result<(), DiagnosticError> {
     let system = std::env::var_os("XDG_DATA_DIRS")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    if !std::iter::once(data).chain(std::env::split_paths(&system)).any(|root| {
-        ["org.gnome.Extensions.desktop", "com.mattjakeman.ExtensionManager.desktop"]
+    if !std::iter::once(data)
+        .chain(std::env::split_paths(&system))
+        .any(|root| {
+            [
+                "org.gnome.Extensions.desktop",
+                "com.mattjakeman.ExtensionManager.desktop",
+            ]
             .iter()
             .any(|name| root.join("applications").join(name).is_file())
-    }) {
-        return Err(DiagnosticError("GNOME Extensions or Extension Manager is required for native updates"));
+        })
+    {
+        return Err(DiagnosticError(
+            "GNOME Extensions or Extension Manager is required for native updates",
+        ));
     }
     Ok(())
 }
