@@ -16,6 +16,7 @@ on:
       - 'docs/**'
       - 'SECURITY.md'
       - '.github/workflows/release.yml'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
     inputs:
       publish:
@@ -43,7 +44,8 @@ env:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # Cancel only superseded PR preparation, never a manual publication.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
@@ -140,9 +142,22 @@ jobs:
           PY
           echo "VERSION=$version" >> "$GITHUB_ENV"
           readelf --version-info target/release/extstream | python3 -c 'import re,sys; versions=[tuple(map(int,v.split("."))) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)",sys.stdin.read())]; assert versions and max(versions) <= (2,35), versions; print("Maximum GLIBC symbol:",max(versions))'
+      # PR/default-branch preparation can reuse this pinned tool. Publication
+      # always installs it afresh; never execute a PR-writable cached tool
+      # when generating published notices. No target or dependency cache.
+      - name: Cache pinned cargo-about for preparation
+        if: needs.plan.outputs.publish != 'true'
+        id: about-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cargo/bin/cargo-about
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.runner }}-cargo-about-0.9.3-cli-v1
+      - name: Install pinned cargo-about
+        if: needs.plan.outputs.publish == 'true' || steps.about-cache.outputs.cache-hit != 'true'
+        run: cargo +stable install cargo-about --version 0.9.3 --locked --features cli --force
       - name: Generate dependency license notices
         run: |
-          cargo +stable install cargo-about --version 0.9.3 --locked --features cli
+          cargo +stable about --version | grep -E '(^| )0[.]9[.]3$'
           mkdir -p package
           cargo +stable about generate --locked --fail scripts/third-party.hbs > package/THIRD-PARTY-LICENSES.txt
           test -s package/THIRD-PARTY-LICENSES.txt
