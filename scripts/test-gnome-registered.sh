@@ -50,6 +50,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const home = GLib.get_home_dir();
 const marker = home + '/native-ui-enabled';
 const request = home + '/native-ui-request';
+const permit = home + '/native-ui-go';
 const result = home + '/native-ui-result';
 const expectedTitle = 'Extension update available';
 const expectedBody = 'transcode-appsearch@vyachean.github.io: ';
@@ -126,7 +127,7 @@ export default class Fixture extends Extension {
             this._move(10, 600);
             return;
         }
-        if (GLib.get_monotonic_time() - this._started > 25_000_000)
+        if (GLib.get_monotonic_time() - this._started > 60_000_000)
             throw new Error('Timed out in phase ' + this._phase);
 
         if (this._phase === 'release') {
@@ -179,8 +180,11 @@ export default class Fixture extends Extension {
         let hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
         while (hit && hit !== button)
             hit = hit.get_parent();
-        if (hit !== button)
+        if (hit !== button || !GLib.file_test(permit, GLib.FileTest.EXISTS))
             return;
+        // The shell-side driver has captured the pre-click state/token
+        // after the checking process exited; never race its state reads.
+        GLib.unlink(permit);
         if (this._operation === 'dismiss') {
             this._dismissReason = null;
             banner.notification.connect('destroy', (_notification, reason) => {
@@ -538,7 +542,7 @@ PY
     # compositor pointer motion and button press/release. A bounded wait
     # fails the fixture if GNOME never shows the expected button.
     arm_ui() {
-        rm -f "$HOME/native-ui-result"
+        rm -f "$HOME/native-ui-result" "$HOME/native-ui-go"
         printf '%s\n' "$1" > "$HOME/native-ui-request.tmp"
         mv "$HOME/native-ui-request.tmp" "$HOME/native-ui-request"
         for ((attempt=0; attempt<30; attempt++)); do
@@ -551,7 +555,8 @@ PY
         return 1
     }
     await_ui() {
-        for ((attempt=0; attempt<30; attempt++)); do
+        touch "$HOME/native-ui-go"
+        for ((attempt=0; attempt<60; attempt++)); do
             if test -f "$HOME/native-ui-result"; then
                 cat "$HOME/native-ui-result"
                 grep -Fx "$1" "$HOME/native-ui-result"
@@ -699,6 +704,7 @@ PY
     "$HOME/extstream" update "$local_update"
     echo "Real GNOME Update pointer click delivered exact release; replay refused"
     rm "$HOME/native-ui-enabled" "$HOME/native-ui-result"
+    test ! -e "$HOME/native-ui-go"
     mv "$queue" "$HOME/native-notify-delivered"
 
     # Reset only the disposable registry to the same verified old baseline.
