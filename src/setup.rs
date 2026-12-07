@@ -12,6 +12,25 @@ const APP: &str = gnome::UPDATE_APP;
 const SERVICE: &str = "extstream-check.service";
 const TIMER: &str = "extstream-check.timer";
 const HANDLER: &str = include_str!("notification-handler.js");
+// Immutable published v1.0.0 template, independent of future examples.
+const LEGACY_SERVICE_V1: &str = include_str!("setup-templates/v1.0.0.service");
+
+#[derive(Clone, Copy)]
+pub(super) enum SetupMode {
+    Install,
+    Resume,
+    Migrate,
+}
+
+impl SetupMode {
+    fn enable_timer(self, existing_timer: bool) -> bool {
+        match self {
+            Self::Install => !existing_timer,
+            Self::Resume => true,
+            Self::Migrate => false,
+        }
+    }
+}
 
 fn xdg(key: &str, fallback: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     std::env::var_os(key)
@@ -40,17 +59,30 @@ fn command_path(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
         .ok_or_else(|| "Setup requires a plain absolute command path (no spaces or escapes)".into())
 }
 
+fn stable_launcher(candidate: &Path, current: &Path) -> bool {
+    command_path(candidate).is_ok()
+        && !candidate
+            .components()
+            .any(|part| part.as_os_str() == "Cellar")
+        && fs::canonicalize(candidate).is_ok_and(|resolved| resolved == current)
+}
+
 fn executable() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let current = fs::canonicalize(std::env::current_exe()?)?;
+    // A systemd unit launches the recorded absolute path, but the user
+    // manager's PATH need not include that directory. argv[0] is only a
+    // candidate: prove it resolves to the running binary before using it.
+    if let Some(invoked) = std::env::args_os().next().map(PathBuf::from)
+        && invoked != current
+        && invoked.file_name().is_some_and(|name| name == "extstream")
+        && stable_launcher(&invoked, &current)
+    {
+        return Ok(invoked);
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path) {
             let candidate = directory.join("extstream");
-            if command_path(&candidate).is_ok()
-                && fs::canonicalize(&candidate).is_ok_and(|resolved| resolved == current)
-                && !candidate
-                    .components()
-                    .any(|part| part.as_os_str() == "Cellar")
-            {
+            if stable_launcher(&candidate, &current) {
                 return Ok(candidate);
             }
         }
@@ -165,9 +197,57 @@ fn systemctl(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Explicit setup resumes a stopped timer. Automatic setup after installation
-/// enables only a newly created timer; do not undo an existing user's pause.
-pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>> {
+// Do not reload the manager every half-hour on an already current setup.
+// NeedDaemonReload also catches an interrupted migration after publication.
+fn manager_current() -> bool {
+    [SERVICE, TIMER].iter().all(|unit| {
+        Command::new("/usr/bin/timeout")
+            .args([
+                "--kill-after=1s",
+                "5s",
+                "/usr/bin/systemctl",
+                "--user",
+                "show",
+                "--property=NeedDaemonReload",
+                "--value",
+                unit,
+            ])
+            .env_remove("EXTSTREAM_GITHUB_TOKEN")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout == b"no\n")
+    })
+}
+
+/// Refresh an existing integration only, in a supported graphical session.
+/// Never create scheduling for users who have not configured it, and never
+/// make manual delivery depend on an unrelated custom setup.
+pub(super) fn migrate_if_configured() {
+    if let Err(error) = migrate_existing() {
+        eprintln!("Existing update integration not migrated: {error}");
+    }
+}
+
+fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
+    let units = xdg("XDG_CONFIG_HOME", ".config")?.join("systemd/user");
+    let mut exists = false;
+    for name in [SERVICE, TIMER] {
+        match fs::symlink_metadata(units.join(name)) {
+            Ok(_) => exists = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !exists || !gnome::graphical_major().is_ok_and(|major| major == 51) {
+        return Ok(());
+    }
+    configure(SetupMode::Migrate)
+}
+
+/// Explicit setup resumes a stopped timer. Installation enables only a
+/// newly created timer. Migration never enables or starts a timer.
+pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::graphical_major()? != 51 {
         return Err("Update scheduling currently requires GNOME 51 Wayland".into());
     }
@@ -203,16 +283,28 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
     ];
     // Migrate only the exact v1.0 example, using the stable executable
     // already established above. Retain custom files and drop-ins.
-    let old_service = include_str!("../contrib/systemd/extstream-check.service")
-        .replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
+    let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
     let service_path = units.join(SERVICE);
     let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
+    let mut changed = false;
     for (path, content) in &files {
-        if let Err(error) = inspect(path, content)
-            && (path != &service_path || !inspect(path, old_service.as_bytes())?)
-        {
-            return Err(error);
+        match inspect(path, content) {
+            Ok(true) => {}
+            Ok(false) => changed = true,
+            Err(error) => {
+                if path != &service_path || !inspect(path, old_service.as_bytes())? {
+                    return Err(error);
+                }
+                changed = true;
+            }
         }
+    }
+    if matches!(mode, SetupMode::Migrate)
+        && !changed
+        && manager_current()
+        && gnome::notification_handler_available().is_ok()
+    {
+        return Ok(());
     }
     for (path, content) in &files {
         let previous = (path == &service_path).then_some(old_service.as_bytes());
@@ -220,11 +312,13 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
     }
     systemctl(&["daemon-reload"])?;
     gnome::reload_notification_registration()?;
-    if explicit || !existing_timer {
+    if mode.enable_timer(existing_timer) {
         systemctl(&["enable", "--now", TIMER])?;
         println!("Periodic updates configured.");
     } else {
-        println!("Periodic update setup already exists; timer state unchanged.");
+        println!(
+            "Periodic update integration configured; timer enablement and start state unchanged."
+        );
     }
     Ok(())
 }
@@ -248,7 +342,7 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
         let file = root.join("extstream-check.service");
-        let old = include_str!("../contrib/systemd/extstream-check.service").as_bytes();
+        let old = LEGACY_SERVICE_V1.as_bytes();
         let new = b"new known service";
         install_file(&file, old, None).unwrap();
         install_file(&file, new, Some(old)).unwrap();
@@ -258,6 +352,15 @@ mod tests {
         assert!(install_file(&file, new, Some(old)).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"custom user service");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn migration_never_enables_or_resumes_timer() {
+        for exists in [false, true] {
+            assert!(!SetupMode::Migrate.enable_timer(exists));
+            assert!(SetupMode::Resume.enable_timer(exists));
+            assert_eq!(SetupMode::Install.enable_timer(exists), !exists);
+        }
     }
 
     #[test]

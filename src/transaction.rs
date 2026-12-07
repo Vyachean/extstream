@@ -100,7 +100,7 @@ impl Intent {
         }
         let previous_before = self.before.previous.as_ref().map(|tree| tree.fingerprint);
         if self.before.previous.as_ref().is_some_and(|tree| {
-            old.is_none_or(|old| tree.path != old.path || tree.fingerprint == old.fingerprint)
+            old.is_none_or(|old| tree.path != old.path)
         }) {
             return Recovery::Conflict;
         }
@@ -166,14 +166,18 @@ impl Intent {
                 if trees.candidate.is_none() && trees.previous == old {
                     return Recovery::Finish;
                 }
-                if old.is_some() && trees.candidate == old && trees.previous == previous_before {
-                    return Recovery::RotateBackup;
-                }
+                // If the old live tree and the retained backup have the
+                // same fingerprint, rotation is unnecessary and would
+                // repeat forever. Keep the exact backup and discard only
+                // the redundant staged tree after registry commit.
                 if previous_before.is_some()
                     && trees.previous == old
                     && trees.candidate == previous_before
                 {
                     return Recovery::DiscardSuperseded;
+                }
+                if old.is_some() && trees.candidate == old && trees.previous == previous_before {
+                    return Recovery::RotateBackup;
                 }
                 Recovery::Conflict
             }
@@ -589,6 +593,37 @@ mod tests {
             candidate: candidate.map(digest),
             previous: previous.map(digest),
         }
+    }
+
+    #[test]
+    fn identical_legacy_backup_does_not_require_repeated_rotation() {
+        let mut before = source(Some(1));
+        before.previous = before.installed.clone();
+        let mut after = before.clone();
+        after.installed.as_mut().unwrap().fingerprint = digest(2);
+        let intent = Intent {
+            operation: Operation::Replace,
+            before,
+            after,
+            candidate: PathBuf::from("/home/test/work/candidate"),
+            previous: PathBuf::from("/home/test/work/previous"),
+        };
+        assert_eq!(
+            intent.classify(&intent.before, trees(Some(1), Some(2), Some(1))),
+            Recovery::NotApplied
+        );
+        assert_eq!(
+            intent.classify(&intent.before, trees(Some(2), Some(1), Some(1))),
+            Recovery::CommitRegistry
+        );
+        assert_eq!(
+            intent.classify(&intent.after, trees(Some(2), Some(1), Some(1))),
+            Recovery::DiscardSuperseded
+        );
+        assert_eq!(
+            intent.classify(&intent.after, trees(Some(2), None, Some(1))),
+            Recovery::Finish
+        );
     }
 
     #[test]

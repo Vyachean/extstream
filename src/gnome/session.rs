@@ -107,6 +107,23 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
     if count == 0 || count > 10 {
         return Err(DiagnosticError("Invalid notification candidate count"));
     }
+    let message = format!(
+        "{count} source(s) have new release candidates. Run extstream check to review. Packages not verified or installed."
+    );
+    notify_summary("Extension release candidates", &message)
+}
+
+pub fn notify_delivery_conflicts(count: usize) -> Result<(), DiagnosticError> {
+    if count == 0 || count > 10 {
+        return Err(DiagnosticError("Invalid delivery warning count"));
+    }
+    let message = format!(
+        "{count} pending delivery(s) need review. Run extstream update or doctor; preserve conflicting files."
+    );
+    notify_summary("Extension update needs review", &message)
+}
+
+fn notify_summary(title: &str, message: &str) -> Result<(), DiagnosticError> {
     let runtime = format!("/run/user/{}", nix::unistd::geteuid().as_raw());
     let address = format!("unix:path={runtime}/bus");
     if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(OsStr::new(&runtime))
@@ -117,9 +134,6 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
             "Use the normal host user bus for notifications",
         ));
     }
-    let message = format!(
-        "{count} source(s) have new release candidates. Run extstream check to review. Packages not verified or installed."
-    );
     let reply = bus_call(
         "--user",
         "org.freedesktop.Notifications",
@@ -131,8 +145,8 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
             "Extstream",
             "0",
             "software-update-available",
-            "Extension release candidates",
-            &message,
+            title,
+            message,
             "0",
             "0",
             "5000",

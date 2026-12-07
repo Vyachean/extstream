@@ -204,7 +204,7 @@ impl Data {
             }
             if source.previous.as_ref().is_some_and(|previous| {
                 source.installed.as_ref().is_none_or(|installed| {
-                    previous.path != installed.path || previous.fingerprint == installed.fingerprint
+                    previous.path != installed.path
                 })
             }) {
                 return Err(StateError::Invalid("Invalid previous tree identity"));

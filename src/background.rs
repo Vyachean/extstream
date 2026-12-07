@@ -93,6 +93,8 @@ pub struct BackgroundState {
     delivery_cursor: Option<ExtensionUuid>,
     notified: Vec<Notified>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delivery_warnings: Vec<Notified>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     actions: Vec<UpdateAction>,
     #[serde(default)]
     checked: Vec<Checked>,
@@ -111,6 +113,7 @@ impl Default for BackgroundState {
             cursor: None,
             delivery_cursor: None,
             notified: Vec::new(),
+            delivery_warnings: Vec::new(),
             actions: Vec::new(),
             checked: Vec::new(),
             retry_at: 0,
@@ -183,6 +186,7 @@ impl BackgroundState {
     pub(crate) fn validate(&self) -> Result<(), StateError> {
         if self.version != STATE_VERSION
             || self.notified.len() > MAX_NOTIFIED
+            || self.delivery_warnings.len() > MAX_NOTIFIED
             || self.actions.len() > MAX_NOTIFIED
             || self.checked.len() > MAX_NOTIFIED
             || self.failures > 5
@@ -198,6 +202,14 @@ impl BackgroundState {
             return Err(StateError::Invalid(
                 "Duplicate background notification UUID",
             ));
+        }
+        uuids.clear();
+        if self
+            .delivery_warnings
+            .iter()
+            .any(|entry| !uuids.insert(&entry.uuid))
+        {
+            return Err(StateError::Invalid("Duplicate delivery warning UUID"));
         }
         uuids.clear();
         if self.checked.iter().any(|entry| !uuids.insert(&entry.uuid)) {
@@ -235,6 +247,48 @@ impl BackgroundState {
             .collect();
         self.delivery_cursor = batch.last().map(|record| record.before.uuid.clone());
         batch
+    }
+
+    fn delivery_key(record: &crate::state::PendingDelivery) -> Result<Sha256Digest, StateError> {
+        Ok(Sha256Digest::from_bytes(
+            Sha256::digest(serde_json::to_vec(record)?).into(),
+        ))
+    }
+
+    /// Warn at most once per acknowledged failed record until a later
+    /// successful observation, replacement or removal. Failed desktop
+    /// delivery is retried on a subsequent bounded reconciliation batch.
+    pub fn delivery_warning_due(
+        &self,
+        record: &crate::state::PendingDelivery,
+    ) -> Result<bool, StateError> {
+        let key = Self::delivery_key(record)?;
+        Ok(!self.delivery_warnings.iter().any(|entry| {
+            entry.uuid == record.before.uuid && entry.key == key
+        }))
+    }
+
+    pub fn acknowledge_delivery_warning(
+        &mut self,
+        record: &crate::state::PendingDelivery,
+    ) -> Result<(), StateError> {
+        let key = Self::delivery_key(record)?;
+        self.clear_delivery_warning(&record.before.uuid);
+        self.delivery_warnings.push(Notified {
+            uuid: record.before.uuid.clone(),
+            key,
+        });
+        Ok(())
+    }
+
+    pub fn clear_delivery_warning(&mut self, uuid: &ExtensionUuid) {
+        self.delivery_warnings.retain(|entry| &entry.uuid != uuid);
+    }
+
+    pub fn prune_delivery_warnings(&mut self, records: &[crate::state::PendingDelivery]) {
+        self.delivery_warnings.retain(|entry| {
+            records.iter().any(|record| record.before.uuid == entry.uuid)
+        });
     }
 
     /// Prune forgotten sources even when no remaining source is due.

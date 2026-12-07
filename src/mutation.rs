@@ -422,6 +422,14 @@ pub(super) fn rollback_source(
     }
     check_operation_ownership(&paths, &uuid, dry_run, true)?;
     let previous = layout.previous(&uuid);
+    if source.previous.as_ref().is_some_and(|backup| {
+        source
+            .installed
+            .as_ref()
+            .is_some_and(|installed| installed.fingerprint == backup.fingerprint)
+    }) {
+        return Err("Recorded backup has identical installed contents; rollback would not change files. Backup preserved.".into());
+    }
     check_compatible_tree(&previous, &uuid, major)?;
     let intent = extstream::transaction::rollback_intent(
         &source,

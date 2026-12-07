@@ -567,7 +567,91 @@ PY
     test -f "$XDG_DATA_HOME/extstream-notifications/handler.js"
     systemctl --user is-enabled extstream-check.timer
     systemctl --user is-active extstream-check.timer
+
+    # Simulate the actual v1.0.0 integration files: only the legacy
+    # service/timer existed, and the user may have a custom drop-in.
+    migration_units="$XDG_CONFIG_HOME/systemd/user"
+    migration_registry="$XDG_STATE_HOME/extstream/state.json"
+    sha256sum "$migration_registry" > "$HOME/native-migration-registry.sha256"
+    cp "$migration_units/extstream-check.service" "$HOME/native-current-service"
+    cp "$migration_units/extstream-check.timer" "$HOME/native-current-timer"
+    mkdir -p "$migration_units/extstream-check.service.d"
+    printf '# User-owned fixture drop-in\n' > "$migration_units/extstream-check.service.d/user.conf"
+    sha256sum "$migration_units/extstream-check.service.d/user.conf" > "$HOME/native-migration-dropin.sha256"
+    seed_legacy_setup() {
+        cat > "$migration_units/extstream-check.service" <<UNIT
+[Unit]
+Description=Check Extstream sources for release candidates
+
+[Service]
+Type=oneshot
+ExecStart=$action_bin/extstream background-check
+TimeoutStartSec=25min
+NoNewPrivileges=yes
+UMask=0077
+UNIT
+        rm "$XDG_DATA_HOME/applications/$app_id.desktop" "$service_descriptor" \
+            "$XDG_DATA_HOME/extstream-notifications/handler.js"
+        systemctl --user daemon-reload
+    }
+    check_migration_files() {
+        cmp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+        cmp "$HOME/native-current-timer" "$migration_units/extstream-check.timer"
+        cmp "$HOME/native-action-service.original" "$service_descriptor"
+        test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
+        test -f "$XDG_DATA_HOME/extstream-notifications/handler.js"
+        sha256sum -c "$HOME/native-migration-registry.sha256"
+        sha256sum -c "$HOME/native-migration-dropin.sha256"
+        "$HOME/extstream" list | grep -F 'Update mode: notify'
+    }
+    seed_legacy_setup
+    # Model the stable absolute ExecStart of a Homebrew user unit, without
+    # the interactive shell's bin directory on PATH.
+    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+        PATH=/usr/bin:/bin "$action_bin/extstream" background-check
+    check_migration_files
+    systemctl --user is-enabled extstream-check.timer
+    systemctl --user is-active extstream-check.timer
+    echo "Legacy setup migration preserved enabled active timer and source permissions"
+
     systemctl --user disable --now extstream-check.timer
+    systemctl --user stop extstream-check.service
+    seed_legacy_setup
+    live_extstream update "$local_update" --dry-run </dev/null
+    test ! -e "$service_descriptor"
+    grep -F 'Description=Check Extstream sources for release candidates' "$migration_units/extstream-check.service"
+    live_extstream update "$local_update" </dev/null
+    check_migration_files
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    live_extstream background-check > "$HOME/native-migration-repeat.log"
+    if grep -F 'Periodic update integration configured' "$HOME/native-migration-repeat.log"; then
+        echo "Current integration was unnecessarily reloaded"
+        exit 1
+    fi
+    check_migration_files
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+
+    # An unknown service must block the entire publication preflight,
+    # leaving missing integration files missing and custom files intact.
+    seed_legacy_setup
+    printf '\n# User modification\n' >> "$migration_units/extstream-check.service"
+    sha256sum "$migration_units/extstream-check.service" > "$HOME/native-migration-custom.sha256"
+    live_extstream update "$local_update" </dev/null > "$HOME/native-migration-custom.log" 2>&1
+    grep -F 'Existing update integration not migrated' "$HOME/native-migration-custom.log"
+    sha256sum -c "$HOME/native-migration-custom.sha256"
+    sha256sum -c "$HOME/native-migration-registry.sha256"
+    test ! -e "$service_descriptor"
+    test ! -e "$XDG_DATA_HOME/applications/$app_id.desktop"
+    test ! -e "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    cp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+    live_extstream background-check
+    check_migration_files
+    rm "$migration_units/extstream-check.service.d/user.conf"
+    rmdir "$migration_units/extstream-check.service.d"
+    echo "Paused migration is idempotent and customized files are preserved"
     "$HOME/extstream" setup
     systemctl --user is-active extstream-check.timer
     systemctl --user disable --now extstream-check.timer
@@ -721,6 +805,7 @@ SH
     # production checker generates a fresh action; no direct activation
     # call is made for the valid candidate.
     dismissed_token="$action_token"
+    ln -sfn "$HOME/extstream" "$action_bin/extstream"
     # The unknown-token probe reports failure via a separate notification.
     # Remove that diagnostic result only, so the user-facing candidate is
     # not hidden in a stack of unrelated fixture messages.
@@ -731,6 +816,7 @@ SH
     live_extstream background-check
     action_token="$(read_action_token)"
     test "$action_token" != "$dismissed_token"
+    ln -sfn "$HOME/extstream-action-ci" "$action_bin/extstream"
     await_ui 'Update pointer click sent'
     ready=false
     for ((attempt=0; attempt<90; attempt++)); do
@@ -782,6 +868,7 @@ PY
     cat > "$units/extstream-check.service.d/ci.conf" <<UNIT
 [Service]
 EnvironmentFile=$HOME/native-auto-credential
+Environment=PATH=/usr/bin:/bin
 StandardOutput=append:$HOME/native-auto.log
 StandardError=append:$HOME/native-auto.log
 UNIT
@@ -806,6 +893,10 @@ UNIT
     done
     systemctl --user stop extstream-check.timer
     cat "$HOME/native-auto.log"
+    if grep -F 'Existing update integration not migrated' "$HOME/native-auto.log"; then
+        echo "Unexpected setup conflict under systemd user-manager PATH"
+        exit 1
+    fi
     test "$ready" = true
     test "$(systemctl --user show extstream-check.service -p Result --value)" = success
     sha256sum -c "$HOME/native-history.sha256"

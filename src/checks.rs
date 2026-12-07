@@ -99,18 +99,45 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     if interval_hours == 0 {
         return Err("Background interval must be positive".into());
     }
+    super::setup::migrate_if_configured();
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
     let records = registry.pending_deliveries()?;
     let reconciliations = state.reconciliation_batch(&records);
     let reconciled = !reconciliations.is_empty();
+    let mut reconciliation_failures = 0;
+    let mut warnings = Vec::new();
     for record in reconciliations {
-        if let Err(error) = super::update::report_pending(&registry, &record, false) {
-            eprintln!("{}: {error}", record.before.uuid);
+        match super::update::report_pending(&registry, &record, false) {
+            Ok(()) => state.clear_delivery_warning(&record.before.uuid),
+            Err(error) => {
+                reconciliation_failures += 1;
+                eprintln!("{}: {error}", record.before.uuid);
+                if state.delivery_warning_due(&record)? {
+                    warnings.push(record);
+                }
+            }
         }
     }
     let waiting = registry.pending_deliveries()?;
+    state.prune_delivery_warnings(&waiting);
+    warnings.retain(|record| waiting.contains(record));
+    if !warnings.is_empty() {
+        match gnome::notify_delivery_conflicts(warnings.len()) {
+            Ok(()) => {
+                for record in &warnings {
+                    state.acknowledge_delivery_warning(record)?;
+                }
+            }
+            Err(error) => eprintln!("Cannot report delivery conflicts on desktop: {error}"),
+        }
+    }
+    // Persist rotation and acknowledged warnings even if the network phase
+    // subsequently fails; a later tick can retry unacknowledged warnings.
+    if reconciled {
+        session.save(&state)?;
+    }
     let sources = registry.list()?;
     let pruned = state.prune(&sources);
     let mut due = state.due(&sources, unix_now()?, interval_hours)?;
@@ -124,6 +151,9 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
             session.save(&state)?;
         }
         println!("No background checks due or checks deferred; no network requests.");
+        if reconciliation_failures != 0 {
+            return Err("Native delivery reconciliation incomplete; inspect reported errors".into());
+        }
         return Ok(());
     }
     let mut checker = github::Checker::background();
@@ -239,7 +269,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         }
         session.save(&state)?;
     }
-    if failures != 0 {
+    if failures != 0 || reconciliation_failures != 0 {
         return Err("Background check incomplete; inspect the reported errors".into());
     }
     Ok(())
