@@ -220,7 +220,11 @@ pub(super) fn recover_source(mode: RecoveryMode) -> Result<(), Box<dyn std::erro
     };
     let uuid = &intent.before.uuid;
     let paths = gnome::ExtensionPaths::resolve(uuid)?;
-    let layout = paths.installation_layout(uuid)?;
+    let layout = if mode == RecoveryMode::Resume {
+        paths.installation_layout(uuid)?
+    } else {
+        paths.bookkeeping_layout(uuid)?
+    };
     layout.check_workspace(uuid)?;
     if intent
         .after
@@ -255,6 +259,9 @@ pub(super) fn recover_source(mode: RecoveryMode) -> Result<(), Box<dyn std::erro
         return Err("Transaction identity conflict; preserve all trees".into());
     }
     if action == Recovery::NotApplied {
+        if let Err(error) = paths.installation_layout(uuid) {
+            println!("Installation or resume currently blocked: {error}");
+        }
         println!(
             "To abandon the unapplied operation without changing extension trees, use recover --abort."
         );
@@ -277,7 +284,7 @@ pub(super) fn recover_source(mode: RecoveryMode) -> Result<(), Box<dyn std::erro
         registry.check_mutation_layout(&layout)?;
         let guard = registry.transaction()?;
         guard.check_layout(&layout)?;
-        authorize_local_layout(uuid, &layout, major)?;
+        authorize_local_layout(uuid, &layout, major, true)?;
         transaction::abandon(&guard, &intent)?;
         println!("Transaction abandoned; installed files, backups and registry pins unchanged.");
         if intent.operation != transaction::Operation::Rollback {
@@ -303,7 +310,7 @@ pub(super) fn recover_source(mode: RecoveryMode) -> Result<(), Box<dyn std::erro
     if guard.pending()?.as_ref() != Some(&intent) {
         return Err("Pending transaction changed; review recovery again".into());
     }
-    authorize_local_layout(uuid, &layout, major)?;
+    authorize_local_layout(uuid, &layout, major, false)?;
     let action = transaction::inspect_recovery(&registry, &intent)?;
     if action == Recovery::Conflict {
         return Err("Transaction identity conflict; preserve all trees".into());
@@ -377,16 +384,22 @@ fn authorize_layout(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = gnome::ExtensionPaths::resolve(uuid)?;
     check_operation_ownership(&paths, uuid, false, allow_unknown_catalog)?;
-    authorize_local_layout(uuid, layout, major)
+    authorize_local_layout(uuid, layout, major, false)
 }
 
 fn authorize_local_layout(
     uuid: &ExtensionUuid,
     layout: &gnome::InstallationLayout,
     major: u32,
+    bookkeeping_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = gnome::ExtensionPaths::resolve(uuid)?;
-    if &paths.installation_layout(uuid)? != layout {
+    let observed = if bookkeeping_only {
+        paths.bookkeeping_layout(uuid)?
+    } else {
+        paths.installation_layout(uuid)?
+    };
+    if &observed != layout {
         return Err("Installation layout changed".into());
     }
     layout.check_workspace(uuid)?;
@@ -422,7 +435,7 @@ fn complete_transaction(
     // still requires fresh session and compatibility authorization, plus
     // catalog authorization (unknown remote status only for rollback).
     for _ in 0..6 {
-        authorize_local_layout(uuid, layout, major)?;
+        authorize_local_layout(uuid, layout, major, false)?;
         guard.check_layout(layout)?;
         if guard.pending()?.as_ref() != Some(intent) {
             return Err("Pending transaction changed; preserve all trees".into());

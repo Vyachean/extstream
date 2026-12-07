@@ -665,10 +665,32 @@ export default class Fixture extends Extension {
     };
     let before_state = registry.list().unwrap();
     let before_candidate = fingerprint_candidate(&candidate).unwrap();
+    // A pending official update can appear after journal publication.
+    // Inspection and abandonment must work, but resume must still refuse.
+    fs::create_dir(pending).unwrap();
+    fs::write(pending.join("marker"), b"official pending fixture").unwrap();
+    let output = run(&["recover", "--dry-run"], b"", true, true);
+    let diagnostic = String::from_utf8_lossy(&output.stdout);
+    assert!(diagnostic.contains("NotApplied"));
+    assert!(diagnostic.contains("Installation or resume currently blocked"));
+    run(&["recover"], b"y\n", false, true);
     run(&["recover", "--abort"], b"n\n", true, true);
     assert_eq!(registry.pending_intent().unwrap(), Some(replacement));
     run(&["recover", "--abort"], b"y\n", true, true);
     assert!(registry.pending_intent().unwrap().is_none());
+    assert_eq!(
+        fs::read(pending.join("marker")).unwrap(),
+        b"official pending fixture"
+    );
+    // No journal means ordinary tracking mutations are possible again.
+    let mut unrelated = rolled_back.clone();
+    unrelated.uuid = "unrelated@example.org".parse().unwrap();
+    unrelated.installed = None;
+    unrelated.previous = None;
+    registry.add(unrelated.clone()).unwrap();
+    registry.remove(&unrelated.uuid).unwrap();
+    fs::remove_file(pending.join("marker")).unwrap();
+    fs::remove_dir(pending).unwrap();
     assert_eq!(registry.list().unwrap(), before_state);
     assert_eq!(fingerprint_candidate(&candidate).unwrap(), before_candidate);
     assert_eq!(
@@ -696,8 +718,11 @@ export default class Fixture extends Extension {
         assert_eq!(advance(&guard, true).unwrap(), Recovery::NotApplied);
     }
     // Stop after the actual exchange, before registry commit.
+    fs::create_dir(pending).unwrap();
     run(&["recover", "--abort"], b"y\n", false, true);
+    run(&["recover"], b"y\n", false, true);
     assert!(registry.pending_intent().unwrap().is_some());
+    fs::remove_dir(pending).unwrap();
     run(&["recover", "--dry-run"], b"", true, true);
     run(&["recover"], b"n\n", true, true);
     assert!(registry.pending_intent().unwrap().is_some());

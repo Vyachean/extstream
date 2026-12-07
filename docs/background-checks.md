@@ -8,7 +8,7 @@ A Linux host with the supported GNOME release, a systemd user manager, the norma
 
 ## Enable explicitly
 
-The [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) are ordinary user units. Install the development executable first and identify its stable absolute path with `command -v extstream`. For Homebrew on Linux this is commonly `/home/linuxbrew/.linuxbrew/bin/extstream`; use the actual path on your host. Prefer a stable launcher path that survives upgrades, not a version-specific Cellar path.
+The [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) are ordinary user units. Install the 1.0 executable first and identify its stable absolute path with `command -v extstream`. For Homebrew on Linux this is commonly `/home/linuxbrew/.linuxbrew/bin/extstream`; use the actual path on your host. Prefer a stable launcher path that survives upgrades, not a version-specific Cellar path.
 
 Save the two example files into `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/` if configured). Do not overwrite unrelated existing units or drop-ins. Edit `ExecStart=` in the service if your executable path differs; use an absolute path, quote spaces according to systemd syntax, and escape literal percent characters as `%%`. For unusual paths consult `systemd.service(5)` and `systemd.syntax(7)`. The unit is not installed or enabled by Extstream or Homebrew.
 

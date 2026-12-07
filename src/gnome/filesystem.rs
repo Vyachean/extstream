@@ -256,6 +256,24 @@ impl ExtensionPaths {
         &self,
         uuid: &ExtensionUuid,
     ) -> Result<InstallationLayout, DiagnosticError> {
+        self.checked_layout(uuid, true)
+    }
+
+    /// Resolve the same trusted, disjoint managed paths for read-only
+    /// inspection or journal/registry-only bookkeeping. A competing UUID
+    /// outside those paths is not permission to write extension files.
+    pub fn bookkeeping_layout(
+        &self,
+        uuid: &ExtensionUuid,
+    ) -> Result<InstallationLayout, DiagnosticError> {
+        self.checked_layout(uuid, false)
+    }
+
+    fn checked_layout(
+        &self,
+        uuid: &ExtensionUuid,
+        require_clear: bool,
+    ) -> Result<InstallationLayout, DiagnosticError> {
         if nix::unistd::geteuid().is_root() {
             return Err(DiagnosticError("Extstream must not run as root"));
         }
@@ -284,8 +302,9 @@ impl ExtensionPaths {
         let destination = extensions.join(uuid.as_str());
         user_directory_if_present(&destination)?;
         let pending = updates.join(uuid.as_str());
-        if presence(&pending).map_err(|_| DiagnosticError("Cannot inspect pending update"))?
-            != Presence::Missing
+        if require_clear
+            && presence(&pending).map_err(|_| DiagnosticError("Cannot inspect pending update"))?
+                != Presence::Missing
         {
             return Err(DiagnosticError("Official pending update exists"));
         }
@@ -306,9 +325,10 @@ impl ExtensionPaths {
             if overlap(&extensions, &root) {
                 return Err(DiagnosticError("User and system GNOME scan paths overlap"));
             }
-            if presence(&root.join(uuid.as_str()))
-                .map_err(|_| DiagnosticError("Cannot inspect GNOME conflict path"))?
-                != Presence::Missing
+            if require_clear
+                && presence(&root.join(uuid.as_str()))
+                    .map_err(|_| DiagnosticError("Cannot inspect GNOME conflict path"))?
+                    != Presence::Missing
             {
                 return Err(DiagnosticError(
                     "System extension or official pending update exists",
@@ -743,23 +763,35 @@ mod tests {
         fs::create_dir(data.join("gnome-shell")).unwrap();
         std::os::unix::fs::symlink(&base, data.join("gnome-shell/extensions")).unwrap();
         assert!(paths.installation_layout(&uuid).is_err());
+        assert!(paths.bookkeeping_layout(&uuid).is_err());
         fs::remove_file(data.join("gnome-shell/extensions")).unwrap();
         fs::create_dir(data.join("gnome-shell/extensions")).unwrap();
         fs::create_dir(data.join("gnome-shell/extension-updates")).unwrap();
         let pending = data.join("gnome-shell/extension-updates/test@example.org");
         fs::create_dir(&pending).unwrap();
         assert!(paths.installation_layout(&uuid).is_err());
+        assert_eq!(paths.bookkeeping_layout(&uuid).unwrap(), layout);
+        assert!(pending.is_dir());
         fs::remove_dir(&pending).unwrap();
+        let competing = system.join("gnome-shell/extensions/test@example.org");
+        fs::create_dir_all(&competing).unwrap();
+        assert!(paths.installation_layout(&uuid).is_err());
+        assert_eq!(paths.bookkeeping_layout(&uuid).unwrap(), layout);
+        assert!(competing.is_dir());
+        fs::remove_dir(&competing).unwrap();
         paths
             .system
             .push(data.join("gnome-shell/extensions/test@example.org"));
         assert!(paths.installation_layout(&uuid).is_err());
+        assert!(paths.bookkeeping_layout(&uuid).is_err());
         paths.system.pop();
         paths.system.push(data.join("extstream/test@example.org"));
         assert!(paths.installation_layout(&uuid).is_err());
+        assert!(paths.bookkeeping_layout(&uuid).is_err());
         paths.system.pop();
         fs::create_dir(data.join("extstream")).unwrap();
         fs::set_permissions(data.join("extstream"), fs::Permissions::from_mode(0o777)).unwrap();
         assert!(paths.installation_layout(&uuid).is_err());
+        assert!(paths.bookkeeping_layout(&uuid).is_err());
     }
 }

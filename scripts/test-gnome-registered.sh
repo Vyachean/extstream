@@ -174,7 +174,14 @@ if [[ "$phase" == after ]]; then
     cat "$HOME/remove-refusal.txt"
     grep -F 'Previous tree is recorded' "$HOME/remove-refusal.txt"
     mv "$XDG_DATA_HOME/extstream/$local_update/previous" "$HOME/retained-ci-backup"
+    # Forgetting tracking does not touch a competing official update.
+    pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    mkdir -p "$pending"
+    printf '%s\n' 'preserve pending fixture' > "$pending/marker"
     "$HOME/extstream" remove "$local_update" --backup-moved
+    grep -Fx 'preserve pending fixture' "$pending/marker"
+    rm "$pending/marker"
+    rmdir "$pending"
     # Scope the credential to the API calls, not the compositor or user bus.
     test -s "$HOME/.extstream-ci-token"
     live_extstream() {

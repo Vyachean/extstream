@@ -488,7 +488,7 @@ impl Registry {
             let paths = crate::gnome::ExtensionPaths::resolve(uuid)
                 .map_err(|_| StateError::Invalid("Cannot establish extension paths"))?;
             let layout = paths
-                .installation_layout(uuid)
+                .bookkeeping_layout(uuid)
                 .map_err(|_| StateError::Invalid("Cannot establish backup layout"))?;
             layout
                 .check_workspace(uuid)
