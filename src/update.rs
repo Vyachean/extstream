@@ -168,9 +168,10 @@ pub(super) fn notification_candidate(
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if registry.automatic_updates(&source.uuid)?
-        || source.installed.as_ref().is_none_or(|entry| {
-            entry.asset != Some(source.accepted_asset)
-        })
+        || source
+            .installed
+            .as_ref()
+            .is_none_or(|entry| entry.asset != Some(source.accepted_asset))
         || result.status != github::CheckStatus::NewerTag
     {
         return Err("Notification candidate no longer eligible".into());

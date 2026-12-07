@@ -135,11 +135,7 @@ pub struct UpdateAction {
 impl UpdateAction {
     /// The exact installed snapshot, source pin and latest observed candidate
     /// must still match before the notification can authorize delivery.
-    pub fn matches(
-        &self,
-        source: &Source,
-        result: &CheckResult,
-    ) -> Result<bool, StateError> {
+    pub fn matches(&self, source: &Source, result: &CheckResult) -> Result<bool, StateError> {
         if self.uuid != source.uuid || self.source != source_key(source)? {
             return Ok(false);
         }
@@ -160,7 +156,9 @@ fn notification_key(
         return Ok(None);
     }
     let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
-        return Err(StateError::Invalid("Background candidate has no exact identity"));
+        return Err(StateError::Invalid(
+            "Background candidate has no exact identity",
+        ));
     };
     let bytes = serde_json::to_vec(&(
         &source.repository,
@@ -203,9 +201,11 @@ impl BackgroundState {
         }
         uuids.clear();
         let mut tokens = HashSet::new();
-        if self.actions.iter().any(|action| {
-            !uuids.insert(&action.uuid) || !tokens.insert(action.token)
-        }) {
+        if self
+            .actions
+            .iter()
+            .any(|action| !uuids.insert(&action.uuid) || !tokens.insert(action.token.to_string()))
+        {
             return Err(StateError::Invalid("Duplicate notification action"));
         }
         Ok(())
@@ -376,11 +376,14 @@ impl BackgroundState {
         notification: &Notification,
     ) -> Result<UpdateAction, StateError> {
         if notification.uuid != source.uuid
-            || source.installed.as_ref().is_none_or(|installed| {
-                installed.asset != Some(source.accepted_asset)
-            })
+            || source
+                .installed
+                .as_ref()
+                .is_none_or(|installed| installed.asset != Some(source.accepted_asset))
         {
-            return Err(StateError::Invalid("Notification requires verified installed baseline"));
+            return Err(StateError::Invalid(
+                "Notification requires verified installed baseline",
+            ));
         }
         let mut bytes = [0; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;

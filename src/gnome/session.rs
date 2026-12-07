@@ -158,7 +158,9 @@ pub fn notify_update(
     require_host_buses()?;
     if tag.is_empty()
         || tag.len() > 64
-        || !tag.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'v' | b'.'))
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'v' | b'.'))
     {
         return Err(DiagnosticError("Invalid notification version tag"));
     }
@@ -167,10 +169,20 @@ pub fn notify_update(
     );
     let output = Command::new("/usr/bin/timeout")
         .args([
-            "--kill-after=1s", "5s", "/usr/bin/gdbus", "call", "--session",
-            "--dest", "org.gtk.Notifications", "--object-path", "/org/gtk/Notifications",
-            "--method", "org.gtk.Notifications.AddNotification",
-            "io.github.Vyachean.Extstream", uuid.as_str(), &notification,
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/gdbus",
+            "call",
+            "--session",
+            "--dest",
+            "org.gtk.Notifications",
+            "--object-path",
+            "/org/gtk/Notifications",
+            "--method",
+            "org.gtk.Notifications.AddNotification",
+            "io.github.Vyachean.Extstream",
+            uuid.as_str(),
+            &notification,
         ])
         .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .stdin(Stdio::null())
@@ -178,7 +190,9 @@ pub fn notify_update(
         .output()
         .map_err(|_| DiagnosticError("Cannot send update notification"))?;
     if !output.status.success() || output.stdout != b"()\n" {
-        return Err(DiagnosticError("Actionable GNOME notification not accepted; inspect setup"));
+        return Err(DiagnosticError(
+            "Actionable GNOME notification not accepted; inspect setup",
+        ));
     }
     Ok(())
 }
