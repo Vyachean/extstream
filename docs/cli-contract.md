@@ -4,7 +4,7 @@ This document describes the 1.0 CLI and state contract. The earlier v0.1.0 is a 
 
 ## Commands and exit status
 
-Use `extstream --help` for the authoritative command syntax. No root, persistent daemon, implicit adoption, automatic activation or unattended installation. Every write to extension files requires the host/session/path gates and explicit consent. `add` and `import` register source pins, not installations; `remove` forgets tracking, not files or settings.
+Use `extstream --help` for the authoritative command syntax. No root, persistent daemon, implicit adoption, automatic activation or unattended installation. Every write to extension files requires the host/session/path gates and explicit consent. URL installation permits fresh placement in a single normal Wayland session with matching host environment, absent UUID in Shell and on disk, and no system/catalog/pending collision. Existing files can only be explicitly adopted through this path. Other UUID mutations retain the offline gate. A fresh installation may register its approved pin before placement; on subsequent failure the pin remains registered, not proof of installed files. No automatic activation. `add` and `import` register source pins, not installations; `remove` forgets tracking, not files or settings.
 
 | Status | Meaning |
 | --- | --- |

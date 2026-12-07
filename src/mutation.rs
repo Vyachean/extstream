@@ -95,29 +95,239 @@ pub(super) fn install_source(
         println!("Cancelled; no extension files changed.");
         return Ok(());
     }
-    registry.check_mutation_layout(&layout)?;
-    let guard = registry.transaction()?;
-    guard.check_layout(&layout)?;
-    ensure_current(&registry, &guard, &source)?;
-    layout.check_workspace(&uuid)?;
-    require_empty_staging(&layout.staging(&uuid))?;
-    github::recheck_registered(&target, verified.notes.as_deref())?;
-    authorize_layout(&uuid, &layout, major, false)?;
-    layout.allocate(&uuid)?;
-    authorize_layout(&uuid, &layout, major, false)?;
-    let intent = transaction::prepare_replacement(
+    apply_verified(
+        &registry,
         &source,
         &target,
-        &bytes,
+        (&verified, &bytes),
+        &layout,
+        major,
+        false,
+    )
+}
+
+/// Shared verified preparation and durable placement. The graphical path is
+/// deliberately restricted to an absent UUID, never a replacement.
+fn apply_verified(
+    registry: &Registry,
+    source: &Source,
+    target: &Source,
+    package: (&github::VerifiedRelease, &[u8]),
+    layout: &gnome::InstallationLayout,
+    major: u32,
+    graphical: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (verified, bytes) = package;
+    let uuid = &source.uuid;
+    registry.check_mutation_layout(layout)?;
+    let guard = registry.transaction()?;
+    guard.check_layout(layout)?;
+    ensure_current(registry, &guard, source)?;
+    layout.check_workspace(uuid)?;
+    require_empty_staging(&layout.staging(uuid))?;
+    github::recheck_registered(target, verified.notes.as_deref())?;
+    if graphical {
+        authorize_fresh(uuid, layout, major)?;
+    } else {
+        authorize_layout(uuid, layout, major, false)?;
+    }
+    layout.allocate(uuid)?;
+    if graphical {
+        authorize_fresh(uuid, layout, major)?;
+    } else {
+        authorize_layout(uuid, layout, major, false)?;
+    }
+    let intent = transaction::prepare_replacement(
+        source,
+        target,
+        bytes,
         major,
         &layout.destination,
-        &layout.staging(&uuid),
-        &layout.previous(&uuid),
+        &layout.staging(uuid),
+        &layout.previous(uuid),
     )?;
-    check_compatible_tree(&intent.candidate, &uuid, major)?;
-    authorize_layout(&uuid, &layout, major, false)?;
+    check_compatible_tree(&intent.candidate, uuid, major)?;
+    if graphical {
+        authorize_fresh(uuid, layout, major)?;
+    } else {
+        authorize_layout(uuid, layout, major, false)?;
+    }
     transaction::begin(&guard, &intent)?;
-    complete_transaction(&guard, &intent, &layout, major)
+    if graphical {
+        // Fresh install uses RENAME_NOREPLACE in the existing transaction.
+        // Once applied, only exact journal/registry bookkeeping is allowed;
+        // do not attempt replacement or activation in a running Shell.
+        authorize_fresh(uuid, layout, major)?;
+        guard.check_layout(layout)?;
+        if transaction::advance(&guard, true)? != Recovery::NotApplied {
+            return Err("Unexpected fresh-install state; inspect recover --dry-run".into());
+        }
+        for _ in 0..3 {
+            guard.check_layout(layout)?;
+            if guard.pending()?.as_ref() != Some(&intent) {
+                return Err("Pending transaction changed; inspect recovery".into());
+            }
+            match transaction::advance(&guard, false)? {
+                Recovery::CommitRegistry => {}
+                Recovery::Finish => {
+                    println!("Installed files and registered source. Settings unchanged.");
+                    println!("GNOME will recognize the extension at the next Shell startup.");
+                    return Ok(());
+                }
+                _ => {
+                    return Err(
+                        "Fresh installation needs recovery; inspect recover --dry-run".into(),
+                    );
+                }
+            }
+        }
+        return Err("Installation incomplete; inspect recover --dry-run".into());
+    }
+    complete_transaction(&guard, &intent, layout, major)
+}
+
+fn authorize_fresh(
+    uuid: &ExtensionUuid,
+    layout: &gnome::InstallationLayout,
+    major: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != major {
+        return Err("GNOME major changed".into());
+    }
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    if paths.installation_layout(uuid)? != *layout {
+        return Err("Installation layout changed".into());
+    }
+    layout.check_workspace(uuid)?;
+    let running = gnome::running_extension(uuid)?;
+    if running.is_some()
+        || gnome::installed_status(&layout.destination, uuid, None)?
+            != gnome::InstalledStatus::Absent
+    {
+        return Err(
+            "Extension already exists or is known to Shell; refusing a fresh install".into(),
+        );
+    }
+    gnome::check_ownership(&paths, gnome::catalog_status(uuid), Ok(running), false)?;
+    if gnome::graphical_major()? != major || gnome::running_extension(uuid)?.is_some() {
+        return Err("GNOME session or extension state changed".into());
+    }
+    Ok(())
+}
+
+/// One URL, one explicit approval. New local files can be placed safely
+/// during Wayland without forcing a logout; Shell owns later recognition.
+pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let graphical = gnome::shell_version().is_ok();
+    let major = if graphical {
+        gnome::graphical_major()?
+    } else {
+        gnome::offline_major()?
+    };
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
+    if registry.pending_intent()?.is_some() {
+        return Err("Pending transaction; inspect recover --dry-run".into());
+    }
+    let Some((proposed, verified, bytes)) = super::tracking::discover_source(url, major)? else {
+        return Ok(());
+    };
+    let current = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == proposed.uuid);
+    if current.as_ref().is_some_and(|source| {
+        source.repository != proposed.repository
+            || source.asset_name != proposed.asset_name
+            || source.release_tag != proposed.release_tag
+            || source.accepted_asset != proposed.accepted_asset
+    }) {
+        return Err("UUID already registered with a different pin; inspect list and check".into());
+    }
+    let source = current.as_ref().unwrap_or(&proposed);
+    let uuid = &source.uuid;
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    let layout = paths.installation_layout(uuid)?;
+    layout.check_workspace(uuid)?;
+    let status = gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())?;
+    match status {
+        gnome::InstalledStatus::Matches => {
+            println!("Already managed: {uuid}. Use check to look for updates.");
+            return Ok(());
+        }
+        gnome::InstalledStatus::Unmanaged if graphical => {
+            let identity = gnome::adoption_snapshot(uuid)?;
+            println!("Existing local extension: {:?}", identity.path);
+            println!("Local files are NOT verified to originate from this release.");
+            if dry_run {
+                println!("Dry run: existing files can be explicitly adopted; no changes.");
+                return Ok(());
+            }
+            if !prompt("Register and adopt these existing files? [y/N] ")?.eq_ignore_ascii_case("y")
+            {
+                println!("Cancelled; no source or extension files changed.");
+                return Ok(());
+            }
+            github::recheck_registered(source, verified.notes.as_deref())?;
+            if gnome::graphical_major()? != major || gnome::adoption_snapshot(uuid)? != identity {
+                return Err("GNOME session or installed snapshot changed; review again".into());
+            }
+            registry.recheck_tracking_directory()?;
+            if current.is_some() {
+                registry.adopt(source, identity)?;
+            } else {
+                registry.register_adopted(source.clone(), identity)?;
+            }
+            println!(
+                "Existing files adopted for tracking; no extension files or settings changed."
+            );
+            return Ok(());
+        }
+        gnome::InstalledStatus::Absent => {}
+        _ => return Err("Installed files conflict with installation; inspect doctor".into()),
+    }
+    require_empty_staging(&layout.staging(uuid))?;
+    if graphical {
+        authorize_fresh(uuid, &layout, major)?;
+    } else {
+        authorize_layout(uuid, &layout, major, false)?;
+    }
+    print_release_notes(verified.notes.as_deref());
+    if dry_run {
+        println!("Dry run: verified source and fresh installation candidate; no changes.");
+        return Ok(());
+    }
+    if !prompt("Trust this source and install the verified extension? [y/N] ")?
+        .eq_ignore_ascii_case("y")
+    {
+        println!("Cancelled; no source or extension files changed.");
+        return Ok(());
+    }
+    github::recheck_registered(source, verified.notes.as_deref())?;
+    if graphical {
+        authorize_fresh(uuid, &layout, major)?;
+    } else {
+        authorize_layout(uuid, &layout, major, false)?;
+    }
+    registry.recheck_tracking_directory()?;
+    if current.is_none() {
+        registry.add(source.clone())?;
+        println!(
+            "Source registered. If installation fails, inspect doctor and retry the same pin."
+        );
+    }
+    apply_verified(
+        &registry,
+        source,
+        source,
+        (&verified, &bytes),
+        &layout,
+        major,
+        graphical,
+    )
 }
 
 fn print_release_notes(notes: Option<&str>) {

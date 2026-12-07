@@ -18,15 +18,15 @@ Or download a binary and checksums from [Releases](https://github.com/Vyachean/e
 
 ## Quick start
 
-Register an extension's GitHub repository, then list sources and check for updates. For example:
+Install an extension directly from its GitHub repository, then list sources and check for updates. For example:
 
 ```sh
-extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp
+extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
 extstream list
 extstream check
 ```
 
-Review the source and confirm. Registration does not install files. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
+Review the source and confirm. In a normal GNOME Wayland session, Extstream installs fresh files or offers explicit adoption of existing files. GNOME recognizes a fresh installation at the next Shell startup. The separate `add` command only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
 
 Use the UUID printed by Extstream:
 
@@ -39,7 +39,7 @@ Use the UUID printed by Extstream:
 | `extstream doctor [UUID]` | Inspect GNOME or an extension |
 | `extstream remove UUID` | Stop tracking; keep extension files |
 
-**To apply an installation, update or rollback:** log out of GNOME completely, log in as the same user at a local text console (e.g. Ctrl+Alt+F3), repeat the command without `--dry-run`, review and confirm. Log back into GNOME afterward. Extstream does not activate extensions or change their settings.
+**To apply a UUID-based installation, update or rollback:** log out of GNOME completely, log in as the same user at a local text console (e.g. Ctrl+Alt+F3), repeat the command without `--dry-run`, review and confirm. Log back into GNOME afterward. Extstream does not activate extensions or change their settings.
 
 ## Learn more
 

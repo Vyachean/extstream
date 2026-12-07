@@ -11,7 +11,7 @@ use extstream::{github, gnome};
 
 use super::{format_installed_identity, parse, prompt, read_bounded_file};
 
-fn registration_major(major: Option<&OsStr>) -> Result<u32, Box<dyn std::error::Error>> {
+pub(super) fn registration_major(major: Option<&OsStr>) -> Result<u32, Box<dyn std::error::Error>> {
     let major: u32 = match major {
         Some(value) => parse(value).ok_or("Invalid GNOME major")?,
         None => match gnome::shell_version()
@@ -148,13 +148,14 @@ fn parse_zip_selection(answer: &str) -> Result<Option<usize>, std::num::ParseInt
     }
 }
 
-pub(super) fn add_source(
+type DiscoveredSource = (Source, github::VerifiedRelease, Vec<u8>);
+
+/// Select and verify a candidate once; neither register nor install it.
+pub(super) fn discover_source(
     url: &OsStr,
-    major: Option<&OsStr>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    major: u32,
+) -> Result<Option<DiscoveredSource>, Box<dyn std::error::Error>> {
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
-    let writer = Registry::open_default_write()?;
-    let major = registration_major(major)?;
     let (repository, release) = github::discover(&url)?;
     println!(
         "Source: {} (repository {}, owner {})",
@@ -183,7 +184,7 @@ pub(super) fn add_source(
         let Some(index) = parse_zip_selection(&prompt("Select ZIP number (empty cancels): ")?)?
         else {
             println!("Cancelled; no source registered.");
-            return Ok(());
+            return Ok(None);
         };
         release
             .assets
@@ -193,8 +194,8 @@ pub(super) fn add_source(
     let asset = selected
         .identity(release.id)
         .ok_or("Selected ZIP has no published SHA-256")?;
-    let verified = github::inspect_release(&repository, asset, major)?;
-    let info = verified.package;
+    let (verified, bytes) = github::download_release(&repository, asset, major)?;
+    let info = &verified.package;
     require_catalog_absence(&info.uuid)?;
     println!("Verified release: {:?}", verified.release_tag);
     println!("Verified archive: {:?} ({})", info.name, info.uuid);
@@ -205,20 +206,32 @@ pub(super) fn add_source(
     println!(
         "Integrity checked; publisher authenticity and extension code safety are not established."
     );
+    let source = Source {
+        uuid: info.uuid.clone(),
+        repository,
+        asset_name: verified.asset_name.clone(),
+        release_tag: verified.release_tag.clone(),
+        accepted_asset: asset,
+        installed: None,
+        previous: None,
+    };
+    Ok(Some((source, verified, bytes)))
+}
+
+pub(super) fn add_source(
+    url: &OsStr,
+    major: Option<&OsStr>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let writer = Registry::open_default_write()?;
+    let major = registration_major(major)?;
+    let Some((source, _, _)) = discover_source(url, major)? else {
+        return Ok(());
+    };
     if !prompt("Trust this source and register it for tracking? [y/N] ")?.eq_ignore_ascii_case("y")
     {
         println!("Cancelled; no source registered.");
         return Ok(());
     }
-    let source = Source {
-        uuid: info.uuid,
-        repository,
-        asset_name: verified.asset_name,
-        release_tag: verified.release_tag,
-        accepted_asset: asset,
-        installed: None,
-        previous: None,
-    };
     github::recheck_registered_identity(&source)?;
     require_catalog_absence(&source.uuid)?;
     writer.recheck_tracking_directory()?;

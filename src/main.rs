@@ -18,7 +18,7 @@ mod tracking;
 
 use checks::{background_check, background_reset, check_sources};
 use diagnostics::{catalog_status, doctor};
-use mutation::{RecoveryMode, install_source, recover_source, rollback_source};
+use mutation::{RecoveryMode, install_source, install_url, recover_source, rollback_source};
 use tracking::{
     add_source, adopt_source, export_sources, import_sources, list_sources, remove_source,
 };
@@ -31,7 +31,7 @@ Usage:
   extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream add <GITHUB_URL> [GNOME_MAJOR]
   extstream adopt <UUID>
-  extstream install <UUID> [--dry-run]
+  extstream install <GITHUB_URL | UUID> [--dry-run]
   extstream update <UUID> [--dry-run]
   extstream rollback <UUID> [--dry-run]
   extstream recover [--dry-run | --abort]
@@ -46,7 +46,7 @@ Usage:
   extstream remove <UUID> [--backup-moved]
   extstream --version
 
-Install/update/rollback/recover require an offline host tty and explicit consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
+Install by URL supports fresh installation in GNOME Wayland. UUID install/update/rollback/recover require an offline host tty. All writes require explicit consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
 verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 fn main() -> ExitCode {
@@ -95,6 +95,23 @@ fn main() -> ExitCode {
             run(remove_source(uuid, true))
         }
         [command, uuid] if command == "adopt" => run(adopt_source(uuid)),
+        [command, url, option]
+            if command == "install"
+                && option == "--dry-run"
+                && url
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("https://")) =>
+        {
+            run(install_url(url, true))
+        }
+        [command, url]
+            if command == "install"
+                && url
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("https://")) =>
+        {
+            run(install_url(url, false))
+        }
         [command, uuid, option]
             if (command == "install" || command == "update") && option == "--dry-run" =>
         {
