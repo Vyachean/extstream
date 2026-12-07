@@ -362,54 +362,13 @@ pub fn offline_session_candidate() -> Result<bool, DiagnosticError> {
 /// Establish the supported host environment before any offline write.
 /// Diagnostic calls on an isolated bus are not sufficient authorization.
 pub fn offline_major() -> Result<u32, DiagnosticError> {
-    let uid = nix::unistd::geteuid().as_raw();
-    let runtime = format!("/run/user/{uid}");
-    let address = format!("unix:path={runtime}/bus");
-    if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(OsStr::new(&runtime))
-        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
-            .is_some_and(|value| value != OsStr::new(&address))
-        || std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some()
-    {
-        return Err(DiagnosticError("Use the normal host user and system buses"));
-    }
+    require_host_buses()?;
     if !local_tty_session()? || !offline_session_candidate()? {
         return Err(DiagnosticError(
             "Log out of GNOME, close preferences and use a local tty session",
         ));
     }
-    let reply = bus_call(
-        "--user",
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        &["ss", "org.freedesktop.systemd1.Manager", "Environment"],
-    )?;
-    let environment = variant(single_reply(&reply, "v")?, "as")?
-        .as_array()
-        .ok_or_else(invalid_reply)?;
-    for key in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_STATE_HOME"] {
-        let mut value = None;
-        for entry in environment {
-            let entry = entry.as_str().ok_or_else(invalid_reply)?;
-            if let Some((name, data)) = entry.split_once('=') {
-                if name == key && value.replace(OsStr::new(data)).is_some() {
-                    return Err(invalid_reply());
-                }
-            } else {
-                return Err(invalid_reply());
-            }
-        }
-        let local = std::env::var_os(key);
-        if local.as_deref() != value {
-            return Err(DiagnosticError(match key {
-                "HOME" => "TTY and systemd user manager HOME differ",
-                "XDG_DATA_HOME" => "TTY and systemd user manager XDG_DATA_HOME differ",
-                "XDG_DATA_DIRS" => "TTY and systemd user manager XDG_DATA_DIRS differ",
-                _ => "TTY and systemd user manager XDG_STATE_HOME differ",
-            }));
-        }
-    }
+    require_manager_environment()?;
     let mut child = Command::new("/usr/bin/timeout")
         .args(["--kill-after=1s", "5s", "/usr/bin/gnome-shell", "--version"])
         .env_clear()
@@ -451,6 +410,74 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
         ));
     }
     Ok(version)
+}
+
+fn require_host_buses() -> Result<(), DiagnosticError> {
+    let uid = nix::unistd::geteuid().as_raw();
+    let runtime = format!("/run/user/{uid}");
+    let address = format!("unix:path={runtime}/bus");
+    if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(OsStr::new(&runtime))
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            .is_some_and(|value| value != OsStr::new(&address))
+        || std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some()
+    {
+        return Err(DiagnosticError("Use the normal host user and system buses"));
+    }
+    Ok(())
+}
+
+fn require_manager_environment() -> Result<(), DiagnosticError> {
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &["ss", "org.freedesktop.systemd1.Manager", "Environment"],
+    )?;
+    let environment = variant(single_reply(&reply, "v")?, "as")?
+        .as_array()
+        .ok_or_else(invalid_reply)?;
+    for key in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_STATE_HOME"] {
+        let mut value = None;
+        for entry in environment {
+            let entry = entry.as_str().ok_or_else(invalid_reply)?;
+            if let Some((name, data)) = entry.split_once('=') {
+                if name == key && value.replace(OsStr::new(data)).is_some() {
+                    return Err(invalid_reply());
+                }
+            } else {
+                return Err(invalid_reply());
+            }
+        }
+        let local = std::env::var_os(key);
+        if local.as_deref() != value {
+            return Err(DiagnosticError(match key {
+                "HOME" => "Session and systemd user manager HOME differ",
+                "XDG_DATA_HOME" => "Session and systemd user manager XDG_DATA_HOME differ",
+                "XDG_DATA_DIRS" => "Session and systemd user manager XDG_DATA_DIRS differ",
+                _ => "Session and systemd user manager XDG_STATE_HOME differ",
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Authorize the normal user bus and matching XDG environment for a fresh
+/// placement only. This never authorizes replacing a loaded extension.
+pub fn graphical_major() -> Result<u32, DiagnosticError> {
+    require_host_buses()?;
+    if session_types()? != ["wayland"] {
+        return Err(DiagnosticError("Use one normal GNOME Wayland session"));
+    }
+    require_manager_environment()?;
+    let version = shell_version()?;
+    let major = stable_major(&version)
+        .ok_or(DiagnosticError("Stable GNOME major not established"))?;
+    if session_types()? != ["wayland"] || shell_version()? != version {
+        return Err(DiagnosticError("GNOME session changed during authorization"));
+    }
+    Ok(major)
 }
 
 fn local_tty_session() -> Result<bool, DiagnosticError> {

@@ -117,7 +117,7 @@ if XDG_DATA_HOME="$HOME/conflicting-data" "$HOME/extstream" rollback test@exampl
     exit 1
 fi
 cat "$HOME/mismatch.txt"
-grep -F 'TTY and systemd user manager XDG_DATA_HOME differ' "$HOME/mismatch.txt"
+grep -F 'Session and systemd user manager XDG_DATA_HOME differ' "$HOME/mismatch.txt"
 "$HOME/host-test" --ignored --exact host_tty_rollback_and_recover --nocapture
 # Real upstream CLI smoke test in separate data; never activate its code.
 export XDG_DATA_HOME="$HOME/live/share"

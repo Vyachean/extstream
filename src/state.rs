@@ -391,6 +391,24 @@ impl Registry {
                 "Registration cannot record installed files",
             ));
         }
+        self.insert(source)
+    }
+
+    /// Register an explicitly approved, unverified local adoption atomically.
+    /// The caller must recheck the source, catalog and local snapshot.
+    pub fn register_adopted(
+        &self,
+        mut source: Source,
+        identity: InstalledIdentity,
+    ) -> Result<(), StateError> {
+        if source.installed.is_some() || source.previous.is_some() || identity.asset.is_some() {
+            return Err(StateError::Invalid("Invalid new adoption"));
+        }
+        source.installed = Some(identity);
+        self.insert(source)
+    }
+
+    fn insert(&self, source: Source) -> Result<(), StateError> {
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;

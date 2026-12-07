@@ -228,6 +228,40 @@ PY
     busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
         python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 1'
     echo "native pending version 2 prepared while version 1 remained active"
+    # Real URL installation in the registered graphical session. Do not
+    # execute downloaded extension code: remove the tree from scan paths
+    # before the next startup. TTY tests still use their own synthetic tree.
+    url=https://github.com/Vyachean/gnome-extension-transcode-searchapp
+    installed="$XDG_DATA_HOME/gnome-shell/extensions/$local_update"
+    live_extstream() {
+        EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" "$HOME/extstream" "$@"
+    }
+    test ! -e "$installed"
+    live_extstream install "$url" --dry-run
+    printf 'n\n' | live_extstream install "$url"
+    "$HOME/extstream" list | grep -F 'No registered sources.'
+    test ! -e "$installed"
+    printf 'y\n' | live_extstream install "$url"
+    test -f "$installed/extension.js"
+    test -f "$installed/metadata.json"
+    "$HOME/extstream" list | grep -F "$local_update"
+    "$HOME/extstream" doctor "$local_update" > "$HOME/native-url-doctor.txt" 2>&1 || true
+    cat "$HOME/native-url-doctor.txt"
+    grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/native-url-doctor.txt"
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions ListExtensions |
+        python3 -c 'import json,sys; assert sys.argv[1] not in json.load(sys.stdin)["data"][0]' "$local_update"
+    sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-url.sha256"
+    "$HOME/extstream" remove "$local_update"
+    printf 'n\n' | live_extstream install "$url"
+    "$HOME/extstream" list | grep -F 'No registered sources.'
+    printf 'y\n' | live_extstream install "$url"
+    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    sha256sum -c "$HOME/native-url.sha256"
+    "$HOME/extstream" remove "$local_update"
+    mv "$installed" "$HOME/native-url-preserved"
+    "$HOME/extstream" list | grep -F 'No registered sources.'
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    echo "one-command graphical URL install and adoption passed"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 fi

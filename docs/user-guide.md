@@ -15,9 +15,17 @@ extstream doctor
 
 Use version 1.0 or later for installation and rollback. The earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For a manual installation, download the archive for your architecture and SHA256SUMS from the same [release](https://github.com/Vyachean/extstream/releases), verify the selected archive's SHA-256 against the manifest before extracting it, and install the verified executable into a user-owned directory on PATH. Keep the supplied license notices, README and BUILD-INFO together with the package. Do not run an unverified archive or upstream installer.
 
-## 2. Register a source
+## 2. Install directly or register a source
 
-Run these commands from your GNOME session:
+For a fresh extension in a normal GNOME Wayland session:
+
+```sh
+extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
+```
+
+Review and confirm once. The verified files are placed without replacing existing files; GNOME recognizes them at the next Shell startup. If files already exist, the command offers explicit adoption rather than overwriting them. `--dry-run` previews without registering or installing. If installation fails after registration, inspect the reported error and retry the same pin; pending recovery must be resolved first. There is no automatic activation.
+
+To register a source without installing, run:
 
 ```sh
 extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp
@@ -28,7 +36,7 @@ Extstream detects the GNOME major version; use `extstream add URL 51` if an expl
 
 The examples below use `transcode-appsearch@vyachean.github.io`; use the UUID actually shown by `extstream list`, not a guessed identifier. An extension distributed through the official GNOME catalog is not eligible, even if the same project also has GitHub releases. The source needs a stable release with a compatible ZIP asset and SHA-256 digest.
 
-## 3. Adopt an existing extension or install a new one
+## 3. Separate adoption or UUID-based installation
 
 First inspect the extension:
 

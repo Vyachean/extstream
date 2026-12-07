@@ -670,7 +670,16 @@ pub fn inspect_release(
     asset: AssetIdentity,
     gnome_major: u32,
 ) -> Result<VerifiedRelease, DiscoveryError> {
-    Ok(retrieve_release(repository, asset, None, gnome_major)?.0)
+    Ok(download_release(repository, asset, gnome_major)?.0)
+}
+
+/// Verify an explicitly selected release and retain the bytes for preparation.
+pub fn download_release(
+    repository: &RepositoryIdentity,
+    asset: AssetIdentity,
+    gnome_major: u32,
+) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
+    retrieve_release(repository, asset, None, gnome_major)
 }
 
 pub struct VerifiedRelease {
