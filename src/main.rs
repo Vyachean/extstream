@@ -930,6 +930,13 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn order_check_sources(sources: &mut Vec<Source>, from: Option<&ExtensionUuid>) {
+    if let Some(from) = from {
+        sources.retain(|source| source.uuid.as_str() >= from.as_str());
+    }
+    sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
+}
+
 fn check_sources(
     uuid: Option<&OsStr>,
     from: Option<&OsStr>,
@@ -945,10 +952,7 @@ fn check_sources(
             return Err("UUID is not registered".into());
         }
     }
-    if let Some(from) = &from {
-        sources.retain(|source| source.uuid.as_str() >= from.as_str());
-    }
-    sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
+    order_check_sources(&mut sources, from.as_ref());
     if sources.is_empty() {
         if from.is_some() {
             println!("No registered sources at or after the continuation UUID.");
@@ -1358,6 +1362,43 @@ mod tests {
         assert!(verified.contains(&identity.fingerprint.to_string()));
         assert!(verified.contains(&asset.digest.to_string()));
         assert!(!verified.contains("unverified"));
+    }
+
+    #[test]
+    fn check_continuation_is_sorted_inclusive_and_accepts_missing_boundaries() {
+        let source = |uuid: &str| Source {
+            uuid: uuid.parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 1.try_into().unwrap(),
+                owner_id: 2.try_into().unwrap(),
+                url: "https://github.com/example/extension".parse().unwrap(),
+            },
+            asset_name: "extension.zip".into(),
+            release_tag: "v1".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 3.try_into().unwrap(),
+                asset_id: 4.try_into().unwrap(),
+                digest: Sha256Digest::from_bytes([0; 32]),
+            },
+            installed: None,
+            previous: None,
+        };
+        for (boundary, expected) in [
+            (None, vec!["a@example.org", "c@example.org", "e@example.org"]),
+            (Some("c@example.org"), vec!["c@example.org", "e@example.org"]),
+            (Some("b@example.org"), vec!["c@example.org", "e@example.org"]),
+            (Some("z@example.org"), vec![]),
+        ] {
+            let mut sources = vec![
+                source("e@example.org"),
+                source("a@example.org"),
+                source("c@example.org"),
+            ];
+            let from = boundary.map(|uuid| uuid.parse().unwrap());
+            order_check_sources(&mut sources, from.as_ref());
+            let observed: Vec<_> = sources.iter().map(|source| source.uuid.as_str()).collect();
+            assert_eq!(observed, expected);
+        }
     }
 
     #[test]
