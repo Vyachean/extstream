@@ -33,9 +33,9 @@ fn command_path(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
     path.to_str()
         .filter(|value| {
             path.is_absolute()
-                && value.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-')
-                })
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
         })
         .ok_or_else(|| "Setup requires a plain absolute command path (no spaces or escapes)".into())
 }
@@ -47,13 +47,18 @@ fn executable() -> Result<PathBuf, Box<dyn std::error::Error>> {
             let candidate = directory.join("extstream");
             if command_path(&candidate).is_ok()
                 && fs::canonicalize(&candidate).is_ok_and(|resolved| resolved == current)
-                && !candidate.components().any(|part| part.as_os_str() == "Cellar")
+                && !candidate
+                    .components()
+                    .any(|part| part.as_os_str() == "Cellar")
             {
                 return Ok(candidate);
             }
         }
     }
-    if current.components().any(|part| part.as_os_str() == "Cellar") {
+    if current
+        .components()
+        .any(|part| part.as_os_str() == "Cellar")
+    {
         return Err("Put the stable Homebrew bin directory on PATH before setup".into());
     }
     command_path(&current)?;
@@ -80,7 +85,8 @@ fn inspect(path: &Path, content: &[u8]) -> Result<bool, Box<dyn std::error::Erro
         return Err(format!("Existing setup file conflicts: {}", path.display()).into());
     }
     let mut bytes = Vec::new();
-    file.take(content.len() as u64 + 1).read_to_end(&mut bytes)?;
+    file.take(content.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
     if bytes != content {
         return Err(format!("Existing setup file differs: {}", path.display()).into());
     }
@@ -133,8 +139,8 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
     let units = gnome::setup_directory(&config, Path::new("systemd/user"))?;
     let apps = gnome::setup_directory(&data, Path::new("applications"))?;
     let bus = gnome::setup_directory(&data, Path::new("dbus-1/services"))?;
-    let helper = gnome::setup_directory(&data, Path::new("extstream-notifications"))?
-        .join("handler.js");
+    let helper =
+        gnome::setup_directory(&data, Path::new("extstream-notifications"))?.join("handler.js");
     let handler = command_path(&helper)?;
     let service = format!(
         "[Unit]\nDescription=Check and deliver Extstream updates\n\n[Service]\nType=oneshot\nExecStart={exe} background-check\nTimeoutStartSec=25min\nNoNewPrivileges=yes\nUMask=0077\n"
@@ -143,9 +149,7 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
     let desktop = format!(
         "[Desktop Entry]\nType=Application\nName=Extstream\nExec=/usr/bin/gjs {handler} {exe}\nDBusActivatable=true\nNoDisplay=true\nIcon=software-update-available\n"
     );
-    let activation = format!(
-        "[D-BUS Service]\nName={APP}\nExec=/usr/bin/gjs {handler} {exe}\n"
-    );
+    let activation = format!("[D-BUS Service]\nName={APP}\nExec=/usr/bin/gjs {handler} {exe}\n");
     let files = [
         (helper.clone(), HANDLER.as_bytes()),
         (apps.join(format!("{APP}.desktop")), desktop.as_bytes()),
@@ -179,7 +183,13 @@ mod tests {
     #[test]
     fn command_paths_are_unambiguous() {
         assert!(command_path(Path::new("/home/user/.local/bin/extstream")).is_ok());
-        for path in ["relative", "/tmp/a b", "/tmp/a%h", "/tmp/a\nb", "/tmp/a;cmd"] {
+        for path in [
+            "relative",
+            "/tmp/a b",
+            "/tmp/a%h",
+            "/tmp/a\nb",
+            "/tmp/a;cmd",
+        ] {
             assert!(command_path(Path::new(path)).is_err());
         }
     }

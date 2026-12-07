@@ -241,9 +241,11 @@ pub fn setup_directory(
     base: &Path,
     relative: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if relative.is_absolute() || relative.components().any(|part| {
-        !matches!(part, Component::Normal(_))
-    }) {
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
         return Err("Invalid setup directory suffix".into());
     }
     let base = checked_directory(base, true)?;
