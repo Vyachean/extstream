@@ -38,6 +38,7 @@ Use the UUID printed by Extstream:
 | `extstream install UUID --dry-run` | Preview a new installation |
 | `extstream update [UUID]` | Deliver compatible updates from trusted sources |
 | `extstream mode UUID notify` / `auto` | Choose the update mode |
+| `extstream retrust UUID --dry-run` | Preview exceptional source re-trust after historical pin loss |
 | `extstream setup` | Configure or resume periodic updates |
 | `extstream rollback UUID --dry-run` | Preview a rollback |
 | `extstream doctor [UUID]` | Inspect GNOME or an extension |
@@ -49,7 +50,7 @@ Use the UUID printed by Extstream:
 
 - [User guide](docs/user-guide.md) — step-by-step installation, adoption, updates, rollback, recovery and upgrading Extstream itself.
 - [Background notifications](docs/background-checks.md) — optional scheduling ([service](contrib/systemd/extstream-check.service), [timer](contrib/systemd/extstream-check.timer)).
-- [CLI reference](docs/cli-contract.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
+- [CLI reference](docs/cli-contract.md) · [Exceptional source re-trust](docs/source-retrust.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
 - [For extension developers](docs/extension-publishing.md) · [Contributing](CONTRIBUTING.md).
 
 Run `extstream --help` for all commands.

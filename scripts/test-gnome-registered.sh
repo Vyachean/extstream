@@ -981,6 +981,65 @@ PY
     sha256sum -c "$HOME/native-history.sha256"
     test ! -e "$queue"
     echo "Manual unverified baseline still requires consent"
+
+    # Re-trust is deliberately exceptional. Use the real public repository,
+    # but a synthetic historical release ID in this disposable local registry.
+    # No upstream release is created, modified or deleted.
+    cp "$HOME/native-historical-registry.json" "$registry"
+    live_extstream background-reset
+    sha256sum "$registry" > "$HOME/native-retrust-present.sha256"
+    if live_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-present.log" 2>&1; then
+        echo "Unexpected re-trust with an available historical asset"
+        exit 1
+    fi
+    grep -F 'Historical asset still present or replaced' "$HOME/native-retrust-present.log"
+    sha256sum -c "$HOME/native-retrust-present.sha256"
+    python3 - "$registry" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    state = json.load(f)
+source = state["sources"][0]
+source["accepted_asset"]["release_id"] = 1
+source["installed"]["asset"] = dict(source["accepted_asset"])
+state["automatic"] = [source["uuid"]]
+with open(path, "w") as f:
+    json.dump(state, f)
+PY
+    cp "$registry" "$HOME/native-retrust-before.json"
+    sha256sum "$registry" > "$HOME/native-retrust-before.sha256"
+    live_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-preview.log"
+    grep -F 'Historical pin unavailable: ReleaseUnavailable' "$HOME/native-retrust-preview.log"
+    sha256sum -c "$HOME/native-retrust-before.sha256"
+    printf 'n\n' | live_extstream retrust "$local_update" > "$HOME/native-retrust-cancel.log"
+    grep -F 'Cancelled; source unchanged.' "$HOME/native-retrust-cancel.log"
+    sha256sum -c "$HOME/native-retrust-before.sha256"
+    if live_extstream update "$local_update" </dev/null > "$HOME/native-retrust-old-update.log" 2>&1; then
+        echo "Unexpected ordinary update with unavailable historical release"
+        exit 1
+    fi
+    grep -F 'GitHub resource not found or not public' "$HOME/native-retrust-old-update.log"
+    sha256sum -c "$HOME/native-retrust-before.sha256"
+    printf 'y\n' | live_extstream retrust "$local_update"
+    python3 - "$HOME/native-retrust-before.json" "$registry" <<'PY'
+import json, sys
+before, after = (json.load(open(path)) for path in sys.argv[1:])
+old, new = before["sources"][0], after["sources"][0]
+for key in ["uuid", "repository", "asset_name", "installed", "previous"]:
+    assert old.get(key) == new.get(key), key
+assert old["accepted_asset"] != new["accepted_asset"]
+assert old["release_tag"] != new["release_tag"]
+assert not after.get("automatic")
+assert not after.get("deliveries")
+PY
+    sha256sum -c "$HOME/native-history.sha256"
+    test ! -e "$queue"
+    sha256sum "$registry" > "$HOME/native-retrust-after.sha256"
+    printf 'n\n' | live_extstream update "$local_update" > "$HOME/native-retrust-update.log"
+    grep -F 'Cancelled; no files or tracking state changed.' "$HOME/native-retrust-update.log"
+    sha256sum -c "$HOME/native-retrust-after.sha256"
+    test ! -e "$queue"
+    echo "Real missing-release response: re-trust preview, refusal, cancellation and explicit pin-only approval passed"
     mv "$installed" "$HOME/native-historical-preserved"
     mv "$HOME/native-latest-saved" "$installed"
     cp "$HOME/native-original-registry.json" "$registry"

@@ -318,7 +318,7 @@ jobs:
             release_flags+=(--prerelease)
             title="$title (preview)"
           fi
-          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft "${release_flags[@]}" --title "$title" --notes "Source commit: $SOURCE_SHA. Verify SHA256SUMS before manual installation. See https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/README.md and https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/docs/compatibility.md for tested host prerequisites and limitations. Extension file changes require explicit consent and a supported offline session; no automatic installation or activation."
+          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft "${release_flags[@]}" --title "$title" --notes "Source commit: $SOURCE_SHA. Verify SHA256SUMS before manual installation. See https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/README.md and https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/docs/compatibility.md for tested host prerequisites and limitations. In supported GNOME Wayland sessions, verified updates use native pending delivery after manual or explicit per-source authorization. Legacy offline operations retain their session gates. GNOME owns ingestion; no new native rollback backup or automatic activation."
           gh release edit "$tag" --draft=false
 
   homebrew:
@@ -372,5 +372,5 @@ jobs:
             git push origin "HEAD:refs/heads/$branch"
           fi
           if [[ -z "$existing_pr" ]]; then
-            gh pr create --base main --head "$branch" --title "release: Homebrew formula for v$VERSION" --body "Generated from the exact published archives. Verify both asset hashes and run Homebrew installation/upgrade smoke tests before squash merge. Use the release-specific compatibility and safety documentation; no automatic extension installation."
+            gh pr create --base main --head "$branch" --title "release: Homebrew formula for v$VERSION" --body "Generated from the exact published archives. Verify both asset hashes and run Homebrew installation/upgrade smoke tests before squash merge. Use the release-specific compatibility and safety documentation; Homebrew upgrades the Extstream binary, not extension files."
           fi
