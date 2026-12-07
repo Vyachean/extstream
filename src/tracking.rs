@@ -330,7 +330,10 @@ fn retrust_target(
 ) -> Result<Source, Box<dyn std::error::Error>> {
     let result = checker.check(source)?;
     if result.status != github::CheckStatus::NewerTag {
-        return Err("Re-trust requires an unambiguous newer stable release from the unchanged source".into());
+        return Err(
+            "Re-trust requires an unambiguous newer stable release from the unchanged source"
+                .into(),
+        );
     }
     let mut target = source.clone();
     target.release_tag = result.latest_tag.ok_or("Missing candidate tag")?;
@@ -377,21 +380,36 @@ pub(super) fn retrust_source(
         || registry.pending_intent()?.is_some()
         || registry.pending_delivery(&uuid)?.is_some()
     {
-        return Err("Re-trust requires a recorded installation with no pending transaction or delivery".into());
+        return Err(
+            "Re-trust requires a recorded installation with no pending transaction or delivery"
+                .into(),
+        );
     }
     verify_retrust_installation(&source)?;
     let mut checker = github::Checker::new();
     let evidence = checker.missing_pin(&source)?;
     let target = retrust_target(&mut checker, &source)?;
     let (verified, _) = checker.download_pin(&target, major)?;
-    println!("Source: {} (repository {}, owner {})",
-        source.repository.url, source.repository.repository_id, source.repository.owner_id);
+    println!(
+        "Source: {} (repository {}, owner {})",
+        source.repository.url, source.repository.repository_id, source.repository.owner_id
+    );
     println!("Historical pin unavailable: {evidence:?}");
-    println!("Old: {:?}, SHA-256 {}", source.release_tag, source.accepted_asset.digest);
-    println!("New: {:?}, SHA-256 {}", target.release_tag, target.accepted_asset.digest);
+    println!(
+        "Old: {:?}, SHA-256 {}",
+        source.release_tag, source.accepted_asset.digest
+    );
+    println!(
+        "New: {:?}, SHA-256 {}",
+        target.release_tag, target.accepted_asset.digest
+    );
     super::mutation::print_release_notes(verified.notes.as_deref());
-    println!("Only the source pin changes. Existing installed and backup identities are preserved; automatic updates and old notification actions will be revoked.");
-    println!("A subsequent manual update requires confirmation; no extension is installed by re-trust.");
+    println!(
+        "Only the source pin changes. Existing installed and backup identities are preserved; automatic updates and old notification actions will be revoked."
+    );
+    println!(
+        "A subsequent manual update requires confirmation; no extension is installed by re-trust."
+    );
     if dry_run {
         println!("Dry run; source unchanged.");
         return Ok(());
