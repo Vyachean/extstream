@@ -260,7 +260,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         gnome::InstalledStatus::Matches => {
             println!("Already managed: {uuid}. Use update to look for updates.");
             if graphical && !dry_run {
-                super::setup::configure(false)?;
+                super::setup::configure(super::setup::SetupMode::Install)?;
             }
             return Ok(());
         }
@@ -365,7 +365,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         "Update mode: {}.",
         if automatic { "auto" } else { "notify" }
     );
-    if graphical && let Err(error) = super::setup::configure(false) {
+    if graphical && let Err(error) = super::setup::configure(super::setup::SetupMode::Install) {
         eprintln!("Extension delivered, but update scheduling is not configured: {error}");
         eprintln!("Run extstream setup to complete scheduling.");
     }

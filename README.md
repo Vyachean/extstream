@@ -39,6 +39,7 @@ Use the UUID printed by Extstream:
 | `extstream update [UUID]` | Deliver compatible updates from trusted sources |
 | `extstream mode UUID notify` / `auto` | Choose the update mode |
 | `extstream setup` | Configure or resume periodic updates |
+| `extstream setup --migrate` | Refresh known integration files without enabling or starting the timer |
 | `extstream rollback UUID --dry-run` | Preview a rollback |
 | `extstream doctor [UUID]` | Inspect GNOME or an extension |
 | `extstream remove UUID` | Stop tracking; keep extension files |

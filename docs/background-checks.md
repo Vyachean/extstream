@@ -15,6 +15,12 @@ Use the UUID printed by `extstream list`. In `notify` mode, click **Update** on 
 
 Setup requires GNOME 51 Wayland, the normal systemd user manager and user bus, trusted non-overlapping XDG paths, and the host GJS, systemctl and D-Bus tools. Native delivery also requires GNOME installation policy to allow updates and an available GNOME Extensions or Extension Manager desktop entry. Use a stable executable path on PATH (not a versioned Homebrew Cellar path); generated command paths cannot contain spaces or escapes. Setup preserves unknown files and drop-ins. An explicit setup enables or resumes the timer; repeated automatic setup preserves an existing pause.
 
+## Upgrade existing integration
+
+After upgrading the executable from v1.0.0, run `extstream setup --migrate` in the supported GNOME session. It replaces only the exact published legacy service (with the current stable executable path), accepts the exact unchanged timer, and installs missing notification files. It never enables or starts a timer, even if the timer file had to be created. Existing enabled/active states, custom drop-ins, source pins, local permissions and extension files are preserved; old read-only registration is not automatic delivery consent. Repeating the command is safe for the same templates.
+
+A customized service, timer or notification file is a conflict, not permission to overwrite it. Inspect the reported path, preserve your changes, and move the customization to a drop-in or reconcile it manually before retrying. Exact known older templates must be added to the migration policy before changing shipped templates in a future release. Setup publishes files individually; if interrupted, rerun the same command to complete recognized missing files. Package upgrades do not automatically invoke setup. Use ordinary `extstream setup` only when you intend to enable/resume scheduling.
+
 ## Status, pause and resume
 
 ```sh

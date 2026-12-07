@@ -567,7 +567,83 @@ PY
     test -f "$XDG_DATA_HOME/extstream-notifications/handler.js"
     systemctl --user is-enabled extstream-check.timer
     systemctl --user is-active extstream-check.timer
+
+    # Simulate the actual v1.0.0 integration files: only the legacy
+    # service/timer existed, and the user may have a custom drop-in.
+    migration_units="$XDG_CONFIG_HOME/systemd/user"
+    migration_registry="$XDG_STATE_HOME/extstream/state.json"
+    sha256sum "$migration_registry" > "$HOME/native-migration-registry.sha256"
+    cp "$migration_units/extstream-check.service" "$HOME/native-current-service"
+    cp "$migration_units/extstream-check.timer" "$HOME/native-current-timer"
+    mkdir -p "$migration_units/extstream-check.service.d"
+    printf '# User-owned fixture drop-in\n' > "$migration_units/extstream-check.service.d/user.conf"
+    sha256sum "$migration_units/extstream-check.service.d/user.conf" > "$HOME/native-migration-dropin.sha256"
+    seed_legacy_setup() {
+        cat > "$migration_units/extstream-check.service" <<UNIT
+[Unit]
+Description=Check Extstream sources for release candidates
+
+[Service]
+Type=oneshot
+ExecStart=$action_bin/extstream background-check
+TimeoutStartSec=25min
+NoNewPrivileges=yes
+UMask=0077
+UNIT
+        rm "$XDG_DATA_HOME/applications/$app_id.desktop" "$service_descriptor" \
+            "$XDG_DATA_HOME/extstream-notifications/handler.js"
+        systemctl --user daemon-reload
+    }
+    check_migration_files() {
+        cmp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+        cmp "$HOME/native-current-timer" "$migration_units/extstream-check.timer"
+        cmp "$HOME/native-action-service.original" "$service_descriptor"
+        test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
+        test -f "$XDG_DATA_HOME/extstream-notifications/handler.js"
+        sha256sum -c "$HOME/native-migration-registry.sha256"
+        sha256sum -c "$HOME/native-migration-dropin.sha256"
+        "$HOME/extstream" list | grep -F 'Update mode: notify'
+    }
+    seed_legacy_setup
+    "$HOME/extstream" setup --migrate
+    check_migration_files
+    systemctl --user is-enabled extstream-check.timer
+    systemctl --user is-active extstream-check.timer
+    echo "Legacy setup migration preserved enabled active timer and source permissions"
+
     systemctl --user disable --now extstream-check.timer
+    systemctl --user stop extstream-check.service
+    seed_legacy_setup
+    "$HOME/extstream" setup --migrate
+    check_migration_files
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    "$HOME/extstream" setup --migrate
+    check_migration_files
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+
+    # An unknown service must block the entire publication preflight,
+    # leaving missing integration files missing and custom files intact.
+    seed_legacy_setup
+    printf '\n# User modification\n' >> "$migration_units/extstream-check.service"
+    sha256sum "$migration_units/extstream-check.service" > "$HOME/native-migration-custom.sha256"
+    if "$HOME/extstream" setup --migrate; then
+        echo "Unexpected migration of customized legacy service"
+        exit 1
+    fi
+    sha256sum -c "$HOME/native-migration-custom.sha256"
+    sha256sum -c "$HOME/native-migration-registry.sha256"
+    test ! -e "$service_descriptor"
+    test ! -e "$XDG_DATA_HOME/applications/$app_id.desktop"
+    test ! -e "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    cp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+    "$HOME/extstream" setup --migrate
+    check_migration_files
+    rm "$migration_units/extstream-check.service.d/user.conf"
+    rmdir "$migration_units/extstream-check.service.d"
+    echo "Paused migration is idempotent and customized files are preserved"
     "$HOME/extstream" setup
     systemctl --user is-active extstream-check.timer
     systemctl --user disable --now extstream-check.timer

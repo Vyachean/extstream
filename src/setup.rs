@@ -12,6 +12,25 @@ const APP: &str = gnome::UPDATE_APP;
 const SERVICE: &str = "extstream-check.service";
 const TIMER: &str = "extstream-check.timer";
 const HANDLER: &str = include_str!("notification-handler.js");
+// Immutable published v1.0.0 template, independent of future examples.
+const LEGACY_SERVICE_V1: &str = include_str!("setup-templates/v1.0.0.service");
+
+#[derive(Clone, Copy)]
+pub(super) enum SetupMode {
+    Install,
+    Resume,
+    Migrate,
+}
+
+impl SetupMode {
+    fn enable_timer(self, existing_timer: bool) -> bool {
+        match self {
+            Self::Install => !existing_timer,
+            Self::Resume => true,
+            Self::Migrate => false,
+        }
+    }
+}
 
 fn xdg(key: &str, fallback: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     std::env::var_os(key)
@@ -165,9 +184,9 @@ fn systemctl(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Explicit setup resumes a stopped timer. Automatic setup after installation
-/// enables only a newly created timer; do not undo an existing user's pause.
-pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// Explicit setup resumes a stopped timer. Installation enables only a
+/// newly created timer. Migration never enables or starts a timer.
+pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::graphical_major()? != 51 {
         return Err("Update scheduling currently requires GNOME 51 Wayland".into());
     }
@@ -203,8 +222,7 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
     ];
     // Migrate only the exact v1.0 example, using the stable executable
     // already established above. Retain custom files and drop-ins.
-    let old_service = include_str!("../contrib/systemd/extstream-check.service")
-        .replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
+    let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
     let service_path = units.join(SERVICE);
     let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
     for (path, content) in &files {
@@ -220,11 +238,11 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
     }
     systemctl(&["daemon-reload"])?;
     gnome::reload_notification_registration()?;
-    if explicit || !existing_timer {
+    if mode.enable_timer(existing_timer) {
         systemctl(&["enable", "--now", TIMER])?;
         println!("Periodic updates configured.");
     } else {
-        println!("Periodic update setup already exists; timer state unchanged.");
+        println!("Periodic update integration configured; timer enablement and start state unchanged.");
     }
     Ok(())
 }
@@ -248,7 +266,7 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
         let file = root.join("extstream-check.service");
-        let old = include_str!("../contrib/systemd/extstream-check.service").as_bytes();
+        let old = LEGACY_SERVICE_V1.as_bytes();
         let new = b"new known service";
         install_file(&file, old, None).unwrap();
         install_file(&file, new, Some(old)).unwrap();
@@ -258,6 +276,15 @@ mod tests {
         assert!(install_file(&file, new, Some(old)).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"custom user service");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn migration_never_enables_or_resumes_timer() {
+        for exists in [false, true] {
+            assert!(!SetupMode::Migrate.enable_timer(exists));
+            assert!(SetupMode::Resume.enable_timer(exists));
+            assert_eq!(SetupMode::Install.enable_timer(exists), !exists);
+        }
     }
 
     #[test]
