@@ -15,7 +15,8 @@ use crate::source::ExtensionUuid;
 use crate::state::InstalledIdentity;
 
 use super::{
-    CatalogError, CatalogStatus, DiagnosticError, RunningExtension, catalog_status, running_extension,
+    CatalogError, CatalogStatus, DiagnosticError, RunningExtension, catalog_status,
+    running_extension,
 };
 
 const MAX_METADATA: u64 = 64 * 1024;

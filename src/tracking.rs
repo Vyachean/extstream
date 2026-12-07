@@ -140,7 +140,10 @@ fn require_catalog_absence(uuid: &ExtensionUuid) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-pub(super) fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn add_source(
+    url: &OsStr,
+    major: Option<&OsStr>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
     let writer = Registry::open_default_write()?;
     let major = registration_major(major)?;
@@ -279,7 +282,10 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub(super) fn remove_source(uuid: &OsStr, backup_moved: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn remove_source(
+    uuid: &OsStr,
+    backup_moved: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
     let registry = Registry::open_default_write()?;
     if backup_moved {

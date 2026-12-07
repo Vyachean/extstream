@@ -19,7 +19,9 @@ mod tracking;
 use checks::{background_check, background_reset, check_sources};
 use diagnostics::{catalog_status, doctor};
 use mutation::{install_source, recover_source, rollback_source};
-use tracking::{add_source, adopt_source, export_sources, import_sources, list_sources, remove_source};
+use tracking::{
+    add_source, adopt_source, export_sources, import_sources, list_sources, remove_source,
+};
 
 const USAGE: &str = "\
 Usage:

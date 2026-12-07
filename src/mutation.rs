@@ -143,7 +143,10 @@ fn print_release_notes(notes: Option<&str>) {
     }
 }
 
-pub(super) fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn rollback_source(
+    uuid: &OsStr,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
     let major = operation_major(dry_run)?;
     let registry = if dry_run {
