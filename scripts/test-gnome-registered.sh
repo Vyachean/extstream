@@ -1000,7 +1000,8 @@ path = sys.argv[1]
 with open(path) as f:
     state = json.load(f)
 source = state["sources"][0]
-source["accepted_asset"]["release_id"] = 1
+# Far outside the observed release ID range; valid JSON integer/u64.
+source["accepted_asset"]["release_id"] = 9007199254740991
 source["installed"]["asset"] = dict(source["accepted_asset"])
 state["automatic"] = [source["uuid"]]
 with open(path, "w") as f:
@@ -1008,19 +1009,26 @@ with open(path, "w") as f:
 PY
     cp "$registry" "$HOME/native-retrust-before.json"
     sha256sum "$registry" > "$HOME/native-retrust-before.sha256"
-    live_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-preview.log"
+    # The installation-scoped Actions token can return 403 for nonexistent
+    # release IDs in a different repository. Do not reinterpret that as 404.
+    # Exercise the public endpoint anonymously for this bounded scenario
+    # (47 API calls on the expected path, below the anonymous hourly quota).
+    public_extstream() {
+        env -u EXTSTREAM_GITHUB_TOKEN "$HOME/extstream" "$@"
+    }
+    public_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-preview.log"
     grep -F 'Historical pin unavailable: ReleaseUnavailable' "$HOME/native-retrust-preview.log"
     sha256sum -c "$HOME/native-retrust-before.sha256"
-    printf 'n\n' | live_extstream retrust "$local_update" > "$HOME/native-retrust-cancel.log"
+    printf 'n\n' | public_extstream retrust "$local_update" > "$HOME/native-retrust-cancel.log"
     grep -F 'Cancelled; source unchanged.' "$HOME/native-retrust-cancel.log"
     sha256sum -c "$HOME/native-retrust-before.sha256"
-    if live_extstream update "$local_update" </dev/null > "$HOME/native-retrust-old-update.log" 2>&1; then
+    if public_extstream update "$local_update" </dev/null > "$HOME/native-retrust-old-update.log" 2>&1; then
         echo "Unexpected ordinary update with unavailable historical release"
         exit 1
     fi
     grep -F 'GitHub resource not found or not public' "$HOME/native-retrust-old-update.log"
     sha256sum -c "$HOME/native-retrust-before.sha256"
-    printf 'y\n' | live_extstream retrust "$local_update"
+    printf 'y\n' | public_extstream retrust "$local_update"
     python3 - "$HOME/native-retrust-before.json" "$registry" <<'PY'
 import json, sys
 before, after = (json.load(open(path)) for path in sys.argv[1:])
