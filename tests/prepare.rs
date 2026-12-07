@@ -365,7 +365,8 @@ fn host_native_delivery_fingerprint() {
             )
             .unwrap();
             // Model a retained legacy backup whose bytes match v2 but
-            // whose safe directory modes match GNOME's recreated tree.
+            // whose safe directory modes differ from the prepared tree.
+            // Shell's actual modes are observed, not assumed to be 0755.
             let backup = layout.previous(&uuid);
             assert!(
                 std::process::Command::new("/usr/bin/cp")
@@ -561,14 +562,17 @@ fn host_native_delivery_fingerprint() {
             assert_eq!(installed.previous, record.before.previous);
             let backup = layout.previous(&uuid);
             let backup_hash = Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap());
-            assert_eq!(backup_hash, exact);
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_delivery(&backup).unwrap()),
+                delivered
+            );
             assert_eq!(installed.previous.unwrap().fingerprint, backup_hash);
             assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             drop(guard);
             assert!(registry.remove(&uuid).is_err());
             fs::rename(&backup, home.join("native-legacy-backup-preserved")).unwrap();
             registry.remove_after_backup_moved(&uuid).unwrap();
-            println!("Native reconciliation retained an identical legacy backup");
+            println!("Native reconciliation retained the legacy backup with matching delivered contents");
             println!("Native delivery verified despite recreated directory modes");
         }
         phase => panic!("Unexpected native delivery fixture phase {phase}"),
