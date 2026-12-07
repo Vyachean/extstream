@@ -38,9 +38,160 @@ fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
 if [[ "$phase" == before ]]; then
     mkdir -p "$fixture"
     printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
+    # Only the disposable in-tree sentinel uses virtual pointer input.
+    # The production application never loads this helper or uses Shell APIs.
+    touch "$HOME/native-ui-enabled"
     cat > "$fixture/extension.js" <<'JS'
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-export default class Fixture extends Extension { enable() {} disable() {} }
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+const home = GLib.get_home_dir();
+const marker = home + '/native-ui-enabled';
+const request = home + '/native-ui-request';
+const result = home + '/native-ui-result';
+const expectedTitle = 'Extension update available';
+const expectedBody = 'transcode-appsearch@vyachean.github.io: ';
+
+export default class Fixture extends Extension {
+    enable() {
+        if (!GLib.file_test(marker, GLib.FileTest.EXISTS))
+            return;
+        const seat = global.stage.context.get_backend().get_default_seat();
+        this._pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+        this._operation = null;
+        this._pressed = false;
+        this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            try {
+                this._step();
+            } catch (error) {
+                this._finish('error: ' + error.message);
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    disable() {
+        if (this._timer) {
+            GLib.source_remove(this._timer);
+            this._timer = 0;
+        }
+        this._release();
+        this._pointer?.run_dispose();
+        this._pointer = null;
+        this._operation = null;
+    }
+
+    _release() {
+        if (this._pressed) {
+            this._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.RELEASED);
+            this._pressed = false;
+        }
+    }
+
+    _finish(message) {
+        this._release();
+        this._operation = null;
+        GLib.file_set_contents(result, message + '\n');
+    }
+
+    _move(x, y) {
+        this._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+    }
+
+    _center(actor) {
+        if (!actor?.mapped)
+            return null;
+        const [x, y] = actor.get_transformed_position();
+        const [w, h] = actor.get_transformed_size();
+        if (w < 2 || h < 2)
+            return null;
+        return [Math.floor(x + w / 2), Math.floor(y + h / 2)];
+    }
+
+    _step() {
+        if (!this._operation) {
+            if (!GLib.file_test(request, GLib.FileTest.EXISTS))
+                return;
+            const [ok, bytes] = GLib.file_get_contents(request);
+            GLib.unlink(request);
+            const operation = new TextDecoder().decode(bytes).trim();
+            if (!ok || !['dismiss', 'update'].includes(operation))
+                throw new Error('Unexpected UI fixture request');
+            this._operation = operation;
+            this._started = GLib.get_monotonic_time();
+            this._phase = 'banner';
+            // Leave the banner area before the notification appears.
+            this._move(10, 600);
+            return;
+        }
+        if (GLib.get_monotonic_time() - this._started > 25_000_000)
+            throw new Error('Timed out in phase ' + this._phase);
+
+        if (this._phase === 'release') {
+            this._release();
+            if (this._operation === 'update')
+                this._finish('Update pointer click sent');
+            else
+                this._phase = 'dismissed';
+            return;
+        }
+        if (this._phase === 'dismissed') {
+            if (this._dismissReason !== null) {
+                // GNOME's NotificationDestroyedReason.DISMISSED is 2.
+                if (this._dismissReason !== 2)
+                    throw new Error('Notification destruction reason ' + this._dismissReason);
+                this._finish('Notification dismissed by pointer click');
+            }
+            return;
+        }
+
+        // Read actual actors in the disposable GNOME 51 fixture, never
+        // invoke an actor's clicked signal or notification action directly.
+        const banner = Main.messageTray._banner;
+        if (!banner?.notification || banner.title !== expectedTitle ||
+            !banner.body?.startsWith(expectedBody) ||
+            Main.messageTray._notificationState !== 2)
+            return;
+        if (this._phase === 'banner') {
+            const point = this._center(banner);
+            if (point) {
+                this._move(...point);
+                this._phase = 'button';
+            }
+            return;
+        }
+        const button = this._operation === 'dismiss'
+            ? banner._header.closeButton
+            : banner._buttonBox?.get_children().find(actor => actor.label === 'Update');
+        const point = this._center(button);
+        if (!point)
+            return;
+        const [x, y] = point;
+        const [px, py] = global.get_pointer();
+        if (Math.abs(px - x) > 1 || Math.abs(py - y) > 1) {
+            this._move(x, y);
+            return;
+        }
+        // Require the button to be the actual reactive hit target (or its
+        // child); do not accidentally click the surrounding notification.
+        let hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+        while (hit && hit !== button)
+            hit = hit.get_parent();
+        if (hit !== button)
+            return;
+        if (this._operation === 'dismiss') {
+            this._dismissReason = null;
+            banner.notification.connect('destroy', (_notification, reason) => {
+                this._dismissReason = reason;
+            });
+        }
+        this._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED);
+        this._pressed = true;
+        this._phase = 'release';
+    }
+}
 JS
     cat > "$fixture/prefs.js" <<'JS'
 import Adw from 'gi://Adw';
@@ -127,6 +278,10 @@ cleanup() {
     wait "$shell_pid" 2>/dev/null || true
     cat "$HOME/registered-shell.log"
     if ((status != 0)); then
+        if [[ -f "$HOME/native-ui-result" ]]; then
+            printf '\n--- Native notification UI fixture ---\n'
+            cat "$HOME/native-ui-result"
+        fi
         if [[ -f "$HOME/native-gjs-probe.log" ]]; then
             printf '\n--- Direct GJS probe ---\n'
             cat "$HOME/native-gjs-probe.log"
@@ -379,16 +534,57 @@ PY
         find "$installed" -type f -print0 | sort -z | xargs -0 sha256sum
     }
     historical_snapshot > "$HOME/native-history.sha256"
+    # Ask the sentinel to drive the actual rendered notification via
+    # compositor pointer motion and button press/release. A bounded wait
+    # fails the fixture if GNOME never shows the expected button.
+    arm_ui() {
+        rm -f "$HOME/native-ui-result"
+        printf '%s\n' "$1" > "$HOME/native-ui-request.tmp"
+        mv "$HOME/native-ui-request.tmp" "$HOME/native-ui-request"
+        for ((attempt=0; attempt<30; attempt++)); do
+            if test ! -e "$HOME/native-ui-request"; then
+                return 0
+            fi
+            sleep 0.1
+        done
+        echo "UI fixture did not acknowledge request"
+        return 1
+    }
+    await_ui() {
+        for ((attempt=0; attempt<30; attempt++)); do
+            if test -f "$HOME/native-ui-result"; then
+                cat "$HOME/native-ui-result"
+                grep -Fx "$1" "$HOME/native-ui-result"
+                return
+            fi
+            sleep 1
+        done
+        echo "UI fixture did not report a result"
+        return 1
+    }
     live_extstream background-reset
+    arm_ui dismiss
     live_extstream background-check
     test ! -e "$queue"
-    action_token="$(python3 - "$background" "$local_update" <<'PY'
+    sha256sum "$registry" "$background" > "$HOME/native-dismiss.sha256"
+    await_ui 'Notification dismissed by pointer click'
+    # Dismissal must not deliver a package, mutate state or start the action.
+    sleep 2
+    sha256sum -c "$HOME/native-dismiss.sha256"
+    sha256sum -c "$HOME/native-history.sha256"
+    test ! -e "$queue"
+    busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+        python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'
+    echo "Real GNOME notification dismissal preserved registry, background state and installed files"
+    read_action_token() {
+        python3 - "$background" "$local_update" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 assert len(data["actions"]) == 1 and data["actions"][0]["uuid"] == sys.argv[2]
 print(data["actions"][0]["token"])
 PY
-)"
+    }
+    action_token="$(read_action_token)"
     # Test-only scoped read credential for the actual installed GJS handler.
     # Do not put the credential into the compositor, manager environment,
     # notification target, service descriptor or diagnostic output.
@@ -456,10 +652,18 @@ SH
     mv "$HOME/native-action.log" "$HOME/native-probe-child.log"
     busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
         python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'
-    echo "Direct handler probe refused unknown token and exited; testing real D-Bus activation"
+    echo "Direct handler probe refused unknown token and exited; testing real GNOME pointer activation"
 
-    gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
-        --method org.freedesktop.Application.ActivateAction update "[<'$action_token'>]" "{}"
+    # Re-notify after the dismissed candidate and unknown-token probe. The
+    # production checker generates a fresh action; no direct activation
+    # call is made for the valid candidate.
+    dismissed_token="$action_token"
+    live_extstream background-reset
+    arm_ui update
+    live_extstream background-check
+    action_token="$(read_action_token)"
+    test "$action_token" != "$dismissed_token"
+    await_ui 'Update pointer click sent'
     ready=false
     for ((attempt=0; attempt<90; attempt++)); do
         if test -f "$queue/metadata.json" &&
@@ -493,7 +697,8 @@ PY
         exit 1
     fi
     "$HOME/extstream" update "$local_update"
-    echo "Valid notification action delivered exact release; replay refused"
+    echo "Real GNOME Update pointer click delivered exact release; replay refused"
+    rm "$HOME/native-ui-enabled" "$HOME/native-ui-result"
     mv "$queue" "$HOME/native-notify-delivered"
 
     # Reset only the disposable registry to the same verified old baseline.
