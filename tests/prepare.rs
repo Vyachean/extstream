@@ -791,12 +791,17 @@ fn host_native_mover_failure() {
                 registry.pending_delivery(&uuid).unwrap(),
                 Some(record.clone())
             );
-            assert_eq!(fingerprint_installed(&layout.destination).unwrap(), observed);
+            assert_eq!(
+                fingerprint_installed(&layout.destination).unwrap(),
+                observed
+            );
             assert_eq!(
                 Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap()),
                 record.candidate
             );
-            println!("Actual failed GNOME move: conflict retained without modifying surviving trees");
+            println!(
+                "Actual failed GNOME move: conflict retained without modifying surviving trees"
+            );
         }
         phase => panic!("Unexpected native mover fixture phase {phase}"),
     }
