@@ -121,7 +121,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         }
     }
     let waiting = registry.pending_deliveries()?;
-    state.prune_delivery_warnings(&waiting);
+    let warnings_pruned = state.prune_delivery_warnings(&waiting);
     warnings.retain(|record| waiting.contains(record));
     if !warnings.is_empty() {
         match gnome::notify_delivery_conflicts(warnings.len()) {
@@ -129,13 +129,14 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
                 for record in &warnings {
                     state.acknowledge_delivery_warning(record)?;
                 }
+                println!("Desktop notification acknowledged delivery conflicts.");
             }
             Err(error) => eprintln!("Cannot report delivery conflicts on desktop: {error}"),
         }
     }
     // Persist rotation and acknowledged warnings even if the network phase
     // subsequently fails; a later tick can retry unacknowledged warnings.
-    if reconciled {
+    if reconciled || warnings_pruned {
         session.save(&state)?;
     }
     let sources = registry.list()?;
@@ -147,7 +148,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
             .any(|record| record.before.uuid == source.uuid)
     });
     if due.is_empty() && !sources.is_empty() {
-        if pruned || reconciled {
+        if pruned {
             session.save(&state)?;
         }
         println!("No background checks due or checks deferred; no network requests.");

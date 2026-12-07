@@ -329,7 +329,7 @@ fn host_native_delivery_fingerprint() {
                     },
                 )
                 .unwrap();
-            let source = registry.list().unwrap().pop().unwrap();
+            let mut source = registry.list().unwrap().pop().unwrap();
             assert!(registry.set_automatic_updates(&source, true).is_err());
             // Emulate an older development registry which allowed this
             // permission. Abandonment must still revoke it without deleting
@@ -337,7 +337,7 @@ fn host_native_delivery_fingerprint() {
             let state_file = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap())
                 .join("extstream/state.json");
             fs::write(
-                state_file,
+                &state_file,
                 serde_json::to_vec(&serde_json::json!({
                     "version": 1, "sources": [&source], "automatic": [&uuid]
                 }))
@@ -362,6 +362,44 @@ fn host_native_delivery_fingerprint() {
                 51,
                 &layout.staging(&uuid),
                 pending.parent().unwrap(),
+            )
+            .unwrap();
+            // Model a retained legacy backup whose bytes match v2 but
+            // whose safe directory modes match GNOME's recreated tree.
+            let backup = layout.previous(&uuid);
+            assert!(
+                std::process::Command::new("/usr/bin/cp")
+                    .arg("-a")
+                    .arg(&package.candidate)
+                    .arg(&backup)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new("/usr/bin/find")
+                    .arg(&backup)
+                    .args(["-type", "d", "-exec", "/usr/bin/chmod", "0755", "{}", "+"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let backup_hash = Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap());
+            assert_ne!(backup_hash, Sha256Digest::from_bytes(package.fingerprint));
+            assert_ne!(backup_hash, old);
+            source.previous = Some(InstalledIdentity {
+                path: layout.destination.clone(),
+                fingerprint: backup_hash,
+                asset: Some(target.accepted_asset),
+            });
+            target.previous = source.previous.clone();
+            // Disposable test state only; no production raw state writes.
+            fs::write(
+                &state_file,
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "sources": [&source], "automatic": [&uuid]
+                }))
+                .unwrap(),
             )
             .unwrap();
             let record = PendingDelivery {
@@ -520,9 +558,17 @@ fn host_native_delivery_fingerprint() {
             let installed = registry.list().unwrap().pop().unwrap();
             assert_eq!(installed.release_tag, "v2");
             assert_eq!(installed.installed.unwrap().fingerprint, exact);
+            assert_eq!(installed.previous, record.before.previous);
+            let backup = layout.previous(&uuid);
+            let backup_hash = Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap());
+            assert_eq!(backup_hash, exact);
+            assert_eq!(installed.previous.unwrap().fingerprint, backup_hash);
             assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             drop(guard);
-            registry.remove(&uuid).unwrap();
+            assert!(registry.remove(&uuid).is_err());
+            fs::rename(&backup, home.join("native-legacy-backup-preserved")).unwrap();
+            registry.remove_after_backup_moved(&uuid).unwrap();
+            println!("Native reconciliation retained an identical legacy backup");
             println!("Native delivery verified despite recreated directory modes");
         }
         phase => panic!("Unexpected native delivery fixture phase {phase}"),

@@ -285,10 +285,11 @@ impl BackgroundState {
         self.delivery_warnings.retain(|entry| &entry.uuid != uuid);
     }
 
-    pub fn prune_delivery_warnings(&mut self, records: &[crate::state::PendingDelivery]) {
-        self.delivery_warnings.retain(|entry| {
-            records.iter().any(|record| record.before.uuid == entry.uuid)
-        });
+    pub fn prune_delivery_warnings(&mut self, records: &[crate::state::PendingDelivery]) -> bool {
+        let before = self.delivery_warnings.len();
+        self.delivery_warnings
+            .retain(|entry| records.iter().any(|record| record.before.uuid == entry.uuid));
+        self.delivery_warnings.len() != before
     }
 
     /// Prune forgotten sources even when no remaining source is due.

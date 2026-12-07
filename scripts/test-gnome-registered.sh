@@ -525,6 +525,34 @@ PY
     test ! -e "$native_pending"
     XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=before \
         "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    # Exercise the real background CLI with no network-eligible source.
+    # A missing queue with an unchanged old tree must fail the oneshot
+    # and notify once; restored exact pending state must succeed.
+    native_state="$HOME/native-delivery-state"
+    native_registry="$native_state/extstream/state.json"
+    sha256sum "$native_registry" > "$HOME/native-conflict-state.sha256"
+    mv "$native_pending" "$HOME/native-conflict-queue"
+    for attempt in first second; do
+        if XDG_STATE_HOME="$native_state" "$HOME/extstream" background-check > "$HOME/native-conflict-$attempt.log" 2>&1; then
+            echo "Unexpected successful reconciliation of a missing queue"
+            exit 1
+        fi
+        grep -F 'Native delivery reconciliation incomplete' "$HOME/native-conflict-$attempt.log"
+        sha256sum -c "$HOME/native-conflict-state.sha256"
+    done
+    grep -F 'Desktop notification acknowledged delivery conflicts.' "$HOME/native-conflict-first.log"
+    if grep -F 'Desktop notification acknowledged delivery conflicts.' "$HOME/native-conflict-second.log"; then
+        echo "Duplicate acknowledged conflict notification"
+        exit 1
+    fi
+    mv "$HOME/native-conflict-queue" "$native_pending"
+    XDG_STATE_HOME="$native_state" "$HOME/extstream" background-check
+    sha256sum -c "$HOME/native-conflict-state.sha256"
+    python3 - "$native_state/extstream/background.json" <<'PY'
+import json, sys
+assert not json.load(open(sys.argv[1])).get("delivery_warnings")
+PY
+    echo "Background conflict fails without network, deduplicates warning, and recovers when pending restored"
     python3 - "$fixture/metadata.json" <<'PY'
 import json, sys
 assert json.load(open(sys.argv[1]))["version"] == 1
