@@ -139,6 +139,10 @@ struct Data {
     sources: Vec<Source>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deliveries: Vec<PendingDelivery>,
+    // Local-only permission. Never exported, inherited on re-registration,
+    // or inferred from the read-only/manual consent of existing versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automatic: Vec<ExtensionUuid>,
 }
 
 impl Data {
@@ -147,6 +151,7 @@ impl Data {
             version: SCHEMA,
             sources: Vec::new(),
             deliveries: Vec::new(),
+            automatic: Vec::new(),
         }
     }
 
@@ -194,6 +199,12 @@ impl Data {
                 })
             }) {
                 return Err(StateError::Invalid("Invalid previous tree identity"));
+            }
+        }
+        let mut automatic = HashSet::new();
+        for uuid in &self.automatic {
+            if !automatic.insert(uuid) || !uuids.contains(uuid) {
+                return Err(StateError::Invalid("Invalid automatic update permission"));
             }
         }
         let mut pending = HashSet::new();
@@ -310,6 +321,7 @@ impl PortableConfig {
             version: SCHEMA,
             sources: self.sources.iter().map(PortableSource::proposal).collect(),
             deliveries: Vec::new(),
+            automatic: Vec::new(),
         }
         .validate()
     }
@@ -347,6 +359,7 @@ impl PortableConfig {
             version: SCHEMA,
             sources: combined,
             deliveries: Vec::new(),
+            automatic: Vec::new(),
         }
         .encode()?;
         Ok(additions)
@@ -587,10 +600,44 @@ impl Registry {
         }
         let previous = data.sources.len();
         data.sources.retain(|source| &source.uuid != uuid);
+        data.automatic.retain(|entry| entry != uuid);
         if previous == data.sources.len() {
             return Err(StateError::NotRegistered);
         }
         self.save(&data)
+    }
+
+    /// Local authorization only. A changed or removed source cannot inherit
+    /// consent, and old state with no permission list defaults to manual.
+    pub fn automatic_updates(&self, uuid: &ExtensionUuid) -> Result<bool, StateError> {
+        if !self.check_directory()? {
+            return Ok(false);
+        }
+        Ok(self.load()?.automatic.contains(uuid))
+    }
+
+    pub fn set_automatic_updates(
+        &self,
+        expected: &Source,
+        enabled: bool,
+    ) -> Result<(), StateError> {
+        let _lock = self.lock()?;
+        self.require_no_intent()?;
+        let mut data = self.load()?;
+        if !data.sources.iter().any(|source| source == expected) {
+            return Err(StateError::Invalid("Source changed; review permission again"));
+        }
+        if enabled && expected.installed.is_none() {
+            return Err(StateError::Invalid("Install or adopt the extension first"));
+        }
+        if data.automatic.contains(&expected.uuid) != enabled {
+            data.automatic.retain(|uuid| uuid != &expected.uuid);
+            if enabled {
+                data.automatic.push(expected.uuid.clone());
+            }
+            self.save(&data)?;
+        }
+        Ok(())
     }
 
     /// Read-only lookup; portable exports intentionally omit delivery state.

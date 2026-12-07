@@ -99,6 +99,35 @@ fn roundtrip_and_remove_preserve_other_sources() {
 }
 
 #[test]
+fn automatic_permission_is_explicit_local_and_revoked_on_remove() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let original = source("one@example.org");
+    registry.add(original.clone()).unwrap();
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+    assert!(registry.set_automatic_updates(&original, true).is_err());
+    let identity = InstalledIdentity {
+        path: temp.0.join(original.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([7; 32]),
+        asset: None,
+    };
+    registry.adopt(&original, identity).unwrap();
+    let adopted = registry.list().unwrap().pop().unwrap();
+    assert!(registry.set_automatic_updates(&original, true).is_err());
+    registry.set_automatic_updates(&adopted, true).unwrap();
+    assert!(registry.automatic_updates(&original.uuid).unwrap());
+    let exported = extstream::state::PortableConfig::from_sources(std::slice::from_ref(&adopted));
+    let bytes = exported.encode().unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains("automatic"));
+    registry.set_automatic_updates(&adopted, false).unwrap();
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+    registry.set_automatic_updates(&adopted, true).unwrap();
+    registry.remove(&original.uuid).unwrap();
+    registry.add(original.clone()).unwrap();
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+}
+
+#[test]
 fn duplicate_registration_does_not_replace_pin() {
     let temp = Temp::new();
     let registry = temp.registry();

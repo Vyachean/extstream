@@ -303,7 +303,13 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
-    if !prompt("Trust this source and install the verified extension? [y/N] ")?
+    println!(
+        "Trust includes future verified compatible stable updates from this exact source, without further prompts."
+    );
+    println!(
+        "GNOME applies pending updates without a new Extstream rollback backup. Pause with extstream auto UUID off."
+    );
+    if !prompt("Trust this source, install and allow automatic updates? [y/N] ")?
         .eq_ignore_ascii_case("y")
     {
         println!("Cancelled; no source or extension files changed.");
@@ -330,7 +336,26 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         &layout,
         major,
         graphical,
-    )
+    )?;
+    let installed = registry
+        .list()?
+        .into_iter()
+        .find(|entry| entry.uuid == *uuid)
+        .ok_or("Installed source disappeared; review permission")?;
+    if installed.repository != source.repository
+        || installed.asset_name != source.asset_name
+        || installed.release_tag != source.release_tag
+        || installed.accepted_asset != source.accepted_asset
+        || installed.installed.as_ref().is_none_or(|entry| {
+            entry.path != layout.destination || entry.asset != Some(source.accepted_asset)
+        })
+    {
+        return Err("Installed source changed; review automatic permission".into());
+    }
+    registry.recheck_tracking_directory()?;
+    registry.set_automatic_updates(&installed, true)?;
+    println!("Automatic delivery permission enabled.");
+    Ok(())
 }
 
 fn print_release_notes(notes: Option<&str>) {
