@@ -390,6 +390,16 @@ impl Checker {
         }
     }
 
+    /// Bound a manual batch by the maximum successful per-source cost
+    /// and the registry's size limit, while sharing the observed quota.
+    pub fn manual_updates(source_count: usize) -> Self {
+        let count = source_count.min(crate::state::MAX_SOURCES) as u32;
+        Self {
+            budget: count * 17,
+            ..Self::new()
+        }
+    }
+
     pub fn background() -> Self {
         Self {
             reserve: 6,
@@ -1062,10 +1072,10 @@ mod tests {
 
     #[test]
     fn shared_manual_budget_covers_discovery_and_delivery() {
-        let mut checker = Checker::new();
+        let mut checker = Checker::manual_updates(4);
         // Simulate the charged API requests in the successful paths:
         // three for discovery, fourteen for delivery, no CDN charge.
-        for _ in 0..3 {
+        for _ in 0..4 {
             for _ in 0..3 {
                 checker.charge().unwrap();
             }
@@ -1074,15 +1084,25 @@ mod tests {
                 checker.charge().unwrap();
             }
         }
-        assert_eq!(checker.budget, 9);
-        for _ in 0..3 {
-            checker.charge().unwrap();
-        }
+        assert_eq!(checker.budget, 0);
         assert!(matches!(
-            checker.require_delivery_budget(),
+            checker.charge(),
             Err(DiscoveryError::BudgetExhausted)
         ));
-        assert_eq!(checker.budget, 6);
+        let mut checker = Checker::manual_updates(25);
+        for _ in 0..25 * 3 {
+            checker.charge().unwrap();
+        }
+        assert_eq!(checker.budget, 25 * 14);
+        assert_eq!(
+            Checker::manual_updates(usize::MAX).budget,
+            crate::state::MAX_SOURCES as u32 * 17
+        );
+        checker.remaining = Some(13);
+        assert!(matches!(
+            checker.require_delivery_budget(),
+            Err(DiscoveryError::RateLimited)
+        ));
     }
 
     #[test]

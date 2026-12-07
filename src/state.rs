@@ -19,7 +19,7 @@ use crate::transaction::{Intent, Operation, Recovery, Trees};
 
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
-const MAX_SOURCES: usize = 256;
+pub(crate) const MAX_SOURCES: usize = 256;
 
 #[derive(Debug)]
 pub enum StateError {

@@ -409,7 +409,7 @@ pub(super) fn update_sources(
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut failed = 0;
-    let mut checker = github::Checker::new();
+    let mut checker = github::Checker::manual_updates(sources.len());
     for source in &sources {
         if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
             eprintln!("{}: {error}", source.uuid);
