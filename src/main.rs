@@ -14,6 +14,7 @@ use extstream::{background, github, package};
 mod checks;
 mod diagnostics;
 mod mutation;
+mod setup;
 mod tracking;
 mod update;
 
@@ -41,6 +42,7 @@ Usage:
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream check [UUID | --from UUID]
   extstream mode <UUID> <notify | auto>
+  extstream setup
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
   extstream catalog-status <UUID>
@@ -91,6 +93,7 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
+        [arg] if arg == "setup" => run(setup::configure(true)),
         [command, token] if command == "notification-update" => {
             run(checks::notification_update(token))
         }

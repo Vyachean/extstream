@@ -311,6 +311,34 @@ PY
     test -f "$installed/metadata.json"
     "$HOME/extstream" list | grep -F "$local_update"
     "$HOME/extstream" list | grep -F 'Update mode: notify'
+    app_id=io.github.Vyachean.Extstream
+    test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
+    test -f "$XDG_DATA_HOME/dbus-1/services/$app_id.service"
+    test -f "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    systemctl --user is-enabled extstream-check.timer
+    systemctl --user is-active extstream-check.timer
+    systemctl --user disable --now extstream-check.timer
+    "$HOME/extstream" setup
+    systemctl --user is-active extstream-check.timer
+    systemctl --user disable --now extstream-check.timer
+    systemctl --user stop extstream-check.service
+    gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
+        --method org.freedesktop.Application.ActivateAction update "[<'invalid-token'>]" "{}"
+    ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    rm "$XDG_CONFIG_HOME/systemd/user/extstream-check.service" "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer" \
+        "$XDG_DATA_HOME/applications/$app_id.desktop" "$XDG_DATA_HOME/dbus-1/services/$app_id.service" \
+        "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    systemctl --user daemon-reload
+    echo "Production update setup and on-demand action handler registration passed"
     "$HOME/extstream" mode "$local_update" auto <<< n
     "$HOME/extstream" list | grep -F 'Update mode: notify'
     printf 'y\n' | live_extstream mode "$local_update" auto

@@ -361,6 +361,12 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         "Update mode: {}.",
         if automatic { "auto" } else { "notify" }
     );
+    if graphical {
+        if let Err(error) = super::setup::configure(false) {
+            eprintln!("Extension delivered, but update scheduling is not configured: {error}");
+            eprintln!("Run extstream setup to complete scheduling.");
+        }
+    }
     Ok(())
 }
 

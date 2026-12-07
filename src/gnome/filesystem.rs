@@ -235,6 +235,45 @@ pub(crate) fn registry_directory(path: &Path) -> Result<PathBuf, DiagnosticError
     Ok(directory)
 }
 
+/// Create a trusted user directory for application registration or user
+/// units. Resolve aliases only at the chosen XDG base, never below it.
+pub fn setup_directory(
+    base: &Path,
+    relative: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if relative.is_absolute() || relative.components().any(|part| {
+        !matches!(part, Component::Normal(_))
+    }) {
+        return Err("Invalid setup directory suffix".into());
+    }
+    let base = checked_directory(base, true)?;
+    let target = checked_directory(&base.join(relative), false)?;
+    let mut missing = Vec::new();
+    for path in target.ancestors() {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if trusted_directory(&meta) => break,
+            Ok(_) => return Err("Untrusted setup directory".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for path in missing.into_iter().rev() {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        user_directory_if_present(path)?;
+        File::open(path)?.sync_all()?;
+        File::open(path.parent().ok_or("Missing setup directory parent")?)?.sync_all()?;
+    }
+    if checked_directory(&target, false)? != target {
+        return Err("Setup directory changed".into());
+    }
+    user_directory_if_present(&target)?;
+    Ok(target)
+}
+
 fn user_directory_if_present(path: &Path) -> Result<(), DiagnosticError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw() => {
