@@ -1,0 +1,446 @@
+//! Explicit offline extension mutation and recovery coordination.
+
+use std::ffi::OsStr;
+use std::io;
+use std::path::Path;
+
+use extstream::source::ExtensionUuid;
+use extstream::state::{Registry, RegistryTransaction, Source};
+use extstream::transaction::{self, Intent, Recovery};
+use extstream::{github, gnome};
+
+use super::{format_installed_identity, parse, prompt, report_package};
+
+// A nonempty staging directory without a journal is not safe to reuse.
+fn require_empty_staging(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => {
+            if entries.next().transpose()?.is_some() {
+                return Err(format!(
+                    "Unfinished staging at {path:?}; preserve it and inspect recover --dry-run before retrying"
+                )
+                .into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(super) fn install_source(
+    uuid: &OsStr,
+    update: bool,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let major = operation_major(dry_run)?;
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
+    if registry.pending_intent()?.is_some() {
+        return Err("Pending transaction; inspect doctor before proceeding".into());
+    }
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered; add its upstream source first")?;
+    let paths = gnome::ExtensionPaths::resolve(&uuid)?;
+    let layout = paths.installation_layout(&uuid)?;
+    layout.check_workspace(&uuid)?;
+    require_empty_staging(&layout.staging(&uuid))?;
+    let status = gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?;
+    println!("Installed identity: {status}");
+    println!(
+        "Recorded installation: {}",
+        format_installed_identity(source.installed.as_ref())
+    );
+    println!("Previous tree location: {:?}", layout.previous(&uuid));
+    let expected = if update {
+        gnome::InstalledStatus::Matches
+    } else {
+        gnome::InstalledStatus::Absent
+    };
+    if status != expected {
+        return Err("Installed files conflict with requested operation; inspect doctor".into());
+    }
+    check_operation_ownership(&paths, &uuid, dry_run, false)?;
+    let target = if update {
+        let (repository, release) = github::discover(&source.repository.url)?;
+        github::update_target(&source, &repository, &release)?
+    } else {
+        source.clone()
+    };
+    let (verified, bytes) = github::download_registered(&target, major)?;
+    println!("Source: {}", target.repository.url);
+    println!("Accepted baseline: {:?}", source.release_tag);
+    println!("Verified candidate: {:?}", verified.release_tag);
+    println!(
+        "Asset: {:?}; release ID {}; asset ID {}; SHA-256: {}",
+        verified.asset_name,
+        target.accepted_asset.release_id,
+        target.accepted_asset.asset_id,
+        target.accepted_asset.digest
+    );
+    println!(
+        "GNOME major: {major}; destination: {:?}",
+        layout.destination
+    );
+    let _ = report_package(&verified.package);
+    println!("Upstream release notes: {}/releases", target.repository.url);
+    print_release_notes(verified.notes.as_deref());
+    if dry_run {
+        println!("Dry run only; no extension files or tracking state changed.");
+        println!("Session safety and transaction authorization are not established.");
+        return Ok(());
+    }
+    println!("Extension code runs with your user privileges. Keep GNOME logged out.");
+    if !prompt("Apply this verified release? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; no extension files changed.");
+        return Ok(());
+    }
+    registry.check_mutation_layout(&layout)?;
+    let guard = registry.transaction()?;
+    guard.check_layout(&layout)?;
+    ensure_current(&registry, &guard, &source)?;
+    layout.check_workspace(&uuid)?;
+    require_empty_staging(&layout.staging(&uuid))?;
+    github::recheck_registered(&target, verified.notes.as_deref())?;
+    authorize_layout(&uuid, &layout, major, false)?;
+    layout.allocate(&uuid)?;
+    authorize_layout(&uuid, &layout, major, false)?;
+    let intent = transaction::prepare_replacement(
+        &source,
+        &target,
+        &bytes,
+        major,
+        &layout.destination,
+        &layout.staging(&uuid),
+        &layout.previous(&uuid),
+    )?;
+    check_compatible_tree(&intent.candidate, &uuid, major)?;
+    authorize_layout(&uuid, &layout, major, false)?;
+    transaction::begin(&guard, &intent)?;
+    complete_transaction(&guard, &intent, &layout, major)
+}
+
+fn print_release_notes(notes: Option<&str>) {
+    let Some(notes) = notes.filter(|notes| !notes.trim().is_empty()) else {
+        println!("No release notes supplied.");
+        return;
+    };
+    // Quote upstream text; escape terminal controls, formatting and bidi
+    // characters via Debug. Never interpret notes as commands or markup.
+    println!("Release notes (upstream, untrusted text):");
+    for line in notes.lines().take(100) {
+        println!("  {:?}", line.chars().take(300).collect::<String>());
+    }
+    if notes.lines().count() > 100 || notes.lines().any(|line| line.chars().count() > 300) {
+        println!("Notes truncated; review the full upstream release before approving.");
+    }
+}
+
+pub(super) fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let major = operation_major(dry_run)?;
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
+    if registry.pending_intent()?.is_some() {
+        return Err("Pending transaction; inspect recover --dry-run".into());
+    }
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered")?;
+    let paths = gnome::ExtensionPaths::resolve(&uuid)?;
+    let layout = paths.installation_layout(&uuid)?;
+    layout.check_workspace(&uuid)?;
+    if !source
+        .installed
+        .as_ref()
+        .is_some_and(|installed| installed.path == layout.destination)
+    {
+        return Err("Recorded destination differs from authorized layout".into());
+    }
+    check_operation_ownership(&paths, &uuid, dry_run, true)?;
+    let previous = layout.previous(&uuid);
+    check_compatible_tree(&previous, &uuid, major)?;
+    let intent = extstream::transaction::rollback_intent(
+        &source,
+        &layout.staging(&uuid).join("candidate"),
+        &previous,
+    )?;
+    println!(
+        "Current: {}",
+        format_installed_identity(intent.before.installed.as_ref())
+    );
+    println!(
+        "Rollback target: {}",
+        format_installed_identity(intent.after.installed.as_ref())
+    );
+    if dry_run {
+        println!("Dry run only; no extension files or tracking state changed.");
+        return Ok(());
+    }
+    println!(
+        "Rollback may proceed if remote catalog status is unknown; known listings still block it."
+    );
+    if !prompt("Exchange the installed and previous trees? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; no extension files changed.");
+        return Ok(());
+    }
+    registry.check_mutation_layout(&layout)?;
+    let guard = registry.transaction()?;
+    guard.check_layout(&layout)?;
+    ensure_current(&registry, &guard, &source)?;
+    authorize_layout(&uuid, &layout, major, true)?;
+    transaction::begin(&guard, &intent)?;
+    complete_transaction(&guard, &intent, &layout, major)
+}
+
+pub(super) fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
+    let Some(intent) = registry.pending_intent()? else {
+        println!("No pending transaction.");
+        return Ok(());
+    };
+    let uuid = &intent.before.uuid;
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    let layout = paths.installation_layout(uuid)?;
+    layout.check_workspace(uuid)?;
+    if intent
+        .after
+        .installed
+        .as_ref()
+        .is_none_or(|installed| installed.path != layout.destination)
+        || intent.candidate != layout.staging(uuid).join("candidate")
+        || intent.previous != layout.previous(uuid)
+    {
+        return Err("Recorded transaction paths conflict with current layout".into());
+    }
+    let action = extstream::transaction::inspect_recovery(&registry, &intent)?;
+    println!("Pending transaction: {uuid} ({:?})", intent.operation);
+    println!("Destination: {:?}", layout.destination);
+    println!("Candidate: {:?}", intent.candidate);
+    println!("Previous: {:?}", intent.previous);
+    println!("Observed recovery state: {action:?}");
+    println!("Source: {}", intent.after.repository.url);
+    println!(
+        "Repository ID: {}; owner ID: {}",
+        intent.after.repository.repository_id, intent.after.repository.owner_id
+    );
+    println!(
+        "Before: {}",
+        format_installed_identity(intent.before.installed.as_ref())
+    );
+    println!(
+        "Target: {}",
+        format_installed_identity(intent.after.installed.as_ref())
+    );
+    if action == Recovery::Conflict {
+        return Err("Transaction identity conflict; preserve all trees".into());
+    }
+    if dry_run {
+        println!("Dry run only; no extension files or tracking state changed.");
+        return Ok(());
+    }
+    let major = operation_major(false)?;
+    if intent.operation == transaction::Operation::Rollback {
+        println!(
+            "Rollback may proceed if remote catalog status is unknown; known listings still block it."
+        );
+    }
+    if !prompt("Resume this recorded transaction? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; journal and all trees preserved.");
+        return Ok(());
+    }
+    registry.check_mutation_layout(&layout)?;
+    let guard = registry.transaction()?;
+    guard.check_layout(&layout)?;
+    if guard.pending()?.as_ref() != Some(&intent) {
+        return Err("Pending transaction changed; review recovery again".into());
+    }
+    authorize_local_layout(uuid, &layout, major)?;
+    let action = transaction::inspect_recovery(&registry, &intent)?;
+    if action == Recovery::Conflict {
+        return Err("Transaction identity conflict; preserve all trees".into());
+    }
+    if action == Recovery::NotApplied {
+        match intent.operation {
+            transaction::Operation::Rollback => {}
+            transaction::Operation::Replace | transaction::Operation::Refresh => {
+                github::recheck_registered_identity(&intent.after)?;
+            }
+        }
+    }
+    complete_transaction(&guard, &intent, &layout, major)
+}
+
+fn check_compatible_tree(
+    path: &Path,
+    uuid: &ExtensionUuid,
+    major: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let metadata = gnome::installed_metadata(path, uuid)?;
+    if !metadata.shell_versions.contains(&major.to_string()) {
+        return Err("Transaction target does not explicitly support the host GNOME major".into());
+    }
+    Ok(())
+}
+
+fn operation_major(dry_run: bool) -> Result<u32, Box<dyn std::error::Error>> {
+    if dry_run {
+        match gnome::shell_version() {
+            Ok(version) => gnome::stable_major(&version)
+                .ok_or_else(|| "Stable GNOME major not established".into()),
+            Err(_) => Ok(gnome::offline_major()?),
+        }
+    } else {
+        Ok(gnome::offline_major()?)
+    }
+}
+
+fn check_operation_ownership(
+    paths: &gnome::ExtensionPaths,
+    uuid: &ExtensionUuid,
+    dry_run: bool,
+    allow_unknown_catalog: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let running = if dry_run && gnome::shell_version().is_ok() {
+        gnome::running_extension(uuid)
+    } else {
+        if dry_run {
+            gnome::offline_major()?;
+        }
+        // This is used only after the separate offline authorization.
+        Ok(None)
+    };
+    let catalog = gnome::catalog_status(uuid);
+    let unknown = catalog.is_err();
+    gnome::check_ownership(paths, catalog, running, allow_unknown_catalog)?;
+    if unknown {
+        eprintln!(
+            "Official catalog status unknown; only the recorded local rollback is authorized."
+        );
+    }
+    Ok(())
+}
+
+fn authorize_layout(
+    uuid: &ExtensionUuid,
+    layout: &gnome::InstallationLayout,
+    major: u32,
+    allow_unknown_catalog: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    check_operation_ownership(&paths, uuid, false, allow_unknown_catalog)?;
+    authorize_local_layout(uuid, layout, major)
+}
+
+fn authorize_local_layout(
+    uuid: &ExtensionUuid,
+    layout: &gnome::InstallationLayout,
+    major: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    if &paths.installation_layout(uuid)? != layout {
+        return Err("Installation layout changed".into());
+    }
+    layout.check_workspace(uuid)?;
+    if gnome::offline_major()? != major {
+        return Err("Host GNOME major changed".into());
+    }
+    Ok(())
+}
+
+fn ensure_current(
+    registry: &Registry,
+    guard: &RegistryTransaction<'_>,
+    source: &Source,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if guard.pending()?.is_some() {
+        return Err("Pending transaction; recover first".into());
+    }
+    if !registry.list()?.iter().any(|current| current == source) {
+        return Err("Registered source changed; review again".into());
+    }
+    Ok(())
+}
+
+fn complete_transaction(
+    guard: &RegistryTransaction<'_>,
+    intent: &Intent,
+    layout: &gnome::InstallationLayout,
+    major: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid = &intent.before.uuid;
+    // Complete already-applied states without a network dependency. The
+    // non-resuming path can never replace live files. Initial application
+    // still requires fresh session and compatibility authorization, plus
+    // catalog authorization (unknown remote status only for rollback).
+    for _ in 0..6 {
+        authorize_local_layout(uuid, layout, major)?;
+        guard.check_layout(layout)?;
+        if guard.pending()?.as_ref() != Some(intent) {
+            return Err("Pending transaction changed; preserve all trees".into());
+        }
+        let action = transaction::advance(guard, false)?;
+        let action = if action == Recovery::NotApplied {
+            authorize_layout(
+                uuid,
+                layout,
+                major,
+                intent.operation == transaction::Operation::Rollback,
+            )?;
+            guard.check_layout(layout)?;
+            let target = match intent.operation {
+                transaction::Operation::Rollback => &intent.previous,
+                transaction::Operation::Replace | transaction::Operation::Refresh => {
+                    &intent.candidate
+                }
+            };
+            check_compatible_tree(target, uuid, major)?;
+            transaction::advance(guard, true)?
+        } else {
+            action
+        };
+        if action == Recovery::Finish {
+            println!("Transaction complete. Extension settings unchanged.");
+            println!("Log in to GNOME to load the installed files.");
+            return Ok(());
+        }
+    }
+    Err("Transaction incomplete; inspect recover --dry-run".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_staging_is_preserved() {
+        let root = std::env::temp_dir().join(format!("extstream-staging-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let staging = root.join("staging");
+        let marker = staging.join("unknown");
+        assert!(require_empty_staging(&staging).is_ok());
+        std::fs::create_dir(&staging).unwrap();
+        assert!(require_empty_staging(&staging).is_ok());
+        std::fs::write(&marker, b"preserve").unwrap();
+        let error = require_empty_staging(&staging).unwrap_err();
+        assert!(error.to_string().contains("recover --dry-run"));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"preserve");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
