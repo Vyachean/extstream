@@ -35,9 +35,9 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 - Treat network responses, manifests, ZIP paths, and extension content as untrusted.
 - Validate UUID, target GNOME version, archive layout, file types and resource limits. Reject absolute paths, traversal, symlinks and ambiguous entries. Do not write outside the managed user extension directory.
 - Verify published digests where available and clearly distinguish integrity from authenticity. Never claim signature verification without a trusted identity and verified signature.
-- Stage and validate the complete package before modifying installed files. Design a recoverable transaction, keep one previous version initially, and prevent simultaneous changes by Extstream.
+- Stage and validate the complete package before publication. Legacy offline replacement uses a recoverable transaction and retained previous tree; native delivery uses a durable pending record and GNOME-owned ingestion, which creates no new rollback backup. Serialize Extstream state mutations.
 - Fail safely on missing or ambiguous identity, incompatible metadata or failed required verification. Do not execute upstream scripts.
-- Clearly distinguish installed files from running code. Do not replace active extension code or automatically toggle it; require a safe inactive state, and fall back to an offline session if runtime testing cannot establish safe in-session updates. A file rollback does not guarantee recovery of settings or extension-managed data.
+- Clearly distinguish installed files from running code. Do not replace active extension code or automatically toggle it. In supported GNOME 51 Wayland, publish complete verified native pending packages and observe ingestion; direct replacement/rollback remains an offline operation. A file rollback does not guarantee recovery of settings or extension-managed data.
 - Forbid unsafe Rust in first-party code. Review dependencies, commit Cargo.lock for the application, and regularly check for known vulnerabilities.
 
 ## Roadmap

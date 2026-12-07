@@ -1,6 +1,6 @@
-# CLI and state contract (1.0)
+# CLI and state contract (1.1)
 
-This document describes the stable 1.0 CLI and state contract with additive development changes for native delivery. The earlier v0.1.0 is read-only, and the published 1.0.0 does not provide the native-delivery commands. Check the Releases page and installed binary version; source documentation alone does not establish publication.
+This document targets 1.1.0 with additive native-delivery and re-trust commands. The earlier v0.1.0 is read-only, and 1.0.0 does not provide the native-delivery commands. Check Releases and the installed binary version; source documentation alone does not establish publication.
 
 ## Commands and exit status
 
@@ -31,3 +31,5 @@ Portable import verifies the exact exported pin and target GNOME compatibility a
 A single import accepts at most 16 new pins; identical registered pins do not count. Initial verification and post-consent rechecks each have a five-minute elapsed-time budget checked at source boundaries. In-flight work is not interrupted. Oversized or expired imports do not commit any pins; use the existing `--uuid` selection for smaller imports.
 
 A native delivery may converge on the same exact fingerprint as a separately recorded legacy backup. The backup remains recorded; rollback of identical identities is refused. Older binaries may reject this newer valid registry state or the optional background delivery-warning field; do not downgrade after native delivery. A background run returns failure for a reconciliation error even if no network checks are due; recognized pending delivery is not an error.
+
+`retrust UUID [--dry-run]` is a pin-only exceptional workflow in a supported GNOME 51 Wayland session. See [source re-trust](source-retrust.md). Ordinary updates retain historical pin checks on both native and legacy paths. Manual native batches share the observed API quota and a budget of 17 requests per selected source; background limits remain unchanged.
