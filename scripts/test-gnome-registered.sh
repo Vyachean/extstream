@@ -100,6 +100,12 @@ done
 cat "$HOME/registered-doctor.txt"
 test "$ready" = true
 grep -F 'Offline session candidate: false' "$HOME/registered-doctor.txt"
+# Informational network-free timing: doctor without UUID performs only local
+# session/process/bus observations. Never substitute timing for safety checks.
+(
+    TIMEFORMAT='performance graphical_doctor_wall_seconds=%3R'
+    time "$HOME/extstream" doctor > "$HOME/registered-local-doctor.txt"
+)
 refuse_write() {
     local command="$1"
     if "$HOME/extstream" "$command" "$sentinel" > "$HOME/registered-refusal.txt" 2>&1; then

@@ -493,7 +493,12 @@ fn host_tty_rollback_and_recover() {
     let binary = std::env::var_os("EXTSTREAM_HOST_TEST_BINARY").expect("CI host binary");
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let started = std::time::Instant::now();
     let major = gnome::offline_major().expect("actual local tty must be authorized");
+    println!(
+        "performance offline_major_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
     fs::create_dir_all(home.join(".local/share")).unwrap();
     let layout = gnome::ExtensionPaths::resolve(&uuid)
