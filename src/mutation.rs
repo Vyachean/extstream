@@ -258,7 +258,10 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     let status = gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())?;
     match status {
         gnome::InstalledStatus::Matches => {
-            println!("Already managed: {uuid}. Use check to look for updates.");
+            println!("Already managed: {uuid}. Use update to look for updates.");
+            if graphical && !dry_run {
+                super::setup::configure(false)?;
+            }
             return Ok(());
         }
         gnome::InstalledStatus::Unmanaged if graphical => {
@@ -287,6 +290,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             println!(
                 "Existing files adopted for tracking; no extension files or settings changed."
             );
+            println!("Use extstream update to establish a verified installed release.");
             return Ok(());
         }
         gnome::InstalledStatus::Absent => {}

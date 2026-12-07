@@ -93,19 +93,60 @@ fn inspect(path: &Path, content: &[u8]) -> Result<bool, Box<dyn std::error::Erro
     Ok(true)
 }
 
-fn install_file(path: &Path, content: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    if inspect(path, content)? {
-        return Ok(());
-    }
+/// Write a complete file outside the final name, sync, then publish.
+/// Only the exact known previous shipped service may be replaced.
+fn install_file(
+    path: &Path,
+    content: &[u8],
+    previous: Option<&[u8]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let replace = match inspect(path, content) {
+        Ok(true) => return Ok(()),
+        Ok(false) => false,
+        Err(error) => {
+            if let Some(previous) = previous
+                && inspect(path, previous)?
+            {
+                true
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    let parent = path.parent().ok_or("Missing setup file parent")?;
+    let mut nonce = [0u8; 8];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let temporary = parent.join(format!(".extstream-setup-{:016x}", u64::from_ne_bytes(nonce)));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    File::open(path.parent().ok_or("Missing setup file parent")?)?.sync_all()?;
-    Ok(())
+        .open(&temporary)?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        file.write_all(content)?;
+        file.sync_all()?;
+        if replace {
+            if !inspect(path, previous.ok_or("Missing old setup template")?)? {
+                return Err("Previous setup file changed".into());
+            }
+            // Same-user concurrent writers are outside the trust model.
+            fs::rename(&temporary, path)?;
+        } else {
+            nix::fcntl::renameat2(
+                nix::fcntl::AT_FDCWD,
+                &temporary,
+                nix::fcntl::AT_FDCWD,
+                path,
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+            )?;
+        }
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn systemctl(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
@@ -157,14 +198,22 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
         (units.join(SERVICE), service.as_bytes()),
         (units.join(TIMER), timer.as_bytes()),
     ];
-    // Check all destinations before writing any. Retain manually installed
-    // older units, unknown files and drop-ins for explicit migration.
+    // Migrate only the exact v1.0 example, using the stable executable
+    // already established above. Retain custom files and drop-ins.
+    let old_service = include_str!("../contrib/systemd/extstream-check.service")
+        .replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
+    let service_path = units.join(SERVICE);
     let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
     for (path, content) in &files {
-        inspect(path, content)?;
+        if let Err(error) = inspect(path, content)
+            && (path != &service_path || !inspect(path, old_service.as_bytes())?)
+        {
+            return Err(error);
+        }
     }
     for (path, content) in &files {
-        install_file(path, content)?;
+        let previous = (path == &service_path).then_some(old_service.as_bytes());
+        install_file(path, content, previous)?;
     }
     systemctl(&["daemon-reload"])?;
     if explicit || !existing_timer {
