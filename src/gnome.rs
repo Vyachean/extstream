@@ -14,7 +14,8 @@ pub use filesystem::{
 };
 pub(crate) use filesystem::{check_state_directory, registry_directory};
 pub use session::{
-    RunningExtension, graphical_major, native_update_policy, notify_candidates, notify_update,
+    RunningExtension, UPDATE_APP, graphical_major, native_update_policy,
+    notification_handler_available, notify_candidates, notify_update, reload_notification_registration,
     offline_major, offline_session_candidate, running_extension, running_uuids, session_types,
     shell_processes_present, shell_services_present, shell_version, stable_major,
 };

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use extstream::gnome;
 
-const APP: &str = "io.github.Vyachean.Extstream";
+const APP: &str = gnome::UPDATE_APP;
 const SERVICE: &str = "extstream-check.service";
 const TIMER: &str = "extstream-check.timer";
 const HANDLER: &str = include_str!("notification-handler.js");
@@ -219,6 +219,7 @@ pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>
         install_file(path, content, previous)?;
     }
     systemctl(&["daemon-reload"])?;
+    gnome::reload_notification_registration()?;
     if explicit || !existing_timer {
         systemctl(&["enable", "--now", TIMER])?;
         println!("Periodic updates configured.");

@@ -17,6 +17,7 @@ const SHELL: &str = "org.gnome.Shell";
 const SHELL_PATH: &str = "/org/gnome/Shell";
 const EXTENSIONS: &str = "org.gnome.Shell.Extensions";
 const MAX_BUS_REPLY: u64 = 2 * 1024 * 1024;
+pub const UPDATE_APP: &str = "io.github.Vyachean.Extstream";
 
 fn invalid_reply() -> DiagnosticError {
     DiagnosticError("Unexpected GNOME D-Bus response")
@@ -148,6 +149,48 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
     Ok(())
 }
 
+/// Confirm the user bus knows the on-demand handler. Newly created
+/// service directories may not have been watched when the bus started.
+pub fn notification_handler_available() -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListActivatableNames",
+        &[],
+    )?;
+    let names = single_reply(&reply, "as")?
+        .as_array()
+        .ok_or_else(invalid_reply)?;
+    if !names.iter().any(|name| name.as_str() == Some(UPDATE_APP)) {
+        return Err(DiagnosticError("Update notification handler is not registered; run extstream setup"));
+    }
+    Ok(())
+}
+
+pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    let status = Command::new("/usr/bin/busctl")
+        .args([
+            "--user", "--timeout=5s", "--auto-start=no",
+            "--allow-interactive-authorization=no", "call",
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "ReloadConfig",
+        ])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| DiagnosticError("Cannot refresh user D-Bus service registration"))?;
+    if !status.success() {
+        return Err(DiagnosticError("User D-Bus service reload failed"));
+    }
+    notification_handler_available()
+}
+
 /// GNOME GTK notifications support app.* actions that activate a desktop
 /// application after this short-lived checking process has exited.
 pub fn notify_update(
@@ -155,7 +198,7 @@ pub fn notify_update(
     tag: &str,
     token: Sha256Digest,
 ) -> Result<(), DiagnosticError> {
-    require_host_buses()?;
+    notification_handler_available()?;
     if tag.is_empty()
         || tag.len() > 64
         || !tag
@@ -180,7 +223,7 @@ pub fn notify_update(
             "/org/gtk/Notifications",
             "--method",
             "org.gtk.Notifications.AddNotification",
-            "io.github.Vyachean.Extstream",
+            UPDATE_APP,
             uuid.as_str(),
             &notification,
         ])

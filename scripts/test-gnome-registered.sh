@@ -109,6 +109,10 @@ DESKTOP
 Name=$app_id
 Exec=/usr/bin/gjs $HOME/notification-fixture.js
 SERVICE
+    # The session bus may predate the newly created services directory.
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.ReloadConfig
+    busctl --user --activatable --no-legend list | grep -F "$app_id"
 fi
 # A typical Shell umask differs from Extstream's private preparation umask.
 (umask 022; exec gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY") > "$HOME/registered-shell.log" 2>&1 &
@@ -462,6 +466,8 @@ PY
         "$XDG_DATA_HOME/applications/$app_id.desktop" "$XDG_DATA_HOME/dbus-1/services/$app_id.service" \
         "$XDG_DATA_HOME/extstream-notifications/handler.js"
     systemctl --user daemon-reload
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.ReloadConfig
     echo "Production update setup and on-demand action handler registration passed"
     "$HOME/extstream" mode "$local_update" auto <<< n
     "$HOME/extstream" list | grep -F 'Update mode: notify'
