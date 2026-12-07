@@ -28,7 +28,7 @@ extstream update
 
 Review the source and choose notification approval (default) or automatic delivery. In GNOME Wayland, Extstream places fresh files without replacing existing files or offers explicit adoption. GNOME recognizes fresh files and applies native pending updates on its own schedule. New native updates do not create an Extstream rollback backup. `add` only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
 
-This development tree describes the native delivery workflow. The published 1.0.0 binary uses the older offline update workflow; consult the documentation at its [release tag](https://github.com/Vyachean/extstream/tree/v1.0.0).
+This documentation targets 1.1.0. Check `extstream --version` and Releases before following it; 1.0.0 uses the older offline update workflow described at its [release tag](https://github.com/Vyachean/extstream/tree/v1.0.0).
 
 Use the UUID printed by Extstream:
 
@@ -38,6 +38,7 @@ Use the UUID printed by Extstream:
 | `extstream install UUID --dry-run` | Preview a new installation |
 | `extstream update [UUID]` | Deliver compatible updates from trusted sources |
 | `extstream mode UUID notify` / `auto` | Choose the update mode |
+| `extstream retrust UUID --dry-run` | Preview exceptional source re-trust after historical pin loss |
 | `extstream setup` | Configure or resume periodic updates |
 | `extstream rollback UUID --dry-run` | Preview a rollback |
 | `extstream doctor [UUID]` | Inspect GNOME or an extension |
@@ -49,7 +50,7 @@ Use the UUID printed by Extstream:
 
 - [User guide](docs/user-guide.md) — step-by-step installation, adoption, updates, rollback, recovery and upgrading Extstream itself.
 - [Background notifications](docs/background-checks.md) — optional scheduling ([service](contrib/systemd/extstream-check.service), [timer](contrib/systemd/extstream-check.timer)).
-- [CLI reference](docs/cli-contract.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
+- [CLI reference](docs/cli-contract.md) · [Exceptional source re-trust](docs/source-retrust.md) · [1.1 changes](docs/changes-1.1.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
 - [For extension developers](docs/extension-publishing.md) · [Contributing](CONTRIBUTING.md).
 
 Run `extstream --help` for all commands.

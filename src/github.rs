@@ -240,12 +240,7 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
 /// Query only fixed GitHub API endpoints, with bounded responses and no
 /// automatic redirects. Never trust URLs embedded in API responses.
 pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
-    let agent = crate::https_agent();
-    let path = repository_path(source);
-    let repository = parse_repository(source, &get(&agent, &path)?)?;
-    let release = parse_release(&get(&agent, &format!("{path}/releases/latest"))?)?;
-    check_repository(&agent, &path, &repository)?;
-    Ok((repository, release))
+    Checker::new().discover(source)
 }
 
 const CHECK_REQUEST_BUDGET: u32 = 60;
@@ -395,6 +390,16 @@ impl Checker {
         }
     }
 
+    /// Bound a manual batch by the maximum successful per-source cost
+    /// and the registry's size limit, while sharing the observed quota.
+    pub fn manual_updates(source_count: usize) -> Self {
+        let count = source_count.min(crate::state::MAX_SOURCES) as u32;
+        Self {
+            budget: count * 17,
+            ..Self::new()
+        }
+    }
+
     pub fn background() -> Self {
         Self {
             reserve: 6,
@@ -474,6 +479,17 @@ impl Checker {
 }
 
 impl Checker {
+    pub fn discover(
+        &mut self,
+        source: &RepositoryUrl,
+    ) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
+        let path = repository_path(source);
+        let repository = parse_repository(source, &self.get(&path)?)?;
+        let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
+        self.check_repository(&path, &repository)?;
+        Ok((repository, release))
+    }
+
     fn check_repository(
         &mut self,
         path: &str,
@@ -500,6 +516,27 @@ impl Checker {
         }
         self.check_repository(&path, &source.repository)?;
         release_notes(&response)
+    }
+
+    /// Require an unchanged public repository on both sides of the precise
+    /// historical release lookup. A repository 404, quota, malformed response,
+    /// transient transport error or changed asset is never absence evidence.
+    pub fn missing_pin(&mut self, source: &Source) -> Result<MissingPin, DiscoveryError> {
+        let path = repository_path(&source.repository.url);
+        self.check_repository(&path, &source.repository)?;
+        let evidence = match self.get(&format!(
+            "{path}/releases/{}",
+            source.accepted_asset.release_id
+        )) {
+            Err(DiscoveryError::Http(404)) => MissingPin::ReleaseUnavailable,
+            Err(error) => return Err(error),
+            Ok(data) => {
+                missing_historical_asset(source, &data)?;
+                MissingPin::AssetUnavailable
+            }
+        };
+        self.check_repository(&path, &source.repository)?;
+        Ok(evidence)
     }
 
     pub fn download_pin(
@@ -550,6 +587,34 @@ impl Checker {
     }
 }
 
+/// Absence evidence is deliberately separate from ordinary pin validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingPin {
+    ReleaseUnavailable,
+    AssetUnavailable,
+}
+
+/// Inspect the complete historical release response, not only ZIP candidates.
+/// A renamed, changed, unfinished, oversized or digest-less old asset is
+/// not proof that the approved asset disappeared.
+pub fn missing_historical_asset(source: &Source, data: &[u8]) -> Result<(), DiscoveryError> {
+    let release = parse_release(data)?;
+    if release.id != source.accepted_asset.release_id || release.tag != source.release_tag {
+        return Err(DiscoveryError::Invalid("Approved release identity changed"));
+    }
+    let raw: ReleaseResponse = serde_json::from_slice(data).map_err(DiscoveryError::Json)?;
+    if raw
+        .assets
+        .iter()
+        .any(|asset| asset.id == source.accepted_asset.asset_id || asset.name == source.asset_name)
+    {
+        return Err(DiscoveryError::Invalid(
+            "Historical asset still present or replaced; re-trust refused",
+        ));
+    }
+    Ok(())
+}
+
 impl Default for Checker {
     fn default() -> Self {
         Self::new()
@@ -558,22 +623,6 @@ impl Default for Checker {
 
 fn repository_path(source: &RepositoryUrl) -> String {
     format!("{API}/repos/{}/{}", source.owner(), source.repository())
-}
-
-fn check_repository(
-    agent: &ureq::Agent,
-    path: &str,
-    pinned: &RepositoryIdentity,
-) -> Result<(), DiscoveryError> {
-    let observed = parse_repository(&pinned.url, &get(agent, path)?)?;
-    if pinned != &observed {
-        return Err(DiscoveryError::Invalid("Repository identity changed"));
-    }
-    Ok(())
-}
-
-fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
-    get_with_quota(agent, url, None)
 }
 
 // Only an explicitly supplied token may be used, and only for the fixed API
@@ -1019,6 +1068,163 @@ mod tests {
             checker.require_delivery_budget(),
             Err(DiscoveryError::BudgetExhausted)
         ));
+    }
+
+    #[test]
+    fn shared_manual_budget_covers_discovery_and_delivery() {
+        let mut checker = Checker::manual_updates(4);
+        // Simulate the charged API requests in the successful paths:
+        // three for discovery, fourteen for delivery, no CDN charge.
+        for _ in 0..4 {
+            for _ in 0..3 {
+                checker.charge().unwrap();
+            }
+            checker.require_delivery_budget().unwrap();
+            for _ in 0..14 {
+                checker.charge().unwrap();
+            }
+        }
+        assert_eq!(checker.budget, 0);
+        assert!(matches!(
+            checker.charge(),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+        let mut checker = Checker::manual_updates(25);
+        for _ in 0..25 * 3 {
+            checker.charge().unwrap();
+        }
+        assert_eq!(checker.budget, 25 * 14);
+        assert_eq!(
+            Checker::manual_updates(usize::MAX).budget,
+            crate::state::MAX_SOURCES as u32 * 17
+        );
+        checker.remaining = Some(13);
+        assert!(matches!(
+            checker.require_delivery_budget(),
+            Err(DiscoveryError::RateLimited)
+        ));
+    }
+
+    #[test]
+    #[ignore = "live read-only API measurement; requires the pinned public fixture and network"]
+    fn live_request_cost() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+        use ureq::http::{Request, Response};
+        use ureq::middleware::MiddlewareNext;
+        use ureq::{Body, SendBody};
+
+        static API_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CDN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count(
+            request: Request<SendBody<'_>>,
+            next: MiddlewareNext<'_>,
+        ) -> Result<Response<Body>, ureq::Error> {
+            match request.uri().host() {
+                Some("api.github.com") => {
+                    API_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => {
+                    assert!(!request.headers().contains_key("authorization"));
+                    CDN_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => panic!("Unexpected request origin"),
+            }
+            next.handle(request)
+        }
+
+        let mut checker = Checker::manual_updates(3);
+        checker.agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .middleware(count)
+            .build()
+            .new_agent();
+        let source = Source {
+            uuid: "transcode-appsearch@vyachean.github.io".parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 1238782084.try_into().unwrap(),
+                owner_id: 66068072.try_into().unwrap(),
+                url: "https://github.com/Vyachean/gnome-extension-transcode-searchapp"
+                    .parse()
+                    .unwrap(),
+            },
+            asset_name: "transcode-appsearch.shell-extension.zip".into(),
+            release_tag: "v0.1.0".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 470984917.try_into().unwrap(),
+                asset_id: 839934070.try_into().unwrap(),
+                digest: "sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19"
+                    .parse()
+                    .unwrap(),
+            },
+            installed: None,
+            previous: None,
+        };
+        let calls = || API_CALLS.load(Ordering::Relaxed);
+        let started = Instant::now();
+        let (repository, release) = checker.discover(&source.repository.url).unwrap();
+        assert_eq!(calls(), 3);
+        assert_eq!(
+            classify_check(&source, &repository, &release),
+            CheckStatus::NewerTag
+        );
+        let mut target = source.clone();
+        target.release_tag = release.tag.clone();
+        target.accepted_asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == source.asset_name)
+            .unwrap()
+            .identity(release.id)
+            .unwrap();
+
+        // Simulate exhausted observed quota at the real delivery boundary:
+        // the guard must not issue a request. Restore only the test value.
+        let observed = checker.remaining;
+        checker.remaining = Some(13);
+        assert!(matches!(
+            checker.require_delivery_budget(),
+            Err(DiscoveryError::RateLimited)
+        ));
+        assert_eq!(calls(), 3);
+        checker.remaining = observed;
+        checker.require_delivery_budget().unwrap();
+        checker.recheck_pin(&source).unwrap();
+        let (verified, _) = checker.download_pin(&target, 51).unwrap();
+        checker.recheck_pin(&source).unwrap();
+        assert_eq!(checker.recheck_pin(&target).unwrap(), verified.notes);
+        assert_eq!(calls(), 17);
+        let delivery_ms = started.elapsed().as_millis();
+
+        // Two more checks in the same connection pool, including a
+        // different real repository and the newly accepted baseline.
+        let started = Instant::now();
+        let other = "https://github.com/ubuntu/gnome-shell-extension-appindicator"
+            .parse()
+            .unwrap();
+        checker.discover(&other).unwrap();
+        assert_eq!(calls(), 20);
+        assert_eq!(
+            checker.check(&target).unwrap().status,
+            CheckStatus::Unchanged
+        );
+        assert_eq!(calls(), 23);
+        assert_eq!(checker.budget, 51 - 23);
+        let cdn = CDN_CALLS.load(Ordering::Relaxed);
+        assert!(cdn <= 1);
+        println!(
+            "live request cost: delivery_api=17 delivery_ms={delivery_ms} \
+             additional_api=6 additional_ms={} cdn={cdn}",
+            started.elapsed().as_millis()
+        );
     }
 
     #[test]

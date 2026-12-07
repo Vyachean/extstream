@@ -42,6 +42,40 @@ fn repository_requires_matching_public_identity() {
 }
 
 #[test]
+fn historical_asset_absence_is_not_filtered_asset_or_identity_change() {
+    use extstream::github::missing_historical_asset;
+    use extstream::state::Source;
+
+    let repo = parse_repository(&source(), &bytes(&repository())).unwrap();
+    let old = parse_release(&bytes(&release(vec![asset()]))).unwrap();
+    let tracked = Source {
+        uuid: "example@example.org".parse().unwrap(),
+        repository: repo,
+        asset_name: old.assets[0].name.clone(),
+        release_tag: old.tag.clone(),
+        accepted_asset: old.assets[0].identity(old.id).unwrap(),
+        installed: None,
+        previous: None,
+    };
+    assert!(missing_historical_asset(&tracked, &bytes(&release(vec![]))).is_ok());
+    for (field, value) in [
+        ("name", json!("changed.zip")),
+        ("state", json!("starter")),
+        ("size", json!(0)),
+        ("digest", json!(null)),
+        ("id", json!(57)),
+    ] {
+        let mut changed = asset();
+        changed[field] = value;
+        assert!(missing_historical_asset(&tracked, &bytes(&release(vec![changed]))).is_err());
+    }
+    let mut changed = release(vec![]);
+    changed["id"] = json!(79);
+    assert!(missing_historical_asset(&tracked, &bytes(&changed)).is_err());
+    assert!(missing_historical_asset(&tracked, b"invalid").is_err());
+}
+
+#[test]
 fn returns_multiple_candidates_without_guessing() {
     let mut second = asset();
     second["id"] = json!(57);

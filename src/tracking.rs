@@ -324,6 +324,123 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn retrust_target(
+    checker: &mut github::Checker,
+    source: &Source,
+) -> Result<Source, Box<dyn std::error::Error>> {
+    let result = checker.check(source)?;
+    if result.status != github::CheckStatus::NewerTag {
+        return Err(
+            "Re-trust requires an unambiguous newer stable release from the unchanged source"
+                .into(),
+        );
+    }
+    let mut target = source.clone();
+    target.release_tag = result.latest_tag.ok_or("Missing candidate tag")?;
+    target.accepted_asset = result.candidate_asset.ok_or("Missing candidate identity")?;
+    Ok(target)
+}
+
+fn verify_retrust_installation(source: &Source) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    gnome::check_ownership(
+        &paths,
+        gnome::catalog_status(&source.uuid),
+        gnome::running_extension(&source.uuid),
+        false,
+    )?;
+    let layout = paths.installation_layout(&source.uuid)?;
+    layout.check_workspace(&source.uuid)?;
+    if gnome::installed_status(&layout.destination, &source.uuid, source.installed.as_ref())?
+        != gnome::InstalledStatus::Matches
+    {
+        return Err("Recorded installation differs; inspect doctor before re-trust".into());
+    }
+    Ok(())
+}
+
+/// Exceptional pin-only reauthorization. Never infer provenance of existing
+/// installed files from a newly approved release, and never grant auto mode.
+pub(super) fn retrust_source(
+    uuid: &OsStr,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let major = gnome::graphical_major()?;
+    if major != 51 {
+        return Err("Re-trust currently requires GNOME 51 Wayland".into());
+    }
+    let registry = Registry::open_default()?;
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered")?;
+    if source.installed.is_none()
+        || registry.pending_intent()?.is_some()
+        || registry.pending_delivery(&uuid)?.is_some()
+    {
+        return Err(
+            "Re-trust requires a recorded installation with no pending transaction or delivery"
+                .into(),
+        );
+    }
+    verify_retrust_installation(&source)?;
+    let mut checker = github::Checker::new();
+    let evidence = checker.missing_pin(&source)?;
+    let target = retrust_target(&mut checker, &source)?;
+    let (verified, _) = checker.download_pin(&target, major)?;
+    println!(
+        "Source: {} (repository {}, owner {})",
+        source.repository.url, source.repository.repository_id, source.repository.owner_id
+    );
+    println!("Historical pin unavailable: {evidence:?}");
+    println!(
+        "Old: {:?}, SHA-256 {}",
+        source.release_tag, source.accepted_asset.digest
+    );
+    println!(
+        "New: {:?}, SHA-256 {}",
+        target.release_tag, target.accepted_asset.digest
+    );
+    super::mutation::print_release_notes(verified.notes.as_deref());
+    println!(
+        "Only the source pin changes. Existing installed and backup identities are preserved; automatic updates and old notification actions will be revoked."
+    );
+    println!(
+        "A subsequent manual update requires confirmation; no extension is installed by re-trust."
+    );
+    if dry_run {
+        println!("Dry run; source unchanged.");
+        return Ok(());
+    }
+    if !prompt("Approve the new source pin? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; source unchanged.");
+        return Ok(());
+    }
+    let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    if gnome::graphical_major()? != major
+        || registry.pending_intent()?.is_some()
+        || registry.pending_delivery(&uuid)?.is_some()
+        || !registry.list()?.contains(&source)
+        || checker.missing_pin(&source)? != evidence
+        || retrust_target(&mut checker, &source)? != target
+        || checker.recheck_pin(&target)?.as_deref() != verified.notes.as_deref()
+    {
+        return Err("Re-trust evidence changed; review again".into());
+    }
+    verify_retrust_installation(&source)?;
+    registry.recheck_tracking_directory()?;
+    if state.revoke_action(&uuid) {
+        session.save(&state)?;
+    }
+    registry.retrust(&source, &target)?;
+    println!("Source pin updated; extension files and backup unchanged. Update mode: notify.");
+    Ok(())
+}
+
 pub(super) fn automatic_updates(
     uuid: &OsStr,
     enabled: bool,

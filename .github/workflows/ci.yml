@@ -80,6 +80,11 @@ jobs:
           path: ${{ runner.temp }}/extstream-host-test.tar.gz
           if-no-files-found: error
           retention-days: 7
+      - name: Measure actual read-only GitHub request cost
+        if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+        env:
+          EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
+        run: cargo +stable test --locked --lib github::tests::live_request_cost -- --ignored --exact --nocapture
 
   msrv:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft

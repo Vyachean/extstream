@@ -73,6 +73,47 @@ fn private_write(path: &Path, data: &[u8]) {
 }
 
 #[test]
+fn explicit_retrust_preserves_local_history_and_revokes_auto() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut old = source("one@example.org");
+    old.installed = Some(InstalledIdentity {
+        path: temp.0.join(old.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(old.accepted_asset),
+    });
+    let mut backup = old.installed.clone().unwrap();
+    backup.fingerprint = Sha256Digest::from_bytes([2; 32]);
+    old.previous = Some(backup);
+    registry.add(source("one@example.org")).unwrap();
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&old], "automatic": [&old.uuid]
+        }))
+        .unwrap(),
+    );
+    let mut target = old.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset.release_id = 5.try_into().unwrap();
+    target.accepted_asset.asset_id = 6.try_into().unwrap();
+    let mut changed = target.clone();
+    changed.repository.owner_id = 99.try_into().unwrap();
+    assert!(registry.retrust(&old, &changed).is_err());
+    changed = target.clone();
+    changed.previous = None;
+    assert!(registry.retrust(&old, &changed).is_err());
+    assert_eq!(registry.list().unwrap(), vec![old.clone()]);
+    assert!(registry.automatic_updates(&old.uuid).unwrap());
+    registry.retrust(&old, &target).unwrap();
+    assert_eq!(registry.list().unwrap(), vec![target.clone()]);
+    assert!(!registry.automatic_updates(&old.uuid).unwrap());
+    assert!(!target.has_verified_baseline());
+    assert!(registry.retrust(&old, &target).is_err());
+    assert!(registry.set_automatic_updates(&target, true).is_err());
+}
+
+#[test]
 fn roundtrip_and_remove_preserve_other_sources() {
     let temp = Temp::new();
     let registry = temp.registry();

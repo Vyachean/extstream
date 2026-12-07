@@ -65,6 +65,7 @@ pub(super) fn install_source(
     }
     check_operation_ownership(&paths, &uuid, dry_run, false)?;
     let target = if update {
+        github::recheck_registered_identity(&source)?;
         let (repository, release) = github::discover(&source.repository.url)?;
         github::update_target(&source, &repository, &release)?
     } else {
@@ -128,6 +129,9 @@ fn apply_verified(
     ensure_current(registry, &guard, source)?;
     layout.check_workspace(uuid)?;
     require_empty_staging(&layout.staging(uuid))?;
+    if source != target {
+        github::recheck_registered_identity(source)?;
+    }
     github::recheck_registered(target, verified.notes.as_deref())?;
     if graphical {
         authorize_fresh(uuid, layout, major)?;

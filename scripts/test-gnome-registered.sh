@@ -6,7 +6,7 @@ umask 077
 test "$(id -un)" = extstream-ci
 test "$HOME" = /home/extstream-ci
 phase="$1"
-test "$phase" = before || test "$phase" = after
+test "$phase" = before || test "$phase" = after || test "$phase" = again
 # Journald can drop bursts of output; retain the complete fixture transcript
 # and failing command even when the service exits before a success marker.
 exec > "$HOME/registered-$phase-test.log" 2>&1
@@ -271,7 +271,7 @@ JS
     gsettings set org.gnome.shell enabled-extensions "['$sentinel']"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-tty.txt"
     gsettings get org.gnome.shell disable-user-extensions > "$HOME/disabled-before-tty.txt"
-else
+elif [[ "$phase" == after ]]; then
     # Assert unchanged settings across logout, real tty transactions and
     # re-login BEFORE enabling the local synthetic update fixture.
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-after-tty.txt"
@@ -283,6 +283,9 @@ else
     # path. Only the in-tree synthetic fixture is executed by Shell.
     rm -f "$XDG_DATA_HOME/extstream-ci-active-version"
     gsettings set org.gnome.shell enabled-extensions "['$sentinel', '$local_update']"
+else
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-enabled-after.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 fi
 # Research fixture: GNOME's GTK notification path delegates app.* actions
 # to a D-Bus activatable desktop application. This is only a synthetic
@@ -661,6 +664,31 @@ UNIT
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 
+    # Model interruption after only the known D-Bus descriptor was
+    # written. Existing exact files must remain byte-identical and retry
+    # must recreate only the missing registration and legacy service.
+    seed_legacy_setup
+    cp "$HOME/native-action-service.original" "$service_descriptor"
+    live_extstream background-check
+    check_migration_files
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    # Also model a missing service with an existing paused timer and a
+    # conflicting custom handler. Preflight must not fill the missing service.
+    rm "$migration_units/extstream-check.service"
+    cp "$XDG_DATA_HOME/extstream-notifications/handler.js" "$HOME/native-current-handler"
+    printf '\n// User modification\n' >> "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    sha256sum "$XDG_DATA_HOME/extstream-notifications/handler.js" > "$HOME/native-custom-handler.sha256"
+    live_extstream update "$local_update" </dev/null > "$HOME/native-migration-handler.log" 2>&1
+    grep -F 'Existing update integration not migrated' "$HOME/native-migration-handler.log"
+    test ! -e "$migration_units/extstream-check.service"
+    sha256sum -c "$HOME/native-custom-handler.sha256"
+    cp "$HOME/native-current-handler" "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    live_extstream background-check
+    check_migration_files
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    echo "Interrupted setup retry and custom-handler preflight preserved paused timer"
+
     # An unknown service must block the entire publication preflight,
     # leaving missing integration files missing and custom files intact.
     seed_legacy_setup
@@ -981,6 +1009,77 @@ PY
     sha256sum -c "$HOME/native-history.sha256"
     test ! -e "$queue"
     echo "Manual unverified baseline still requires consent"
+
+    # Re-trust is deliberately exceptional. Use the real public repository,
+    # but a synthetic historical release ID in this disposable local registry.
+    # No upstream release is created, modified or deleted.
+    cp "$HOME/native-historical-registry.json" "$registry"
+    live_extstream background-reset
+    sha256sum "$registry" > "$HOME/native-retrust-present.sha256"
+    if live_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-present.log" 2>&1; then
+        echo "Unexpected re-trust with an available historical asset"
+        exit 1
+    fi
+    grep -F 'Historical asset still present or replaced' "$HOME/native-retrust-present.log"
+    sha256sum -c "$HOME/native-retrust-present.sha256"
+    python3 - "$registry" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    state = json.load(f)
+source = state["sources"][0]
+# Far outside the observed release ID range; valid JSON integer/u64.
+source["accepted_asset"]["release_id"] = 9007199254740991
+source["installed"]["asset"] = dict(source["accepted_asset"])
+state["automatic"] = [source["uuid"]]
+with open(path, "w") as f:
+    json.dump(state, f)
+PY
+    cp "$registry" "$HOME/native-retrust-before.json"
+    sha256sum "$registry" > "$HOME/native-retrust-before.sha256"
+    # The installation-scoped Actions token can return 403 for nonexistent
+    # release IDs in a different repository. Do not reinterpret that as 404.
+    # Check ordinary refusal with the scoped credential first. A forbidden
+    # response is not absence evidence; it must also fail closed. Reserve
+    # anonymous quota for the actual 404 re-trust review and approval.
+    if live_extstream update "$local_update" </dev/null > "$HOME/native-retrust-old-update.log" 2>&1; then
+        echo "Unexpected ordinary update with unavailable historical release"
+        exit 1
+    fi
+    cat "$HOME/native-retrust-old-update.log"
+    grep -E 'GitHub resource not found or not public|GitHub request forbidden' "$HOME/native-retrust-old-update.log"
+    sha256sum -c "$HOME/native-retrust-before.sha256"
+    # Exercise the public endpoint anonymously for the bounded scenario.
+    # A shared-IP quota error still fails the re-trust acceptance test.
+    public_extstream() {
+        env -u EXTSTREAM_GITHUB_TOKEN "$HOME/extstream" "$@"
+    }
+    public_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-preview.log"
+    grep -F 'Historical pin unavailable: ReleaseUnavailable' "$HOME/native-retrust-preview.log"
+    sha256sum -c "$HOME/native-retrust-before.sha256"
+    printf 'n\n' | public_extstream retrust "$local_update" > "$HOME/native-retrust-cancel.log"
+    grep -F 'Cancelled; source unchanged.' "$HOME/native-retrust-cancel.log"
+    sha256sum -c "$HOME/native-retrust-before.sha256"
+    printf 'y\n' | public_extstream retrust "$local_update"
+    python3 - "$HOME/native-retrust-before.json" "$registry" <<'PY'
+import json, sys
+before, after = (json.load(open(path)) for path in sys.argv[1:])
+old, new = before["sources"][0], after["sources"][0]
+for key in ["uuid", "repository", "asset_name", "installed", "previous"]:
+    assert old.get(key) == new.get(key), key
+assert old["accepted_asset"] != new["accepted_asset"]
+assert old["release_tag"] != new["release_tag"]
+assert not after.get("automatic")
+assert not after.get("deliveries")
+PY
+    sha256sum -c "$HOME/native-history.sha256"
+    test ! -e "$queue"
+    sha256sum "$registry" > "$HOME/native-retrust-after.sha256"
+    printf 'n\n' | live_extstream update "$local_update" > "$HOME/native-retrust-update.log"
+    grep -F 'Cancelled; no files or tracking state changed.' "$HOME/native-retrust-update.log"
+    sha256sum -c "$HOME/native-retrust-after.sha256"
+    test ! -e "$queue"
+    echo "Real missing-release response: re-trust preview, refusal, cancellation and explicit pin-only approval passed"
     mv "$installed" "$HOME/native-historical-preserved"
     mv "$HOME/native-latest-saved" "$installed"
     cp "$HOME/native-original-registry.json" "$registry"
@@ -1103,6 +1202,28 @@ PY
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test -f "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt"
     test -f "$HOME/retained-ci-backup/version.txt"
+    # Independent inactive synthetic UUID and isolated registry. The next
+    # real startup must encounter an actual permission-induced move failure.
+    XDG_STATE_HOME="$HOME/native-mover-failure-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=before \
+        "$HOME/host-test" --ignored --exact host_native_mover_failure --nocapture
+fi
+if [[ "$phase" == again ]]; then
+    test ! -e "$native_pending"
+    grep -Fx 'prepared version 3' "$fixture/native-update-marker"
+    python3 - "$fixture/metadata.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["version"] == 3
+PY
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 3'
+    XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=again \
+        "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-enabled-after.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
+    echo "Second pending update applied and reconciled at ordinary Shell startup"
+    grep -F 'Failed to install extension updates for extstream-mover-failure@example.org' "$HOME/registered-shell.log"
+    XDG_STATE_HOME="$HOME/native-mover-failure-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=after \
+        "$HOME/host-test" --ignored --exact host_native_mover_failure --nocapture
 fi
 touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"
