@@ -493,7 +493,12 @@ fn host_tty_rollback_and_recover() {
     let binary = std::env::var_os("EXTSTREAM_HOST_TEST_BINARY").expect("CI host binary");
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let started = std::time::Instant::now();
     let major = gnome::offline_major().expect("actual local tty must be authorized");
+    println!(
+        "performance offline_major_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     let uuid: ExtensionUuid = "transcode-appsearch@vyachean.github.io".parse().unwrap();
     fs::create_dir_all(home.join(".local/share")).unwrap();
     let layout = gnome::ExtensionPaths::resolve(&uuid)
@@ -635,13 +640,63 @@ export default class Fixture extends Extension {
     );
     assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [2]);
     let rolled_back = registry.list().unwrap().pop().unwrap();
+    // Exercise the actual CLI on a not-applied replacement with a deliberately
+    // nonworking upstream. Cancellation must not query that remote.
+    let bytes = make_zip(3);
+    let mut target = rolled_back.clone();
+    target.accepted_asset.digest = digest(&bytes);
+    target.accepted_asset.release_id = 3.try_into().unwrap();
+    target.accepted_asset.asset_id = 3.try_into().unwrap();
+    target.release_tag = "v3".into();
+    let replacement = {
+        let guard = registry.transaction().unwrap();
+        let intent = prepare_replacement(
+            &rolled_back,
+            &target,
+            &bytes,
+            major,
+            &layout.destination,
+            &staging,
+            &previous,
+        )
+        .unwrap();
+        begin(&guard, &intent).unwrap();
+        intent
+    };
+    let before_state = registry.list().unwrap();
+    let before_candidate = fingerprint_candidate(&candidate).unwrap();
+    run(&["recover", "--abort"], b"n\n", true, true);
+    assert_eq!(registry.pending_intent().unwrap(), Some(replacement));
+    run(&["recover", "--abort"], b"y\n", true, true);
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert_eq!(registry.list().unwrap(), before_state);
+    assert_eq!(fingerprint_candidate(&candidate).unwrap(), before_candidate);
+    assert_eq!(
+        fs::read(layout.destination.join("version.txt")).unwrap(),
+        [1]
+    );
+    assert_eq!(fs::read(previous.join("version.txt")).unwrap(), [2]);
+    // Fixture only: preserve the abandoned candidate outside the workspace,
+    // matching the documented manual recovery instructions.
+    let preserved = home.join("extstream-abandoned-fixture");
+    fs::rename(&candidate, &preserved).unwrap();
+    assert_eq!(fingerprint_candidate(&preserved).unwrap(), before_candidate);
+
     let intent = rollback_intent(&rolled_back, &candidate, &previous).unwrap();
+    {
+        let guard = registry.transaction().unwrap();
+        begin(&guard, &intent).unwrap();
+    }
+    run(&["recover", "--abort"], b"y\n", true, true);
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert_eq!(registry.list().unwrap(), before_state);
     {
         let guard = registry.transaction().unwrap();
         begin(&guard, &intent).unwrap();
         assert_eq!(advance(&guard, true).unwrap(), Recovery::NotApplied);
     }
     // Stop after the actual exchange, before registry commit.
+    run(&["recover", "--abort"], b"y\n", false, true);
     assert!(registry.pending_intent().unwrap().is_some());
     run(&["recover", "--dry-run"], b"", true, true);
     run(&["recover"], b"n\n", true, true);

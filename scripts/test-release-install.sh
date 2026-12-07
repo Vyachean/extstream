@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Native disposable CI runner only. Never publish, change a user's tap, or
+# replace installed extension files. Exercise real released and built binaries.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+version="${1:?version}"
+commit="${2:?commit}"
+dist="${3:?absolute artifact directory}"
+arch="$(uname -m)"
+root="$(mktemp -d "$HOME/.extstream-release-test.XXXXXX")"
+trap 'rm -rf -- "$root"' EXIT
+umask 077
+mkdir "$root/preview" "$root/candidate" "$root/bin"
+preview_commit=8ec10bf0829d31aa328fde898a39d49204cb7972
+case "$arch" in
+    x86_64) preview_hash=ce3af04397c6da744cca9119f3f5f98ad6e3adb9f6c74e416e395047ed32c70b ;;
+    aarch64) preview_hash=1f818a8beab3fe3fe3f4ef57ea4892ca6b6fada856315d10ab330499aa01b6a7 ;;
+    *) exit 1 ;;
+esac
+old="extstream-0.1.0-linux-$arch.tar.gz"
+new="extstream-$version-linux-$arch.tar.gz"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --max-time 90 --max-filesize 8388608 \
+    "https://github.com/Vyachean/extstream/releases/download/v0.1.0/$old" -o "$root/preview/$old"
+printf '%s  %s\n' "$preview_hash" "$root/preview/$old" | sha256sum -c -
+(cd "$dist" && sha256sum -c SHA256SUMS)
+# Verify exact archive identities before extraction or execution.
+PYTHONPATH=scripts python3 - "$root/preview/$old" "$preview_commit" "$dist/$new" "$version" "$commit" "$arch" <<'PY'
+import sys
+from pathlib import Path
+from release import validate_archive
+old, old_commit, new, version, commit, arch = sys.argv[1:]
+validate_archive(Path(old), "0.1.0", arch, old_commit)
+validate_archive(Path(new), version, arch, commit)
+PY
+tar -xzf "$root/preview/$old" -C "$root/preview"
+tar -xzf "$dist/$new" -C "$root/candidate"
+
+state="$root/state"
+run_cli() {
+    XDG_STATE_HOME="$state" XDG_DATA_HOME="$root/data" XDG_DATA_DIRS="$root/system-data" "$@"
+}
+# Seed the historical source-only schema, then require the actual published
+# binary to write it using its supported remove command. No live API quota.
+seed_preview() {
+    mkdir -p "$state/extstream"
+    python3 - "$state/extstream/state.json" <<'PY'
+import json
+import pathlib
+import sys
+source = {
+    "uuid": "keep@example.org",
+    "repository": {
+        "repository_id": 1, "owner_id": 2,
+        "url": "https://github.com/example/extension",
+    },
+    "asset_name": "extension.zip",
+    "release_tag": "v1",
+    "accepted_asset": {"release_id": 3, "asset_id": 4, "digest": "sha256:" + "ab" * 32},
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps({
+    "version": 1, "sources": [source, dict(source, uuid="remove@example.org")],
+}))
+PY
+    chmod 600 "$state/extstream/state.json"
+    run_cli "$1" remove remove@example.org
+    run_cli "$1" list | grep -F 'keep@example.org'
+    cp "$state/extstream/state.json" "$root/before.json"
+}
+check_candidate() {
+    test "$("$1" --version)" = "extstream $version"
+    run_cli "$1" list | grep -F 'keep@example.org'
+    run_cli "$1" export > "$root/export.json"
+    python3 - "$root/export.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+assert data["format"] == "extstream-sources" and data["version"] == 1
+assert len(data["sources"]) == 1 and data["sources"][0]["uuid"] == "keep@example.org"
+assert not {"installed", "previous"} & data["sources"][0].keys()
+PY
+    cmp "$root/before.json" "$state/extstream/state.json"
+    test ! -e "$root/data"
+    test ! -e "$state/extstream/intent.json"
+}
+# Clean user-local install then replacement of an actual published binary.
+install -m 0755 "$root/candidate/extstream" "$root/bin/extstream"
+run_cli "$root/bin/extstream" list | grep -F 'No registered sources.'
+test ! -e "$state"
+install -m 0755 "$root/preview/extstream" "$root/bin/extstream"
+test "$("$root/bin/extstream" --version)" = "extstream 0.1.0"
+seed_preview "$root/bin/extstream"
+install -m 0755 "$root/candidate/extstream" "$root/bin/extstream.new"
+mv -T "$root/bin/extstream.new" "$root/bin/extstream"
+cmp "$root/candidate/extstream" "$root/bin/extstream"
+check_candidate "$root/bin/extstream"
+echo "Native archive clean install and preview replacement passed ($arch)"
+
+# Use the preinstalled Homebrew on the disposable Ubuntu 24.04 runner.
+# Create a private local tap; change only source URLs to checked local
+# archives. For an unreleased same-version build, a test-only formula
+# revision exercises brew upgrade without changing Cargo or release metadata.
+brew=/home/linuxbrew/.linuxbrew/bin/brew
+test -x "$brew"
+eval "$("$brew" shellenv)"
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1
+tap=extstream-ci/fixture
+qualified="$tap/extstream"
+test -z "$(brew list --formula | grep -x extstream || true)"
+if brew tap | grep -Fxq "$tap"; then
+    echo "Unexpected pre-existing test tap" >&2
+    exit 1
+fi
+mkdir -p "$root/tap/Formula"
+git -C "$root/tap" init -q
+PYTHONPATH=scripts python3 - "$root/tap/Formula/extstream.rb" "$root/preview" <<'PY'
+import sys
+from pathlib import Path
+from release import formula, REPOSITORY
+hashes = {
+    "x86_64": "ce3af04397c6da744cca9119f3f5f98ad6e3adb9f6c74e416e395047ed32c70b",
+    "aarch64": "1f818a8beab3fe3fe3f4ef57ea4892ca6b6fada856315d10ab330499aa01b6a7",
+}
+Path(sys.argv[1]).write_text(formula("0.1.0", hashes).replace(
+    f"{REPOSITORY}/releases/download/v0.1.0", Path(sys.argv[2]).as_uri()))
+PY
+git -C "$root/tap" add Formula/extstream.rb
+git -C "$root/tap" -c user.name=CI -c user.email=ci@example.invalid commit -qm preview
+brew tap "$tap" "$root/tap"
+brew install "$qualified"
+brew test "$qualified"
+preview_prefix="$(brew --prefix "$qualified")"
+test "$("$preview_prefix/bin/extstream" --version)" = "extstream 0.1.0"
+cmp "$root/preview/BUILD-INFO.txt" "$preview_prefix/share/extstream/BUILD-INFO.txt"
+state="$root/brew-state"
+seed_preview "$preview_prefix/bin/extstream"
+formula_path="$(brew --repo "$tap")/Formula/extstream.rb"
+python3 - "$dist/extstream.rb" "$formula_path" "$dist" "$version" <<'PY'
+import sys
+from pathlib import Path
+source, target, dist, version = sys.argv[1:]
+text = Path(source).read_text()
+base = f"https://github.com/Vyachean/extstream/releases/download/v{version}"
+assert text.count(base) == 2
+text = text.replace(base, Path(dist).as_uri())
+if version == "0.1.0":
+    text = text.replace('  version "0.1.0"\n', '  version "0.1.0"\n  revision 1\n')
+Path(target).write_text(text)
+PY
+brew upgrade "$qualified"
+brew test "$qualified"
+prefix="$(brew --prefix "$qualified")"
+check_candidate "$prefix/bin/extstream"
+for file in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do
+    cmp "$root/candidate/$file" "$prefix/share/extstream/$file"
+done
+brew uninstall --force "$qualified"
+cmp "$root/before.json" "$state/extstream/state.json"
+# Fresh install of the candidate from the same generated test formula.
+state="$root/brew-clean-state"
+brew install "$qualified"
+brew test "$qualified"
+prefix="$(brew --prefix "$qualified")"
+cmp "$root/candidate/BUILD-INFO.txt" "$prefix/share/extstream/BUILD-INFO.txt"
+run_cli "$prefix/bin/extstream" export > "$root/clean-export.json"
+python3 - "$root/clean-export.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as f:
+    assert json.load(f) == {"format": "extstream-sources", "version": 1, "sources": []}
+PY
+run_cli "$prefix/bin/extstream" list | grep -F 'No registered sources.'
+test ! -e "$state"
+brew uninstall --force "$qualified"
+brew untap "$tap"
+echo "Homebrew clean install, preview upgrade and state preservation passed ($arch)"

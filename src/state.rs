@@ -352,35 +352,29 @@ impl Registry {
         let registry = Self::open_default()?;
         let directory = crate::gnome::registry_directory(&registry.directory)
             .map_err(|_| StateError::Invalid("Untrusted registry directory ancestry"))?;
+        crate::gnome::check_state_directory(&directory)
+            .map_err(|_| StateError::Invalid("Untrusted or overlapping state directory"))?;
         Self::new(directory)
-    }
-
-    /// Scheduled writes are limited to private, non-overlapping state paths.
-    pub fn open_background() -> Result<Self, StateError> {
-        let registry = Self::open_default_write()?;
-        crate::gnome::check_background_directory(&registry.directory)
-            .map_err(|_| StateError::Invalid("Untrusted or overlapping background directory"))?;
-        Ok(registry)
     }
 
     /// Re-establish the canonical, non-overlapping state path after review.
     pub fn recheck_tracking_directory(&self) -> Result<(), StateError> {
-        if Self::open_background()?.directory != self.directory {
+        if Self::open_default_write()?.directory != self.directory {
             return Err(StateError::Invalid(
-                "Registry directory changed; review import again",
+                "Registry directory changed; review operation again",
             ));
         }
         Ok(())
     }
 
-    /// Production mutation path: bind the lock and state to trusted,
-    /// resolved ancestors, not a mutable logical path or managed symlink.
-    pub fn open_for_mutation(
+    /// Authorize a previously resolved registry against the checked layout.
+    pub fn check_mutation_layout(
+        &self,
         layout: &crate::gnome::InstallationLayout,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let registry = Self::open_default_write()?;
-        layout.check_registry(&registry.directory)?;
-        Ok(registry)
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.recheck_tracking_directory()?;
+        layout.check_registry(&self.directory)?;
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<Source>, StateError> {
@@ -761,11 +755,7 @@ impl RegistryTransaction<'_> {
         &self,
         layout: &crate::gnome::InstallationLayout,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let expected = Registry::open_for_mutation(layout)?;
-        if expected.directory != self.registry.directory {
-            return Err("Registry path changed during transaction".into());
-        }
-        Ok(())
+        self.registry.check_mutation_layout(layout)
     }
 
     pub fn pending(&self) -> Result<Option<Intent>, StateError> {
@@ -835,6 +825,27 @@ impl RegistryTransaction<'_> {
         if intent.classify(Self::source(&mut data, &intent)?, trees) != Recovery::Finish {
             return Err(StateError::Invalid("Transaction final identity conflict"));
         }
+        self.clear_intent()
+    }
+
+    /// Cancel only a proven initial state. Neither registry pins nor any
+    /// extension tree may change; the candidate is retained for inspection.
+    pub(crate) fn abandon(&self, expected: &Intent, trees: Trees) -> Result<(), StateError> {
+        let intent = self
+            .pending()?
+            .ok_or(StateError::Invalid("No pending transaction"))?;
+        let mut data = self.registry.load()?;
+        if &intent != expected
+            || intent.classify(Self::source(&mut data, &intent)?, trees) != Recovery::NotApplied
+        {
+            return Err(StateError::Invalid(
+                "Cannot abandon an applied or conflicting transaction",
+            ));
+        }
+        self.clear_intent()
+    }
+
+    fn clear_intent(&self) -> Result<(), StateError> {
         // Re-sync the registry directory before removing a recovery record,
         // including after a prior state replacement with uncertain durability.
         File::open(&self.registry.directory)?.sync_all()?;

@@ -146,6 +146,42 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
             .env("XDG_DATA_DIRS", root.join("system-data"));
         command
     };
+    // Stable exit contract: successful no-op and export, operational errors
+    // for recognized commands, usage errors for unsupported command shapes.
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["list"][..],
+        &["check"][..],
+        &["check", "--from", "missing@example.org"][..],
+    ] {
+        assert_eq!(
+            command().args(args).output().unwrap().status.code(),
+            Some(0)
+        );
+    }
+    for args in [
+        &["check", "missing@example.org"][..],
+        &["check", "--from", "invalid"][..],
+        &["background-check", "--interval-hours", "0"][..],
+        &["background-check", "--interval-hours", "invalid"][..],
+    ] {
+        assert_eq!(
+            command().args(args).output().unwrap().status.code(),
+            Some(1)
+        );
+    }
+    for args in [
+        &["not-a-command"][..],
+        &["install"][..],
+        &["inspect-source", "https://example.org/owner/repo"][..],
+    ] {
+        assert_eq!(
+            command().args(args).output().unwrap().status.code(),
+            Some(2)
+        );
+    }
+    assert!(!root.join("state").exists());
     let output = command().arg("export").output().unwrap();
     assert!(output.status.success());
     let config = root.join("sources.json");
@@ -161,6 +197,36 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
         .unwrap();
     assert!(!result.status.success());
     assert!(!root.join("state").exists());
+    let sources: Vec<_> = (0..17)
+        .map(|index| {
+            serde_json::json!({
+                "uuid": format!("fixture{index}@example.org"),
+                "repository": {
+                    "repository_id": 1, "owner_id": 2,
+                    "url": "https://github.com/example/extension"
+                },
+                "asset_name": "extension.zip",
+                "release_tag": "v1",
+                "accepted_asset": {
+                    "release_id": 3, "asset_id": 4,
+                    "digest": format!("sha256:{}", "ab".repeat(32))
+                }
+            })
+        })
+        .collect();
+    fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "format": "extstream-sources", "version": 1, "sources": sources
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let result = command().arg("import").arg(&config).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("maximum 16"));
+    assert!(!root.join("state").exists());
+
     fs::write(&config, vec![b' '; 256 * 1024 + 1]).unwrap();
     assert!(
         !command()
@@ -193,4 +259,108 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
             .success()
     );
     assert!(!root.join("state").exists());
+}
+
+#[test]
+fn all_tracking_writes_reject_overlapping_state_before_network_or_write() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-overlap-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let data = root.join("data");
+    let system_shell = root.join("system-data/gnome-shell");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&system_shell)
+        .unwrap();
+    let alias_target = root.join("actual-system-extensions");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&alias_target)
+        .unwrap();
+    std::os::unix::fs::symlink(
+        "../../actual-system-extensions",
+        system_shell.join("extensions"),
+    )
+    .unwrap();
+    for state in [
+        data.join("gnome-shell/extensions/test@example.org"),
+        data.join("extstream"),
+        system_shell.join("extensions/test@example.org"),
+        alias_target.join("test@example.org"),
+    ] {
+        for args in [
+            &["add", "https://github.com/example/extension", "51"][..],
+            &["adopt", "test@example.org"][..],
+            &["remove", "test@example.org"][..],
+            &["background-check"][..],
+            &["background-reset"][..],
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+                .args(args)
+                .env("XDG_STATE_HOME", &state)
+                .env("XDG_DATA_HOME", &data)
+                .env("XDG_DATA_DIRS", root.join("system-data"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("overlapping state directory"),
+                "{output:?}"
+            );
+            assert!(!state.exists());
+        }
+    }
+}
+
+#[test]
+fn abort_without_journal_preserves_orphan_staging() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!("extstream-orphan-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let data = root.join("data");
+    let state = root.join("state");
+    let staging = data.join("extstream/test@example.org/staging");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&staging)
+        .unwrap();
+    let marker = staging.join("unknown");
+    fs::write(&marker, b"preserve").unwrap();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_extstream"));
+        command
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_DIRS", root.join("system"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+        command
+    };
+    let result = command().args(["recover", "--abort"]).output().unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("No pending transaction"));
+    assert!(!state.exists());
+    assert_eq!(fs::read(marker).unwrap(), b"preserve");
 }

@@ -1,0 +1,228 @@
+//! Manual and scheduled source check commands.
+
+use std::ffi::OsStr;
+
+use extstream::source::ExtensionUuid;
+use extstream::state::{Registry, Source};
+use extstream::{background, github, gnome};
+
+use super::parse;
+
+fn order_check_sources(sources: &mut Vec<Source>, from: Option<&ExtensionUuid>) {
+    if let Some(from) = from {
+        sources.retain(|source| source.uuid.as_str() >= from.as_str());
+    }
+    sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
+}
+
+pub(super) fn check_sources(
+    uuid: Option<&OsStr>,
+    from: Option<&OsStr>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let from: Option<ExtensionUuid> = from
+        .map(|value| parse(value).ok_or("Invalid check continuation UUID"))
+        .transpose()?;
+    let mut sources = Registry::open_default()?.list()?;
+    if let Some(uuid) = uuid {
+        let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+        sources.retain(|source| source.uuid == uuid);
+        if sources.is_empty() {
+            return Err("UUID is not registered".into());
+        }
+    }
+    order_check_sources(&mut sources, from.as_ref());
+    if sources.is_empty() {
+        if from.is_some() {
+            println!("No registered sources at or after the continuation UUID.");
+        } else {
+            println!("No registered sources.");
+        }
+        return Ok(());
+    }
+    let mut checker = github::Checker::new();
+    let mut failures = 0usize;
+    let mut checked = 0usize;
+    let mut candidates = 0usize;
+    let mut review = 0usize;
+    for source in &sources {
+        match checker.check(source) {
+            Ok(result) => {
+                checked += 1;
+                if result.status == github::CheckStatus::NewerTag {
+                    candidates += 1;
+                } else if result.status != github::CheckStatus::Unchanged {
+                    review += 1;
+                }
+                match result.latest_tag {
+                    Some(tag) => println!(
+                        "{}: {:?} -> {:?}: {}",
+                        source.uuid, source.release_tag, tag, result.status
+                    ),
+                    None => println!("{}: {}", source.uuid, result.status),
+                }
+            }
+            Err(error) => {
+                eprintln!("{}: {error}", source.uuid);
+                failures += 1;
+                // A forbidden response may indicate a secondary rate limit.
+                // Stop rather than repeatedly requesting more resources.
+                if error.stops_batch() {
+                    if uuid.is_none() {
+                        println!("Retry this source and the remaining sources with:");
+                        println!("  extstream check --from {}", source.uuid);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let skipped = sources.len() - checked - failures;
+    println!(
+        "Checked: {checked}; newer-tag candidates: {candidates}; review or blocked: {review}; failed: {failures}; skipped: {skipped}."
+    );
+    println!(
+        "Compared with accepted source baselines, not installed extensions. No packages downloaded."
+    );
+    if failures != 0 || skipped != 0 {
+        return Err("Check incomplete; inspect the reported errors".into());
+    }
+    Ok(())
+}
+
+fn unix_now() -> Result<u64, std::time::SystemTimeError> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
+pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error>> {
+    if interval_hours == 0 {
+        return Err("Background interval must be positive".into());
+    }
+    let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    let sources = registry.list()?;
+    let pruned = state.prune(&sources);
+    let due = state.due(&sources, unix_now()?, interval_hours)?;
+    if due.is_empty() && !sources.is_empty() {
+        if pruned {
+            session.save(&state)?;
+        }
+        println!("No background checks due or checks deferred; no network requests.");
+        return Ok(());
+    }
+    let mut checker = github::Checker::background();
+    let batch = background::check_batch(&due, state.cursor(), |source| checker.check(source));
+    let failures = batch
+        .results
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .count();
+    for (uuid, result) in &batch.results {
+        match result {
+            Ok(result) => println!("{uuid}: {}", result.status),
+            Err(error) => eprintln!("{uuid}: {error}"),
+        }
+    }
+    println!(
+        "Background check: {} attempted; {failures} failed; {} deferred.",
+        batch.results.len(),
+        batch.skipped
+    );
+    // The background lock does not block manual source changes. Do not
+    // deliver candidates from a snapshot already known to be obsolete.
+    if registry.list()? != sources {
+        return Err("Source registry changed during background check; retry later".into());
+    }
+    let now = unix_now()?;
+    let pending = state.observe(&sources, &batch)?;
+    state.record_attempts(&sources, &batch, now, checker.retry_at())?;
+    // Persist a retryable state BEFORE delivery. A killed process or failed
+    // acknowledgement save must not postpone an undelivered candidate for a
+    // full normal interval. Success replaces it with the completed state.
+    if pending.is_empty() {
+        session.save(&state)?;
+    } else {
+        let mut retry = state.clone();
+        retry.defer_notification(&pending, now);
+        session.save(&retry)?;
+        for candidate in &pending {
+            println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
+        }
+        gnome::notify_candidates(pending.len())?;
+        println!("Desktop notification service acknowledged the candidate summary.");
+        state.acknowledge(&pending);
+        session.save(&state)?;
+    }
+    if failures != 0 {
+        return Err("Background check incomplete; inspect the reported errors".into());
+    }
+    Ok(())
+}
+
+pub(super) fn background_reset() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    // Preserve unknown or unsafe files; this explicit reset applies only
+    // to recognized background state and never touches source pins.
+    session.load()?;
+    session.save(&background::BackgroundState::default())?;
+    println!(
+        "Background cursor, check timestamps, retry delay and notification history reset; source registry unchanged."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
+
+    #[test]
+    fn check_continuation_is_sorted_inclusive_and_accepts_missing_boundaries() {
+        let source = |uuid: &str| Source {
+            uuid: uuid.parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 1.try_into().unwrap(),
+                owner_id: 2.try_into().unwrap(),
+                url: "https://github.com/example/extension".parse().unwrap(),
+            },
+            asset_name: "extension.zip".into(),
+            release_tag: "v1".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 3.try_into().unwrap(),
+                asset_id: 4.try_into().unwrap(),
+                digest: Sha256Digest::from_bytes([0; 32]),
+            },
+            installed: None,
+            previous: None,
+        };
+        for (boundary, expected) in [
+            (
+                None,
+                vec!["a@example.org", "c@example.org", "e@example.org"],
+            ),
+            (
+                Some("c@example.org"),
+                vec!["c@example.org", "e@example.org"],
+            ),
+            (
+                Some("b@example.org"),
+                vec!["c@example.org", "e@example.org"],
+            ),
+            (Some("z@example.org"), vec![]),
+        ] {
+            let mut sources = vec![
+                source("e@example.org"),
+                source("a@example.org"),
+                source("c@example.org"),
+            ];
+            let from = boundary.map(|uuid| uuid.parse().unwrap());
+            order_check_sources(&mut sources, from.as_ref());
+            let observed: Vec<_> = sources.iter().map(|source| source.uuid.as_str()).collect();
+            assert_eq!(observed, expected);
+        }
+    }
+}
