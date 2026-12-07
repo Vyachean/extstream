@@ -572,3 +572,189 @@ fn background_state_is_private_atomic_and_independently_locked() {
     assert!(registry.background().unwrap().load().is_err());
     assert_eq!(fs::read(temp.state()).unwrap(), original);
 }
+
+#[test]
+fn portable_roundtrip_excludes_local_identity_and_preserves_existing_state() {
+    use extstream::state::PortableConfig;
+
+    let mut first = source("one@example.org");
+    first.installed = Some(InstalledIdentity {
+        path: "/home/local/private/one@example.org".into(),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(first.accepted_asset),
+    });
+    let second = source("two@example.org");
+    let config = PortableConfig::from_sources(&[second.clone(), first.clone()]);
+    let bytes = config.encode().unwrap();
+    assert_eq!(
+        bytes,
+        PortableConfig::from_sources(&[first.clone(), second.clone()])
+            .encode()
+            .unwrap()
+    );
+    let json = String::from_utf8(bytes.clone()).unwrap();
+    for excluded in [
+        "installed",
+        "previous",
+        "/home/local/private",
+        "fingerprint",
+    ] {
+        assert!(!json.contains(excluded));
+    }
+    let decoded = PortableConfig::decode(&bytes).unwrap();
+    assert_eq!(decoded, config);
+    assert_eq!(
+        decoded.new_sources(std::slice::from_ref(&first)).unwrap(),
+        vec![second]
+    );
+    assert_eq!(decoded.new_sources(&[]).unwrap()[0].installed, None);
+    first.repository.owner_id = 99.try_into().unwrap();
+    assert!(matches!(
+        decoded.new_sources(std::slice::from_ref(&first)),
+        Err(StateError::PortableConflict(uuid)) if uuid == first.uuid
+    ));
+    let mut selected = decoded;
+    assert!(
+        selected
+            .select(&"missing@example.org".parse().unwrap())
+            .is_err()
+    );
+    selected
+        .select(&"two@example.org".parse().unwrap())
+        .unwrap();
+    assert_eq!(selected.new_sources(&[first]).unwrap().len(), 1);
+}
+
+#[test]
+fn portable_rejects_untrusted_fields_duplicates_and_oversized_input() {
+    use extstream::state::{MAX_PORTABLE_BYTES, PortableConfig};
+
+    let config = PortableConfig::from_sources(&[source("one@example.org")]);
+    let bytes = config.encode().unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for (key, value) in [
+        ("version", serde_json::json!(2)),
+        ("format", serde_json::json!("registry")),
+        ("token", serde_json::json!("secret")),
+    ] {
+        let mut modified = original.clone();
+        modified[key] = value;
+        assert!(PortableConfig::decode(&serde_json::to_vec(&modified).unwrap()).is_err());
+    }
+    for key in ["installed", "previous", "trusted", "path"] {
+        let mut modified = original.clone();
+        modified["sources"][0][key] = serde_json::Value::Null;
+        assert!(PortableConfig::decode(&serde_json::to_vec(&modified).unwrap()).is_err());
+    }
+    let mut duplicate = original.clone();
+    duplicate["sources"] = serde_json::json!([
+        original["sources"][0].clone(),
+        original["sources"][0].clone()
+    ]);
+    assert!(PortableConfig::decode(&serde_json::to_vec(&duplicate).unwrap()).is_err());
+    assert!(PortableConfig::decode(&vec![b' '; MAX_PORTABLE_BYTES as usize + 1]).is_err());
+    assert!(PortableConfig::decode(b"{invalid").is_err());
+}
+
+#[test]
+fn portable_import_is_atomic_and_refuses_stale_snapshot_or_local_identity() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let first = source("one@example.org");
+    let second = source("two@example.org");
+    let third = source("three@example.org");
+    registry.add(first.clone()).unwrap();
+    let snapshot = registry.list().unwrap();
+    let original = fs::read(temp.state()).unwrap();
+    let guard = registry.transaction().unwrap();
+    assert!(matches!(
+        registry.import_verified(&snapshot, std::slice::from_ref(&second)),
+        Err(StateError::Busy)
+    ));
+    drop(guard);
+    // A pending intent (including an unreadable or incomplete one) blocks
+    // import even when no other process currently holds the registry lock.
+    let intent = temp.0.join("extstream/intent.json");
+    private_write(&intent, b"unrecognized pending intent");
+    assert!(
+        registry
+            .import_verified(&snapshot, std::slice::from_ref(&second))
+            .is_err()
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
+    fs::remove_file(intent).unwrap();
+    let mut invalid = third.clone();
+    invalid.installed = Some(InstalledIdentity {
+        path: "/home/local/three@example.org".into(),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: None,
+    });
+    assert!(
+        registry
+            .import_verified(&snapshot, &[second.clone(), invalid])
+            .is_err()
+    );
+    assert!(
+        registry
+            .import_verified(&snapshot, &[second.clone(), first.clone()])
+            .is_err()
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), original);
+    registry.add(third.clone()).unwrap();
+    let after = fs::read(temp.state()).unwrap();
+    assert!(
+        registry
+            .import_verified(&snapshot, std::slice::from_ref(&second))
+            .is_err()
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), after);
+    registry
+        .import_verified(
+            &[first.clone(), third.clone()],
+            std::slice::from_ref(&second),
+        )
+        .unwrap();
+    assert_eq!(registry.list().unwrap(), vec![first, third, second]);
+}
+
+#[test]
+fn portable_export_compacts_at_registry_size_boundary() {
+    use extstream::state::{MAX_PORTABLE_BYTES, PortableConfig};
+
+    // Fill a valid registry to its byte limit using bounded, valid release
+    // tags. The portable format marker adds bytes to the pretty envelope.
+    let mut sources: Vec<_> = (0..256)
+        .map(|index| {
+            let mut entry = source(&format!("source-{index:03}@example.org"));
+            entry.release_tag = "x".repeat(900);
+            entry
+        })
+        .collect();
+    let internal = |entries: &[Source]| {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "sources": entries,
+        }))
+        .unwrap()
+        .len()
+    };
+    while internal(&sources) >= MAX_PORTABLE_BYTES as usize {
+        sources.pop().unwrap();
+    }
+    let mut remaining = MAX_PORTABLE_BYTES as usize - 1 - internal(&sources);
+    for entry in &mut sources {
+        let extra = remaining.min(1024 - entry.release_tag.len());
+        entry.release_tag.push_str(&"x".repeat(extra));
+        remaining -= extra;
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(internal(&sources), MAX_PORTABLE_BYTES as usize - 1);
+    let registry = Temp::new();
+    registry.registry().import_verified(&[], &sources).unwrap();
+    let config = PortableConfig::from_sources(&sources);
+    assert!(serde_json::to_vec_pretty(&config).unwrap().len() >= MAX_PORTABLE_BYTES as usize);
+    let bytes = config.encode().unwrap();
+    assert!(bytes.len() <= MAX_PORTABLE_BYTES as usize);
+    assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
+    assert_eq!(PortableConfig::decode(&bytes).unwrap(), config);
+}

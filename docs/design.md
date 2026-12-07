@@ -15,7 +15,7 @@ Extstream tracks releases of user-installed GNOME Shell extensions at explicitly
 5. Preserve the previous extension files, report activation state separately from installed version, and offer recovery. Never force a GNOME Shell restart.
 6. Removing a source stops tracking without uninstalling the extension.
 
-Proposed CLI: add, list, check, update, rollback, remove, doctor, export, import. Machine-readable output and stable exit codes are desirable for automation. An imported source list is not an implicit authorization to install code.
+Proposed CLI: add, list, check, update, rollback, remove, doctor, export, import. Machine-readable output and stable exit codes are desirable for automation. An imported source list is not an implicit authorization to install code. The portable format carries only exact upstream pins, separate from local state; verify the selected source(s), require fresh consent and catalog absence, then atomically add nonconflicting registrations. No transferred local provenance or installation permission.
 
 ## Architecture
 

@@ -28,6 +28,7 @@ pub enum StateError {
     Invalid(&'static str),
     Busy,
     AlreadyRegistered,
+    PortableConflict(ExtensionUuid),
     NotRegistered,
     Durability(io::Error),
 }
@@ -41,6 +42,12 @@ impl fmt::Display for StateError {
             Self::Busy => f.write_str("Source registry is busy; try again"),
             Self::AlreadyRegistered => {
                 f.write_str("UUID is already registered; remove it explicitly first")
+            }
+            Self::PortableConflict(uuid) => {
+                write!(
+                    f,
+                    "Portable source conflicts with local UUID {uuid}; no sources imported"
+                )
             }
             Self::NotRegistered => f.write_str("UUID is not registered"),
             Self::Durability(error) => write!(
@@ -165,6 +172,149 @@ impl Data {
     }
 }
 
+/// Portable proposals are deliberately distinct from trusted local state.
+pub const MAX_PORTABLE_BYTES: u64 = MAX_BYTES;
+const PORTABLE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableSource {
+    pub uuid: ExtensionUuid,
+    pub repository: RepositoryIdentity,
+    pub asset_name: String,
+    pub release_tag: String,
+    pub accepted_asset: AssetIdentity,
+}
+
+impl From<&Source> for PortableSource {
+    fn from(source: &Source) -> Self {
+        Self {
+            uuid: source.uuid.clone(),
+            repository: source.repository.clone(),
+            asset_name: source.asset_name.clone(),
+            release_tag: source.release_tag.clone(),
+            accepted_asset: source.accepted_asset,
+        }
+    }
+}
+
+impl PortableSource {
+    /// A proposal, not an approved registration. Callers must verify upstream
+    /// metadata and package bytes and obtain explicit source trust first.
+    pub fn proposal(&self) -> Source {
+        Source {
+            uuid: self.uuid.clone(),
+            repository: self.repository.clone(),
+            asset_name: self.asset_name.clone(),
+            release_tag: self.release_tag.clone(),
+            accepted_asset: self.accepted_asset,
+            installed: None,
+            previous: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableConfig {
+    format: String,
+    version: u32,
+    sources: Vec<PortableSource>,
+}
+
+impl PortableConfig {
+    pub fn from_sources(sources: &[Source]) -> Self {
+        let mut sources: Vec<_> = sources.iter().map(PortableSource::from).collect();
+        sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
+        Self {
+            format: "extstream-sources".into(),
+            version: PORTABLE_VERSION,
+            sources,
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, StateError> {
+        if bytes.len() as u64 > MAX_PORTABLE_BYTES {
+            return Err(StateError::Invalid(
+                "Portable configuration exceeds size limit",
+            ));
+        }
+        let config: Self = serde_json::from_slice(bytes)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, StateError> {
+        self.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() as u64 >= MAX_PORTABLE_BYTES {
+            bytes = serde_json::to_vec(self)?;
+        }
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_PORTABLE_BYTES {
+            return Err(StateError::Invalid(
+                "Portable configuration exceeds size limit",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn validate(&self) -> Result<(), StateError> {
+        if self.format != "extstream-sources" || self.version != PORTABLE_VERSION {
+            return Err(StateError::Invalid(
+                "Unsupported portable configuration format",
+            ));
+        }
+        if self.sources.len() > MAX_SOURCES {
+            return Err(StateError::Invalid("Too many portable sources"));
+        }
+        // Reuse the registry's identity and duplicate checks without carrying
+        // any local provenance, path or transaction fields into the format.
+        Data {
+            version: SCHEMA,
+            sources: self.sources.iter().map(PortableSource::proposal).collect(),
+        }
+        .validate()
+    }
+
+    /// Select one proposal without changing the original file. The complete
+    /// input must already have passed structural validation.
+    pub fn select(&mut self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        self.validate()?;
+        if !self.sources.iter().any(|entry| &entry.uuid == uuid) {
+            return Err(StateError::Invalid(
+                "Selected UUID is not in portable configuration",
+            ));
+        }
+        self.sources.retain(|entry| &entry.uuid == uuid);
+        Ok(())
+    }
+
+    /// Exact portable identity match is a no-op, even for a locally adopted
+    /// or installed source. A different pin for the same UUID blocks import.
+    pub fn new_sources(&self, current: &[Source]) -> Result<Vec<Source>, StateError> {
+        self.validate()?;
+        let mut additions = Vec::new();
+        for entry in &self.sources {
+            if let Some(existing) = current.iter().find(|source| source.uuid == entry.uuid) {
+                if PortableSource::from(existing) != *entry {
+                    return Err(StateError::PortableConflict(entry.uuid.clone()));
+                }
+            } else {
+                additions.push(entry.proposal());
+            }
+        }
+        let mut combined = current.to_vec();
+        combined.extend(additions.iter().cloned());
+        Data {
+            version: SCHEMA,
+            sources: combined,
+        }
+        .encode()?;
+        Ok(additions)
+    }
+}
+
 /// A single versioned JSON file under XDG_STATE_HOME/extstream. No daemon,
 /// database or persistent lock owner. Linux file locks release on process exit.
 pub struct Registry {
@@ -213,6 +363,16 @@ impl Registry {
         Ok(registry)
     }
 
+    /// Re-establish the canonical, non-overlapping state path after review.
+    pub fn recheck_tracking_directory(&self) -> Result<(), StateError> {
+        if Self::open_background()?.directory != self.directory {
+            return Err(StateError::Invalid(
+                "Registry directory changed; review import again",
+            ));
+        }
+        Ok(())
+    }
+
     /// Production mutation path: bind the lock and state to trusted,
     /// resolved ancestors, not a mutable logical path or managed symlink.
     pub fn open_for_mutation(
@@ -244,6 +404,34 @@ impl Registry {
             return Err(StateError::AlreadyRegistered);
         }
         data.sources.push(source);
+        self.save(&data)
+    }
+
+    /// Atomically add explicitly approved and independently verified sources.
+    /// The caller must not pass unverified portable proposals.
+    pub fn import_verified(
+        &self,
+        expected: &[Source],
+        additions: &[Source],
+    ) -> Result<(), StateError> {
+        if additions
+            .iter()
+            .any(|source| source.installed.is_some() || source.previous.is_some())
+        {
+            return Err(StateError::Invalid("Import cannot record installed files"));
+        }
+        if additions.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        self.require_no_intent()?;
+        let mut data = self.load()?;
+        if data.sources != expected {
+            return Err(StateError::Invalid(
+                "Source registry changed; review import again",
+            ));
+        }
+        data.sources.extend_from_slice(additions);
         self.save(&data)
     }
 
