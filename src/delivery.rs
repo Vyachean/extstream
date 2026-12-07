@@ -164,7 +164,10 @@ pub fn abandon(
     let pending = layout.pending_path(&record.before.uuid)?;
     let staged = layout.staging(&record.before.uuid);
     for directory in [
-        layout.destination.parent().ok_or("Missing installed parent")?,
+        layout
+            .destination
+            .parent()
+            .ok_or("Missing installed parent")?,
         pending.parent().ok_or("Missing pending parent")?,
         &staged,
     ] {

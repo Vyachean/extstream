@@ -836,14 +836,16 @@ mod tests {
             data.join("extstream/applications"),
             base.join("system/gnome-shell/extension-updates/dbus-1/services"),
         ] {
-            assert!(
-                check_outside_extension_paths(&target, &data, &[base.join("system")]).is_err()
-            );
+            assert!(check_outside_extension_paths(&target, &data, &[base.join("system")]).is_err());
             assert!(!target.exists());
         }
         assert!(
-            check_outside_extension_paths(&data.join("applications"), &data, &[base.join("system")])
-                .is_ok()
+            check_outside_extension_paths(
+                &data.join("applications"),
+                &data,
+                &[base.join("system")]
+            )
+            .is_ok()
         );
         let unsafe_dir = base.join("unsafe");
         fs::create_dir(&unsafe_dir).unwrap();
