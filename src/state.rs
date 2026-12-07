@@ -1235,7 +1235,9 @@ mod tests {
         let mut identity = next.installed.clone().unwrap();
         identity.fingerprint = Sha256Digest::from_bytes([8; 32]);
         identity.asset = Some(next.accepted_asset);
-        guard.finish_delivery(&next_record, identity.clone()).unwrap();
+        guard
+            .finish_delivery(&next_record, identity.clone())
+            .unwrap();
         next.installed = Some(identity);
         assert_eq!(registry.list().unwrap(), vec![next]);
         assert!(registry.pending_delivery(&uuid).unwrap().is_none());

@@ -572,7 +572,9 @@ fn host_native_delivery_fingerprint() {
             assert!(registry.remove(&uuid).is_err());
             fs::rename(&backup, home.join("native-legacy-backup-preserved")).unwrap();
             registry.remove_after_backup_moved(&uuid).unwrap();
-            println!("Native reconciliation retained the legacy backup with matching delivered contents");
+            println!(
+                "Native reconciliation retained the legacy backup with matching delivered contents"
+            );
             println!("Native delivery verified despite recreated directory modes");
         }
         phase => panic!("Unexpected native delivery fixture phase {phase}"),
