@@ -184,6 +184,54 @@ fn systemctl(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// Do not reload the manager every half-hour on an already current setup.
+// NeedDaemonReload also catches an interrupted migration after publication.
+fn manager_current() -> bool {
+    [SERVICE, TIMER].iter().all(|unit| {
+        Command::new("/usr/bin/timeout")
+            .args([
+                "--kill-after=1s",
+                "5s",
+                "/usr/bin/systemctl",
+                "--user",
+                "show",
+                "--property=NeedDaemonReload",
+                "--value",
+                unit,
+            ])
+            .env_remove("EXTSTREAM_GITHUB_TOKEN")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout == b"no\n")
+    })
+}
+
+/// Refresh an existing integration only, in a supported graphical session.
+/// Never create scheduling for users who have not configured it, and never
+/// make manual delivery depend on an unrelated custom setup.
+pub(super) fn migrate_if_configured() {
+    if let Err(error) = migrate_existing() {
+        eprintln!("Existing update integration not migrated: {error}");
+    }
+}
+
+fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
+    let units = xdg("XDG_CONFIG_HOME", ".config")?.join("systemd/user");
+    let mut exists = false;
+    for name in [SERVICE, TIMER] {
+        match fs::symlink_metadata(units.join(name)) {
+            Ok(_) => exists = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !exists || !gnome::graphical_major().is_ok_and(|major| major == 51) {
+        return Ok(());
+    }
+    configure(SetupMode::Migrate)
+}
+
 /// Explicit setup resumes a stopped timer. Installation enables only a
 /// newly created timer. Migration never enables or starts a timer.
 pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
@@ -225,12 +273,25 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
     let service_path = units.join(SERVICE);
     let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
+    let mut changed = false;
     for (path, content) in &files {
-        if let Err(error) = inspect(path, content)
-            && (path != &service_path || !inspect(path, old_service.as_bytes())?)
-        {
-            return Err(error);
+        match inspect(path, content) {
+            Ok(true) => {}
+            Ok(false) => changed = true,
+            Err(error) => {
+                if path != &service_path || !inspect(path, old_service.as_bytes())? {
+                    return Err(error);
+                }
+                changed = true;
+            }
         }
+    }
+    if matches!(mode, SetupMode::Migrate)
+        && !changed
+        && manager_current()
+        && gnome::notification_handler_available().is_ok()
+    {
+        return Ok(());
     }
     for (path, content) in &files {
         let previous = (path == &service_path).then_some(old_service.as_bytes());

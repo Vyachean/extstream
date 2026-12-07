@@ -605,7 +605,7 @@ UNIT
         "$HOME/extstream" list | grep -F 'Update mode: notify'
     }
     seed_legacy_setup
-    "$HOME/extstream" setup --migrate
+    live_extstream background-check
     check_migration_files
     systemctl --user is-enabled extstream-check.timer
     systemctl --user is-active extstream-check.timer
@@ -614,11 +614,18 @@ UNIT
     systemctl --user disable --now extstream-check.timer
     systemctl --user stop extstream-check.service
     seed_legacy_setup
-    "$HOME/extstream" setup --migrate
+    live_extstream update "$local_update" --dry-run </dev/null
+    test ! -e "$service_descriptor"
+    grep -F 'Description=Check Extstream sources for release candidates' "$migration_units/extstream-check.service"
+    live_extstream update "$local_update" </dev/null
     check_migration_files
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
-    "$HOME/extstream" setup --migrate
+    live_extstream background-check > "$HOME/native-migration-repeat.log"
+    if grep -F 'Periodic update integration configured' "$HOME/native-migration-repeat.log"; then
+        echo "Current integration was unnecessarily reloaded"
+        exit 1
+    fi
     check_migration_files
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
@@ -628,10 +635,8 @@ UNIT
     seed_legacy_setup
     printf '\n# User modification\n' >> "$migration_units/extstream-check.service"
     sha256sum "$migration_units/extstream-check.service" > "$HOME/native-migration-custom.sha256"
-    if "$HOME/extstream" setup --migrate; then
-        echo "Unexpected migration of customized legacy service"
-        exit 1
-    fi
+    live_extstream update "$local_update" </dev/null > "$HOME/native-migration-custom.log" 2>&1
+    grep -F 'Existing update integration not migrated' "$HOME/native-migration-custom.log"
     sha256sum -c "$HOME/native-migration-custom.sha256"
     sha256sum -c "$HOME/native-migration-registry.sha256"
     test ! -e "$service_descriptor"
@@ -639,7 +644,7 @@ UNIT
     test ! -e "$XDG_DATA_HOME/extstream-notifications/handler.js"
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
     cp "$HOME/native-current-service" "$migration_units/extstream-check.service"
-    "$HOME/extstream" setup --migrate
+    live_extstream background-check
     check_migration_files
     rm "$migration_units/extstream-check.service.d/user.conf"
     rmdir "$migration_units/extstream-check.service.d"
@@ -797,6 +802,7 @@ SH
     # production checker generates a fresh action; no direct activation
     # call is made for the valid candidate.
     dismissed_token="$action_token"
+    ln -sfn "$HOME/extstream" "$action_bin/extstream"
     # The unknown-token probe reports failure via a separate notification.
     # Remove that diagnostic result only, so the user-facing candidate is
     # not hidden in a stack of unrelated fixture messages.
@@ -807,6 +813,7 @@ SH
     live_extstream background-check
     action_token="$(read_action_token)"
     test "$action_token" != "$dismissed_token"
+    ln -sfn "$HOME/extstream-action-ci" "$action_bin/extstream"
     await_ui 'Update pointer click sent'
     ready=false
     for ((attempt=0; attempt<90; attempt++)); do

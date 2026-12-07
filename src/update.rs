@@ -403,6 +403,9 @@ pub(super) fn update_sources(
         println!("No registered sources.");
         return Ok(());
     }
+    if !dry_run {
+        super::setup::migrate_if_configured();
+    }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut failed = 0;
     for source in &sources {
