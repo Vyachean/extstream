@@ -4,7 +4,9 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use extstream::prepare::{fingerprint_candidate, fingerprint_installed, prepare};
+use extstream::prepare::{
+    fingerprint_candidate, fingerprint_delivery, fingerprint_installed, prepare,
+};
 use extstream::source::{ExtensionUuid, Sha256Digest};
 use sha2::{Digest, Sha256};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -133,6 +135,75 @@ fn prepares_without_touching_destination_and_detects_changes() {
     symlink(&destination, second.candidate.join("link")).unwrap();
     assert!(fingerprint_candidate(&second.candidate).is_err());
     assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+fn native_delivery_accepts_only_safe_directory_mode_changes() {
+    let temp = Temp::new();
+    let destination = temp.destination();
+    let bytes = bundle(&[("assets/data", b"resource")]);
+    let candidate = prepare(
+        &bytes,
+        digest(&bytes),
+        &uuid(),
+        51,
+        &temp.0.join("delivery"),
+        &destination,
+    )
+    .unwrap();
+    let tree = candidate.candidate;
+    let exact = fingerprint_installed(&tree).unwrap();
+    let delivered = fingerprint_delivery(&tree).unwrap();
+    assert_ne!(exact, delivered);
+    fs::set_permissions(&tree, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(tree.join("assets"), Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(fingerprint_installed(&tree).unwrap(), exact);
+    assert_eq!(fingerprint_delivery(&tree).unwrap(), delivered);
+    fs::set_permissions(tree.join("assets"), Permissions::from_mode(0o777)).unwrap();
+    assert!(fingerprint_delivery(&tree).is_err());
+    fs::set_permissions(tree.join("assets"), Permissions::from_mode(0o755)).unwrap();
+    let data = tree.join("assets/data");
+    fs::set_permissions(&data, Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(fingerprint_delivery(&tree).unwrap(), delivered);
+    fs::set_permissions(&data, Permissions::from_mode(0o600)).unwrap();
+    fs::write(&data, b"changed!").unwrap();
+    assert_ne!(fingerprint_delivery(&tree).unwrap(), delivered);
+    fs::write(&data, b"resource").unwrap();
+    assert_eq!(fingerprint_delivery(&tree).unwrap(), delivered);
+    fs::remove_file(&data).unwrap();
+    assert_ne!(fingerprint_delivery(&tree).unwrap(), delivered);
+    symlink(&destination, &data).unwrap();
+    assert!(fingerprint_delivery(&tree).is_err());
+}
+
+#[test]
+#[ignore = "registered GNOME native pending delivery fixture only"]
+fn host_native_delivery_fingerprint() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let data = home.join(".local/share/gnome-shell");
+    let uuid = "extstream-test@example.org";
+    let record = home.join("native-delivery-fingerprint.txt");
+    match std::env::var("EXTSTREAM_NATIVE_DELIVERY_PHASE").unwrap().as_str() {
+        "before" => {
+            let pending = data.join("extension-updates").join(uuid);
+            let exact = Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap());
+            let delivered = Sha256Digest::from_bytes(fingerprint_delivery(&pending).unwrap());
+            fs::write(record, format!("{exact}\n{delivered}\n")).unwrap();
+        }
+        "after" => {
+            let installed = data.join("extensions").join(uuid);
+            let exact = Sha256Digest::from_bytes(fingerprint_installed(&installed).unwrap());
+            let delivered = Sha256Digest::from_bytes(fingerprint_delivery(&installed).unwrap());
+            let expected = fs::read_to_string(record).unwrap();
+            let mut lines = expected.lines();
+            assert_ne!(exact.to_string(), lines.next().unwrap());
+            assert_eq!(delivered.to_string(), lines.next().unwrap());
+            assert!(lines.next().is_none());
+            println!("Native delivery verified despite recreated directory modes");
+        }
+        phase => panic!("Unexpected native delivery fixture phase {phase}"),
+    }
 }
 
 #[test]
