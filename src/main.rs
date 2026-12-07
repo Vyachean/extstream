@@ -40,7 +40,7 @@ Usage:
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream check [UUID | --from UUID]
-  extstream auto <UUID> <on | off>
+  extstream mode <UUID> <notify | auto>
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
   extstream catalog-status <UUID>
@@ -76,8 +76,8 @@ fn main() -> ExitCode {
         [command, option, uuid] if command == "check" && option == "--from" => {
             run(check_sources(None, Some(uuid)))
         }
-        [command, uuid, value] if command == "auto" && (value == "on" || value == "off") => {
-            run(tracking::automatic_updates(uuid, value == "on"))
+        [command, uuid, value] if command == "mode" && (value == "notify" || value == "auto") => {
+            run(tracking::automatic_updates(uuid, value == "auto"))
         }
         [arg] if arg == "background-check" => {
             run(background_check(background::DEFAULT_INTERVAL_HOURS))

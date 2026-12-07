@@ -68,6 +68,48 @@ else
     rm -f "$XDG_DATA_HOME/extstream-ci-active-version"
     gsettings set org.gnome.shell enabled-extensions "['$sentinel', '$local_update']"
 fi
+# Research fixture: GNOME's GTK notification path delegates app.* actions
+# to a D-Bus activatable desktop application. This is only a synthetic
+# test app, not a production service or a click simulation.
+if [[ "$phase" == before ]]; then
+    app_id=org.extstream.NotificationFixture
+    mkdir -p "$XDG_DATA_HOME/applications" "$XDG_DATA_HOME/dbus-1/services"
+    cat > "$HOME/notification-fixture.js" <<'JS'
+const Gio = imports.gi.Gio;
+const GLib = imports.gi.GLib;
+const app = new Gio.Application({
+    application_id: 'org.extstream.NotificationFixture',
+    flags: Gio.ApplicationFlags.IS_SERVICE,
+    inactivity_timeout: 1000,
+});
+const action = new Gio.SimpleAction({
+    name: 'update',
+    parameter_type: new GLib.VariantType('s'),
+});
+action.connect('activate', (_action, parameter) => {
+    if (parameter.deep_unpack() !== 'fixture-candidate')
+        throw new Error('Unexpected target');
+    GLib.file_set_contents(GLib.build_filenamev([GLib.get_home_dir(),
+        'notification-action-received']), parameter.deep_unpack());
+});
+app.add_action(action);
+app.run(['notification-fixture']);
+JS
+    cat > "$XDG_DATA_HOME/applications/$app_id.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Extstream notification fixture
+Exec=/usr/bin/gjs $HOME/notification-fixture.js
+DBusActivatable=true
+NoDisplay=true
+Icon=software-update-available
+DESKTOP
+    cat > "$XDG_DATA_HOME/dbus-1/services/$app_id.service" <<SERVICE
+[D-BUS Service]
+Name=$app_id
+Exec=/usr/bin/gjs $HOME/notification-fixture.js
+SERVICE
+fi
 # A typical Shell umask differs from Extstream's private preparation umask.
 (umask 022; exec gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY") > "$HOME/registered-shell.log" 2>&1 &
 shell_pid=$!
@@ -161,6 +203,36 @@ if [[ "$phase" == before ]]; then
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 
+    # Observe GNOME accepting a real actionable GTK notification, with
+    # the target application initially absent from the bus. Then exercise
+    # the exact standard application activation endpoint used by Shell.
+    # This verifies on-demand activation, not a physical click.
+    app_id=org.extstream.NotificationFixture
+    app_path=/org/extstream/NotificationFixture
+    test ! -e "$HOME/notification-action-received"
+    busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+        python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'
+    gdbus call --session --dest org.gtk.Notifications --object-path /org/gtk/Notifications \
+        --method org.gtk.Notifications.AddNotification "$app_id" fixture \
+        "{'title': <'Extstream fixture update'>, 'body': <'Synthetic candidate'>, 'buttons': <[{'label': <'Update'>, 'action': <'app.update'>, 'target': <'fixture-candidate'>}]>}"
+    test ! -e "$HOME/notification-action-received"
+    gdbus call --session --dest "$app_id" --object-path "$app_path" \
+        --method org.freedesktop.Application.ActivateAction update "[<'fixture-candidate'>]" "{}"
+    grep -Fx fixture-candidate "$HOME/notification-action-received"
+    ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    gdbus call --session --dest org.gtk.Notifications --object-path /org/gtk/Notifications \
+        --method org.gtk.Notifications.RemoveNotification "$app_id" fixture
+    rm "$XDG_DATA_HOME/applications/$app_id.desktop" "$XDG_DATA_HOME/dbus-1/services/$app_id.service" "$HOME/notification-fixture.js"
+    echo "Native notification action endpoint activated on demand and exited"
     # Research only: trusted synthetic ZIPs, actual GNOME tool and real
     # Shell. Do not expose any new production mutation policy yet.
     native_zip="$HOME/native-fresh.zip"
@@ -238,6 +310,13 @@ PY
     test -f "$installed/extension.js"
     test -f "$installed/metadata.json"
     "$HOME/extstream" list | grep -F "$local_update"
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
+    "$HOME/extstream" mode "$local_update" auto <<< n
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
+    printf 'y\n' | live_extstream mode "$local_update" auto
+    "$HOME/extstream" list | grep -F 'Update mode: auto'
+    "$HOME/extstream" mode "$local_update" notify
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
     "$HOME/extstream" doctor "$local_update" > "$HOME/native-url-doctor.txt" 2>&1 || true
     cat "$HOME/native-url-doctor.txt"
     grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/native-url-doctor.txt"

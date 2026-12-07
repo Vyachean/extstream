@@ -608,7 +608,7 @@ impl Registry {
     }
 
     /// Local authorization only. A changed or removed source cannot inherit
-    /// consent, and old state with no permission list defaults to manual.
+    /// consent, and old state with no permission list defaults to notification mode.
     pub fn automatic_updates(&self, uuid: &ExtensionUuid) -> Result<bool, StateError> {
         if !self.check_directory()? {
             return Ok(false);
@@ -616,11 +616,7 @@ impl Registry {
         Ok(self.load()?.automatic.contains(uuid))
     }
 
-    pub fn set_automatic_updates(
-        &self,
-        expected: &Source,
-        enabled: bool,
-    ) -> Result<(), StateError> {
+    pub fn set_automatic_updates(&self, expected: &Source, enabled: bool) -> Result<(), StateError> {
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;

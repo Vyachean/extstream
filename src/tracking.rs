@@ -301,11 +301,11 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         println!(
-            "  Automatic delivery permission: {}",
+            "  Update mode: {}",
             if registry.automatic_updates(&source.uuid)? {
-                "enabled"
+                "auto"
             } else {
-                "disabled"
+                "notify"
             }
         );
         if let Some(delivery) = registry.pending_delivery(&source.uuid)? {
@@ -357,8 +357,8 @@ pub(super) fn automatic_updates(
     registry.recheck_tracking_directory()?;
     registry.set_automatic_updates(&source, enabled)?;
     println!(
-        "{uuid}: automatic delivery permission {}.",
-        if enabled { "enabled" } else { "disabled" }
+        "{uuid}: update mode {}.",
+        if enabled { "auto" } else { "notify" }
     );
     Ok(())
 }

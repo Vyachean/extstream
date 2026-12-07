@@ -303,18 +303,21 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
-    println!(
-        "Trust includes future verified compatible stable updates from this exact source, without further prompts."
-    );
-    println!(
-        "GNOME applies pending updates without a new Extstream rollback backup. Pause with extstream auto UUID off."
-    );
-    if !prompt("Trust this source, install and allow automatic updates? [y/N] ")?
-        .eq_ignore_ascii_case("y")
+    println!("Choose how to receive future verified compatible stable updates.");
+    println!("  y: notify (default), approve each update from a desktop notification");
+    println!("  a: auto, authorize unattended delivery from this exact source");
+    println!("GNOME applies updates without a new Extstream rollback backup.");
+    let automatic = match prompt("Trust this source and install? [y/a/N] ")?
+        .to_ascii_lowercase()
+        .as_str()
     {
-        println!("Cancelled; no source or extension files changed.");
-        return Ok(());
-    }
+        "y" => false,
+        "a" => true,
+        _ => {
+            println!("Cancelled; no source or extension files changed.");
+            return Ok(());
+        }
+    };
     github::recheck_registered(source, verified.notes.as_deref())?;
     if graphical {
         authorize_fresh(uuid, &layout, major)?;
@@ -353,8 +356,8 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         return Err("Installed source changed; review automatic permission".into());
     }
     registry.recheck_tracking_directory()?;
-    registry.set_automatic_updates(&installed, true)?;
-    println!("Automatic delivery permission enabled.");
+    registry.set_automatic_updates(&installed, automatic)?;
+    println!("Update mode: {}.", if automatic { "auto" } else { "notify" });
     Ok(())
 }
 
