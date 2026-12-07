@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::gnome::{self, InstallationLayout, Presence};
 use crate::prepare::{fingerprint_delivery, sync_installed};
-use crate::source::Sha256Digest;
+use crate::source::{ExtensionUuid, Sha256Digest};
 use crate::state::{InstalledIdentity, PendingDelivery, RegistryTransaction};
 use crate::transaction::{move_tree, observe_tree};
 
@@ -160,9 +160,37 @@ pub fn abandon(
     if Sha256Digest::from_bytes(sync_installed(&layout.destination)?) != old.fingerprint {
         return Err("Installed tree changed during abandonment".into());
     }
-    // Persist observed directory entries before removing their recovery record.
-    let pending = layout.pending_path(&record.before.uuid)?;
-    let staged = layout.staging(&record.before.uuid);
+    sync_delivery_parents(layout, &record.before.uuid)?;
+    if !can_abandon(layout, record)? {
+        return Err("Delivery files changed during abandonment".into());
+    }
+    guard.abandon_delivery(record)?;
+    Ok(())
+}
+
+// Flush the first existing directory so a missing child entry is durable.
+// The caller has already checked the managed layout and workspace.
+fn sync_existing_ancestor(mut path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        match gnome::presence(path)? {
+            Presence::Directory => {
+                File::open(path)?.sync_all()?;
+                return Ok(());
+            }
+            Presence::Missing => {
+                path = path.parent().ok_or("Missing directory ancestor")?;
+            }
+            Presence::Unexpected => return Err("Unexpected delivery parent type".into()),
+        }
+    }
+}
+
+fn sync_delivery_parents(
+    layout: &InstallationLayout,
+    uuid: &ExtensionUuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pending = layout.pending_path(uuid)?;
+    let staged = layout.staging(uuid);
     for directory in [
         layout
             .destination
@@ -171,16 +199,8 @@ pub fn abandon(
         pending.parent().ok_or("Missing pending parent")?,
         &staged,
     ] {
-        let mut existing = directory;
-        while gnome::presence(existing)? == Presence::Missing {
-            existing = existing.parent().ok_or("Missing directory ancestor")?;
-        }
-        File::open(existing)?.sync_all()?;
+        sync_existing_ancestor(directory)?;
     }
-    if !can_abandon(layout, record)? {
-        return Err("Delivery files changed during abandonment".into());
-    }
-    guard.abandon_delivery(record)?;
     Ok(())
 }
 
@@ -197,13 +217,10 @@ pub fn reconcile(
     let observed = status(layout, record)?;
     if observed == DeliveryStatus::Applied {
         let fingerprint = Sha256Digest::from_bytes(sync_installed(&layout.destination)?);
-        File::open(
-            layout
-                .destination
-                .parent()
-                .ok_or("Missing installed parent")?,
-        )?
-        .sync_all()?;
+        // GNOME owns ingestion and may not have flushed the removal of
+        // its pending directory. Do not clear our durable record until
+        // both installed and absent queue entries have been synchronized.
+        sync_delivery_parents(layout, &record.before.uuid)?;
         if status(layout, record)? != DeliveryStatus::Applied
             || exact(&layout.destination)? != Some(fingerprint)
         {
@@ -219,4 +236,35 @@ pub fn reconcile(
         )?;
     }
     Ok(observed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn sync_absent_delivery_parent_without_creating_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "extstream-delivery-sync-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let absent = root.join("queue/absent");
+        sync_existing_ancestor(&absent).unwrap();
+        assert!(!root.join("queue").exists());
+        let file = root.join("file");
+        fs::write(&file, b"preserve").unwrap();
+        assert!(sync_existing_ancestor(&file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"preserve");
+    }
 }
