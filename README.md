@@ -28,7 +28,7 @@ extstream update
 
 Review the source and choose notification approval (default) or automatic delivery. In GNOME Wayland, Extstream places fresh files without replacing existing files or offers explicit adoption. GNOME recognizes fresh files and applies native pending updates on its own schedule. New native updates do not create an Extstream rollback backup. `add` only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
 
-This development tree describes the native delivery workflow. The published 1.0.0 binary uses the older offline update workflow; consult the documentation at its release tag.
+This development tree describes the native delivery workflow. The published 1.0.0 binary uses the older offline update workflow; consult the documentation at its [release tag](https://github.com/Vyachean/extstream/tree/v1.0.0).
 
 Use the UUID printed by Extstream:
 
