@@ -68,7 +68,8 @@ else
     rm -f "$XDG_DATA_HOME/extstream-ci-active-version"
     gsettings set org.gnome.shell enabled-extensions "['$sentinel', '$local_update']"
 fi
-gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY" > "$HOME/registered-shell.log" 2>&1 &
+# A typical Shell umask differs from Extstream's private preparation umask.
+(umask 022; exec gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY") > "$HOME/registered-shell.log" 2>&1 &
 shell_pid=$!
 cleanup() {
     status=$?
@@ -220,6 +221,12 @@ data["version"] = 2
 p.write_text(json.dumps(data))
 PY
     printf 'prepared version 2\n' > "$native_pending/native-update-marker"
+    mkdir -m 0700 "$native_pending/assets" "$native_pending/assets/empty"
+    printf 'native nested asset\n' > "$native_pending/assets/data"
+    printf '#!/bin/sh\n' > "$native_pending/assets/executable"
+    chmod 0700 "$native_pending" "$native_pending/assets/executable"
+    chmod 0600 "$native_pending/assets/data"
+    EXTSTREAM_NATIVE_DELIVERY_PHASE=before "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     python3 - "$fixture/metadata.json" <<'PY'
 import json, sys
 assert json.load(open(sys.argv[1]))["version"] == 1
@@ -279,6 +286,10 @@ PY
     busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
         python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 2'
     echo "native pending update applied at next Shell startup"
+    test "$(stat -c %a "$fixture/assets/data")" = 600
+    test "$(stat -c %a "$fixture/assets/executable")" = 700
+    test -d "$fixture/assets/empty"
+    EXTSTREAM_NATIVE_DELIVERY_PHASE=after "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-enabled-after.txt"
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     ready=false

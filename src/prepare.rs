@@ -196,7 +196,7 @@ fn compile_schemas(candidate: &Path) -> Result<(), PackageError> {
 /// sizes and contents in deterministic order, including empty directories.
 /// Sync the same tree before returning. Not a race-free proof against writers.
 pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
-    fingerprint(root, true, true)
+    fingerprint(root, true, true, false)
 }
 
 /// Read-only fingerprint for user-owned installed files. Accept ordinary
@@ -204,28 +204,48 @@ pub fn fingerprint_candidate(root: &Path) -> Result<[u8; 32], PackageError> {
 /// The same digest format is used for candidates and installed trees. This
 /// snapshot is not permission to replace files or proof of source provenance.
 pub fn fingerprint_installed(root: &Path) -> Result<[u8; 32], PackageError> {
-    fingerprint(root, false, false)
+    fingerprint(root, false, false, false)
 }
 
 /// Flush a validated installed tree before recording a durable intent.
 pub(crate) fn sync_installed(root: &Path) -> Result<[u8; 32], PackageError> {
-    fingerprint(root, false, true)
+    fingerprint(root, false, true, false)
 }
 
-fn fingerprint(root: &Path, candidate: bool, sync: bool) -> Result<[u8; 32], PackageError> {
+/// Compare a verified pending package with the tree delivered by GNOME.
+/// Shell recreates directories with its own umask rather than renaming the
+/// complete tree. Ignore only directory mode differences which independently
+/// pass the installed-tree safety checks; file modes, types, names, bytes,
+/// ownership, device, entry/size limits and empty directories still matter.
+/// This is not a replacement for the exact installed fingerprint.
+pub fn fingerprint_delivery(root: &Path) -> Result<[u8; 32], PackageError> {
+    fingerprint(root, false, false, true)
+}
+
+fn fingerprint(
+    root: &Path,
+    candidate: bool,
+    sync: bool,
+    delivery: bool,
+) -> Result<[u8; 32], PackageError> {
     if nix::unistd::geteuid().is_root() {
         return Err(invalid("Extstream must not run as root"));
     }
     let root = normalized_absolute(root)?;
     let meta = owned_directory(&root, candidate)?;
     let mut hash = Sha256::new();
-    hash.update(b"extstream-candidate-v1\0");
+    if delivery {
+        hash.update(b"extstream-native-delivery-v1\0");
+    } else {
+        hash.update(b"extstream-candidate-v1\0");
+    }
     let mut budget = Budget {
         entries: 0,
         bytes: 0,
         device: meta.dev(),
         candidate,
         sync,
+        delivery,
     };
     visit(&root, Path::new(""), &mut budget, &mut hash, 0)?;
     Ok(hash.finalize().into())
@@ -237,6 +257,7 @@ struct Budget {
     device: u64,
     candidate: bool,
     sync: bool,
+    delivery: bool,
 }
 
 fn visit(
@@ -272,7 +293,12 @@ fn visit(
     };
     hash.update((name.len() as u64).to_be_bytes());
     hash.update(name);
-    hash.update(mode.to_be_bytes());
+    let hashed_mode = if budget.delivery && meta.is_dir() {
+        0o700u32
+    } else {
+        mode
+    };
+    hash.update(hashed_mode.to_be_bytes());
     if meta.is_dir() && directory_mode {
         hash.update(b"D");
         let mut children = Vec::new();
