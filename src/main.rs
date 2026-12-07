@@ -94,7 +94,7 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
-        [arg] if arg == "setup" => run(setup::configure(true)),
+        [arg] if arg == "setup" => run(setup::configure(setup::SetupMode::Resume)),
         [command, token] if command == "notification-update" => {
             run(checks::notification_update(token))
         }

@@ -99,6 +99,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     if interval_hours == 0 {
         return Err("Background interval must be positive".into());
     }
+    super::setup::migrate_if_configured();
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
