@@ -99,6 +99,9 @@ class ReleaseTest(unittest.TestCase):
         for path in REQUIRED_README_PATHS:
             self.assertIn(f"]({prefix}{path})", readme)
             self.assertNotIn(f"]({path})", readme)
+        # The current README must lead to the user guide without changing
+        # validation of already published stable archives.
+        self.assertIn(f"]({prefix}docs/user-guide.md)", readme)
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "stable.tar.gz"
             make_archive(archive, "x86_64", version="1.0.0", readme=readme.encode())

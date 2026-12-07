@@ -1,0 +1,195 @@
+# User guide
+
+Extstream 1.0 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage.
+
+## 1. Install Extstream
+
+On a supported Linux host with Homebrew:
+
+```sh
+brew tap vyachean/extstream https://github.com/Vyachean/extstream
+brew install vyachean/extstream/extstream
+extstream --version
+extstream doctor
+```
+
+Use version 1.0 or later for installation and rollback. The earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For a manual installation, download the archive for your architecture and SHA256SUMS from the same [release](https://github.com/Vyachean/extstream/releases), verify the selected archive's SHA-256 against the manifest before extracting it, and install the verified executable into a user-owned directory on PATH. Keep the supplied license notices, README and BUILD-INFO together with the package. Do not run an unverified archive or upstream installer.
+
+## 2. Register a source
+
+Run these commands from your GNOME session:
+
+```sh
+extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp
+extstream list
+```
+
+Extstream detects the GNOME major version; use `extstream add URL 51` if an explicit version is needed. Review the repository, selected ZIP, UUID, release and digest before answering the confirmation. Registration records the accepted release baseline; it does not install an extension or adopt existing files. You can cancel at the confirmation prompt.
+
+The examples below use `transcode-appsearch@vyachean.github.io`; use the UUID actually shown by `extstream list`, not a guessed identifier. An extension distributed through the official GNOME catalog is not eligible, even if the same project also has GitHub releases. The source needs a stable release with a compatible ZIP asset and SHA-256 digest.
+
+## 3. Adopt an existing extension or install a new one
+
+First inspect the extension:
+
+```sh
+extstream doctor transcode-appsearch@vyachean.github.io
+```
+
+**Already installed:** explicitly adopt its current user-owned files while GNOME is running. Review the fingerprint and confirm.
+
+```sh
+extstream adopt transcode-appsearch@vyachean.github.io
+```
+
+Adoption changes the registry only. It does not prove that the local files came from the registered release, or that the installed version matches the accepted release baseline. After adoption, an explicit update can install the verified baseline even if `check` reports no release metadata changes.
+
+**Not installed:** preview installation of the registered release:
+
+```sh
+extstream install transcode-appsearch@vyachean.github.io --dry-run
+```
+
+Do not use install to overwrite existing files. If the preview is acceptable, follow the offline procedure below and run:
+
+```sh
+extstream install transcode-appsearch@vyachean.github.io
+```
+
+Review the exact release and confirm in the local console. After logging into GNOME again, use the usual GNOME extension tools to enable the extension if desired.
+
+## 4. Check and apply updates
+
+```sh
+extstream check
+extstream check transcode-appsearch@vyachean.github.io
+extstream update transcode-appsearch@vyachean.github.io --dry-run
+```
+
+The first command checks all registered sources; the second checks one. A newer tag is a candidate, not proof of compatibility. Checks compare against accepted upstream baselines rather than installed files. The preview validates the proposed operation without writing extension files.
+
+To apply a reviewed update, follow the offline procedure and run:
+
+```sh
+extstream update transcode-appsearch@vyachean.github.io
+```
+
+If a check or preview refuses the operation, do not force it. Inspect with `doctor UUID` and resolve the reported conflict.
+
+## 5. Apply file changes safely
+
+1. Preview the operation in GNOME. Close extension preferences and stop other programs that might change extension files.
+2. Log out of GNOME completely (locking the screen or disabling one extension is not enough).
+3. Switch to a local text console, for example Ctrl+Alt+F3, and log in as the same ordinary user. Use the same HOME and XDG paths. If Homebrew is not on PATH, use its stable absolute executable path (find it beforehand with `command -v extstream`).
+4. Run the corresponding command without `--dry-run`. Review and explicitly confirm it. Never use sudo or pipe an automatic yes into a real file operation.
+5. Wait for the operation to finish before returning to GNOME. Do not start a graphical login or allow another tool to change extension files during the transaction.
+
+Extstream refuses unsafe or ambiguous sessions, paths and ownership; a successful preview does not authorize a future write. Read [host requirements and recovery](#offline-mutation-details) below if an operation is refused.
+
+## 6. Roll back or recover
+
+To restore the recorded previous tree after a successful replacement:
+
+```sh
+extstream rollback transcode-appsearch@vyachean.github.io --dry-run
+```
+
+Follow the offline procedure and repeat without `--dry-run` to apply it. A recorded previous tree must exist and be compatible. Rolling back files is not a backup or restoration of extension settings or extension-managed data.
+
+If a transaction was interrupted, inspect it first:
+
+```sh
+extstream recover --dry-run
+```
+
+From the authorized offline console, `extstream recover` explicitly resumes a recognized transaction. Only an exact unapplied transaction reported as NotApplied may be abandoned using `extstream recover --abort`. Do not delete journals, unknown files or backups. Read the detailed [recovery rules](#offline-mutation-details) before moving retained staging or backups.
+
+## 7. Notifications, portable configuration and removal
+
+Run `extstream background-check` manually, or follow the [background notifications guide](background-checks.md) to install and enable the optional systemd user timer. No timer is enabled automatically.
+
+Export a source-only list to a new file, or verify and import a previously exported list:
+
+```sh
+(set -C; extstream export > sources.json)
+extstream import sources.json
+```
+
+Import does not install or adopt files, and export is not a backup of installed files, settings or previous trees.
+
+Stop tracking a registered source with:
+
+```sh
+extstream remove transcode-appsearch@vyachean.github.io
+```
+
+This does not uninstall the extension. If a previous tree is recorded, removal refuses until the backup is handled explicitly as described below.
+
+## 8. Upgrade or remove Extstream itself
+
+Before upgrading, stop other Extstream processes and any enabled timer/service, resolve pending recovery with the current version, and save a private registry backup or a source export as described in the [CLI and state contract](cli-contract.md). Do not downgrade to the read-only preview after creating mutation-capable state.
+
+```sh
+brew update
+brew upgrade vyachean/extstream/extstream
+extstream --version
+extstream list
+extstream doctor
+```
+
+Re-enable your optional timer only if it was previously enabled. To remove Extstream itself, first stop and remove any user units you installed following the [background checks guide](background-checks.md), resolve pending transactions, then use `brew uninstall vyachean/extstream/extstream`. The source registry, installed extensions, settings and retained backups are not automatically deleted.
+
+## Command details and troubleshooting
+
+### Tracking and verification details
+
+Omit the GNOME major to detect it from a running stable GNOME Shell; otherwise enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). Registration records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Checks use exact asset names and pinned repository/owner IDs. The v0.1.0 preview does not install extensions. Version 1.0 supports explicit local adoption with `extstream adopt <UUID>` after registration. It records a local fingerprint, not proof of release provenance, and changes no extension files or settings. It refuses observed catalog, system and pending-update conflicts.
+
+`check [UUID]` compares GitHub's selected latest stable release with the accepted source baseline, not the installed version. Numeric tags with matching prefix and component count (one to three components) are ordered numerically; all other formats require review. Same-release changes, missing digests, ambiguous assets and repository changes are reported separately. A newer tag is only a candidate, not a verified or necessarily compatible package. Checks make no state changes or archive downloads, stop on quota exhaustion, HTTP 403, network errors or server failures, and have a 60-request per-run budget. Use a specific UUID to check one source. Multi-source checks are ordered by UUID; when a shared error or the request budget stops a check, use the printed `extstream check --from UUID` command after resolving the error or waiting for the quota to reset. The starting UUID is inclusive, even if that source was removed; this does not retry earlier individual failures. No check cursor is stored. GitHub Latest is not a complete release history.
+
+Public sources work without an account or token. GitHub's anonymous quota is shared by IP address. For CI or optional authenticated access, supply a least-privilege read-only token through `EXTSTREAM_GITHUB_TOKEN` in the process environment (not a command-line argument or registry setting). Extstream sends it only to the exact HTTPS GitHub API origin, never to the release CDN or GNOME catalog. It is not saved or printed; invalid credentials fail rather than silently falling back. The per-run 60-request safety budget remains even when authenticated. Do not use a broad personal token; unset it when no longer needed.
+
+The experimental `verify-release` command takes the repository URL, numeric repository/owner/release/asset IDs, expected SHA-256, UUID and GNOME major (see `--help`). It downloads and validates the selected asset in memory; it does not save or install it. IDs and digest must be explicitly selected from trusted source information, not guessed.
+
+### Portable source configuration
+
+Export the registered source pins to a new file (shell redirection writes the destination; do not use an existing file or the registry itself):
+
+```sh
+(set -C; extstream export > sources.json)
+extstream import sources.json 51
+```
+
+The portable JSON format is separately versioned and contains no installed paths, local fingerprints, backup identity, credentials, settings, transaction state, or notification history. The file is an untrusted source proposal. Import validates exact repository/owner/release/asset identity, the downloaded archive's SHA-256, UUID, target GNOME version and catalog absence before explicit confirmation; exact identities are rechecked after consent. No source is installed or adopted. Existing identical pins are skipped without altering local state; conflicts abort the whole import. The registry is updated once under its existing lock, only if the reviewed snapshot is unchanged and no transaction is pending. Input is limited to a regular JSON file of 256 KiB and at most 256 sources (the combined registry limits also apply). Omit the GNOME major to detect it or enter it interactively. Each atomic import permits at most 16 new sources (at most 512 MiB of successful archive downloads); existing identical sources do not count. Initial verification and post-confirmation rechecks each have a five-minute monotonic time budget, checked between sources, not a hard interruption deadline for an in-flight request or package validation. Larger imports must select individual UUIDs. Imports may need a read-only GitHub token due to shared API quotas. To import one source without editing the original file, use `extstream import sources.json 51 --uuid extension@example.org`. The whole file must still be structurally valid; only the selected source is checked for conflicts and verified online. Failed verification or quota exhaustion aborts the selected import without registering any of its new sources; repeat later or import smaller subsets one UUID at a time. Importing a historical pin that is no longer available or compatible fails instead of silently selecting a different release.
+
+### Background check
+
+`extstream background-check` checks up to 10 due registered sources within a 30-request background budget, attempts to preserve six requests of observed shared quota, defaults to a seven-day per-source interval (configurable to any positive whole number of hours without an artificial maximum), resumes at a persistent UUID cursor, and submits one desktop notification for newly observed newer-tag candidates. These are compared with accepted source baselines, not installed versions; packages are neither downloaded nor verified. It never installs, updates, activates, or changes extension settings. Private `background.json` and `background.lock` are separate from the source registry and transaction lock. Unchecked, failed or temporarily blocked candidates retain notification history. A notification service acknowledgement is not proof that the user saw the message; if delivery fails or state cannot be saved after delivery, a later run may repeat it. A concurrent source change detected before delivery aborts that batch; the remaining same-user race is harmless notification staleness, not installation permission. For opt-in scheduling, status, stopping, reset and removal, see [background checks](background-checks.md). The example [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) require explicit installation and enabling; the release and Homebrew installation do not enable a timer.
+
+### Inspect GNOME without modifying extensions
+
+```sh
+extstream doctor
+extstream doctor extension@example.org
+```
+
+The first command reports the running GNOME version and UUIDs reported by Shell. The second checks the UUID's user/system paths, installed metadata, pending update paths, live state and official catalog status. The host must provide systemd's `/usr/bin/busctl` with JSON support for live diagnostics. Missing session or failed requests are reported as unknown, not absent. XDG paths are resolved from the current process environment, which may differ from the running Shell. On-disk version, Shell-reported version and live state are separate observations; a successful diagnostic does not certify that mutation is safe. The output is diagnostic only, not a mutation safety gate. No extension or tracking data is changed.
+
+### Offline mutation details
+
+Version 1.0 supports:
+
+```sh
+extstream install extension@example.org --dry-run
+extstream update extension@example.org --dry-run
+extstream rollback extension@example.org --dry-run
+extstream recover --dry-run
+```
+
+A preview of installation/update/rollback uses a running stable GNOME Shell or an authorized offline local TTY and never grants permission to write. To apply an operation, log out of GNOME completely, close any extension preferences and switch to a local text console (for example Ctrl+Alt+F3). Log in as the same non-root user, run the corresponding command without `--dry-run`, review the exact release or fingerprint, and confirm. The host must have systemd/logind, the normal user and system buses, a matching HOME/XDG environment, GNOME Shell, and the host schema compiler and prlimit when needed. The initial policy refuses all graphical sessions, unrelated same-user GJS processes, ambiguous paths and unknown observations. Do not start another graphical login or modify extension files during a transaction. Extstream cannot prevent concurrent external writers or logins.
+
+A recorded previous tree is retained for rollback. Rollback checks the current GNOME major and does not change the accepted upstream baseline. A known catalog listing blocks rollback. If remote catalog status cannot be established, explicit rollback of the exact recorded local trees is permitted with a warning; all local ownership, session, path and fingerprint checks still apply. Install, update and adoption require a successful catalog absence check. Identical updates refresh the verified record without exchanging either installed or previous files. No command enables or disables extensions or modifies their settings. Log in again to load the files.
+
+If interrupted, inspect `extstream recover --dry-run` and use `extstream recover` from the local console to explicitly resume. If recovery reports NotApplied and you no longer want or cannot safely apply the operation, use `extstream recover --abort` from an authorized offline local console. After explicit consent and exact local identity checks under the registry lock, it clears only the journal without network access or target GNOME compatibility checks. Installed files, previous trees and registry pins are unchanged. Stop other Extstream operations, inspect and move any preserved staging directory intact outside all scan roots and managed workspace before retrying. An unrelated system extension or official pending update of the same UUID does not prevent inspecting or abandoning a proven NotApplied transaction; it still blocks resuming or replacing files. Applied transactions and conflicts in the recorded registry, managed trees or trusted layout cannot be abandoned. Unknown fingerprints stop recovery; preserve all files and the journal. If the live replacement is already recognized, completing registry/backup bookkeeping does not require network access. Resuming a not-yet-applied replacement requires current catalog and source identity checks. If a superseded staging tree was partially deleted, preserve it and inspect the recorded live and previous fingerprints. Only if both exact recorded final identities and the committed registry are established, move the unknown superseded candidate intact to a separate safe location outside all scan roots and workspace, then inspect recovery again. It must report Finish before you approve completion. Otherwise preserve all trees and seek assistance; do not delete or edit the journal to force recovery. If there is no journal but a nonempty staging directory remains, inspect and move that directory intact outside GNOME scan roots and managed workspace before retrying. Do not edit state JSON or delete unknown files. The backup and staging locations are under the checked XDG data home at `extstream/UUID/previous` and `extstream/UUID/staging`. The registry is separate under XDG state home. To stop tracking when a backup is recorded, move it intact to a safe location, then use `extstream remove UUID --backup-moved`; installed files and competing official or system extensions are not changed. Older adoption records with a different logical path may require explicit review/re-adoption.
+
+See [CLI and state contract](cli-contract.md) for complete command semantics, [security](../SECURITY.md) for trust boundaries and [compatibility](compatibility.md) for tested environments. A matching package digest does not establish publisher authenticity or safe extension behavior. Extension code runs with your user privileges.
