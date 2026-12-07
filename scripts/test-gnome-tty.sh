@@ -170,3 +170,5 @@ stop_user
 test "$graphical_before" = 0
 graphical after
 stop_user
+graphical after-repeat
+stop_user

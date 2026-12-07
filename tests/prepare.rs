@@ -558,7 +558,7 @@ fn host_native_delivery_fingerprint() {
             );
             let installed = registry.list().unwrap().pop().unwrap();
             assert_eq!(installed.release_tag, "v2");
-            assert_eq!(installed.installed.unwrap().fingerprint, exact);
+            assert_eq!(installed.installed.as_ref().unwrap().fingerprint, exact);
             assert_eq!(installed.previous, record.before.previous);
             let backup = layout.previous(&uuid);
             let backup_hash = Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap());
@@ -566,16 +566,124 @@ fn host_native_delivery_fingerprint() {
                 Sha256Digest::from_bytes(fingerprint_delivery(&backup).unwrap()),
                 delivered
             );
-            assert_eq!(installed.previous.unwrap().fingerprint, backup_hash);
+            assert_eq!(installed.previous.as_ref().unwrap().fingerprint, backup_hash);
+            assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+            println!(
+                "Native reconciliation retained the legacy backup with matching delivered contents"
+            );
+            println!("Native delivery verified despite recreated directory modes");
+
+            // A second real Shell startup must consume another independently
+            // prepared package from the same reconciled source. The legacy
+            // backup must survive both deliveries without re-registration.
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let metadata = format!(
+                r#"{{"uuid":"{uuid}","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":3}}"#
+            );
+            for (name, bytes) in [
+                ("metadata.json", metadata.into_bytes()),
+                (
+                    "extension.js",
+                    fs::read(layout.destination.join("extension.js")).unwrap(),
+                ),
+                (
+                    "prefs.js",
+                    fs::read(layout.destination.join("prefs.js")).unwrap(),
+                ),
+                ("native-update-marker", b"prepared version 3\n".to_vec()),
+                ("assets/data", b"second native nested asset\n".to_vec()),
+            ] {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(&bytes).unwrap();
+            }
+            zip.add_directory("assets/empty/", SimpleFileOptions::default())
+                .unwrap();
+            zip.start_file(
+                "assets/executable",
+                SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .unwrap();
+            zip.write_all(b"#!/bin/sh\n").unwrap();
+            let bytes = zip.finish().unwrap().into_inner();
+            let mut target = installed.clone();
+            target.release_tag = "v3".into();
+            target.accepted_asset = AssetIdentity {
+                release_id: 3.try_into().unwrap(),
+                asset_id: 3.try_into().unwrap(),
+                digest: digest(&bytes),
+            };
+            let layout = paths.installation_layout(&uuid).unwrap();
+            layout.allocate(&uuid).unwrap();
+            let pending = layout.allocate_pending(&uuid).unwrap();
+            let package = prepare(
+                &bytes,
+                digest(&bytes),
+                &uuid,
+                51,
+                &layout.staging(&uuid),
+                pending.parent().unwrap(),
+            )
+            .unwrap();
+            let next = PendingDelivery {
+                before: installed.clone(),
+                target,
+                candidate: Sha256Digest::from_bytes(package.fingerprint),
+                delivered: Sha256Digest::from_bytes(
+                    fingerprint_delivery(&package.candidate).unwrap(),
+                ),
+            };
+            delivery::publish(&guard, &layout, &next).unwrap();
+            assert_eq!(
+                delivery::reconcile(&guard, &layout, &next).unwrap(),
+                DeliveryStatus::Pending
+            );
+            assert_eq!(registry.list().unwrap(), vec![installed]);
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                exact
+            );
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap()),
+                backup_hash
+            );
+            println!("Second native package queued from reconciled version 2");
+        }
+        "after-repeat" => {
+            let layout = paths.bookkeeping_layout(&uuid).unwrap();
+            let record = registry.pending_delivery(&uuid).unwrap().unwrap();
+            assert_eq!(record.before.release_tag, "v2");
+            assert_eq!(record.target.release_tag, "v3");
+            assert_eq!(registry.list().unwrap(), vec![record.before.clone()]);
+            let exact =
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination).unwrap()),
+                record.delivered
+            );
+            let guard = registry.transaction().unwrap();
+            assert_eq!(
+                delivery::reconcile(&guard, &layout, &record).unwrap(),
+                DeliveryStatus::Applied
+            );
+            let installed = registry.list().unwrap().pop().unwrap();
+            assert_eq!(installed.release_tag, "v3");
+            assert_eq!(installed.installed.as_ref().unwrap().fingerprint, exact);
+            assert_eq!(
+                installed.installed.as_ref().unwrap().asset,
+                Some(record.target.accepted_asset)
+            );
+            assert_eq!(installed.previous, record.before.previous);
+            let backup = layout.previous(&uuid);
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap()),
+                installed.previous.as_ref().unwrap().fingerprint
+            );
             assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             drop(guard);
             assert!(registry.remove(&uuid).is_err());
             fs::rename(&backup, home.join("native-legacy-backup-preserved")).unwrap();
             registry.remove_after_backup_moved(&uuid).unwrap();
-            println!(
-                "Native reconciliation retained the legacy backup with matching delivered contents"
-            );
-            println!("Native delivery verified despite recreated directory modes");
+            println!("Two successive actual GNOME ingestions reconciled; legacy backup preserved");
         }
         phase => panic!("Unexpected native delivery fixture phase {phase}"),
     }
