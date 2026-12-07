@@ -342,7 +342,9 @@ fn durable_intent_serializes_tracking_and_survives_reopening() {
 
 #[test]
 fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
-    use extstream::transaction::{Intent, Operation, Recovery, abandon, advance, begin, observe_tree};
+    use extstream::transaction::{
+        Intent, Operation, Recovery, abandon, advance, begin, observe_tree,
+    };
 
     let temp = Temp::new();
     let registry = temp.registry();
