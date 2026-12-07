@@ -1,27 +1,32 @@
-# Optional background checks
+# Periodic updates and notifications
 
-Available in 1.0, not the v0.1.0 preview. A periodic check compares registered sources with their accepted release baselines. Newer tags are **unverified candidates**, not necessarily compatible updates. No package downloads, activation or automatic installation. The existing manual `extstream check` remains independent of the cursor and notification history.
+This guide describes the native delivery development tree. Published 1.0.0 supports read-only periodic checks; use the documentation at that release tag for the older workflow.
 
-## Host prerequisites
+## Enable
 
-A Linux host with the supported GNOME release, a systemd user manager, the normal user bus, `/usr/bin/busctl`, a running notification service and trusted user-owned XDG state paths outside extension directories and package workspaces. No distribution-specific package manager or privileged writes are used. Real GNOME timer and notification tests passed in a Fedora VM; other distributions are not individually certified. The regular manual CLI does not require enabling the timer.
-
-## Enable explicitly
-
-The [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) are ordinary user units. Install the 1.0 executable first and identify its stable absolute path with `command -v extstream`. For Homebrew on Linux this is commonly `/home/linuxbrew/.linuxbrew/bin/extstream`; use the actual path on your host. Prefer a stable launcher path that survives upgrades, not a version-specific Cellar path.
-
-Save the two example files into `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/` if configured). Do not overwrite unrelated existing units or drop-ins. Edit `ExecStart=` in the service if your executable path differs; use an absolute path, quote spaces according to systemd syntax, and escape literal percent characters as `%%`. For unusual paths consult `systemd.service(5)` and `systemd.syntax(7)`. The unit is not installed or enabled by Extstream or Homebrew.
-
-From your normal GNOME user session:
+Fresh graphical URL installation attempts to configure the existing systemd user timer and the on-demand desktop notification action. If it reports a setup error, or for existing sources, run:
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now extstream-check.timer
-systemctl --user list-timers extstream-check.timer
-systemctl --user status extstream-check.timer
+extstream setup
+extstream mode extension@example.org notify
 ```
 
-The default timer starts a lightweight local due-check after user-manager startup and every 30 minutes, with a small randomized delay. Calendar timers can fire after resume if an occurrence was missed during sleep; Extstream only contacts GitHub for sources whose last successful check is at least seven days (168 hours) old, or whose accepted pin changed. No network requests when nothing is due. No wake-up from suspend, persistent catch-up service, network watcher, or lingering is required. Time resolution is approximately 30 minutes plus jitter. Adjust the desired interval to any positive whole number of hours (no policy maximum; unsigned 64-bit input) in a service drop-in:
+Use the UUID printed by `extstream list`. In `notify` mode, click **Update** on an actionable notification to approve that candidate. In `auto` mode, grant explicit per-source permission with `extstream mode UUID auto`. A verified installed baseline is required for unattended delivery or an actionable notification; adopted files need a manually verified update first. Sending or dismissing a notification alone does not update files. Neither mode activates extensions or changes their settings.
+
+Setup requires GNOME 51 Wayland, the normal systemd user manager and user bus, trusted non-overlapping XDG paths, and the host GJS, systemctl and D-Bus tools. Native delivery also requires GNOME installation policy to allow updates and an available GNOME Extensions or Extension Manager desktop entry. Use a stable executable path on PATH (not a versioned Homebrew Cellar path); generated command paths cannot contain spaces or escapes. Setup preserves unknown files and drop-ins. An explicit setup enables or resumes the timer; repeated automatic setup preserves an existing pause.
+
+## Status, pause and resume
+
+```sh
+systemctl --user list-timers extstream-check.timer
+journalctl --user -u extstream-check.service
+systemctl --user disable --now extstream-check.timer
+systemctl --user stop extstream-check.service
+```
+
+Use `extstream setup` to resume. Pausing scheduling does not cancel a package already delivered to GNOME or revoke per-source authorization. To revoke automatic delivery, use `extstream mode UUID notify`. Manual `extstream update` remains independent of the timer. Do not start competing extension-file operations during delivery.
+
+The timer evaluates due sources after user-manager startup and at approximately 30-minute intervals plus jitter. A source is normally checked every seven days (168 hours), or after its accepted pin changes. The existing oneshot service has a 25-minute ceiling, and a run attempts up to ten sources within a 30-request API budget while trying to preserve six requests of observed shared quota. There is no resident daemon, wake-up from suspend or root requirement. The desired interval is not a guarantee for a large registry, an unavailable network or exhausted quota. To change the interval, use a systemd user-service drop-in with a stable absolute executable path:
 
 ```ini
 [Service]
@@ -29,22 +34,15 @@ ExecStart=
 ExecStart=/home/linuxbrew/.linuxbrew/bin/extstream background-check --interval-hours 336
 ```
 
-Use `systemctl --user edit extstream-check.service` and your actual stable absolute executable path. Manual `extstream check` remains independent of the schedule. A batch checks up to ten due sources and uses at most 30 API requests and tries to leave six requests of the observed shared quota untouched. A large registry is checked incrementally; a target interval is not a guarantee. The oneshot service retains its 25-minute hard ceiling. No new daemon or root privileges are needed.
+Failures use bounded retries; the scheduler rotates its cursor and deduplicates candidates. Native pending delivery is reconciled separately from update discovery. Unknown, changed or partially ingested files block further delivery to that UUID. A desktop acknowledgement is not proof the notification was read. An interruption can cause a repeated notice, but an old action cannot authorize a different candidate.
 
-## Check, diagnose, stop
+## Reset and remove
 
-```sh
-systemctl --user start extstream-check.service
-systemctl --user status extstream-check.service
-journalctl --user -u extstream-check.service
-systemctl --user disable --now extstream-check.timer
-systemctl --user stop extstream-check.service
-```
+Stop the timer and service before running `extstream background-reset` to clear recognized history, cursors and notification actions. Source pins, automatic permission and extension files remain unchanged. To remove scheduling and notification registration completely, stop the timer/service and remove only the Extstream-managed files (inspect first):
 
-The first start evaluates due sources and runs a batch only if needed. A stopped timer does not stop an already running check; stop the service separately. The user manager must have the same HOME and XDG state/data paths as your normal CLI; verify your environment if sources differ. A notification service must be present on the normal user bus. When unavailable, the cursor still advances but undelivered candidates can be retried when revisited. Service acknowledgement does not prove the notification was displayed or read. Before delivery, retryable state is saved, so an interruption cannot mark an undelivered candidate as complete for the full weekly interval. A crash after delivery and before saving history may cause a duplicate. Shared network failures and quota exhaustion stop the batch and defer further checks for 30 minutes, then exponentially up to six hours. Numeric Retry-After and X-RateLimit-Reset headers can extend that delay (bounded to seven days). Individual non-transient source errors are rechecked after six hours, independently of the desired interval. The next due run resumes with the persisted cursor. No API token is required; shared IP quotas may limit progress. Never put a personal token in the example units or logs.
+- `$XDG_CONFIG_HOME/systemd/user/extstream-check.service` and `extstream-check.timer`
+- `$XDG_DATA_HOME/applications/io.github.Vyachean.Extstream.desktop`
+- `$XDG_DATA_HOME/dbus-1/services/io.github.Vyachean.Extstream.service`
+- `$XDG_DATA_HOME/extstream-notifications/handler.js`
 
-## Reset or remove
-
-With the timer and service stopped, run `extstream background-reset` to clear the cursor, check timestamps, retry delay and acknowledged notification history. Previously notified candidates may be shown again. The source registry, backup files, extension files and settings remain unchanged. A corrupt, unknown-version or unsafe state file is not silently overwritten; preserve it for inspection before retrying.
-
-To remove scheduling, disable the timer, stop the service, remove only the two unit files and any drop-ins you created for them, then run `systemctl --user daemon-reload`. Optional history reset is separate. Do not remove lock files while a check might be running. Removing a tracked source uses the existing explicit `extstream remove UUID`; background history for missing UUIDs is pruned on a subsequent check. Scheduling never removes extensions or source pins.
+The defaults are `~/.config` and `~/.local/share`. Preserve unrelated user configuration; reload the systemd user manager with `systemctl --user daemon-reload` and log out/in to refresh desktop registration. Do not remove lock or registry files. The original [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) examples remain for the older manual setup. Never put a broad GitHub token in the unit files or logs.

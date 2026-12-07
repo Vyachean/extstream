@@ -157,9 +157,24 @@ pub fn abandon(
         .installed
         .as_ref()
         .ok_or("Missing installed identity")?;
-    if Sha256Digest::from_bytes(sync_installed(&layout.destination)?) != old.fingerprint
-        || !can_abandon(layout, record)?
-    {
+    if Sha256Digest::from_bytes(sync_installed(&layout.destination)?) != old.fingerprint {
+        return Err("Installed tree changed during abandonment".into());
+    }
+    // Persist observed directory entries before removing their recovery record.
+    let pending = layout.pending_path(&record.before.uuid)?;
+    let staged = layout.staging(&record.before.uuid);
+    for directory in [
+        layout.destination.parent().ok_or("Missing installed parent")?,
+        pending.parent().ok_or("Missing pending parent")?,
+        &staged,
+    ] {
+        let mut existing = directory;
+        while gnome::presence(existing)? == Presence::Missing {
+            existing = existing.parent().ok_or("Missing directory ancestor")?;
+        }
+        File::open(existing)?.sync_all()?;
+    }
+    if !can_abandon(layout, record)? {
         return Err("Delivery files changed during abandonment".into());
     }
     guard.abandon_delivery(record)?;

@@ -330,6 +330,7 @@ fn host_native_delivery_fingerprint() {
                 )
                 .unwrap();
             let source = registry.list().unwrap().pop().unwrap();
+            registry.set_automatic_updates(&source, true).unwrap();
             let mut target = source.clone();
             target.release_tag = "v2".into();
             target.accepted_asset = AssetIdentity {
@@ -377,6 +378,7 @@ fn host_native_delivery_fingerprint() {
             assert!(delivery::can_abandon(&layout, &record).unwrap());
             delivery::abandon(&guard, &layout, &record).unwrap();
             assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+            assert!(!registry.automatic_updates(&uuid).unwrap());
             assert_eq!(registry.list().unwrap(), vec![source.clone()]);
             assert_eq!(
                 Sha256Digest::from_bytes(fingerprint_installed(&staged).unwrap()),

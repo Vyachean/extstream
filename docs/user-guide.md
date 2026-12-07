@@ -23,7 +23,7 @@ For a fresh extension in a normal GNOME Wayland session:
 extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
 ```
 
-Review and confirm once. The verified files are placed without replacing existing files; GNOME recognizes them at the next Shell startup. If files already exist, the command offers explicit adoption rather than overwriting them. `--dry-run` previews without registering or installing. If installation fails after registration, inspect the reported error and retry the same pin; pending recovery must be resolved first. There is no automatic activation.
+Review the source and select notification approval (`y`, default) or unattended delivery (`a`). The verified files are placed without replacing existing files; GNOME recognizes them at the next Shell startup. Existing files can only be explicitly adopted. `--dry-run` previews without registering or installing. If installation fails after registration, inspect the error and retry the same pin. Fresh graphical installation attempts to configure the periodic timer; use `extstream setup` if setup fails. There is no automatic activation. This workflow is for the development native-delivery implementation, not the previously published 1.0.0 binary.
 
 To register a source without installing, run:
 
@@ -76,15 +76,15 @@ extstream update transcode-appsearch@vyachean.github.io --dry-run
 
 The first command checks all registered sources; the second checks one. A newer tag is a candidate, not proof of compatibility. Checks compare against accepted upstream baselines rather than installed files. The preview validates the proposed operation without writing extension files.
 
-To apply a reviewed update, follow the offline procedure and run:
+To deliver a reviewed update in GNOME 51 Wayland, run:
 
 ```sh
 extstream update transcode-appsearch@vyachean.github.io
 ```
 
-If a check or preview refuses the operation, do not force it. Inspect with `doctor UUID` and resolve the reported conflict.
+Use `extstream update` without a UUID to review registered installations. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
 
-## 5. Apply file changes safely
+## 5. Exceptional offline file operations
 
 1. Preview the operation in GNOME. Close extension preferences and stop other programs that might change extension files.
 2. Log out of GNOME completely (locking the screen or disabling one extension is not enough).
@@ -112,9 +112,11 @@ extstream recover --dry-run
 
 From the authorized offline console, `extstream recover` explicitly resumes a recognized transaction. Only an exact unapplied transaction reported as NotApplied may be abandoned using `extstream recover --abort`. Do not delete journals, unknown files or backups. Read the detailed [recovery rules](#offline-mutation-details) before moving retained staging or backups.
 
+For interrupted native delivery, inspect `extstream doctor UUID`. A prepared package can be reviewed and resumed with `extstream update UUID`. If the package is no longer wanted or delivery failed before replacing the original tree, log out of GNOME and run `extstream recover-delivery UUID --abort` from the authorized local console. This clears only an exact unapplied record, revokes unattended delivery and invalidates its notification action. It requires the original installed fingerprint, an absent native pending entry, and an absent or exact staged candidate. Preserve any retained staging and move it intact outside scan and workspace directories before retrying. If GNOME has removed or partially changed the old tree, preserve the files and record for manual inspection; do not edit registry JSON. This is not a rollback of GNOME ingestion.
+
 ## 7. Notifications, portable configuration and removal
 
-Run `extstream background-check` manually, or follow the [background notifications guide](background-checks.md) to install and enable the optional systemd user timer. No timer is enabled automatically.
+Run `extstream setup` in GNOME 51 Wayland to configure scheduling explicitly. Use `extstream mode UUID notify` or `extstream mode UUID auto` to select how a source is updated. Automatic delivery requires a verified installed baseline and explicit authorization; imported or legacy registrations are not automatically authorized. See the [background notifications guide](background-checks.md) for status, pause, resume and removal.
 
 Export a source-only list to a new file, or verify and import a previously exported list:
 
@@ -172,7 +174,7 @@ The portable JSON format is separately versioned and contains no installed paths
 
 ### Background check
 
-`extstream background-check` checks up to 10 due registered sources within a 30-request background budget, attempts to preserve six requests of observed shared quota, defaults to a seven-day per-source interval (configurable to any positive whole number of hours without an artificial maximum), resumes at a persistent UUID cursor, and submits one desktop notification for newly observed newer-tag candidates. These are compared with accepted source baselines, not installed versions; packages are neither downloaded nor verified. It never installs, updates, activates, or changes extension settings. Private `background.json` and `background.lock` are separate from the source registry and transaction lock. Unchecked, failed or temporarily blocked candidates retain notification history. A notification service acknowledgement is not proof that the user saw the message; if delivery fails or state cannot be saved after delivery, a later run may repeat it. A concurrent source change detected before delivery aborts that batch; the remaining same-user race is harmless notification staleness, not installation permission. For opt-in scheduling, status, stopping, reset and removal, see [background checks](background-checks.md). The example [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) require explicit installation and enabling; the release and Homebrew installation do not enable a timer.
+`extstream background-check` processes up to ten due sources within a 30-request API budget, tries to preserve six requests of observed shared quota, and uses a seven-day per-source interval by default. It reconciles recorded deliveries, skips sources with unresolved native delivery, and rotates the cursor for fairness. In notify mode, a verified installed baseline can receive an actionable desktop notification; its exact candidate is revalidated when clicked. Other sources receive informational notices. In auto mode, an explicitly authorized verified baseline may receive a compatible stable package without another prompt. Both paths retain verification, ownership and host checks. No operation activates extensions or modifies their settings. Background state and its lock remain private and separate from the registry. Failed notification delivery can be retried; acknowledgement does not establish that the user saw the notification. See [background checks](background-checks.md).
 
 ### Inspect GNOME without modifying extensions
 
@@ -185,7 +187,7 @@ The first command reports the running GNOME version and UUIDs reported by Shell.
 
 ### Offline mutation details
 
-Version 1.0 supports:
+The legacy offline path supports:
 
 ```sh
 extstream install extension@example.org --dry-run
@@ -194,7 +196,7 @@ extstream rollback extension@example.org --dry-run
 extstream recover --dry-run
 ```
 
-A preview of installation/update/rollback uses a running stable GNOME Shell or an authorized offline local TTY and never grants permission to write. To apply an operation, log out of GNOME completely, close any extension preferences and switch to a local text console (for example Ctrl+Alt+F3). Log in as the same non-root user, run the corresponding command without `--dry-run`, review the exact release or fingerprint, and confirm. The host must have systemd/logind, the normal user and system buses, a matching HOME/XDG environment, GNOME Shell, and the host schema compiler and prlimit when needed. The initial policy refuses all graphical sessions, unrelated same-user GJS processes, ambiguous paths and unknown observations. Do not start another graphical login or modify extension files during a transaction. Extstream cannot prevent concurrent external writers or logins.
+A preview of installation/update/rollback never grants permission to write. For the legacy offline path, log out of GNOME completely, close extension preferences and switch to a local text console (for example Ctrl+Alt+F3). Log in as the same non-root user, run the corresponding command without `--dry-run`, review the exact release or fingerprint, and confirm. The host must have systemd/logind, the normal user and system buses, matching HOME/XDG environment, GNOME Shell, and the host schema compiler and prlimit when needed. Offline authorization refuses graphical sessions, unrelated same-user GJS processes, ambiguous paths and unknown observations. Do not start another graphical login or modify extension files during a transaction. Extstream cannot prevent concurrent external writers or logins.
 
 A recorded previous tree is retained for rollback. Rollback checks the current GNOME major and does not change the accepted upstream baseline. A known catalog listing blocks rollback. If remote catalog status cannot be established, explicit rollback of the exact recorded local trees is permitted with a warning; all local ownership, session, path and fingerprint checks still apply. Install, update and adoption require a successful catalog absence check. Identical updates refresh the verified record without exchanging either installed or previous files. No command enables or disables extensions or modifies their settings. Log in again to load the files.
 

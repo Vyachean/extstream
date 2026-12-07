@@ -2,7 +2,7 @@
 
 **Extensions, straight from the source.**
 
-A lightweight command-line tool for installing and updating independently distributed GNOME extensions directly from GitHub Releases. No root, resident daemon or automatic installation.
+A lightweight command-line tool for installing and updating independently distributed GNOME extensions directly from GitHub Releases. No root or resident daemon. Verified updates can be delivered manually, through desktop notifications or automatically after explicit per-source authorization.
 
 ## Install
 
@@ -23,10 +23,12 @@ Install an extension directly from its GitHub repository, then list sources and 
 ```sh
 extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
 extstream list
-extstream check
+extstream update
 ```
 
-Review the source and confirm. In a normal GNOME Wayland session, Extstream installs fresh files or offers explicit adoption of existing files. GNOME recognizes a fresh installation at the next Shell startup. The separate `add` command only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
+Review the source and choose notification approval (default) or automatic delivery. In GNOME Wayland, Extstream places fresh files without replacing existing files or offers explicit adoption. GNOME recognizes fresh files and applies native pending updates on its own schedule. New native updates do not create an Extstream rollback backup. `add` only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
+
+This development tree describes the native delivery workflow. The published 1.0.0 binary uses the older offline update workflow; consult the documentation at its release tag.
 
 Use the UUID printed by Extstream:
 
@@ -34,12 +36,14 @@ Use the UUID printed by Extstream:
 | --- | --- |
 | `extstream adopt UUID` | Track existing local extension files |
 | `extstream install UUID --dry-run` | Preview a new installation |
-| `extstream update UUID --dry-run` | Preview an update |
+| `extstream update [UUID]` | Review and deliver compatible updates |
+| `extstream mode UUID notify` / `auto` | Choose the update mode |
+| `extstream setup` | Configure or resume periodic updates |
 | `extstream rollback UUID --dry-run` | Preview a rollback |
 | `extstream doctor [UUID]` | Inspect GNOME or an extension |
 | `extstream remove UUID` | Stop tracking; keep extension files |
 
-**To apply a UUID-based installation, update or rollback:** log out of GNOME completely, log in as the same user at a local text console (e.g. Ctrl+Alt+F3), repeat the command without `--dry-run`, review and confirm. Log back into GNOME afterward. Extstream does not activate extensions or change their settings.
+**Normal updates:** run `extstream update` in GNOME 51 Wayland, approve the notification, or choose automatic delivery for trusted sources. Fresh URL installation attempts to configure periodic scheduling; if it fails, run `extstream setup`. UUID-based installation, legacy rollback and exceptional offline recovery still require a local text console with GNOME logged out. Extstream never activates extensions or changes their settings.
 
 ## Learn more
 
