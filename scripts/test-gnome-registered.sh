@@ -546,6 +546,48 @@ PY
     diff -r "$HOME/native-notify-delivered" "$queue"
     echo "Timer automatically delivered same verified package without notification approval"
     mv "$queue" "$HOME/native-auto-delivered"
+
+    # Restore the verified baseline in notify mode. Explicit manual update
+    # must deliver the same package without reading stdin or granting auto.
+    cp "$HOME/native-historical-registry.json" "$registry"
+    live_extstream background-reset
+    sha256sum "$registry" > "$HOME/native-manual-registry.sha256"
+    live_extstream update "$local_update" --dry-run </dev/null
+    sha256sum -c "$HOME/native-manual-registry.sha256"
+    test ! -e "$queue"
+    live_extstream update </dev/null
+    sha256sum -c "$HOME/native-history.sha256"
+    diff -r "$HOME/native-notify-delivered" "$queue"
+    python3 - "$registry" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state["sources"][0]["release_tag"] == "v0.1.0"
+assert len(state["deliveries"]) == 1
+assert state["deliveries"][0]["target"]["release_tag"] != "v0.1.0"
+assert not state.get("automatic")
+PY
+    echo "Manual trusted update delivered identical package without stdin or auto permission"
+    mv "$queue" "$HOME/native-manual-delivered"
+
+    # Simulate an explicitly adopted local baseline in the disposable registry.
+    # Keep its exact local fingerprint, but remove release provenance.
+    cp "$HOME/native-historical-registry.json" "$registry"
+    python3 - "$registry" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    state = json.load(f)
+state["sources"][0]["installed"]["asset"] = None
+with open(path, "w") as f:
+    json.dump(state, f)
+PY
+    sha256sum "$registry" > "$HOME/native-adopted-registry.sha256"
+    printf 'n\n' | live_extstream update "$local_update" > "$HOME/native-adopted-update.log"
+    grep -F 'Cancelled; no files or tracking state changed.' "$HOME/native-adopted-update.log"
+    sha256sum -c "$HOME/native-adopted-registry.sha256"
+    sha256sum -c "$HOME/native-history.sha256"
+    test ! -e "$queue"
+    echo "Manual unverified baseline still requires consent"
     mv "$installed" "$HOME/native-historical-preserved"
     mv "$HOME/native-latest-saved" "$installed"
     cp "$HOME/native-original-registry.json" "$registry"

@@ -36,14 +36,14 @@ Use the UUID printed by Extstream:
 | --- | --- |
 | `extstream adopt UUID` | Track existing local extension files |
 | `extstream install UUID --dry-run` | Preview a new installation |
-| `extstream update [UUID]` | Review and deliver compatible updates |
+| `extstream update [UUID]` | Deliver compatible updates from trusted sources |
 | `extstream mode UUID notify` / `auto` | Choose the update mode |
 | `extstream setup` | Configure or resume periodic updates |
 | `extstream rollback UUID --dry-run` | Preview a rollback |
 | `extstream doctor [UUID]` | Inspect GNOME or an extension |
 | `extstream remove UUID` | Stop tracking; keep extension files |
 
-**Normal updates:** run `extstream update` in GNOME 51 Wayland, approve the notification, or choose automatic delivery for trusted sources. Fresh URL installation attempts to configure periodic scheduling; if it fails, run `extstream setup`. UUID-based installation, legacy rollback and exceptional offline recovery still require a local text console with GNOME logged out. Extstream never activates extensions or changes their settings.
+**Normal updates:** run `extstream update` in GNOME 51 Wayland to deliver newer verified releases without another prompt, approve the notification, or choose automatic delivery for trusted sources. Use `--dry-run` to preview. Adopted or rolled-back baselines without matching release provenance and interrupted deliveries still require explicit confirmation. Fresh URL installation attempts to configure periodic scheduling; if it fails, run `extstream setup`. UUID-based installation, legacy rollback and exceptional offline recovery still require a local text console with GNOME logged out. Extstream never activates extensions or changes their settings.
 
 ## Learn more
 
