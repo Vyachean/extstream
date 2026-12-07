@@ -329,7 +329,7 @@ fn host_native_delivery_fingerprint() {
                     },
                 )
                 .unwrap();
-            let source = registry.list().unwrap().pop().unwrap();
+            let mut source = registry.list().unwrap().pop().unwrap();
             assert!(registry.set_automatic_updates(&source, true).is_err());
             // Emulate an older development registry which allowed this
             // permission. Abandonment must still revoke it without deleting
@@ -337,7 +337,7 @@ fn host_native_delivery_fingerprint() {
             let state_file = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap())
                 .join("extstream/state.json");
             fs::write(
-                state_file,
+                &state_file,
                 serde_json::to_vec(&serde_json::json!({
                     "version": 1, "sources": [&source], "automatic": [&uuid]
                 }))
@@ -362,6 +362,45 @@ fn host_native_delivery_fingerprint() {
                 51,
                 &layout.staging(&uuid),
                 pending.parent().unwrap(),
+            )
+            .unwrap();
+            // Model a retained legacy backup whose bytes match v2 but
+            // whose safe directory modes differ from the prepared tree.
+            // Shell's actual modes are observed, not assumed to be 0755.
+            let backup = layout.previous(&uuid);
+            assert!(
+                std::process::Command::new("/usr/bin/cp")
+                    .arg("-a")
+                    .arg(&package.candidate)
+                    .arg(&backup)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new("/usr/bin/find")
+                    .arg(&backup)
+                    .args(["-type", "d", "-exec", "/usr/bin/chmod", "0755", "{}", "+"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let backup_hash = Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap());
+            assert_ne!(backup_hash, Sha256Digest::from_bytes(package.fingerprint));
+            assert_ne!(backup_hash, old);
+            source.previous = Some(InstalledIdentity {
+                path: layout.destination.clone(),
+                fingerprint: backup_hash,
+                asset: Some(target.accepted_asset),
+            });
+            target.previous = source.previous.clone();
+            // Disposable test state only; no production raw state writes.
+            fs::write(
+                &state_file,
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "sources": [&source], "automatic": [&uuid]
+                }))
+                .unwrap(),
             )
             .unwrap();
             let record = PendingDelivery {
@@ -399,6 +438,90 @@ fn host_native_delivery_fingerprint() {
                 record.candidate
             );
             delivery::publish(&guard, &layout, &record).unwrap();
+
+            // Model observable failed-ingestion states on the disposable
+            // GNOME host. Keep complete trees outside all scan roots and
+            // restore them before letting the real Shell ingest version 2.
+            let saved_old = home.join("native-failure-old");
+            let saved_pending = home.join("native-failure-pending");
+            let assert_conflict = || {
+                assert_eq!(
+                    delivery::status(&layout, &record).unwrap(),
+                    DeliveryStatus::Conflict
+                );
+                assert_eq!(
+                    delivery::reconcile(&guard, &layout, &record).unwrap(),
+                    DeliveryStatus::Conflict
+                );
+                assert_eq!(
+                    registry.pending_delivery(&uuid).unwrap(),
+                    Some(record.clone())
+                );
+                assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+            };
+            fs::rename(&pending, &saved_pending).unwrap();
+            // Queue disappears without applying; the exact old tree
+            // remains. This is the only missing-queue case that can be
+            // explicitly abandoned (in an authorized offline session).
+            assert_conflict();
+            assert!(delivery::can_abandon(&layout, &record).unwrap());
+
+            fs::rename(&layout.destination, &saved_old).unwrap();
+            // GNOME may have deleted the old tree before failing to move
+            // the candidate. Neither absent nor partial trees are applied.
+            assert_conflict();
+            assert!(!delivery::can_abandon(&layout, &record).unwrap());
+            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert!(!layout.destination.exists());
+            assert!(!pending.exists());
+
+            fs::create_dir(&layout.destination).unwrap();
+            fs::copy(
+                saved_pending.join("metadata.json"),
+                layout.destination.join("metadata.json"),
+            )
+            .unwrap();
+            fs::copy(
+                saved_pending.join("native-update-marker"),
+                layout.destination.join("native-update-marker"),
+            )
+            .unwrap();
+            let partial =
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
+            assert_conflict();
+            assert!(!delivery::can_abandon(&layout, &record).unwrap());
+            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                partial
+            );
+
+            // Also simulate partial transfer with files still in the queue.
+            fs::create_dir(&pending).unwrap();
+            fs::copy(
+                saved_pending.join("extension.js"),
+                pending.join("extension.js"),
+            )
+            .unwrap();
+            let remainder = Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap());
+            assert_conflict();
+            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap()),
+                remainder
+            );
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                partial
+            );
+
+            // Remove only the fixture-created partial copies, not any
+            // original or approved candidate bytes.
+            fs::remove_dir_all(&layout.destination).unwrap();
+            fs::remove_dir_all(&pending).unwrap();
+            fs::rename(&saved_old, &layout.destination).unwrap();
+            fs::rename(&saved_pending, &pending).unwrap();
+            println!("Missing and partial ingestion refused; original identities preserved");
             assert_eq!(
                 delivery::reconcile(&guard, &layout, &record).unwrap(),
                 DeliveryStatus::Pending
@@ -436,9 +559,22 @@ fn host_native_delivery_fingerprint() {
             let installed = registry.list().unwrap().pop().unwrap();
             assert_eq!(installed.release_tag, "v2");
             assert_eq!(installed.installed.unwrap().fingerprint, exact);
+            assert_eq!(installed.previous, record.before.previous);
+            let backup = layout.previous(&uuid);
+            let backup_hash = Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap());
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_delivery(&backup).unwrap()),
+                delivered
+            );
+            assert_eq!(installed.previous.unwrap().fingerprint, backup_hash);
             assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             drop(guard);
-            registry.remove(&uuid).unwrap();
+            assert!(registry.remove(&uuid).is_err());
+            fs::rename(&backup, home.join("native-legacy-backup-preserved")).unwrap();
+            registry.remove_after_backup_moved(&uuid).unwrap();
+            println!(
+                "Native reconciliation retained the legacy backup with matching delivered contents"
+            );
             println!("Native delivery verified despite recreated directory modes");
         }
         phase => panic!("Unexpected native delivery fixture phase {phase}"),

@@ -52,3 +52,5 @@ Stop the timer and service before running `extstream background-reset` to clear 
 - `$XDG_DATA_HOME/extstream-notifications/handler.js`
 
 The defaults are `~/.config` and `~/.local/share`. Preserve unrelated user configuration; reload the systemd user manager with `systemctl --user daemon-reload` and log out/in to refresh desktop registration. Do not remove lock or registry files. The original [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) examples remain for the older manual setup. Never put a broad GitHub token in the unit files or logs.
+
+Pending packages are normal and do not fail a background check. A reconciliation error (including an interrupted prepared delivery or conflicting/missing installed files) makes the oneshot report failure even when no network checks are due. The independent cursor still rotates; an aggregate desktop warning is deduplicated by exact delivery record until a successful observation or changed record. A failed notification is retried on a later bounded batch. Inspect the journal and `extstream doctor UUID`; do not overwrite unknown files.

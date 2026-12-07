@@ -745,6 +745,37 @@ fn notification_action_is_bound_to_installed_source_and_candidate() {
 }
 
 #[test]
+fn delivery_warning_is_deduplicated_and_retried_after_resolution() {
+    use extstream::background::BackgroundState;
+    use extstream::state::PendingDelivery;
+
+    let before = source("one@example.org");
+    let mut target = before.clone();
+    target.release_tag = "v2".into();
+    let record = PendingDelivery {
+        before,
+        target,
+        candidate: Sha256Digest::from_bytes([1; 32]),
+        delivered: Sha256Digest::from_bytes([2; 32]),
+    };
+    let mut state = BackgroundState::default();
+    assert!(state.delivery_warning_due(&record).unwrap());
+    assert!(state.delivery_warning_due(&record).unwrap());
+    state.acknowledge_delivery_warning(&record).unwrap();
+    let mut state: BackgroundState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(!state.delivery_warning_due(&record).unwrap());
+    let mut changed = record.clone();
+    changed.candidate = Sha256Digest::from_bytes([3; 32]);
+    assert!(state.delivery_warning_due(&changed).unwrap());
+    state.clear_delivery_warning(&record.before.uuid);
+    assert!(state.delivery_warning_due(&record).unwrap());
+    state.acknowledge_delivery_warning(&record).unwrap();
+    assert!(state.prune_delivery_warnings(&[]));
+    assert!(state.delivery_warning_due(&record).unwrap());
+}
+
+#[test]
 fn reconciliation_rotation_does_not_starve_later_sources() {
     use extstream::background::BackgroundState;
     use extstream::state::PendingDelivery;
