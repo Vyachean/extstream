@@ -1039,8 +1039,18 @@ PY
     sha256sum "$registry" > "$HOME/native-retrust-before.sha256"
     # The installation-scoped Actions token can return 403 for nonexistent
     # release IDs in a different repository. Do not reinterpret that as 404.
-    # Exercise the public endpoint anonymously for this bounded scenario
-    # (47 API calls on the expected path, below the anonymous hourly quota).
+    # Check ordinary refusal with the scoped credential first. A forbidden
+    # response is not absence evidence; it must also fail closed. Reserve
+    # anonymous quota for the actual 404 re-trust review and approval.
+    if live_extstream update "$local_update" </dev/null > "$HOME/native-retrust-old-update.log" 2>&1; then
+        echo "Unexpected ordinary update with unavailable historical release"
+        exit 1
+    fi
+    cat "$HOME/native-retrust-old-update.log"
+    grep -E 'GitHub resource not found or not public|GitHub request forbidden' "$HOME/native-retrust-old-update.log"
+    sha256sum -c "$HOME/native-retrust-before.sha256"
+    # Exercise the public endpoint anonymously for the bounded scenario.
+    # A shared-IP quota error still fails the re-trust acceptance test.
     public_extstream() {
         env -u EXTSTREAM_GITHUB_TOKEN "$HOME/extstream" "$@"
     }
@@ -1049,12 +1059,6 @@ PY
     sha256sum -c "$HOME/native-retrust-before.sha256"
     printf 'n\n' | public_extstream retrust "$local_update" > "$HOME/native-retrust-cancel.log"
     grep -F 'Cancelled; source unchanged.' "$HOME/native-retrust-cancel.log"
-    sha256sum -c "$HOME/native-retrust-before.sha256"
-    if public_extstream update "$local_update" </dev/null > "$HOME/native-retrust-old-update.log" 2>&1; then
-        echo "Unexpected ordinary update with unavailable historical release"
-        exit 1
-    fi
-    grep -F 'GitHub resource not found or not public' "$HOME/native-retrust-old-update.log"
     sha256sum -c "$HOME/native-retrust-before.sha256"
     printf 'y\n' | public_extstream retrust "$local_update"
     python3 - "$HOME/native-retrust-before.json" "$registry" <<'PY'
@@ -1198,6 +1202,10 @@ PY
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test -f "$XDG_DATA_HOME/gnome-shell/extensions/$local_update/version.txt"
     test -f "$HOME/retained-ci-backup/version.txt"
+    # Independent inactive synthetic UUID and isolated registry. The next
+    # real startup must encounter an actual permission-induced move failure.
+    XDG_STATE_HOME="$HOME/native-mover-failure-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=before \
+        "$HOME/host-test" --ignored --exact host_native_mover_failure --nocapture
 fi
 if [[ "$phase" == again ]]; then
     test ! -e "$native_pending"
@@ -1213,6 +1221,9 @@ PY
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-enabled-after.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     echo "Second pending update applied and reconciled at ordinary Shell startup"
+    grep -F 'Failed to install extension updates for extstream-mover-failure@example.org' "$HOME/registered-shell.log"
+    XDG_STATE_HOME="$HOME/native-mover-failure-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=after \
+        "$HOME/host-test" --ignored --exact host_native_mover_failure --nocapture
 fi
 touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"
