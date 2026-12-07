@@ -303,7 +303,9 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
         systemctl(&["enable", "--now", TIMER])?;
         println!("Periodic updates configured.");
     } else {
-        println!("Periodic update integration configured; timer enablement and start state unchanged.");
+        println!(
+            "Periodic update integration configured; timer enablement and start state unchanged."
+        );
     }
     Ok(())
 }
