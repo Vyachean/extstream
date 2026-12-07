@@ -91,6 +91,9 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
+        [command, token] if command == "notification-update" => {
+            run(checks::notification_update(token))
+        }
         [command, uuid] if command == "check" => run(check_sources(Some(uuid), None)),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),

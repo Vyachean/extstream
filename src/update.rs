@@ -73,11 +73,16 @@ pub(super) fn report_pending(
 enum Approval {
     Manual { dry_run: bool },
     Automatic,
+    Notification,
 }
 
 impl Approval {
     fn automatic(&self) -> bool {
         matches!(self, Self::Automatic)
+    }
+
+    fn requires_prompt(&self) -> bool {
+        matches!(self, Self::Manual { .. })
     }
 
     fn dry_run(&self) -> bool {
@@ -156,6 +161,33 @@ pub(super) fn automatic_candidate(
     )
 }
 
+pub(super) fn notification_candidate(
+    registry: &Registry,
+    source: &Source,
+    result: &github::CheckResult,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if registry.automatic_updates(&source.uuid)?
+        || source.installed.as_ref().is_none_or(|entry| {
+            entry.asset != Some(source.accepted_asset)
+        })
+        || result.status != github::CheckStatus::NewerTag
+    {
+        return Err("Notification candidate no longer eligible".into());
+    }
+    let mut target = source.clone();
+    target.release_tag = result.latest_tag.clone().ok_or("Missing candidate tag")?;
+    target.accepted_asset = result.candidate_asset.ok_or("Missing candidate asset")?;
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        gnome::graphical_major()?,
+        Approval::Notification,
+        checker,
+    )
+}
+
 fn deliver_candidate(
     registry: &Registry,
     source: &Source,
@@ -178,7 +210,7 @@ fn deliver_candidate(
         println!("Dry run; no files or tracking state changed.");
         return Ok(());
     }
-    if !approval.automatic() {
+    if approval.requires_prompt() {
         println!(
             "GNOME applies delivered files; native ingestion is not transactional and creates no new rollback backup."
         );
@@ -195,8 +227,11 @@ fn deliver_candidate(
     {
         return Err("Tracking or pending state changed; review again".into());
     }
-    if approval.automatic() && !registry.automatic_updates(&source.uuid)? {
-        return Err("Automatic delivery permission changed; skipping update".into());
+    if (approval.automatic() && !registry.automatic_updates(&source.uuid)?)
+        || (matches!(approval, Approval::Notification)
+            && registry.automatic_updates(&source.uuid)?)
+    {
+        return Err("Update mode changed; skipping delivery".into());
     }
     checker.recheck_pin(source)?;
     if checker.recheck_pin(&target)?.as_deref() != verified.notes.as_deref() {

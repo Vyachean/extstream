@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::source::ExtensionUuid;
+use crate::source::{ExtensionUuid, Sha256Digest};
 
 use super::DiagnosticError;
 
@@ -144,6 +144,41 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
         return Err(DiagnosticError(
             "Invalid desktop notification acknowledgement",
         ));
+    }
+    Ok(())
+}
+
+/// GNOME GTK notifications support app.* actions that activate a desktop
+/// application after this short-lived checking process has exited.
+pub fn notify_update(
+    uuid: &ExtensionUuid,
+    tag: &str,
+    token: Sha256Digest,
+) -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    if tag.is_empty()
+        || tag.len() > 64
+        || !tag.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'v' | b'.'))
+    {
+        return Err(DiagnosticError("Invalid notification version tag"));
+    }
+    let notification = format!(
+        "{{'title': <'Extension update available'>, 'body': <'{uuid}: {tag}. GNOME applies delivered files without a new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
+    );
+    let output = Command::new("/usr/bin/timeout")
+        .args([
+            "--kill-after=1s", "5s", "/usr/bin/gdbus", "call", "--session",
+            "--dest", "org.gtk.Notifications", "--object-path", "/org/gtk/Notifications",
+            "--method", "org.gtk.Notifications.AddNotification",
+            "io.github.Vyachean.Extstream", uuid.as_str(), &notification,
+        ])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| DiagnosticError("Cannot send update notification"))?;
+    if !output.status.success() || output.stdout != b"()\n" {
+        return Err(DiagnosticError("Actionable GNOME notification not accepted; inspect setup"));
     }
     Ok(())
 }

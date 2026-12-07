@@ -1,6 +1,7 @@
 //! Bounded read-only batches and notification deduplication policy.
 
 use std::collections::HashSet;
+use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -89,6 +90,8 @@ pub struct BackgroundState {
     version: u32,
     cursor: Option<ExtensionUuid>,
     notified: Vec<Notified>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<UpdateAction>,
     #[serde(default)]
     checked: Vec<Checked>,
     #[serde(default)]
@@ -105,6 +108,7 @@ impl Default for BackgroundState {
             version: STATE_VERSION,
             cursor: None,
             notified: Vec::new(),
+            actions: Vec::new(),
             checked: Vec::new(),
             retry_at: 0,
             retry_from: 0,
@@ -119,6 +123,56 @@ pub struct Notification {
     key: Sha256Digest,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAction {
+    pub uuid: ExtensionUuid,
+    pub token: Sha256Digest,
+    source: Sha256Digest,
+    candidate: Sha256Digest,
+}
+
+impl UpdateAction {
+    /// The exact installed snapshot, source pin and latest observed candidate
+    /// must still match before the notification can authorize delivery.
+    pub fn matches(
+        &self,
+        source: &Source,
+        result: &CheckResult,
+    ) -> Result<bool, StateError> {
+        if self.uuid != source.uuid || self.source != source_key(source)? {
+            return Ok(false);
+        }
+        Ok(notification_key(source, result)? == Some(self.candidate))
+    }
+}
+
+fn source_key(source: &Source) -> Result<Sha256Digest, StateError> {
+    let bytes = serde_json::to_vec(source)?;
+    Ok(Sha256Digest::from_bytes(Sha256::digest(bytes).into()))
+}
+
+fn notification_key(
+    source: &Source,
+    result: &CheckResult,
+) -> Result<Option<Sha256Digest>, StateError> {
+    if result.status != CheckStatus::NewerTag {
+        return Ok(None);
+    }
+    let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
+        return Err(StateError::Invalid("Background candidate has no exact identity"));
+    };
+    let bytes = serde_json::to_vec(&(
+        &source.repository,
+        &source.asset_name,
+        &source.release_tag,
+        source.accepted_asset,
+        tag,
+        asset,
+    ))?;
+    Ok(Some(Sha256Digest::from_bytes(Sha256::digest(bytes).into())))
+}
+
 impl BackgroundState {
     pub fn cursor(&self) -> Option<&ExtensionUuid> {
         self.cursor.as_ref()
@@ -127,6 +181,7 @@ impl BackgroundState {
     pub(crate) fn validate(&self) -> Result<(), StateError> {
         if self.version != STATE_VERSION
             || self.notified.len() > MAX_NOTIFIED
+            || self.actions.len() > MAX_NOTIFIED
             || self.checked.len() > MAX_NOTIFIED
             || self.failures > 5
             || self.retry_at < self.retry_from
@@ -146,17 +201,30 @@ impl BackgroundState {
         if self.checked.iter().any(|entry| !uuids.insert(&entry.uuid)) {
             return Err(StateError::Invalid("Duplicate background check UUID"));
         }
+        uuids.clear();
+        let mut tokens = HashSet::new();
+        if self.actions.iter().any(|action| {
+            !uuids.insert(&action.uuid) || !tokens.insert(action.token)
+        }) {
+            return Err(StateError::Invalid("Duplicate notification action"));
+        }
         Ok(())
     }
 
     /// Prune forgotten sources even when no remaining source is due.
     pub fn prune(&mut self, sources: &[Source]) -> bool {
-        let before = self.checked.len() + self.notified.len();
+        let before = self.checked.len() + self.notified.len() + self.actions.len();
         self.checked
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
         self.notified
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
-        self.checked.len() + self.notified.len() != before
+        self.actions.retain(|action| {
+            sources.iter().any(|source| {
+                source.uuid == action.uuid
+                    && source_key(source).is_ok_and(|key| key == action.source)
+            })
+        });
+        self.checked.len() + self.notified.len() + self.actions.len() != before
     }
 
     /// Choose only due sources. A new registration or changed accepted pin
@@ -279,23 +347,11 @@ impl BackgroundState {
                 // cause another notification when the same candidate returns.
                 continue;
             }
-            let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
-                return Err(StateError::Invalid(
-                    "Background candidate has no exact identity",
-                ));
+            let Some(tag) = &result.latest_tag else {
+                return Err(StateError::Invalid("Missing candidate tag"));
             };
-            // Include the accepted baseline and upstream identity, not the
-            // installed fingerprint. Reusing a UUID must not inherit consent
-            // or deduplication from an unrelated source or changed release.
-            let bytes = serde_json::to_vec(&(
-                &source.repository,
-                &source.asset_name,
-                &source.release_tag,
-                source.accepted_asset,
-                tag,
-                asset,
-            ))?;
-            let key = Sha256Digest::from_bytes(Sha256::digest(bytes).into());
+            let key = notification_key(source, result)?
+                .ok_or(StateError::Invalid("Missing candidate identity"))?;
             if !self
                 .notified
                 .iter()
@@ -309,6 +365,51 @@ impl BackgroundState {
             }
         }
         Ok(notifications)
+    }
+
+    /// Record the capability before sending the notification. A failed send
+    /// remains retryable; a stale/replaced capability cannot authorize another
+    /// candidate. Randomness prevents a forgotten source inheriting old clicks.
+    pub fn prepare_action(
+        &mut self,
+        source: &Source,
+        notification: &Notification,
+    ) -> Result<UpdateAction, StateError> {
+        if notification.uuid != source.uuid
+            || source.installed.as_ref().is_none_or(|installed| {
+                installed.asset != Some(source.accepted_asset)
+            })
+        {
+            return Err(StateError::Invalid("Notification requires verified installed baseline"));
+        }
+        let mut bytes = [0; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let action = UpdateAction {
+            uuid: source.uuid.clone(),
+            token: Sha256Digest::from_bytes(bytes),
+            source: source_key(source)?,
+            candidate: notification.key,
+        };
+        self.actions.retain(|entry| entry.uuid != source.uuid);
+        self.actions.push(action.clone());
+        Ok(action)
+    }
+
+    pub fn action(&self, token: Sha256Digest) -> Option<&UpdateAction> {
+        self.actions.iter().find(|entry| entry.token == token)
+    }
+
+    /// Invalidate notifications on explicit source removal/mode change and
+    /// make the source due for a new notification if it is still registered.
+    pub fn revoke_action(&mut self, uuid: &ExtensionUuid) -> bool {
+        let before = self.actions.len();
+        self.actions.retain(|entry| &entry.uuid != uuid);
+        if self.actions.len() == before {
+            return false;
+        }
+        self.notified.retain(|entry| &entry.uuid != uuid);
+        self.checked.retain(|entry| &entry.uuid != uuid);
+        true
     }
 
     /// Call only after the aggregate notification was successfully delivered.

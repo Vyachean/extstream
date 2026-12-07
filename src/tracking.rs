@@ -355,6 +355,11 @@ pub(super) fn automatic_updates(
         }
     }
     registry.recheck_tracking_directory()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    if state.revoke_action(&uuid) {
+        session.save(&state)?;
+    }
     registry.set_automatic_updates(&source, enabled)?;
     println!(
         "{uuid}: update mode {}.",
@@ -369,6 +374,11 @@ pub(super) fn remove_source(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
     let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    if state.revoke_action(&uuid) {
+        session.save(&state)?;
+    }
     if backup_moved {
         registry.remove_after_backup_moved(&uuid)?;
     } else {

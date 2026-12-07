@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 
-use extstream::source::ExtensionUuid;
+use extstream::source::{ExtensionUuid, Sha256Digest};
 use extstream::state::{Registry, Source};
 use extstream::{background, github, gnome};
 
@@ -198,14 +198,62 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         for candidate in &pending {
             println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
         }
-        gnome::notify_candidates(pending.len())?;
-        println!("Desktop notification service acknowledged the candidate summary.");
-        state.acknowledge(&pending);
+        let mut informational = Vec::new();
+        for candidate in pending {
+            let source = sources.iter().find(|source| source.uuid == candidate.uuid)
+                .ok_or("Notification source disappeared")?;
+            if source.installed.as_ref().is_some_and(|installed| {
+                installed.asset == Some(source.accepted_asset)
+            }) && !registry.automatic_updates(&source.uuid)? {
+                // Persist the exact action before showing it. Preserve retry
+                // state until the native notification call succeeds.
+                let action = state.prepare_action(source, &candidate)?;
+                let mut retry = state.clone();
+                retry.defer_notification(std::slice::from_ref(&candidate), now);
+                session.save(&retry)?;
+                gnome::notify_update(&source.uuid, &candidate.tag, action.token)?;
+                state.acknowledge(std::slice::from_ref(&candidate));
+            } else {
+                informational.push(candidate);
+            }
+        }
+        if !informational.is_empty() {
+            gnome::notify_candidates(informational.len())?;
+            println!("Desktop notification service acknowledged the candidate summary.");
+            state.acknowledge(&informational);
+        }
         session.save(&state)?;
     }
     if failures != 0 {
         return Err("Background check incomplete; inspect the reported errors".into());
     }
+    Ok(())
+}
+
+/// Called by the on-demand desktop action handler, never by a timer.
+pub(super) fn notification_update(token: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let token: Sha256Digest = parse(token).ok_or("Invalid notification action")?;
+    let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    let action = state.action(token).cloned().ok_or("Expired notification action")?;
+    let source = registry.list()?.into_iter().find(|source| source.uuid == action.uuid)
+        .ok_or("Notification source removed")?;
+    if registry.automatic_updates(&source.uuid)?
+        || registry.pending_delivery(&source.uuid)?.is_some()
+    {
+        return Err("Notification is no longer applicable".into());
+    }
+    let mut checker = github::Checker::background();
+    let result = checker.check(&source)?;
+    if !action.matches(&source, &result)? {
+        state.revoke_action(&source.uuid);
+        session.save(&state)?;
+        return Err("Notification is stale; check for a new update".into());
+    }
+    super::update::notification_candidate(&registry, &source, &result, &mut checker)?;
+    state.revoke_action(&source.uuid);
+    session.save(&state)?;
     Ok(())
 }
 
