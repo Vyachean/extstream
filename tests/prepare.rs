@@ -566,7 +566,10 @@ fn host_native_delivery_fingerprint() {
             assert_eq!(installed.previous, record.before.previous);
             let backup = layout.previous(&uuid);
             let backup_hash = Sha256Digest::from_bytes(fingerprint_installed(&backup).unwrap());
-            assert_eq!(installed.previous.as_ref().unwrap().fingerprint, backup_hash);
+            assert_eq!(
+                installed.previous.as_ref().unwrap().fingerprint,
+                backup_hash
+            );
             assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             assert!(installed.has_verified_baseline());
             assert!(!registry.automatic_updates(&uuid).unwrap());
@@ -595,6 +598,7 @@ fn host_native_delivery_fingerprint() {
                         fs::read(layout.destination.join("prefs.js")).unwrap(),
                     ),
                     ("native-update-marker", b"prepared version 3\n".to_vec()),
+                    ("assets/data", b"native nested asset v3\n".to_vec()),
                 ] {
                     zip.start_file(name, SimpleFileOptions::default()).unwrap();
                     zip.write_all(&bytes).unwrap();

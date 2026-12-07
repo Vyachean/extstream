@@ -664,6 +664,31 @@ UNIT
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 
+    # Model interruption after only the known D-Bus descriptor was
+    # written. Existing exact files must remain byte-identical and retry
+    # must recreate only the missing registration and legacy service.
+    seed_legacy_setup
+    cp "$HOME/native-action-service.original" "$service_descriptor"
+    live_extstream background-check
+    check_migration_files
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    # Also model a missing service with an existing paused timer and a
+    # conflicting custom handler. Preflight must not fill the missing service.
+    rm "$migration_units/extstream-check.service"
+    cp "$XDG_DATA_HOME/extstream-notifications/handler.js" "$HOME/native-current-handler"
+    printf '\n// User modification\n' >> "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    sha256sum "$XDG_DATA_HOME/extstream-notifications/handler.js" > "$HOME/native-custom-handler.sha256"
+    live_extstream update "$local_update" </dev/null > "$HOME/native-migration-handler.log" 2>&1
+    grep -F 'Existing update integration not migrated' "$HOME/native-migration-handler.log"
+    test ! -e "$migration_units/extstream-check.service"
+    sha256sum -c "$HOME/native-custom-handler.sha256"
+    cp "$HOME/native-current-handler" "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    live_extstream background-check
+    check_migration_files
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    echo "Interrupted setup retry and custom-handler preflight preserved paused timer"
+
     # An unknown service must block the entire publication preflight,
     # leaving missing integration files missing and custom files intact.
     seed_legacy_setup

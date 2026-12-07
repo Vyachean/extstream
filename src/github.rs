@@ -1106,6 +1106,128 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live read-only API measurement; requires the pinned public fixture and network"]
+    fn live_request_cost() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+        use ureq::http::{Request, Response};
+        use ureq::middleware::MiddlewareNext;
+        use ureq::{Body, SendBody};
+
+        static API_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CDN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count(
+            request: Request<SendBody<'_>>,
+            next: MiddlewareNext<'_>,
+        ) -> Result<Response<Body>, ureq::Error> {
+            match request.uri().host() {
+                Some("api.github.com") => {
+                    API_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => {
+                    assert!(!request.headers().contains_key("authorization"));
+                    CDN_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => panic!("Unexpected request origin"),
+            }
+            next.handle(request)
+        }
+
+        let mut checker = Checker::manual_updates(3);
+        checker.agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .middleware(count)
+            .build()
+            .new_agent();
+        let source = Source {
+            uuid: "transcode-appsearch@vyachean.github.io".parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 1238782084.try_into().unwrap(),
+                owner_id: 66068072.try_into().unwrap(),
+                url: "https://github.com/Vyachean/gnome-extension-transcode-searchapp"
+                    .parse()
+                    .unwrap(),
+            },
+            asset_name: "transcode-appsearch.shell-extension.zip".into(),
+            release_tag: "v0.1.0".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 470984917.try_into().unwrap(),
+                asset_id: 839934070.try_into().unwrap(),
+                digest: "sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19"
+                    .parse()
+                    .unwrap(),
+            },
+            installed: None,
+            previous: None,
+        };
+        let calls = || API_CALLS.load(Ordering::Relaxed);
+        let started = Instant::now();
+        let (repository, release) = checker.discover(&source.repository.url).unwrap();
+        assert_eq!(calls(), 3);
+        assert_eq!(
+            classify_check(&source, &repository, &release),
+            CheckStatus::NewerTag
+        );
+        let mut target = source.clone();
+        target.release_tag = release.tag.clone();
+        target.accepted_asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == source.asset_name)
+            .unwrap()
+            .identity(release.id)
+            .unwrap();
+
+        // Simulate exhausted observed quota at the real delivery boundary:
+        // the guard must not issue a request. Restore only the test value.
+        let observed = checker.remaining;
+        checker.remaining = Some(13);
+        assert!(matches!(
+            checker.require_delivery_budget(),
+            Err(DiscoveryError::RateLimited)
+        ));
+        assert_eq!(calls(), 3);
+        checker.remaining = observed;
+        checker.require_delivery_budget().unwrap();
+        checker.recheck_pin(&source).unwrap();
+        let (verified, _) = checker.download_pin(&target, 51).unwrap();
+        checker.recheck_pin(&source).unwrap();
+        assert_eq!(checker.recheck_pin(&target).unwrap(), verified.notes);
+        assert_eq!(calls(), 17);
+        let delivery_ms = started.elapsed().as_millis();
+
+        // Two more checks in the same connection pool, including a
+        // different real repository and the newly accepted baseline.
+        let started = Instant::now();
+        let other = "https://github.com/ubuntu/gnome-shell-extension-appindicator"
+            .parse()
+            .unwrap();
+        checker.discover(&other).unwrap();
+        assert_eq!(calls(), 20);
+        assert_eq!(
+            checker.check(&target).unwrap().status,
+            CheckStatus::Unchanged
+        );
+        assert_eq!(calls(), 23);
+        assert_eq!(checker.budget, 51 - 23);
+        let cdn = CDN_CALLS.load(Ordering::Relaxed);
+        assert!(cdn <= 1);
+        println!(
+            "live request cost: delivery_api=17 delivery_ms={delivery_ms} \
+             additional_api=6 additional_ms={} cdn={cdn}",
+            started.elapsed().as_millis()
+        );
+    }
+
+    #[test]
     fn exhausted_check_budget_stops_before_network_request() {
         let mut checker = Checker::new();
         checker.remaining = Some(0);
