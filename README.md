@@ -152,7 +152,7 @@ If interrupted, inspect `extstream recover --dry-run` and use `extstream recover
 
 ## Preview distribution
 
-Preview releases are built and published automatically after successful main CI for an unpublished version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). The v0.1.0 formula has been reviewed, merged and tested on Bluefin x86-64. Native ARM64 CI builds passed; a real ARM64 host and upgrade from a previous version remain untested.
+Release preparation builds and tests native artifacts on ready PRs. Publication requires an explicit maintainer-authorized workflow dispatch for the exact tested main revision and version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). The v0.1.0 formula has been reviewed, merged and tested on Bluefin x86-64. Native ARM64 CI builds passed; a real ARM64 host and upgrade from a previous version remain untested.
 
 ## License
 

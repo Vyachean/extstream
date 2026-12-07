@@ -1050,7 +1050,9 @@ fn background_reset() -> Result<(), Box<dyn std::error::Error>> {
     // to recognized background state and never touches source pins.
     session.load()?;
     session.save(&background::BackgroundState::default())?;
-    println!("Background cursor, check timestamps, retry delay and notification history reset; source registry unchanged.");
+    println!(
+        "Background cursor, check timestamps, retry delay and notification history reset; source registry unchanged."
+    );
     Ok(())
 }
 

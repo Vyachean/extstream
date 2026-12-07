@@ -13,17 +13,23 @@ on:
       - 'Formula/**'
       - 'LICENSE'
       - 'README.md'
+      - 'docs/**'
+      - 'SECURITY.md'
       - '.github/workflows/release.yml'
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       publish:
-        description: Recover publication of an unpublished main version (after successful CI)
+        description: Explicitly authorize publication of the exact tested main revision
         type: boolean
         default: false
+      version:
+        description: Expected Cargo version (required when publishing)
+        type: string
+        required: false
+      commit:
+        description: Expected full main commit SHA (required when publishing)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -33,22 +39,19 @@ defaults:
     shell: bash
 
 env:
-  SOURCE_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+  SOURCE_SHA: ${{ github.sha }}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.head_repository.id != github.event.repository.id) && github.run_id || github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   plan:
-    # Never consume PR-triggered CI, fork content or failed CI in a privileged workflow.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.id == github.event.repository.id)
+    # PRs prepare artifacts only. Publication requires explicit dispatch on main.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -64,7 +67,9 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH: ${{ github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+          EXPECTED_COMMIT: ${{ inputs.commit }}
         run: |
           echo "build=false" >> "$GITHUB_OUTPUT"
           echo "publish=false" >> "$GITHUB_OUTPUT"
@@ -80,6 +85,9 @@ jobs:
             exit 0
           fi
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
+          test "$EXPECTED_VERSION" = "$version"
+          test "$EXPECTED_COMMIT" = "$SOURCE_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE_SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion' | grep -x success
           tags=$(git ls-remote --tags --refs origin 'refs/tags/v*')
           status=$(printf '%s\n' "$tags" | python3 -c 'import sys; sys.path.insert(0,"scripts"); from release import version_status; print(version_status(sys.argv[1], sys.stdin.read()))' "$version")
           if [[ "$status" = existing ]]; then
@@ -147,7 +155,7 @@ jobs:
           test -s "$ring_license"
           printf '\nComplete upstream ring %s LICENSE:\n' "$ring_version" >> package/THIRD-PARTY-LICENSES.txt
           cat "$ring_license" >> package/THIRD-PARTY-LICENSES.txt
-      - name: Package preview
+      - name: Package release candidate
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -193,8 +201,37 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  installation:
+    needs: assemble
+    name: Install and upgrade (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: release-preview
+          path: dist
+      - name: Native archive and Homebrew installation/upgrade
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
+          bash scripts/test-release-install.sh "$version" "$SOURCE_SHA" "$PWD/dist"
+
   publish:
-    needs: [plan, assemble]
+    needs: [plan, assemble, installation]
     if: needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -217,7 +254,7 @@ jobs:
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE_SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion' | grep -x success
           (cd dist && sha256sum -c SHA256SUMS)
-      - name: Publish preview with a new immutable-by-policy tag
+      - name: Publish explicitly authorized version with a new immutable-by-policy tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -230,7 +267,13 @@ jobs:
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
           git tag "$tag" "$SOURCE_SHA"
           git push origin "refs/tags/$tag"
-          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft --prerelease --title "Extstream $version (preview)" --notes "Read-only CLI preview. Extension installation and rollback are not supported. Source commit: $SOURCE_SHA. Linux GNU x86-64 and ARM64; verify SHA256SUMS before manual use."
+          release_flags=()
+          title="Extstream $version"
+          if [[ "$version" == 0.* ]]; then
+            release_flags+=(--prerelease)
+            title="$title (preview)"
+          fi
+          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft "${release_flags[@]}" --title "$title" --notes "Source commit: $SOURCE_SHA. Verify SHA256SUMS before manual installation. See README, compatibility and CLI contract at $SOURCE_SHA for tested host prerequisites and limitations. Extension file changes require explicit consent and a supported offline session; no automatic installation or activation."
           gh release edit "$tag" --draft=false
 
   homebrew:
@@ -284,5 +327,5 @@ jobs:
             git push origin "HEAD:refs/heads/$branch"
           fi
           if [[ -z "$existing_pr" ]]; then
-            gh pr create --base main --head "$branch" --title "release: Homebrew formula for v$VERSION" --body "Generated from the exact published archives. Verify both asset hashes and run Homebrew installation/upgrade smoke tests before squash merge. Preview only; no extension installation support."
+            gh pr create --base main --head "$branch" --title "release: Homebrew formula for v$VERSION" --body "Generated from the exact published archives. Verify both asset hashes and run Homebrew installation/upgrade smoke tests before squash merge. Use the release-specific compatibility and safety documentation; no automatic extension installation."
           fi
