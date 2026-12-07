@@ -111,6 +111,59 @@ export default class Fixture extends Extension {
         return [Math.floor(x + w / 2), Math.floor(y + h / 2)];
     }
 
+    _findMessage(actor, notification) {
+        if (actor.notification === notification)
+            return actor;
+        for (const child of actor.get_children()) {
+            const found = this._findMessage(child, notification);
+            if (found)
+                return found;
+        }
+        return null;
+    }
+
+    _observe(details) {
+        const line = JSON.stringify(details);
+        if (line !== this._lastObservation) {
+            this._lastObservation = line;
+            console.log('Extstream CI notification UI: ' + line);
+        }
+    }
+
+    _click(actor, next, notification = null) {
+        const point = this._center(actor);
+        if (!point)
+            return;
+        const [x, y] = point;
+        const [px, py] = global.get_pointer();
+        if (Math.abs(px - x) > 1 || Math.abs(py - y) > 1) {
+            this._move(x, y);
+            return;
+        }
+        let hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+        while (hit && hit !== actor)
+            hit = hit.get_parent();
+        if (hit !== actor)
+            return;
+        if (notification) {
+            // Wait until the shell driver captured pre-click state and the
+            // checker exited. Only the final action needs this permission.
+            if (!GLib.file_test(permit, GLib.FileTest.EXISTS))
+                return;
+            GLib.unlink(permit);
+            if (this._operation === 'dismiss') {
+                this._dismissReason = null;
+                notification.connect('destroy', (_notification, reason) => {
+                    this._dismissReason = reason;
+                });
+            }
+        }
+        this._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED);
+        this._pressed = true;
+        this._afterRelease = next;
+        this._phase = 'release';
+    }
+
     _step() {
         if (!this._operation) {
             if (!GLib.file_test(request, GLib.FileTest.EXISTS))
@@ -122,8 +175,9 @@ export default class Fixture extends Extension {
                 throw new Error('Unexpected UI fixture request');
             this._operation = operation;
             this._started = GLib.get_monotonic_time();
-            this._phase = 'banner';
-            // Leave the banner area before the notification appears.
+            this._phase = 'center';
+            this._lastObservation = null;
+            // Leave the notification area before the candidate arrives.
             this._move(10, 600);
             return;
         }
@@ -132,10 +186,14 @@ export default class Fixture extends Extension {
 
         if (this._phase === 'release') {
             this._release();
-            if (this._operation === 'update')
+            if (this._afterRelease === 'update') {
                 this._finish('Update pointer click sent');
-            else
+            } else if (this._afterRelease === 'dismissed') {
                 this._phase = 'dismissed';
+            } else {
+                this._phase = 'center';
+                this._settleUntil = GLib.get_monotonic_time() + 500_000;
+            }
             return;
         }
         if (this._phase === 'dismissed') {
@@ -147,53 +205,53 @@ export default class Fixture extends Extension {
             }
             return;
         }
-
-        // Read actual actors in the disposable GNOME 51 fixture, never
-        // invoke an actor's clicked signal or notification action directly.
-        const banner = Main.messageTray._banner;
-        if (!banner?.notification || banner.title !== expectedTitle ||
-            !banner.body?.startsWith(expectedBody) ||
-            Main.messageTray._notificationState !== 2)
+        if (GLib.get_monotonic_time() < (this._settleUntil ?? 0))
             return;
-        if (this._phase === 'banner') {
-            const point = this._center(banner);
-            if (point) {
-                this._move(...point);
-                this._phase = 'button';
-            }
+
+        // Use the persistent notification center, not the transient banner.
+        // The notification can be present even when banners are suppressed.
+        const tray = Main.messageTray;
+        const source = tray.getSources().find(s => s._appId === 'io.github.Vyachean.Extstream');
+        const notification = source?.notifications.find(n =>
+            n.id === 'transcode-appsearch@vyachean.github.io' &&
+            n.title === expectedTitle && n.body?.startsWith(expectedBody));
+        const dateMenu = Main.panel.statusArea.dateMenu;
+        this._observe({
+            source: !!source,
+            notifications: source?.notifications.map(n => n.title) ?? [],
+            candidate: !!notification,
+            banners: source?.policy.showBanners ?? null,
+            busy: !!tray._busy,
+            bannerState: tray._notificationState,
+            menuOpen: !!dateMenu?.menu.isOpen,
+        });
+        if (!notification || !dateMenu)
+            return;
+        if (!dateMenu.menu.isOpen) {
+            this._click(dateMenu, 'center');
+            return;
+        }
+        const message = this._findMessage(dateMenu._messageList, notification);
+        if (!message)
+            return;
+
+        // With multiple notices GNOME stacks them behind a reactive cover.
+        // Expand via the real cover, not by invoking a group method.
+        let group = message.get_parent();
+        while (group && !group._notificationToMessage)
+            group = group.get_parent();
+        if (group && !group.expanded) {
+            this._click(group._cover, 'center');
+            return;
+        }
+        if (this._operation === 'update' && !message.expanded) {
+            this._click(message._header.expandButton, 'center');
             return;
         }
         const button = this._operation === 'dismiss'
-            ? banner._header.closeButton
-            : banner._buttonBox?.get_children().find(actor => actor.label === 'Update');
-        const point = this._center(button);
-        if (!point)
-            return;
-        const [x, y] = point;
-        const [px, py] = global.get_pointer();
-        if (Math.abs(px - x) > 1 || Math.abs(py - y) > 1) {
-            this._move(x, y);
-            return;
-        }
-        // Require the button to be the actual reactive hit target (or its
-        // child); do not accidentally click the surrounding notification.
-        let hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
-        while (hit && hit !== button)
-            hit = hit.get_parent();
-        if (hit !== button || !GLib.file_test(permit, GLib.FileTest.EXISTS))
-            return;
-        // The shell-side driver has captured the pre-click state/token
-        // after the checking process exited; never race its state reads.
-        GLib.unlink(permit);
-        if (this._operation === 'dismiss') {
-            this._dismissReason = null;
-            banner.notification.connect('destroy', (_notification, reason) => {
-                this._dismissReason = reason;
-            });
-        }
-        this._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED);
-        this._pressed = true;
-        this._phase = 'release';
+            ? message._header.closeButton
+            : message._buttonBox?.get_children().find(actor => actor.label === 'Update');
+        this._click(button, this._operation === 'dismiss' ? 'dismissed' : 'update', notification);
     }
 }
 JS
@@ -539,8 +597,8 @@ PY
     }
     historical_snapshot > "$HOME/native-history.sha256"
     # Ask the sentinel to drive the actual rendered notification via
-    # compositor pointer motion and button press/release. A bounded wait
-    # fails the fixture if GNOME never shows the expected button.
+    # compositor pointer motion and button press/release in the persistent
+    # notification center. A bounded wait fails if the button is unavailable.
     arm_ui() {
         rm -f "$HOME/native-ui-result" "$HOME/native-ui-go"
         printf '%s\n' "$1" > "$HOME/native-ui-request.tmp"
@@ -663,6 +721,11 @@ SH
     # production checker generates a fresh action; no direct activation
     # call is made for the valid candidate.
     dismissed_token="$action_token"
+    # The unknown-token probe reports failure via a separate notification.
+    # Remove that diagnostic result only, so the user-facing candidate is
+    # not hidden in a stack of unrelated fixture messages.
+    gdbus call --session --dest org.gtk.Notifications --object-path /org/gtk/Notifications \
+        --method org.gtk.Notifications.RemoveNotification "$app_id" delivery-result
     live_extstream background-reset
     arm_ui update
     live_extstream background-check
