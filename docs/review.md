@@ -349,3 +349,8 @@ CI 47809695268: the graphical notification action still failed, but both indepen
 ### GNOME CI follow-up after 3605833
 
 CI 47812657616 still failed in the valid D-Bus action path with an unchanged service descriptor; both isolated TTY tests and native preparation 47812657609 passed. Therefore descriptor caching is not established as the cause. The handler now emits bounded stage/error diagnostics without printing the token or environment and releases its application hold even if failure notification itself throws. A separate real-user-bus probe launches the installed GJS handler with captured output, exercises a correctly shaped unknown token through ActivateAction and requires CLI refusal, no registry/background mutation, no queue and service exit. The original valid-token D-Bus activation and exact native package/timer assertions remain mandatory. The probe distinguishes handler launch/callback problems from auto-activation problems; it does not establish their cause until tested. Local environment has no GJS or gdbus; GNOME CI is required.
+
+
+### GNOME CI follow-up after 833e142
+
+CI 47815033138 passed nine jobs and native preparation 47815033162 succeeded. The direct diagnostic probe never reached its action: the two new NameHasOwner commands omitted the org.freedesktop.DBus interface, yielding "Invalid interface name: NameHasOwner" and downstream JSON parsing errors. Both commands now use the same complete method signature as the existing working polls; all NameHasOwner calls in the fixture were checked. Both TTY tests still passed. The original delivery failure remains unresolved until the corrected probe and real activation succeed.

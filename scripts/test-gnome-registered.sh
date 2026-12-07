@@ -425,7 +425,7 @@ SH
     probe_pid=$!
     ready=false
     for ((attempt=0; attempt<10; attempt++)); do
-        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus NameHasOwner s "$app_id" |
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
             python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [True])'; then
             ready=true
             break
@@ -454,7 +454,7 @@ SH
     sha256sum -c "$HOME/native-probe.sha256"
     test ! -e "$queue"
     mv "$HOME/native-action.log" "$HOME/native-probe-child.log"
-    busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus NameHasOwner s "$app_id" |
+    busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
         python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'
     echo "Direct handler probe refused unknown token and exited; testing real D-Bus activation"
 
