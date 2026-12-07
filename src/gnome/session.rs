@@ -472,10 +472,12 @@ pub fn graphical_major() -> Result<u32, DiagnosticError> {
     }
     require_manager_environment()?;
     let version = shell_version()?;
-    let major = stable_major(&version)
-        .ok_or(DiagnosticError("Stable GNOME major not established"))?;
+    let major =
+        stable_major(&version).ok_or(DiagnosticError("Stable GNOME major not established"))?;
     if session_types()? != ["wayland"] || shell_version()? != version {
-        return Err(DiagnosticError("GNOME session changed during authorization"));
+        return Err(DiagnosticError(
+            "GNOME session changed during authorization",
+        ));
     }
     Ok(major)
 }

@@ -96,12 +96,19 @@ fn main() -> ExitCode {
         }
         [command, uuid] if command == "adopt" => run(adopt_source(uuid)),
         [command, url, option]
-            if command == "install" && option == "--dry-run" && url.to_str().is_some_and(|value| value.starts_with("https://")) =>
+            if command == "install"
+                && option == "--dry-run"
+                && url
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("https://")) =>
         {
             run(install_url(url, true))
         }
         [command, url]
-            if command == "install" && url.to_str().is_some_and(|value| value.starts_with("https://")) =>
+            if command == "install"
+                && url
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("https://")) =>
         {
             run(install_url(url, false))
         }

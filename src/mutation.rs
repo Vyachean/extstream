@@ -174,7 +174,11 @@ fn apply_verified(
                     println!("GNOME will recognize the extension at the next Shell startup.");
                     return Ok(());
                 }
-                _ => return Err("Fresh installation needs recovery; inspect recover --dry-run".into()),
+                _ => {
+                    return Err(
+                        "Fresh installation needs recovery; inspect recover --dry-run".into(),
+                    );
+                }
             }
         }
         return Err("Installation incomplete; inspect recover --dry-run".into());
@@ -197,9 +201,12 @@ fn authorize_fresh(
     layout.check_workspace(uuid)?;
     let running = gnome::running_extension(uuid)?;
     if running.is_some()
-        || gnome::installed_status(&layout.destination, uuid, None)? != gnome::InstalledStatus::Absent
+        || gnome::installed_status(&layout.destination, uuid, None)?
+            != gnome::InstalledStatus::Absent
     {
-        return Err("Extension already exists or is known to Shell; refusing a fresh install".into());
+        return Err(
+            "Extension already exists or is known to Shell; refusing a fresh install".into(),
+        );
     }
     gnome::check_ownership(&paths, gnome::catalog_status(uuid), Ok(running), false)?;
     if gnome::graphical_major()? != major || gnome::running_extension(uuid)?.is_some() {
@@ -210,10 +217,7 @@ fn authorize_fresh(
 
 /// One URL, one explicit approval. New local files can be placed safely
 /// during Wayland without forcing a logout; Shell owns later recognition.
-pub(super) fn install_url(
-    url: &OsStr,
-    dry_run: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     let graphical = gnome::shell_version().is_ok();
     let major = if graphical {
         gnome::graphical_major()?
@@ -231,7 +235,10 @@ pub(super) fn install_url(
     let Some((proposed, verified, bytes)) = super::tracking::discover_source(url, major)? else {
         return Ok(());
     };
-    let current = registry.list()?.into_iter().find(|source| source.uuid == proposed.uuid);
+    let current = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == proposed.uuid);
     if current.as_ref().is_some_and(|source| {
         source.repository != proposed.repository
             || source.asset_name != proposed.asset_name
@@ -259,7 +266,8 @@ pub(super) fn install_url(
                 println!("Dry run: existing files can be explicitly adopted; no changes.");
                 return Ok(());
             }
-            if !prompt("Register and adopt these existing files? [y/N] ")?.eq_ignore_ascii_case("y") {
+            if !prompt("Register and adopt these existing files? [y/N] ")?.eq_ignore_ascii_case("y")
+            {
                 println!("Cancelled; no source or extension files changed.");
                 return Ok(());
             }
@@ -273,7 +281,9 @@ pub(super) fn install_url(
             } else {
                 registry.register_adopted(source.clone(), identity)?;
             }
-            println!("Existing files adopted for tracking; no extension files or settings changed.");
+            println!(
+                "Existing files adopted for tracking; no extension files or settings changed."
+            );
             return Ok(());
         }
         gnome::InstalledStatus::Absent => {}
@@ -305,7 +315,9 @@ pub(super) fn install_url(
     registry.recheck_tracking_directory()?;
     if current.is_none() {
         registry.add(source.clone())?;
-        println!("Source registered. If installation fails, inspect doctor and retry the same pin.");
+        println!(
+            "Source registered. If installation fails, inspect doctor and retry the same pin."
+        );
     }
     apply_verified(
         &registry,
