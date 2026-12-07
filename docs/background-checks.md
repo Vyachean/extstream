@@ -1,6 +1,6 @@
 # Optional background checks
 
-Available in the unreleased development build, not the published v0.1.0 preview. A periodic check compares registered sources with their accepted release baselines. Newer tags are **unverified candidates**, not necessarily compatible updates. No package downloads, activation or automatic installation. The existing manual `extstream check` remains independent of the cursor and notification history.
+Available in 1.0, not the v0.1.0 preview. A periodic check compares registered sources with their accepted release baselines. Newer tags are **unverified candidates**, not necessarily compatible updates. No package downloads, activation or automatic installation. The existing manual `extstream check` remains independent of the cursor and notification history.
 
 ## Host prerequisites
 

@@ -4,11 +4,11 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) is available for Linux. It can inspect GNOME, validate release bundles, register sources and check release candidates. It cannot install, update or roll back extensions yet. The unreleased development branch contains the offline mutation CLI, background checks and portable configuration. Their integration gates have passed; the stable release is not published.
+> **Version scope:** This source tree describes Extstream 1.0.0, including explicit offline installation, updates, rollback, recovery, background checks and portable configuration. See [Releases](https://github.com/Vyachean/extstream/releases) for actual publication status and use `extstream --version` to identify your installed binary. The earlier [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) can inspect GNOME, validate packages, register sources and check candidates, but cannot install, update or roll back extensions. See [1.0 changes](docs/changes-1.0.md) and the [compatibility matrix](docs/compatibility.md).
 
 ## Supported GNOME versions
 
-Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. See [compatibility and evidence](docs/compatibility.md). The published preview and unreleased mutation CLI have different verification status. Compatibility is defined by Linux host prerequisites, trusted user-owned XDG paths, GNOME session interfaces and filesystem capabilities; background checks additionally require systemd user units and a running notification service. Mutable and atomic desktops are design targets, not a claim that every distribution has been tested.
+Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. See [compatibility and evidence](docs/compatibility.md). The preview and 1.0 mutation CLI have different capabilities and verification evidence. Compatibility is defined by Linux host prerequisites, trusted user-owned XDG paths, GNOME session interfaces and filesystem capabilities; background checks additionally require systemd user units and a running notification service. Mutable and atomic desktops are design targets, not a claim that every distribution has been tested.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ extstream remove transcode-appsearch@vyachean.github.io
 
 `add` records a verified source and release baseline; it does not install the extension. `check` compares against that baseline, not installed files. `remove` only removes tracking. No account or token is needed for normal public-source use.
 
-Before upgrading Extstream itself, stop its optional timer/service and finish pending recovery; see the [upgrade and migration instructions](docs/cli-contract.md). Then use `brew update && brew upgrade vyachean/extstream/extstream`. For manual binaries and checksums, see [Releases](https://github.com/Vyachean/extstream/releases). For all commands, run `extstream --help`. See the [CLI and state contract](docs/cli-contract.md) for the development build, including automation and preview migration limitations.
+Before upgrading Extstream itself, stop its optional timer/service and finish pending recovery; see the [upgrade and migration instructions](docs/cli-contract.md). Then use `brew update && brew upgrade vyachean/extstream/extstream`. For manual binaries and checksums, see [Releases](https://github.com/Vyachean/extstream/releases). For all commands, run `extstream --help`. See the [CLI and state contract](docs/cli-contract.md) for 1.0, including automation and preview migration limitations.
 
 ## Why Extstream?
 
@@ -54,7 +54,7 @@ GNOME extensions can be distributed outside the official catalog, but keeping in
 - Review and install updates explicitly, with recovery of the previous extension files.
 - Continue using GNOME's existing tools to enable, disable and configure extensions.
 
-The first release will focus on GitHub Releases and user-installed extensions. The preview CLI is available now; a native GTK4/libadwaita interface is considered after the core is stable.
+Version 1.0 focuses on GitHub Releases and user-installed extensions. A native GTK4/libadwaita interface and additional providers are outside the 1.0 scope.
 
 ## Design principles
 
@@ -101,7 +101,7 @@ cargo run --locked -- check
 cargo run --locked -- remove extension@example.org
 ```
 
-Omit the GNOME major to detect it from a running stable GNOME Shell; otherwise enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). Registration records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Checks use exact asset names and pinned repository/owner IDs. The released preview does not install extensions. The development CLI supports explicit local adoption with `extstream adopt <UUID>` after registration. It records a local fingerprint, not proof of release provenance, and changes no extension files or settings. It refuses observed catalog, system and pending-update conflicts.
+Omit the GNOME major to detect it from a running stable GNOME Shell; otherwise enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). Registration records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Checks use exact asset names and pinned repository/owner IDs. The v0.1.0 preview does not install extensions. Version 1.0 supports explicit local adoption with `extstream adopt <UUID>` after registration. It records a local fingerprint, not proof of release provenance, and changes no extension files or settings. It refuses observed catalog, system and pending-update conflicts.
 
 `check [UUID]` compares GitHub's selected latest stable release with the accepted source baseline, not the installed version. Numeric tags with matching prefix and component count (one to three components) are ordered numerically; all other formats require review. Same-release changes, missing digests, ambiguous assets and repository changes are reported separately. A newer tag is only a candidate, not a verified or necessarily compatible package. Checks make no state changes or archive downloads, stop on quota exhaustion, HTTP 403, network errors or server failures, and have a 60-request per-run budget. Use a specific UUID to check one source. Multi-source checks are ordered by UUID; when a shared error or the request budget stops a check, use the printed `extstream check --from UUID` command after resolving the error or waiting for the quota to reset. The starting UUID is inclusive, even if that source was removed; this does not retry earlier individual failures. No check cursor is stored. GitHub Latest is not a complete release history.
 
@@ -152,7 +152,7 @@ If interrupted, inspect `extstream recover --dry-run` and use `extstream recover
 
 ## Preview distribution
 
-Release preparation builds and tests native artifacts on ready PRs. Publication requires an explicit maintainer-authorized workflow dispatch for the exact tested main revision and version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). The v0.1.0 formula has been reviewed, merged and tested on Bluefin x86-64. Native ARM64 CI builds passed; a real ARM64 host and upgrade from a previous version remain untested.
+Release preparation builds and tests native artifacts on ready PRs. Publication requires an explicit maintainer-authorized workflow dispatch for the exact tested main revision and version. Same-repository Homebrew packaging is described in [the release guide](docs/releasing.md). The v0.1.0 formula has been reviewed, merged and tested on Bluefin x86-64. Native x86-64 and ARM64 archive and Homebrew installation/upgrade tests passed for the preceding development candidate; see the compatibility matrix for version-specific evidence. ARM64 GNOME runtime and physical-host mutation are not certified. The tap formula continues to select its published version until its separate update PR is merged.
 
 ## License
 

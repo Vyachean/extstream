@@ -1,6 +1,6 @@
 # Release workflow
 
-The published v0.1.0 is a read-only preview. The development build includes the offline mutation CLI, background checks and portable configuration. Use plain SemVer in Cargo.toml and Cargo.lock with a matching vMAJOR.MINOR.PATCH tag. A version bump is not publication authorization; publication always requires an explicit workflow dispatch on main.
+The v0.1.0 preview is read-only. Version 1.0 includes the offline mutation CLI, background checks and portable configuration. Use plain SemVer in Cargo.toml and Cargo.lock with a matching vMAJOR.MINOR.PATCH tag. A version bump is not publication authorization; publication always requires an explicit workflow dispatch on main.
 
 ## Prepare and publish
 

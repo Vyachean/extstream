@@ -2,7 +2,7 @@
 
 ## Status
 
-Extstream v0.1.0 is a published read-only preview, not a supported extension installer. The unreleased development branch implements an offline transaction coordinator; the registered GNOME and filesystem integration gates have passed in CI, subject to final-revision review and release verification. Do not treat it as independently audited.
+Extstream v0.1.0 is a read-only preview, not an extension installer. This 1.0 source tree implements the offline transaction coordinator; registered GNOME and filesystem integration gates passed on the preceding development revision. See the compatibility matrix and release-specific checks for evidence and limitations. Publication status is determined by the Releases page, not this source document. Do not treat Extstream as independently audited.
 
 ## Reporting vulnerabilities
 

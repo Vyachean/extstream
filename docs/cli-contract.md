@@ -1,6 +1,6 @@
-# CLI and state contract (1.0 candidate)
+# CLI and state contract (1.0)
 
-This document describes the unreleased development CLI. Published v0.1.0 is a read-only preview (source tracking is supported, extension-file mutation is not). It does not promise a released 1.0 yet.
+This document describes the 1.0 CLI and state contract. The earlier v0.1.0 is a read-only preview (source tracking is supported, extension-file mutation is not). Check the Releases page and installed binary version; source documentation alone does not establish publication.
 
 ## Commands and exit status
 
