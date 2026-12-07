@@ -53,21 +53,31 @@ pub(super) fn report_pending(
     };
     match observed {
         DeliveryStatus::Pending => println!(
-            "{uuid}: {:?} delivered; GNOME update pending.",
+            "{uuid}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.",
             record.target.release_tag
         ),
         DeliveryStatus::Applied => {
-            println!("{uuid}: {:?} observed on disk.", record.target.release_tag)
+            println!(
+                "{uuid}: {:?} observed on disk{}; activation is managed by GNOME.",
+                record.target.release_tag,
+                if dry_run {
+                    " (preview; record unchanged)"
+                } else {
+                    " and recorded as installed"
+                }
+            )
         }
-        DeliveryStatus::Prepared => return Err(
-            "Delivery interrupted before publication; prepared files preserved. Inspect doctor."
-                .into(),
-        ),
+        DeliveryStatus::Prepared => {
+            return Err(format!(
+                "Delivery interrupted before publication; prepared files preserved. Review extstream update {uuid} --dry-run."
+            )
+            .into());
+        }
         DeliveryStatus::Conflict => {
             let guidance = if delivery::can_abandon(&layout, record).unwrap_or(false) {
-                "Native delivery conflict; exact old tree preserved. Offline recover-delivery UUID --abort can clear the unapplied record."
+                format!("Native delivery conflict; exact old tree preserved. In a local offline console, extstream recover-delivery {uuid} --abort can clear the unapplied record.")
             } else {
-                "Native delivery conflict; preserve all installed, pending and staged files and inspect doctor. Automatic recovery is not safe."
+                format!("Native delivery conflict; preserve all installed, pending and staged files. Inspect extstream doctor {uuid}. Automatic recovery is not safe.")
             };
             return Err(guidance.into());
         }
@@ -210,7 +220,10 @@ fn update_one(
         return report_pending(registry, &record, dry_run);
     }
     if source.installed.is_none() {
-        println!("{}: no recorded installation; skipped.", source.uuid);
+        println!(
+            "{}: registered only; no recorded installation. Review extstream install {} --dry-run or adopt existing files.",
+            source.uuid, source.uuid
+        );
         return Ok(());
     }
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
@@ -223,7 +236,10 @@ fn update_one(
         .as_ref()
         .is_some_and(|i| i.asset == Some(source.accepted_asset));
     if status == github::CheckStatus::Unchanged && verified_baseline {
-        println!("{}: up to date.", source.uuid);
+        println!(
+            "{}: up to date (recorded verified release {:?}).",
+            source.uuid, source.release_tag
+        );
         return Ok(());
     }
     let target = github::update_target(source, &repository, &release)?;
@@ -314,7 +330,19 @@ fn deliver_candidate(
     let layout = paths.installation_layout(&source.uuid)?;
     authorize(source, &layout, major)?;
     checker.require_delivery_budget()?;
-    checker.recheck_pin(source)?;
+    if let Err(error) = checker.recheck_pin(source) {
+        if matches!(
+            error,
+            github::DiscoveryError::Http(404)
+                | github::DiscoveryError::Invalid("Selected ZIP asset is unavailable")
+        ) {
+            eprintln!(
+                "If the historical pin is unavailable, review extstream retrust {} --dry-run. No automatic re-trust.",
+                source.uuid
+            );
+        }
+        return Err(error.into());
+    }
     let (verified, bytes) = checker.download_pin(&target, major)?;
     println!(
         "{}: {:?} -> {:?}, SHA-256 {}",
@@ -378,7 +406,7 @@ fn deliver_candidate(
     authorize(source, &layout, major)?;
     delivery::publish(&guard, &layout, &record)?;
     println!(
-        "{}: {:?} delivered; GNOME will apply the pending update when supported.",
+        "{}: {:?} verified and queued for GNOME; apply at the next supported Shell startup. Not yet recorded as installed.",
         source.uuid, record.target.release_tag
     );
     Ok(())
@@ -415,6 +443,10 @@ pub(super) fn update_sources(
     for source in &sources {
         if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
             eprintln!("{}: {error}", source.uuid);
+            eprintln!(
+                "Inspect extstream doctor {} before retrying; preserve pending or staged files.",
+                source.uuid
+            );
             failed += 1;
             if error
                 .downcast_ref::<github::DiscoveryError>()

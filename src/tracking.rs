@@ -276,6 +276,10 @@ pub(super) fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error
     registry.recheck_tracking_directory()?;
     registry.adopt(&source, identity)?;
     println!("Local installed identity recorded. No extension files or settings changed.");
+    println!(
+        "Next: extstream update {uuid} --dry-run, then extstream update {uuid} to approve a verified release."
+    );
+    println!("Run extstream setup to enable periodic notifications if desired.");
     Ok(())
 }
 
@@ -294,11 +298,22 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
             source.uuid, source.repository.url, source.release_tag, source.asset_name
         );
         if let Some(installed) = &source.installed {
+            println!(
+                "  Recorded installation: {} (not a live activation check)",
+                if source.has_verified_baseline() {
+                    "verified release"
+                } else {
+                    "local files; accepted release not verified as installed"
+                }
+            );
             println!("  Recorded installed path: {:?}", installed.path);
             println!(
                 "  Installed: {}",
                 format_installed_identity(Some(installed))
             );
+        }
+        if source.installed.is_none() {
+            println!("  Registered only; no recorded installation.");
         }
         println!(
             "  Update mode: {}",
@@ -313,8 +328,8 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
         );
         if let Some(delivery) = registry.pending_delivery(&source.uuid)? {
             println!(
-                "  Recorded native delivery: {:?}; use update to reconcile.",
-                delivery.target.release_tag
+                "  Recorded native delivery: {:?}; may be queued or already applied. Inspect extstream doctor {}.",
+                delivery.target.release_tag, source.uuid
             );
         }
         if let Some(previous) = &source.previous {

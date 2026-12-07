@@ -26,7 +26,7 @@ extstream list
 extstream update
 ```
 
-Review the source and choose notification approval (default) or automatic delivery. In GNOME Wayland, Extstream places fresh files without replacing existing files or offers explicit adoption. GNOME recognizes fresh files and applies native pending updates on its own schedule. New native updates do not create an Extstream rollback backup. `add` only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
+Review the source and choose notification approval (recommended) or explicitly authorize automatic delivery. Enter cancels installation. In GNOME Wayland, Extstream places fresh files without replacing existing files or offers explicit adoption. GNOME recognizes fresh files and applies native pending updates on its own schedule. New native updates do not create an Extstream rollback backup. `add` only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
 
 This documentation targets 1.1.0. Check `extstream --version` and Releases before following it; 1.0.0 uses the older offline update workflow described at its [release tag](https://github.com/Vyachean/extstream/tree/v1.0.0).
 
@@ -44,7 +44,7 @@ Use the UUID printed by Extstream:
 | `extstream doctor [UUID]` | Inspect GNOME or an extension |
 | `extstream remove UUID` | Stop tracking; keep extension files |
 
-**Normal updates:** run `extstream update` in GNOME 51 Wayland to deliver newer verified releases without another prompt, approve the notification, or choose automatic delivery for trusted sources. Use `--dry-run` to preview. Adopted or rolled-back baselines without matching release provenance and interrupted deliveries still require explicit confirmation. Fresh URL installation attempts to configure periodic scheduling; if it fails, run `extstream setup`. UUID-based installation, legacy rollback and exceptional offline recovery still require a local text console with GNOME logged out. Extstream never activates extensions or changes their settings.
+**Normal updates:** run `extstream update` in GNOME 51 Wayland to deliver newer verified releases without another prompt, approve the notification, or choose automatic delivery for trusted sources. Use `--dry-run` to preview. Adopted or rolled-back baselines without matching release provenance and interrupted deliveries still require explicit confirmation. Fresh URL installation attempts to configure daily periodic checks; if it fails, run `extstream setup`. Adoption preserves existing files and prints the verified-update and scheduling steps. UUID-based installation, legacy rollback and exceptional offline recovery still require a local text console with GNOME logged out. Extstream never activates extensions or changes their settings.
 
 ## Learn more
 

@@ -582,6 +582,7 @@ PY
     test ! -e "$installed"
     live_extstream install "$url" --dry-run
     printf 'n\n' | live_extstream install "$url"
+    printf '\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$installed"
     printf 'y\n' | live_extstream install "$url"
