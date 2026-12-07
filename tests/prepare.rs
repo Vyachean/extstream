@@ -330,7 +330,21 @@ fn host_native_delivery_fingerprint() {
                 )
                 .unwrap();
             let source = registry.list().unwrap().pop().unwrap();
-            registry.set_automatic_updates(&source, true).unwrap();
+            assert!(registry.set_automatic_updates(&source, true).is_err());
+            // Emulate an older development registry which allowed this
+            // permission. Abandonment must still revoke it without deleting
+            // or changing the original installed tree.
+            let state_file = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap())
+                .join("extstream/state.json");
+            fs::write(
+                state_file,
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "sources": [&source], "automatic": [&uuid]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(registry.automatic_updates(&uuid).unwrap());
             let mut target = source.clone();
             target.release_tag = "v2".into();
             target.accepted_asset = AssetIdentity {

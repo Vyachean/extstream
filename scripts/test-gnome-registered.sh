@@ -619,6 +619,14 @@ PY
     "$HOME/extstream" list | grep -F 'No registered sources.'
     printf 'y\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    sha256sum "$registry" > "$HOME/native-adoption-mode.sha256"
+    if live_extstream mode "$local_update" auto </dev/null > "$HOME/native-adoption-mode.log" 2>&1; then
+        echo "Unexpected automatic permission for an unverified baseline"
+        exit 1
+    fi
+    grep -F 'Automatic updates require a verified installed baseline' "$HOME/native-adoption-mode.log"
+    sha256sum -c "$HOME/native-adoption-mode.sha256"
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
     sha256sum -c "$HOME/native-url.sha256"
     "$HOME/extstream" remove "$local_update"
     mv "$installed" "$HOME/native-url-preserved"

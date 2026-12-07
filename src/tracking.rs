@@ -302,10 +302,13 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!(
             "  Update mode: {}",
-            if registry.automatic_updates(&source.uuid)? {
-                "auto"
-            } else {
-                "notify"
+            match (
+                registry.automatic_updates(&source.uuid)?,
+                source.has_verified_baseline(),
+            ) {
+                (true, true) => "auto",
+                (true, false) => "auto (blocked: installed baseline is unverified)",
+                (false, _) => "notify",
             }
         );
         if let Some(delivery) = registry.pending_delivery(&source.uuid)? {
@@ -333,6 +336,11 @@ pub(super) fn automatic_updates(
         .find(|source| source.uuid == uuid)
         .ok_or("UUID is not registered")?;
     if enabled {
+        if !source.has_verified_baseline() {
+            return Err(
+                "Automatic updates require a verified installed baseline; run update first".into(),
+            );
+        }
         println!("{}: {}", source.uuid, source.repository.url);
         println!(
             "Authorize future verified compatible stable updates from this repository without further prompts."

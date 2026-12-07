@@ -114,14 +114,52 @@ fn automatic_permission_is_explicit_local_and_revoked_on_remove() {
     registry.adopt(&original, identity).unwrap();
     let adopted = registry.list().unwrap().pop().unwrap();
     assert!(registry.set_automatic_updates(&original, true).is_err());
-    registry.set_automatic_updates(&adopted, true).unwrap();
+    assert!(registry.set_automatic_updates(&adopted, true).is_err());
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+
+    // A previous development registry may already contain explicit consent
+    // for an unverified tree. It remains readable and consent is revocable.
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&adopted], "automatic": [&original.uuid]
+        }))
+        .unwrap(),
+    );
     assert!(registry.automatic_updates(&original.uuid).unwrap());
-    let exported = extstream::state::PortableConfig::from_sources(std::slice::from_ref(&adopted));
-    let bytes = exported.encode().unwrap();
-    assert!(!String::from_utf8(bytes).unwrap().contains("automatic"));
     registry.set_automatic_updates(&adopted, false).unwrap();
     assert!(!registry.automatic_updates(&original.uuid).unwrap());
-    registry.set_automatic_updates(&adopted, true).unwrap();
+
+    // Seed a different recorded release (e.g. after rollback), then an
+    // exactly verified installed baseline, using isolated registry fixtures.
+    let mut verified = adopted.clone();
+    let mut different = original.accepted_asset;
+    different.release_id = 99.try_into().unwrap();
+    verified.installed.as_mut().unwrap().asset = Some(different);
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&verified]
+        }))
+        .unwrap(),
+    );
+    assert!(registry.set_automatic_updates(&verified, true).is_err());
+    verified.installed.as_mut().unwrap().asset = Some(original.accepted_asset);
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&verified]
+        }))
+        .unwrap(),
+    );
+    registry.set_automatic_updates(&verified, true).unwrap();
+    assert!(registry.automatic_updates(&original.uuid).unwrap());
+    let exported = extstream::state::PortableConfig::from_sources(std::slice::from_ref(&verified));
+    let bytes = exported.encode().unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains("automatic"));
+    registry.set_automatic_updates(&verified, false).unwrap();
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+    registry.set_automatic_updates(&verified, true).unwrap();
     registry.remove(&original.uuid).unwrap();
     registry.add(original.clone()).unwrap();
     assert!(!registry.automatic_updates(&original.uuid).unwrap());
