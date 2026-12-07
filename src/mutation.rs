@@ -357,7 +357,10 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     }
     registry.recheck_tracking_directory()?;
     registry.set_automatic_updates(&installed, automatic)?;
-    println!("Update mode: {}.", if automatic { "auto" } else { "notify" });
+    println!(
+        "Update mode: {}.",
+        if automatic { "auto" } else { "notify" }
+    );
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 use std::ffi::OsStr;
 
 use extstream::delivery::{self, DeliveryStatus};
-use extstream::source::{ExtensionUuid, Sha256Digest};
+use extstream::source::{AssetIdentity, ExtensionUuid, Sha256Digest};
 use extstream::state::{PendingDelivery, Registry, Source};
 use extstream::{github, gnome, prepare};
 
@@ -36,7 +36,7 @@ fn authorize(
     Ok(())
 }
 
-fn report_pending(
+pub(super) fn report_pending(
     registry: &Registry,
     record: &PendingDelivery,
     dry_run: bool,
@@ -70,6 +70,21 @@ fn report_pending(
     Ok(())
 }
 
+enum Approval {
+    Manual { dry_run: bool },
+    Automatic,
+}
+
+impl Approval {
+    fn automatic(&self) -> bool {
+        matches!(self, Self::Automatic)
+    }
+
+    fn dry_run(&self) -> bool {
+        matches!(self, Self::Manual { dry_run: true })
+    }
+}
+
 fn update_one(
     registry: &Registry,
     source: &Source,
@@ -96,23 +111,70 @@ fn update_one(
         println!("{}: up to date.", source.uuid);
         return Ok(());
     }
-    github::recheck_registered_identity(source)?;
     let target = github::update_target(source, &repository, &release)?;
-    let (verified, bytes) = github::download_registered(&target, major)?;
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        major,
+        Approval::Manual { dry_run },
+        &mut github::Checker::new(),
+    )
+}
+
+/// The scheduled path receives the exact latest candidate observed by the
+/// bounded Checker. It cannot restore an adopted or rolled-back baseline.
+pub(super) fn automatic_candidate(
+    registry: &Registry,
+    source: &Source,
+    tag: &str,
+    asset: AssetIdentity,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !registry.automatic_updates(&source.uuid)?
+        || source.installed.as_ref().is_none_or(|entry| {
+            entry.asset != Some(source.accepted_asset)
+        })
+    {
+        return Err("Automatic delivery requires a verified installed baseline and explicit permission".into());
+    }
+    let mut target = source.clone();
+    target.release_tag = tag.to_owned();
+    target.accepted_asset = asset;
+    let major = gnome::graphical_major()?;
+    deliver_candidate(registry, source, target, major, Approval::Automatic, checker)
+}
+
+fn deliver_candidate(
+    registry: &Registry,
+    source: &Source,
+    target: Source,
+    major: u32,
+    approval: Approval,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.installation_layout(&source.uuid)?;
+    authorize(source, &layout, major)?;
+    checker.require_delivery_budget()?;
+    checker.recheck_pin(source)?;
+    let (verified, bytes) = checker.download_pin(&target, major)?;
     println!(
         "{}: {:?} -> {:?}, SHA-256 {}",
         source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
     );
-    if dry_run {
+    if approval.dry_run() {
         println!("Dry run; no files or tracking state changed.");
         return Ok(());
     }
-    println!(
-        "GNOME applies delivered files; native ingestion is not transactional and creates no new rollback backup."
-    );
-    if !prompt("Deliver this verified update? [y/N] ")?.eq_ignore_ascii_case("y") {
-        println!("Cancelled; no files or tracking state changed.");
-        return Ok(());
+    if !approval.automatic() {
+        println!(
+            "GNOME applies delivered files; native ingestion is not transactional and creates no new rollback backup."
+        );
+        if !prompt("Deliver this verified update? [y/N] ")?.eq_ignore_ascii_case("y") {
+            println!("Cancelled; no files or tracking state changed.");
+            return Ok(());
+        }
     }
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;
@@ -122,8 +184,13 @@ fn update_one(
     {
         return Err("Tracking or pending state changed; review again".into());
     }
-    github::recheck_registered_identity(source)?;
-    github::recheck_registered(&target, verified.notes.as_deref())?;
+    if approval.automatic() && !registry.automatic_updates(&source.uuid)? {
+        return Err("Automatic delivery permission changed; skipping update".into());
+    }
+    checker.recheck_pin(source)?;
+    if checker.recheck_pin(&target)?.as_deref() != verified.notes.as_deref() {
+        return Err("Approved release notes changed".into());
+    }
     authorize(source, &layout, major)?;
     layout.allocate(&source.uuid)?;
     let pending = layout.allocate_pending(&source.uuid)?;

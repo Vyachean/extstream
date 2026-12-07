@@ -102,9 +102,25 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
+    let mut waiting = Vec::new();
+    let mut reconciled = 0;
+    for source in registry.list()? {
+        if let Some(record) = registry.pending_delivery(&source.uuid)? {
+            if reconciled < 10 {
+                reconciled += 1;
+                if let Err(error) = super::update::report_pending(&registry, &record, false) {
+                    eprintln!("{}: {error}", source.uuid);
+                }
+            }
+            if registry.pending_delivery(&source.uuid)?.is_some() {
+                waiting.push(source.uuid);
+            }
+        }
+    }
     let sources = registry.list()?;
     let pruned = state.prune(&sources);
-    let due = state.due(&sources, unix_now()?, interval_hours)?;
+    let mut due = state.due(&sources, unix_now()?, interval_hours)?;
+    due.retain(|source| !waiting.contains(&source.uuid));
     if due.is_empty() && !sources.is_empty() {
         if pruned {
             session.save(&state)?;
@@ -113,7 +129,35 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         return Ok(());
     }
     let mut checker = github::Checker::background();
-    let batch = background::check_batch(&due, state.cursor(), |source| checker.check(source));
+    let batch = background::check_batch(&due, state.cursor(), |source| {
+        let mut result = checker.check(source)?;
+        if result.status == github::CheckStatus::NewerTag
+            && registry.automatic_updates(&source.uuid).map_err(|_| {
+                github::DiscoveryError::Invalid("Cannot read automatic delivery permission")
+            })?
+        {
+            let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
+                return Err(github::DiscoveryError::Invalid("Missing exact candidate identity"));
+            };
+            if let Err(error) =
+                super::update::automatic_candidate(&registry, source, tag, asset, &mut checker)
+            {
+                return match error.downcast::<github::DiscoveryError>() {
+                    Ok(error) => Err(*error),
+                    Err(error) => {
+                        eprintln!("{}: {error}", source.uuid);
+                        Err(github::DiscoveryError::Invalid("Automatic delivery blocked; inspect update or doctor"))
+                    }
+                };
+            }
+            // Delivery is complete; do not send a notification asking for
+            // approval or mark the target as installed. The pending record
+            // remains authoritative until GNOME ingestion is observed.
+            result.status = github::CheckStatus::Unchanged;
+            result.candidate_asset = None;
+        }
+        Ok(result)
+    });
     let failures = batch
         .results
         .iter()

@@ -452,7 +452,7 @@ impl Checker {
         })
     }
 
-    fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
+    fn charge(&mut self) -> Result<(), DiscoveryError> {
         if self.remaining.is_some_and(|left| left <= self.reserve) {
             return Err(DiscoveryError::RateLimited);
         }
@@ -460,9 +460,83 @@ impl Checker {
             .budget
             .checked_sub(1)
             .ok_or(DiscoveryError::BudgetExhausted)?;
+        Ok(())
+    }
+
+    fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
+        self.charge()?;
         get_with_quota(
             &self.agent,
             url,
+            Some((&mut self.remaining, &mut self.retry_at, self.reserve)),
+        )
+    }
+}
+
+impl Checker {
+    fn check_repository(
+        &mut self,
+        path: &str,
+        pinned: &RepositoryIdentity,
+    ) -> Result<(), DiscoveryError> {
+        let observed = parse_repository(&pinned.url, &self.get(path)?)?;
+        if pinned != &observed {
+            return Err(DiscoveryError::Invalid("Repository identity changed"));
+        }
+        Ok(())
+    }
+
+    pub fn recheck_pin(&mut self, source: &Source) -> Result<Option<String>, DiscoveryError> {
+        let path = repository_path(&source.repository.url);
+        self.check_repository(&path, &source.repository)?;
+        let response = self.get(&format!("{path}/releases/{}", source.accepted_asset.release_id))?;
+        let release = parse_release(&response)?;
+        let selected = selected_asset(&release, source.accepted_asset)?;
+        if release.tag != source.release_tag || selected.name != source.asset_name {
+            return Err(DiscoveryError::Invalid("Approved release identity changed"));
+        }
+        self.check_repository(&path, &source.repository)?;
+        release_notes(&response)
+    }
+
+    pub fn download_pin(
+        &mut self,
+        source: &Source,
+        major: u32,
+    ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
+        let (verified, bytes) = retrieve_with_checker(
+            self,
+            &source.repository,
+            source.accepted_asset,
+            Some(&source.uuid),
+            major,
+        )?;
+        if verified.release_tag != source.release_tag || verified.asset_name != source.asset_name {
+            return Err(DiscoveryError::Invalid("Registered release identity changed"));
+        }
+        Ok((verified, bytes))
+    }
+
+    /// Reserve the complete remaining delivery request budget before staging.
+    /// The per-request quota guard remains authoritative as responses arrive.
+    pub fn require_delivery_budget(&self) -> Result<(), DiscoveryError> {
+        // Old pin 3 + verified download 5 + old and target pin rechecks 6.
+        const REQUIRED: u32 = 14;
+        if self.budget < REQUIRED {
+            return Err(DiscoveryError::BudgetExhausted);
+        }
+        if self.remaining.is_some_and(|left| left < self.reserve + REQUIRED) {
+            return Err(DiscoveryError::RateLimited);
+        }
+        Ok(())
+    }
+
+    fn download_asset(&mut self, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
+        self.charge()?;
+        download_with_quota(
+            &self.agent,
+            url,
+            size,
             Some((&mut self.remaining, &mut self.retry_at, self.reserve)),
         )
     }
@@ -550,9 +624,25 @@ fn get_with_quota(
     let mut response = request
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
+    observe_quota(response.headers(), response.status().as_u16(), quota);
+    if response.status().as_u16() != 200 {
+        return Err(api_error(response.status().as_u16(), response.headers()));
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE)
+        .read_to_vec()
+        .map_err(|error| DiscoveryError::Network(Box::new(error)))
+}
+
+fn observe_quota(
+    headers: &ureq::http::HeaderMap,
+    code: u16,
+    quota: Option<(&mut Option<u32>, &mut Option<u64>, u32)>,
+) {
     if let Some((remaining, retry_at, reserve)) = quota {
-        let observed = response
-            .headers()
+        let observed = headers
             .get("x-ratelimit-remaining")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u32>().ok());
@@ -563,22 +653,13 @@ fn get_with_quota(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
         *retry_at = quota_retry(
-            response.headers(),
-            response.status().as_u16(),
+            headers,
+            code,
             *remaining,
             reserve,
             now,
         );
     }
-    if response.status().as_u16() != 200 {
-        return Err(api_error(response.status().as_u16(), response.headers()));
-    }
-    response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE)
-        .read_to_vec()
-        .map_err(|error| DiscoveryError::Network(Box::new(error)))
 }
 
 /// Interpret GitHub's numeric quota reset and retry delay headers. The
@@ -695,18 +776,7 @@ pub fn download_registered(
     source: &Source,
     gnome_major: u32,
 ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
-    let (verified, bytes) = retrieve_release(
-        &source.repository,
-        source.accepted_asset,
-        Some(&source.uuid),
-        gnome_major,
-    )?;
-    if verified.release_tag != source.release_tag || verified.asset_name != source.asset_name {
-        return Err(DiscoveryError::Invalid(
-            "Registered release identity changed",
-        ));
-    }
-    Ok((verified, bytes))
+    Checker::new().download_pin(source, gnome_major)
 }
 
 /// Recheck the exact approved remote identity after interactive consent.
@@ -724,20 +794,7 @@ pub fn recheck_registered(
 /// Release notes were not persisted in the journal; recovery asks for consent
 /// to the recorded identity, not a different release or current latest tag.
 pub fn recheck_registered_identity(source: &Source) -> Result<Option<String>, DiscoveryError> {
-    let agent = crate::https_agent();
-    let path = repository_path(&source.repository.url);
-    check_repository(&agent, &path, &source.repository)?;
-    let response = get(
-        &agent,
-        &format!("{path}/releases/{}", source.accepted_asset.release_id),
-    )?;
-    let release = parse_release(&response)?;
-    let selected = selected_asset(&release, source.accepted_asset)?;
-    if release.tag != source.release_tag || selected.name != source.asset_name {
-        return Err(DiscoveryError::Invalid("Approved release identity changed"));
-    }
-    check_repository(&agent, &path, &source.repository)?;
-    release_notes(&response)
+    Checker::new().recheck_pin(source)
 }
 
 /// Select a proposed update without changing the registered baseline.
@@ -783,32 +840,40 @@ fn retrieve_release(
     uuid: Option<&ExtensionUuid>,
     gnome_major: u32,
 ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
+    retrieve_with_checker(&mut Checker::new(), repository, asset, uuid, gnome_major)
+}
+
+fn retrieve_with_checker(
+    checker: &mut Checker,
+    repository: &RepositoryIdentity,
+    asset: AssetIdentity,
+    uuid: Option<&ExtensionUuid>,
+    gnome_major: u32,
+) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
-    let agent = crate::https_agent();
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
-    check_repository(&agent, &path, repository)?;
-    let response = get(&agent, &release_path)?;
+    checker.check_repository(&path, repository)?;
+    let response = checker.get(&release_path)?;
     let before = parse_release(&response)?;
     let notes = release_notes(&response)?;
     let selected = selected_asset(&before, asset)?;
-    let bytes = download(
-        &agent,
+    let bytes = checker.download_asset(
         &format!("{path}/releases/assets/{}", asset.asset_id),
         selected.size,
     )?;
     let info = package::inspect(&bytes, asset.digest, uuid, gnome_major)
         .map_err(DiscoveryError::Package)?;
-    let response = get(&agent, &release_path)?;
+    let response = checker.get(&release_path)?;
     let after = parse_release(&response)?;
     if !same_selection(&before, &after, asset)? || release_notes(&response)? != notes {
         return Err(DiscoveryError::Invalid(
             "Selected release or asset metadata changed",
         ));
     }
-    check_repository(&agent, &path, repository)?;
+    checker.check_repository(&path, repository)?;
     Ok((
         VerifiedRelease {
             package: info,
@@ -867,7 +932,17 @@ fn asset_redirect(location: &str) -> Result<Uri, DiscoveryError> {
     Ok(uri)
 }
 
+#[cfg(test)]
 fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
+    download_with_quota(agent, url, size, None)
+}
+
+fn download_with_quota(
+    agent: &ureq::Agent,
+    url: &str,
+    size: u64,
+    quota: Option<(&mut Option<u32>, &mut Option<u64>, u32)>,
+) -> Result<Vec<u8>, DiscoveryError> {
     if size == 0 || size > MAX_ARCHIVE_BYTES {
         return Err(DiscoveryError::Invalid("Invalid asset size"));
     }
@@ -886,6 +961,7 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     let code = response.status().as_u16();
+    observe_quota(response.headers(), code, quota);
     if !matches!(code, 200 | 302) {
         return Err(api_error(code, response.headers()));
     }
@@ -925,6 +1001,17 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn delivery_budget_keeps_shared_quota_reserve() {
+        let mut checker = Checker::background();
+        checker.remaining = Some(19);
+        assert!(matches!(checker.require_delivery_budget(), Err(DiscoveryError::RateLimited)));
+        checker.remaining = Some(20);
+        assert!(checker.require_delivery_budget().is_ok());
+        checker.budget = 13;
+        assert!(matches!(checker.require_delivery_budget(), Err(DiscoveryError::BudgetExhausted)));
+    }
 
     #[test]
     fn exhausted_check_budget_stops_before_network_request() {

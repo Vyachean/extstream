@@ -616,12 +616,18 @@ impl Registry {
         Ok(self.load()?.automatic.contains(uuid))
     }
 
-    pub fn set_automatic_updates(&self, expected: &Source, enabled: bool) -> Result<(), StateError> {
+    pub fn set_automatic_updates(
+        &self,
+        expected: &Source,
+        enabled: bool,
+    ) -> Result<(), StateError> {
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;
         if !data.sources.iter().any(|source| source == expected) {
-            return Err(StateError::Invalid("Source changed; review permission again"));
+            return Err(StateError::Invalid(
+                "Source changed; review permission again",
+            ));
         }
         if enabled && expected.installed.is_none() {
             return Err(StateError::Invalid("Install or adopt the extension first"));
