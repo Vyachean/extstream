@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -571,6 +571,92 @@ fn require_manager_environment() -> Result<(), DiagnosticError> {
                 "XDG_DATA_DIRS" => "Session and systemd user manager XDG_DATA_DIRS differ",
                 _ => "Session and systemd user manager XDG_STATE_HOME differ",
             }));
+        }
+    }
+    Ok(())
+}
+
+// Scheduling has an additional config-root constraint; keep it separate
+// from manual extension delivery and offline authorization.
+fn manager_strings(property: &str) -> Result<Vec<String>, DiagnosticError> {
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &["ss", "org.freedesktop.systemd1.Manager", property],
+    )?;
+    variant(single_reply(&reply, "v")?, "as")?
+        .as_array()
+        .ok_or_else(invalid_reply)?
+        .iter()
+        .map(|entry| entry.as_str().map(str::to_owned).ok_or_else(invalid_reply))
+        .collect()
+}
+
+fn same_config_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || fs::canonicalize(a)
+            .ok()
+            .zip(fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn effective_config(home: &Path, configured: Option<&str>) -> PathBuf {
+    configured
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+/// The manager's service environment alone is insufficient: UnitPath
+/// describes the actual search path established by the running manager.
+pub fn check_setup_config(config: &Path) -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    let environment = manager_strings("Environment")?;
+    let mut home = None;
+    let mut configured = None;
+    for entry in &environment {
+        let (key, value) = entry.split_once('=').ok_or_else(invalid_reply)?;
+        match key {
+            "HOME" if home.replace(value).is_some() => return Err(invalid_reply()),
+            "XDG_CONFIG_HOME" if configured.replace(value).is_some() => {
+                return Err(invalid_reply());
+            }
+            _ => {}
+        }
+    }
+    let home = Path::new(home.ok_or_else(invalid_reply)?);
+    if !home.is_absolute() || !same_config_path(config, &effective_config(home, configured)) {
+        return Err(DiagnosticError(
+            "Session and systemd user manager XDG_CONFIG_HOME differ; use the normal login environment",
+        ));
+    }
+    let units = config.join("systemd/user");
+    let search = manager_strings("UnitPath")?;
+    if !search
+        .iter()
+        .any(|path| same_config_path(Path::new(path), &units))
+    {
+        return Err(DiagnosticError(
+            "Systemd user manager does not search the selected configuration directory",
+        ));
+    }
+    for path in search {
+        let path = Path::new(&path);
+        if same_config_path(path, &units) {
+            continue;
+        }
+        for name in ["extstream-check.service", "extstream-check.timer"] {
+            match fs::symlink_metadata(path.join(name)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => {
+                    return Err(DiagnosticError(
+                        "Competing systemd unit path; inspect existing Extstream units before setup",
+                    ));
+                }
+            }
         }
     }
     Ok(())

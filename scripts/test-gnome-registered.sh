@@ -647,6 +647,18 @@ UNIT
 
     systemctl --user disable --now extstream-check.timer
     systemctl --user stop extstream-check.service
+    # Refuse mismatched configuration before writing or resuming a timer.
+    mismatch_config="$HOME/extstream-mismatched-config"
+    mkdir -m 0700 "$mismatch_config"
+    if XDG_CONFIG_HOME="$mismatch_config" live_extstream setup > "$HOME/native-config-mismatch.log" 2>&1; then
+        echo "Unexpected setup with a mismatched manager configuration"
+        exit 1
+    fi
+    grep -F 'XDG_CONFIG_HOME differ' "$HOME/native-config-mismatch.log"
+    test ! -e "$mismatch_config/systemd"
+    cmp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
     seed_legacy_setup
     live_extstream update "$local_update" --dry-run </dev/null
     test ! -e "$service_descriptor"

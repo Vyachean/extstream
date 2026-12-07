@@ -12,6 +12,8 @@ const APP: &str = gnome::UPDATE_APP;
 const SERVICE: &str = "extstream-check.service";
 const TIMER: &str = "extstream-check.timer";
 const HANDLER: &str = include_str!("notification-handler.js");
+// Exact pre-release predecessor; preserve custom handlers during migration.
+const PREVIOUS_HANDLER: &str = include_str!("setup-templates/native-handler-before-ux.js");
 // Immutable published v1.0.0 template, independent of future examples.
 const LEGACY_SERVICE_V1: &str = include_str!("setup-templates/v1.0.0.service");
 
@@ -260,6 +262,7 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     let exe = command_path(&exe)?;
     let data = xdg("XDG_DATA_HOME", ".local/share")?;
     let config = xdg("XDG_CONFIG_HOME", ".config")?;
+    gnome::check_setup_config(&config)?;
     let units = gnome::setup_directory(&config, Path::new("systemd/user"))?;
     let apps = gnome::setup_directory(&data, Path::new("applications"))?;
     let bus = gnome::setup_directory(&data, Path::new("dbus-1/services"))?;
@@ -292,7 +295,14 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
             Ok(true) => {}
             Ok(false) => changed = true,
             Err(error) => {
-                if path != &service_path || !inspect(path, old_service.as_bytes())? {
+                let previous = if path == &service_path {
+                    Some(old_service.as_bytes())
+                } else if path == &helper {
+                    Some(PREVIOUS_HANDLER.as_bytes())
+                } else {
+                    None
+                };
+                if !previous.is_some_and(|previous| inspect(path, previous).is_ok_and(|known| known)) {
                     return Err(error);
                 }
                 changed = true;
@@ -307,9 +317,16 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
         return Ok(());
     }
     for (path, content) in &files {
-        let previous = (path == &service_path).then_some(old_service.as_bytes());
+        let previous = if path == &service_path {
+            Some(old_service.as_bytes())
+        } else if path == &helper {
+            Some(PREVIOUS_HANDLER.as_bytes())
+        } else {
+            None
+        };
         install_file(path, content, previous)?;
     }
+    gnome::check_setup_config(&config)?;
     systemctl(&["daemon-reload"])?;
     gnome::reload_notification_registration()?;
     if mode.enable_timer(existing_timer) {
