@@ -76,13 +76,13 @@ extstream update transcode-appsearch@vyachean.github.io --dry-run
 
 The first command checks all registered sources; the second checks one. A newer tag is a candidate, not proof of compatibility. Checks compare against accepted upstream baselines rather than installed files. The preview validates the proposed operation without writing extension files.
 
-To deliver a reviewed update in GNOME 51 Wayland, run:
+To deliver a compatible newer release from an already verified source in GNOME 51 Wayland, run:
 
 ```sh
 extstream update transcode-appsearch@vyachean.github.io
 ```
 
-Use `extstream update` without a UUID to review registered installations. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
+Use `extstream update` without a UUID to update registered installations. Invoking either command explicitly authorizes ordinary newer verified releases when the installed asset matches the accepted baseline; no repeated confirmation is needed in either update mode. Adopted files or a rolled-back baseline that does not match the accepted asset, and resumption of interrupted delivery, still require confirmation. Preview with `--dry-run`; the manual command does not enable automatic delivery. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
 
 ## 5. Exceptional offline file operations
 

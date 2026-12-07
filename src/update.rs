@@ -1,4 +1,4 @@
-//! Manual native delivery, shared with future periodic updates.
+//! Native delivery shared by manual, notification and periodic updates.
 use std::ffi::OsStr;
 
 use extstream::delivery::{self, DeliveryStatus};
@@ -168,7 +168,7 @@ fn resume_prepared(
 }
 
 enum Approval {
-    Manual { dry_run: bool },
+    Manual { dry_run: bool, routine: bool },
     Automatic,
     Notification,
 }
@@ -179,11 +179,15 @@ impl Approval {
     }
 
     fn requires_prompt(&self) -> bool {
+        matches!(self, Self::Manual { routine: false, .. })
+    }
+
+    fn manual(&self) -> bool {
         matches!(self, Self::Manual { .. })
     }
 
     fn dry_run(&self) -> bool {
-        matches!(self, Self::Manual { dry_run: true })
+        matches!(self, Self::Manual { dry_run: true, .. })
     }
 }
 
@@ -210,12 +214,12 @@ fn update_one(
     let layout = paths.installation_layout(&source.uuid)?;
     authorize(source, &layout, major)?;
     let (repository, release) = github::discover(&source.repository.url)?;
-    if github::classify_check(source, &repository, &release) == github::CheckStatus::Unchanged
-        && source
-            .installed
-            .as_ref()
-            .is_some_and(|i| i.asset == Some(source.accepted_asset))
-    {
+    let status = github::classify_check(source, &repository, &release);
+    let verified_baseline = source
+        .installed
+        .as_ref()
+        .is_some_and(|i| i.asset == Some(source.accepted_asset));
+    if status == github::CheckStatus::Unchanged && verified_baseline {
         println!("{}: up to date.", source.uuid);
         return Ok(());
     }
@@ -225,7 +229,10 @@ fn update_one(
         source,
         target,
         major,
-        Approval::Manual { dry_run },
+        Approval::Manual {
+            dry_run,
+            routine: verified_baseline && status == github::CheckStatus::NewerTag,
+        },
         &mut github::Checker::new(),
     )
 }
@@ -310,7 +317,7 @@ fn deliver_candidate(
         "{}: {:?} -> {:?}, SHA-256 {}",
         source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
     );
-    if approval.requires_prompt() {
+    if approval.manual() {
         println!("Source: {}", target.repository.url);
         println!("Asset: {:?}", verified.asset_name);
         super::mutation::print_release_notes(verified.notes.as_deref());
@@ -319,14 +326,16 @@ fn deliver_candidate(
         println!("Dry run; no files or tracking state changed.");
         return Ok(());
     }
-    if approval.requires_prompt() {
+    if approval.manual() {
         println!(
             "GNOME applies delivered files; native ingestion is not transactional and creates no new rollback backup."
         );
-        if !prompt("Deliver this verified update? [y/N] ")?.eq_ignore_ascii_case("y") {
-            println!("Cancelled; no files or tracking state changed.");
-            return Ok(());
-        }
+    }
+    if approval.requires_prompt()
+        && !prompt("Deliver this verified update? [y/N] ")?.eq_ignore_ascii_case("y")
+    {
+        println!("Cancelled; no files or tracking state changed.");
+        return Ok(());
     }
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;

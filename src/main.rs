@@ -51,7 +51,7 @@ Usage:
   extstream remove <UUID> [--backup-moved]
   extstream --version
 
-Install by URL supports fresh installation in GNOME Wayland. Updates support GNOME 51 Wayland native delivery. Legacy UUID install/rollback/recover and recover-delivery require an offline host tty. Updates require manual, exact notification, or explicit per-source automatic consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
+Install by URL supports fresh installation in GNOME Wayland. Updates support GNOME 51 Wayland native delivery. Legacy UUID install/rollback/recover and recover-delivery require an offline host tty. Explicit graphical update authorizes ordinary newer verified releases; other manual delivery requires confirmation. Unattended updates require exact notification or explicit per-source automatic consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
 verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 fn main() -> ExitCode {
