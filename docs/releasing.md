@@ -12,7 +12,7 @@ The v0.1.0 preview is read-only. Version 1.0 includes the offline mutation CLI, 
 
 The source README keeps repository-relative links for browsing the checkout. Release preparation rewrites its repository-relative file links to absolute GitHub blob URLs pinned to the exact BUILD-INFO source commit, including migration, compatibility, security and the optional systemd unit files. The archive validator checks these links for stable versions and retains compatibility with the already published 0.x archive. No formula with placeholder URLs or hashes is committed. The generator in scripts/release.py requires both exact archive names, validates regular archive members, bounded sizes, executable mode, embedded source commit/version/architecture and ELF machine ID, computes SHA-256 and writes the formula and checksums. It has deterministic unit tests and the workflow checks Ruby syntax. Homebrew runtime tests and upgrade from the earlier published version are mandatory preparation gates; syntax checking alone does not establish installability. Actual published-formula download and install must also be checked before merging its separate PR. GitHub prerelease marking is not the same as an immutable release setting; tags/assets must not be replaced. No claim of cryptographic signing or immutable releases is made.
 
-## Install once the generated formula is merged
+## Install the published formula
 
 ```sh
 brew tap vyachean/extstream https://github.com/Vyachean/extstream
