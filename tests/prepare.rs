@@ -184,7 +184,10 @@ fn host_native_delivery_fingerprint() {
     let data = home.join(".local/share/gnome-shell");
     let uuid = "extstream-test@example.org";
     let record = home.join("native-delivery-fingerprint.txt");
-    match std::env::var("EXTSTREAM_NATIVE_DELIVERY_PHASE").unwrap().as_str() {
+    match std::env::var("EXTSTREAM_NATIVE_DELIVERY_PHASE")
+        .unwrap()
+        .as_str()
+    {
         "before" => {
             let pending = data.join("extension-updates").join(uuid);
             let exact = Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap());
