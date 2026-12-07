@@ -377,16 +377,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Production mutation path: bind the lock and state to trusted,
-    /// resolved ancestors, not a mutable logical path or managed symlink.
-    pub fn open_for_mutation(
-        layout: &crate::gnome::InstallationLayout,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let registry = Self::open_default_write()?;
-        layout.check_registry(&registry.directory)?;
-        Ok(registry)
-    }
-
     pub fn list(&self) -> Result<Vec<Source>, StateError> {
         if !self.check_directory()? {
             return Ok(Vec::new());
@@ -765,11 +755,7 @@ impl RegistryTransaction<'_> {
         &self,
         layout: &crate::gnome::InstallationLayout,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let expected = Registry::open_for_mutation(layout)?;
-        if expected.directory != self.registry.directory {
-            return Err("Registry path changed during transaction".into());
-        }
-        Ok(())
+        self.registry.check_mutation_layout(layout)
     }
 
     pub fn pending(&self) -> Result<Option<Intent>, StateError> {

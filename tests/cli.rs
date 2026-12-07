@@ -245,10 +245,27 @@ fn all_tracking_writes_reject_overlapping_state_before_network_or_write() {
     }
     let _cleanup = Cleanup(root.clone());
     let data = root.join("data");
+    let system_shell = root.join("system-data/gnome-shell");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&system_shell)
+        .unwrap();
+    let alias_target = root.join("actual-system-extensions");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&alias_target)
+        .unwrap();
+    std::os::unix::fs::symlink(
+        "../../actual-system-extensions",
+        system_shell.join("extensions"),
+    )
+    .unwrap();
     for state in [
         data.join("gnome-shell/extensions/test@example.org"),
         data.join("extstream"),
-        root.join("system-data/gnome-shell/extensions/test@example.org"),
+        system_shell.join("extensions/test@example.org"),
+        alias_target.join("test@example.org"),
     ] {
         for args in [
             &["add", "https://github.com/example/extension", "51"][..],

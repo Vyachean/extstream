@@ -811,18 +811,22 @@ pub(crate) fn check_state_directory(directory: &Path) -> Result<(), DiagnosticEr
     let base = checked_directory(&base, true)?;
     let workspace = checked_directory(&base.join("extstream"), false)?;
     if overlap(directory, &workspace) {
-        return Err(DiagnosticError(
-            "State overlaps package workspace",
-        ));
+        return Err(DiagnosticError("State overlaps package workspace"));
     }
     for root in std::iter::once(&base).chain(system.iter()) {
         // A system data root may be read-only or managed by the distribution.
         // Resolve existing aliases without requiring ownership of system roots.
         let shell = checked_directory(&root.join("gnome-shell"), true)?;
-        if overlap(directory, &shell) {
-            return Err(DiagnosticError(
-                "State overlaps GNOME scan paths",
-            ));
+        // The scan directories themselves can also be trusted aliases
+        // outside the resolved Shell directory.
+        for scan in [
+            shell.clone(),
+            checked_directory(&shell.join("extensions"), true)?,
+            checked_directory(&shell.join("extension-updates"), true)?,
+        ] {
+            if overlap(directory, &scan) {
+                return Err(DiagnosticError("State overlaps GNOME scan paths"));
+            }
         }
     }
     Ok(())
