@@ -99,9 +99,12 @@ impl Intent {
             return Recovery::Conflict;
         }
         let previous_before = self.before.previous.as_ref().map(|tree| tree.fingerprint);
-        if self.before.previous.as_ref().is_some_and(|tree| {
-            old.is_none_or(|old| tree.path != old.path)
-        }) {
+        if self
+            .before
+            .previous
+            .as_ref()
+            .is_some_and(|tree| old.is_none_or(|old| tree.path != old.path))
+        {
             return Recovery::Conflict;
         }
         match self.operation {

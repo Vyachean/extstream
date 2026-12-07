@@ -263,9 +263,10 @@ impl BackgroundState {
         record: &crate::state::PendingDelivery,
     ) -> Result<bool, StateError> {
         let key = Self::delivery_key(record)?;
-        Ok(!self.delivery_warnings.iter().any(|entry| {
-            entry.uuid == record.before.uuid && entry.key == key
-        }))
+        Ok(!self
+            .delivery_warnings
+            .iter()
+            .any(|entry| entry.uuid == record.before.uuid && entry.key == key))
     }
 
     pub fn acknowledge_delivery_warning(
@@ -287,8 +288,11 @@ impl BackgroundState {
 
     pub fn prune_delivery_warnings(&mut self, records: &[crate::state::PendingDelivery]) -> bool {
         let before = self.delivery_warnings.len();
-        self.delivery_warnings
-            .retain(|entry| records.iter().any(|record| record.before.uuid == entry.uuid));
+        self.delivery_warnings.retain(|entry| {
+            records
+                .iter()
+                .any(|record| record.before.uuid == entry.uuid)
+        });
         self.delivery_warnings.len() != before
     }
 

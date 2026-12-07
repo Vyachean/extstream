@@ -153,7 +153,9 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         }
         println!("No background checks due or checks deferred; no network requests.");
         if reconciliation_failures != 0 {
-            return Err("Native delivery reconciliation incomplete; inspect reported errors".into());
+            return Err(
+                "Native delivery reconciliation incomplete; inspect reported errors".into(),
+            );
         }
         return Ok(());
     }
