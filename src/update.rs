@@ -132,17 +132,28 @@ pub(super) fn automatic_candidate(
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !registry.automatic_updates(&source.uuid)?
-        || source.installed.as_ref().is_none_or(|entry| {
-            entry.asset != Some(source.accepted_asset)
-        })
+        || source
+            .installed
+            .as_ref()
+            .is_none_or(|entry| entry.asset != Some(source.accepted_asset))
     {
-        return Err("Automatic delivery requires a verified installed baseline and explicit permission".into());
+        return Err(
+            "Automatic delivery requires a verified installed baseline and explicit permission"
+                .into(),
+        );
     }
     let mut target = source.clone();
     target.release_tag = tag.to_owned();
     target.accepted_asset = asset;
     let major = gnome::graphical_major()?;
-    deliver_candidate(registry, source, target, major, Approval::Automatic, checker)
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        major,
+        Approval::Automatic,
+        checker,
+    )
 }
 
 fn deliver_candidate(

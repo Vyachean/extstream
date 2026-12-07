@@ -137,7 +137,9 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
             })?
         {
             let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
-                return Err(github::DiscoveryError::Invalid("Missing exact candidate identity"));
+                return Err(github::DiscoveryError::Invalid(
+                    "Missing exact candidate identity",
+                ));
             };
             if let Err(error) =
                 super::update::automatic_candidate(&registry, source, tag, asset, &mut checker)
@@ -146,7 +148,9 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
                     Ok(error) => Err(*error),
                     Err(error) => {
                         eprintln!("{}: {error}", source.uuid);
-                        Err(github::DiscoveryError::Invalid("Automatic delivery blocked; inspect update or doctor"))
+                        Err(github::DiscoveryError::Invalid(
+                            "Automatic delivery blocked; inspect update or doctor",
+                        ))
                     }
                 };
             }

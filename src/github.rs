@@ -489,7 +489,10 @@ impl Checker {
     pub fn recheck_pin(&mut self, source: &Source) -> Result<Option<String>, DiscoveryError> {
         let path = repository_path(&source.repository.url);
         self.check_repository(&path, &source.repository)?;
-        let response = self.get(&format!("{path}/releases/{}", source.accepted_asset.release_id))?;
+        let response = self.get(&format!(
+            "{path}/releases/{}",
+            source.accepted_asset.release_id
+        ))?;
         let release = parse_release(&response)?;
         let selected = selected_asset(&release, source.accepted_asset)?;
         if release.tag != source.release_tag || selected.name != source.asset_name {
@@ -512,7 +515,9 @@ impl Checker {
             major,
         )?;
         if verified.release_tag != source.release_tag || verified.asset_name != source.asset_name {
-            return Err(DiscoveryError::Invalid("Registered release identity changed"));
+            return Err(DiscoveryError::Invalid(
+                "Registered release identity changed",
+            ));
         }
         Ok((verified, bytes))
     }
@@ -525,7 +530,10 @@ impl Checker {
         if self.budget < REQUIRED {
             return Err(DiscoveryError::BudgetExhausted);
         }
-        if self.remaining.is_some_and(|left| left < self.reserve + REQUIRED) {
+        if self
+            .remaining
+            .is_some_and(|left| left < self.reserve + REQUIRED)
+        {
             return Err(DiscoveryError::RateLimited);
         }
         Ok(())
@@ -652,13 +660,7 @@ fn observe_quota(
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
-        *retry_at = quota_retry(
-            headers,
-            code,
-            *remaining,
-            reserve,
-            now,
-        );
+        *retry_at = quota_retry(headers, code, *remaining, reserve, now);
     }
 }
 
@@ -1006,11 +1008,17 @@ mod tests {
     fn delivery_budget_keeps_shared_quota_reserve() {
         let mut checker = Checker::background();
         checker.remaining = Some(19);
-        assert!(matches!(checker.require_delivery_budget(), Err(DiscoveryError::RateLimited)));
+        assert!(matches!(
+            checker.require_delivery_budget(),
+            Err(DiscoveryError::RateLimited)
+        ));
         checker.remaining = Some(20);
         assert!(checker.require_delivery_budget().is_ok());
         checker.budget = 13;
-        assert!(matches!(checker.require_delivery_budget(), Err(DiscoveryError::BudgetExhausted)));
+        assert!(matches!(
+            checker.require_delivery_budget(),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
     }
 
     #[test]
