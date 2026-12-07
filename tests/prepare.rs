@@ -399,6 +399,90 @@ fn host_native_delivery_fingerprint() {
                 record.candidate
             );
             delivery::publish(&guard, &layout, &record).unwrap();
+
+            // Model observable failed-ingestion states on the disposable
+            // GNOME host. Keep complete trees outside all scan roots and
+            // restore them before letting the real Shell ingest version 2.
+            let saved_old = home.join("native-failure-old");
+            let saved_pending = home.join("native-failure-pending");
+            let assert_conflict = || {
+                assert_eq!(
+                    delivery::status(&layout, &record).unwrap(),
+                    DeliveryStatus::Conflict
+                );
+                assert_eq!(
+                    delivery::reconcile(&guard, &layout, &record).unwrap(),
+                    DeliveryStatus::Conflict
+                );
+                assert_eq!(
+                    registry.pending_delivery(&uuid).unwrap(),
+                    Some(record.clone())
+                );
+                assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+            };
+            fs::rename(&pending, &saved_pending).unwrap();
+            // Queue disappears without applying; the exact old tree
+            // remains. This is the only missing-queue case that can be
+            // explicitly abandoned (in an authorized offline session).
+            assert_conflict();
+            assert!(delivery::can_abandon(&layout, &record).unwrap());
+
+            fs::rename(&layout.destination, &saved_old).unwrap();
+            // GNOME may have deleted the old tree before failing to move
+            // the candidate. Neither absent nor partial trees are applied.
+            assert_conflict();
+            assert!(!delivery::can_abandon(&layout, &record).unwrap());
+            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert!(!layout.destination.exists());
+            assert!(!pending.exists());
+
+            fs::create_dir(&layout.destination).unwrap();
+            fs::copy(
+                saved_pending.join("metadata.json"),
+                layout.destination.join("metadata.json"),
+            )
+            .unwrap();
+            fs::copy(
+                saved_pending.join("native-update-marker"),
+                layout.destination.join("native-update-marker"),
+            )
+            .unwrap();
+            let partial =
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
+            assert_conflict();
+            assert!(!delivery::can_abandon(&layout, &record).unwrap());
+            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                partial
+            );
+
+            // Also simulate partial transfer with files still in the queue.
+            fs::create_dir(&pending).unwrap();
+            fs::copy(
+                saved_pending.join("extension.js"),
+                pending.join("extension.js"),
+            )
+            .unwrap();
+            let remainder = Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap());
+            assert_conflict();
+            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap()),
+                remainder
+            );
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                partial
+            );
+
+            // Remove only the fixture-created partial copies, not any
+            // original or approved candidate bytes.
+            fs::remove_dir_all(&layout.destination).unwrap();
+            fs::remove_dir_all(&pending).unwrap();
+            fs::rename(&saved_old, &layout.destination).unwrap();
+            fs::rename(&saved_pending, &pending).unwrap();
+            println!("Missing and partial ingestion refused; original identities preserved");
             assert_eq!(
                 delivery::reconcile(&guard, &layout, &record).unwrap(),
                 DeliveryStatus::Pending
