@@ -27,7 +27,11 @@ mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
 sentinel=extstream-test@example.org
 local_update=transcode-appsearch@vyachean.github.io
+native_fresh=extstream-native-fresh@example.org
+native_invalid=extstream-native-invalid@example.org
 fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
+native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
+fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
 if [[ "$phase" == before ]]; then
     mkdir -p "$fixture"
     printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
@@ -151,8 +155,98 @@ if [[ "$phase" == before ]]; then
     test ! -e "$XDG_STATE_HOME/extstream"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
+
+    # Research only: trusted synthetic ZIPs, actual GNOME tool and real
+    # Shell. Do not expose any new production mutation policy yet.
+    native_zip="$HOME/native-fresh.zip"
+    invalid_zip="$HOME/native-invalid.zip"
+    python3 - "$native_zip" "$native_fresh" "$invalid_zip" "$native_invalid" <<'PY'
+import json, sys, zipfile
+for path, uuid, invalid in ((sys.argv[1], sys.argv[2], False),
+                            (sys.argv[3], sys.argv[4], True)):
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("metadata.json", json.dumps({
+            "uuid": uuid, "name": "Native CI fixture", "description": "Synthetic only",
+            "shell-version": ["51"], "version": 1,
+        }))
+        archive.writestr("extension.js", """import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Fixture extends Extension { enable() {} disable() {} }
+""")
+        if invalid:
+            archive.writestr("schemas/broken.gschema.xml", "<broken")
+PY
+    test ! -e "$fresh_tree"
+    gnome-extensions install --print-uuid "$native_zip" | grep -Fx "$native_fresh"
+    test -f "$fresh_tree/extension.js"
+    test -f "$fresh_tree/metadata.json"
+    echo "native fresh ZIP installed on disk during Wayland"
+    # The CLI may write files without registering them in the running Shell.
+    # Observe, rather than assert an unproven recognition capability.
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions ListExtensions |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; print("native fresh UUID recognized in same Shell:", sys.argv[1] in d)' "$native_fresh"
+    sha256sum "$fresh_tree/metadata.json" "$fresh_tree/extension.js" > "$HOME/native-fresh.sha256"
+    if gnome-extensions install "$native_zip"; then
+        echo "Unexpected overwrite without --force"
+        exit 1
+    fi
+    sha256sum -c "$HOME/native-fresh.sha256"
+    if gnome-extensions install "$invalid_zip"; then
+        echo "Unexpected successful installation with invalid schema"
+        exit 1
+    fi
+    invalid_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_invalid"
+    if [[ -d "$invalid_tree" ]]; then
+        echo "native failed schema compilation left installed files"
+        # Only the known disposable synthetic fixture is removed.
+        rm -rf -- "$invalid_tree"
+    else
+        echo "native failed schema compilation left no installed directory"
+    fi
+
+    # Shell consumes its native pending directory at startup when updates
+    # are supported. This manually seeded fixture is NOT an endorsement of
+    # the directory as a supported external API or a transaction.
+    test -f /usr/share/applications/org.gnome.Extensions.desktop
+    test "$(gsettings get org.gnome.shell allow-extension-installation)" = true
+    test ! -e "$native_pending"
+    mkdir -p "$(dirname "$native_pending")"
+    cp -a "$fixture" "$native_pending"
+    python3 - "$native_pending/metadata.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+data = json.loads(p.read_text())
+assert data["version"] == 1
+data["version"] = 2
+p.write_text(json.dumps(data))
+PY
+    printf 'prepared version 2\n' > "$native_pending/native-update-marker"
+    python3 - "$fixture/metadata.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["version"] == 1
+PY
+    test ! -e "$fixture/native-update-marker"
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 1'
+    echo "native pending version 2 prepared while version 1 remained active"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 fi
 if [[ "$phase" == after ]]; then
+    # The pre-existing TTY tests never touch these native fixtures.
+    sha256sum -c "$HOME/native-fresh.sha256"
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions ListExtensions |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert sys.argv[1] in d; print("native fresh UUID recognized after next Shell startup")' "$native_fresh"
+    test ! -e "$native_pending"
+    grep -Fx 'prepared version 2' "$fixture/native-update-marker"
+    python3 - "$fixture/metadata.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["version"] == 2
+PY
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 2'
+    echo "native pending update applied at next Shell startup"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-enabled-after.txt"
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
         kill -0 "$shell_pid"
