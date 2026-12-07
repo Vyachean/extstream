@@ -55,6 +55,16 @@ Usage:
 Install by URL supports fresh installation in GNOME Wayland. Updates support GNOME 51 Wayland native delivery. Legacy UUID install/rollback/recover and recover-delivery require an offline host tty. Explicit graphical update authorizes ordinary newer verified releases; other manual delivery requires confirmation. Unattended updates require exact notification or explicit per-source automatic consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
 verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
+// Dispatch only; the chosen implementation independently authorizes
+// its host session. Failed Shell discovery is not offline authorization.
+fn update_uuid(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if extstream::gnome::shell_version().is_ok() {
+        update::update_sources(Some(uuid), dry_run)
+    } else {
+        install_source(uuid, true, dry_run)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if nix::unistd::geteuid().is_root()
@@ -133,24 +143,14 @@ fn main() -> ExitCode {
         [command, option] if command == "update" && option == "--dry-run" => {
             run(update::update_sources(None, true))
         }
-        [command, uuid, option]
-            if command == "update"
-                && option == "--dry-run"
-                && extstream::gnome::shell_version().is_ok() =>
-        {
-            run(update::update_sources(Some(uuid), true))
+        [command, uuid, option] if command == "update" && option == "--dry-run" => {
+            run(update_uuid(uuid, true))
         }
-        [command, uuid] if command == "update" && extstream::gnome::shell_version().is_ok() => {
-            run(update::update_sources(Some(uuid), false))
+        [command, uuid] if command == "update" => run(update_uuid(uuid, false)),
+        [command, uuid, option] if command == "install" && option == "--dry-run" => {
+            run(install_source(uuid, false, true))
         }
-        [command, uuid, option]
-            if (command == "install" || command == "update") && option == "--dry-run" =>
-        {
-            run(install_source(uuid, command == "update", true))
-        }
-        [command, uuid] if command == "install" || command == "update" => {
-            run(install_source(uuid, command == "update", false))
-        }
+        [command, uuid] if command == "install" => run(install_source(uuid, false, false)),
         [command, uuid, option] if command == "rollback" && option == "--dry-run" => {
             run(rollback_source(uuid, true))
         }

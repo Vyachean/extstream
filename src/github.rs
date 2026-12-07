@@ -240,12 +240,7 @@ pub fn parse_release(data: &[u8]) -> Result<Release, DiscoveryError> {
 /// Query only fixed GitHub API endpoints, with bounded responses and no
 /// automatic redirects. Never trust URLs embedded in API responses.
 pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
-    let agent = crate::https_agent();
-    let path = repository_path(source);
-    let repository = parse_repository(source, &get(&agent, &path)?)?;
-    let release = parse_release(&get(&agent, &format!("{path}/releases/latest"))?)?;
-    check_repository(&agent, &path, &repository)?;
-    Ok((repository, release))
+    Checker::new().discover(source)
 }
 
 const CHECK_REQUEST_BUDGET: u32 = 60;
@@ -474,6 +469,17 @@ impl Checker {
 }
 
 impl Checker {
+    pub fn discover(
+        &mut self,
+        source: &RepositoryUrl,
+    ) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
+        let path = repository_path(source);
+        let repository = parse_repository(source, &self.get(&path)?)?;
+        let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
+        self.check_repository(&path, &repository)?;
+        Ok((repository, release))
+    }
+
     fn check_repository(
         &mut self,
         path: &str,
@@ -607,22 +613,6 @@ impl Default for Checker {
 
 fn repository_path(source: &RepositoryUrl) -> String {
     format!("{API}/repos/{}/{}", source.owner(), source.repository())
-}
-
-fn check_repository(
-    agent: &ureq::Agent,
-    path: &str,
-    pinned: &RepositoryIdentity,
-) -> Result<(), DiscoveryError> {
-    let observed = parse_repository(&pinned.url, &get(agent, path)?)?;
-    if pinned != &observed {
-        return Err(DiscoveryError::Invalid("Repository identity changed"));
-    }
-    Ok(())
-}
-
-fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, DiscoveryError> {
-    get_with_quota(agent, url, None)
 }
 
 // Only an explicitly supplied token may be used, and only for the fixed API
@@ -1068,6 +1058,31 @@ mod tests {
             checker.require_delivery_budget(),
             Err(DiscoveryError::BudgetExhausted)
         ));
+    }
+
+    #[test]
+    fn shared_manual_budget_covers_discovery_and_delivery() {
+        let mut checker = Checker::new();
+        // Simulate the charged API requests in the successful paths:
+        // three for discovery, fourteen for delivery, no CDN charge.
+        for _ in 0..3 {
+            for _ in 0..3 {
+                checker.charge().unwrap();
+            }
+            checker.require_delivery_budget().unwrap();
+            for _ in 0..14 {
+                checker.charge().unwrap();
+            }
+        }
+        assert_eq!(checker.budget, 9);
+        for _ in 0..3 {
+            checker.charge().unwrap();
+        }
+        assert!(matches!(
+            checker.require_delivery_budget(),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+        assert_eq!(checker.budget, 6);
     }
 
     #[test]

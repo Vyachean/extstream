@@ -118,12 +118,12 @@ fn resume_prepared(
     record: &PendingDelivery,
     major: u32,
     dry_run: bool,
+    checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let source = &record.before;
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
     let layout = paths.installation_layout(&source.uuid)?;
     authorize(source, &layout, major)?;
-    let mut checker = github::Checker::new();
     checker.recheck_pin(source)?;
     checker.recheck_pin(&record.target)?;
     println!(
@@ -196,13 +196,14 @@ fn update_one(
     source: &Source,
     major: u32,
     dry_run: bool,
+    checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(record) = registry.pending_delivery(&source.uuid)? {
         let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
         let layout = paths.bookkeeping_layout(&source.uuid)?;
         layout.check_workspace(&source.uuid)?;
         if delivery::status(&layout, &record)? == DeliveryStatus::Prepared {
-            return resume_prepared(registry, &record, major, dry_run);
+            return resume_prepared(registry, &record, major, dry_run, checker);
         }
         return report_pending(registry, &record, dry_run);
     }
@@ -213,7 +214,7 @@ fn update_one(
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
     let layout = paths.installation_layout(&source.uuid)?;
     authorize(source, &layout, major)?;
-    let (repository, release) = github::discover(&source.repository.url)?;
+    let (repository, release) = checker.discover(&source.repository.url)?;
     let status = github::classify_check(source, &repository, &release);
     let verified_baseline = source
         .installed
@@ -233,7 +234,7 @@ fn update_one(
             dry_run,
             routine: verified_baseline && status == github::CheckStatus::NewerTag,
         },
-        &mut github::Checker::new(),
+        checker,
     )
 }
 
@@ -408,14 +409,19 @@ pub(super) fn update_sources(
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut failed = 0;
+    let mut checker = github::Checker::new();
     for source in &sources {
-        if let Err(error) = update_one(&registry, source, major, dry_run) {
+        if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
             eprintln!("{}: {error}", source.uuid);
             failed += 1;
             if error
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
             {
+                eprintln!(
+                    "Remaining sources were not attempted; retry {} separately or retry the batch later.",
+                    source.uuid
+                );
                 return Err("Update stopped due to GitHub or network error; retry later".into());
             }
         }
