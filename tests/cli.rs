@@ -197,6 +197,36 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
         .unwrap();
     assert!(!result.status.success());
     assert!(!root.join("state").exists());
+    let sources: Vec<_> = (0..17)
+        .map(|index| {
+            serde_json::json!({
+                "uuid": format!("fixture{index}@example.org"),
+                "repository": {
+                    "repository_id": 1, "owner_id": 2,
+                    "url": "https://github.com/example/extension"
+                },
+                "asset_name": "extension.zip",
+                "release_tag": "v1",
+                "accepted_asset": {
+                    "release_id": 3, "asset_id": 4,
+                    "digest": format!("sha256:{}", "ab".repeat(32))
+                }
+            })
+        })
+        .collect();
+    fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "format": "extstream-sources", "version": 1, "sources": sources
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let result = command().arg("import").arg(&config).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("maximum 16"));
+    assert!(!root.join("state").exists());
+
     fs::write(&config, vec![b' '; 256 * 1024 + 1]).unwrap();
     assert!(
         !command()

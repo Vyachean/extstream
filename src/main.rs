@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use extstream::source::{
     AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
@@ -304,6 +305,22 @@ fn export_sources() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// Bound a single atomic import independently of the portable registry size.
+const MAX_IMPORT_ADDITIONS: usize = 16;
+const IMPORT_PHASE_LIMIT: Duration = Duration::from_secs(300);
+
+fn check_import_budget(count: usize, elapsed: Duration) -> Result<(), &'static str> {
+    if count > MAX_IMPORT_ADDITIONS {
+        return Err(
+            "Too many new sources for one import (maximum 16); use --uuid to import individually",
+        );
+    }
+    if elapsed >= IMPORT_PHASE_LIMIT {
+        return Err("Import verification time budget exhausted; retry with --uuid");
+    }
+    Ok(())
+}
+
 fn import_sources(
     path: &Path,
     major: Option<&OsStr>,
@@ -320,12 +337,15 @@ fn import_sources(
         println!("No new sources; registry unchanged.");
         return Ok(());
     }
+    check_import_budget(additions.len(), Duration::ZERO)?;
     let major = registration_major(major)?;
     println!(
         "Verifying {} new source(s). No extensions will be installed.",
         additions.len()
     );
+    let started = Instant::now();
     for source in &additions {
+        check_import_budget(additions.len(), started.elapsed())?;
         println!(
             "Source: {} ({}, repository {}, owner {})",
             source.uuid,
@@ -336,6 +356,7 @@ fn import_sources(
         // Validate the exact historical pin, not whatever is latest today.
         let (verified, _) = github::download_registered(source, major)?;
         require_catalog_absence(&source.uuid)?;
+        check_import_budget(additions.len(), started.elapsed())?;
         println!(
             "Verified: {:?}, asset {:?} (release {}, asset {}, SHA-256 {})",
             verified.release_tag,
@@ -357,9 +378,12 @@ fn import_sources(
     // The confirmation wait is unbounded. Recheck exact identity and
     // catalog absence before the single registry commit, without retaining
     // or downloading every archive again.
+    let started = Instant::now();
     for source in &additions {
+        check_import_budget(additions.len(), started.elapsed())?;
         github::recheck_registered_identity(source)?;
         require_catalog_absence(&source.uuid)?;
+        check_import_budget(additions.len(), started.elapsed())?;
     }
     // Use the same canonical registry path as the reviewed snapshot. Recheck
     // the configured path before committing; a changed alias must not redirect
@@ -494,6 +518,23 @@ fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// A nonempty staging directory without a journal is not safe to reuse.
+fn require_empty_staging(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => {
+            if entries.next().transpose()?.is_some() {
+                return Err(format!(
+                    "Unfinished staging at {path:?}; preserve it and inspect recover --dry-run before retrying"
+                )
+                .into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 fn install_source(
     uuid: &OsStr,
     update: bool,
@@ -517,6 +558,7 @@ fn install_source(
     let paths = gnome::ExtensionPaths::resolve(&uuid)?;
     let layout = paths.installation_layout(&uuid)?;
     layout.check_workspace(&uuid)?;
+    require_empty_staging(&layout.staging(&uuid))?;
     let status = gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?;
     println!("Installed identity: {status}");
     println!(
@@ -571,6 +613,8 @@ fn install_source(
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;
     ensure_current(&registry, &guard, &source)?;
+    layout.check_workspace(&uuid)?;
+    require_empty_staging(&layout.staging(&uuid))?;
     github::recheck_registered(&target, verified.notes.as_deref())?;
     authorize_layout(&uuid, &layout, major, false)?;
     layout.allocate(&uuid)?;
@@ -1384,9 +1428,18 @@ mod tests {
             previous: None,
         };
         for (boundary, expected) in [
-            (None, vec!["a@example.org", "c@example.org", "e@example.org"]),
-            (Some("c@example.org"), vec!["c@example.org", "e@example.org"]),
-            (Some("b@example.org"), vec!["c@example.org", "e@example.org"]),
+            (
+                None,
+                vec!["a@example.org", "c@example.org", "e@example.org"],
+            ),
+            (
+                Some("c@example.org"),
+                vec!["c@example.org", "e@example.org"],
+            ),
+            (
+                Some("b@example.org"),
+                vec!["c@example.org", "e@example.org"],
+            ),
             (Some("z@example.org"), vec![]),
         ] {
             let mut sources = vec![
@@ -1399,6 +1452,30 @@ mod tests {
             let observed: Vec<_> = sources.iter().map(|source| source.uuid.as_str()).collect();
             assert_eq!(observed, expected);
         }
+    }
+
+    #[test]
+    fn import_budget_rejects_oversized_batches_and_expired_phases() {
+        assert!(check_import_budget(16, Duration::from_secs(299)).is_ok());
+        assert!(check_import_budget(17, Duration::ZERO).is_err());
+        assert!(check_import_budget(1, Duration::from_secs(300)).is_err());
+        assert!(check_import_budget(1, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn unfinished_staging_is_preserved() {
+        let root = std::env::temp_dir().join(format!("extstream-staging-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let staging = root.join("staging");
+        let marker = staging.join("unknown");
+        assert!(require_empty_staging(&staging).is_ok());
+        std::fs::create_dir(&staging).unwrap();
+        assert!(require_empty_staging(&staging).is_ok());
+        std::fs::write(&marker, b"preserve").unwrap();
+        let error = require_empty_staging(&staging).unwrap_err();
+        assert!(error.to_string().contains("recover --dry-run"));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"preserve");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
