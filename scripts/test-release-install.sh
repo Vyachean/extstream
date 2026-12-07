@@ -73,6 +73,44 @@ PY
     run_cli "$1" list | grep -F 'keep@example.org'
     cp "$state/extstream/state.json" "$root/before.json"
 }
+# Exercise mutation-capable historical registry metadata, not a live GNOME
+# installation. The old binary actually validates and rewrites this state.
+# A separate disposable GNOME fixture covers real files and integration.
+seed_stable() {
+    mkdir -p "$state/extstream"
+    python3 - "$state/extstream/state.json" "$root/data" <<'PY'
+import json
+import pathlib
+import sys
+path, data = map(pathlib.Path, sys.argv[1:])
+asset = {"release_id": 3, "asset_id": 4, "digest": "sha256:" + "ab" * 32}
+source = {
+    "uuid": "keep@example.org",
+    "repository": {
+        "repository_id": 1, "owner_id": 2,
+        "url": "https://github.com/example/extension",
+    },
+    "asset_name": "extension.zip",
+    "release_tag": "v1",
+    "accepted_asset": asset,
+}
+installed = {
+    "path": str(data / "gnome-shell/extensions/keep@example.org"),
+    "fingerprint": "sha256:" + "12" * 32,
+    "asset": asset,
+}
+previous = dict(installed, fingerprint="sha256:" + "34" * 32, asset=None)
+keep = dict(source, installed=installed, previous=previous)
+path.write_text(json.dumps({
+    "version": 1, "sources": [keep, dict(source, uuid="remove@example.org")],
+}))
+PY
+    chmod 600 "$state/extstream/state.json"
+    run_cli "$1" remove remove@example.org
+    run_cli "$1" list | grep -F 'keep@example.org'
+    run_cli "$1" export > "$root/stable-export.json"
+    cp "$state/extstream/state.json" "$root/before.json"
+}
 check_candidate() {
     test "$("$1" --version)" = "extstream $version"
     run_cli "$1" list | grep -F 'keep@example.org'
@@ -130,13 +168,12 @@ PY
     install -m 0755 "$root/stable/extstream" "$root/bin/extstream"
     test "$("$root/bin/extstream" --version)" = "extstream $stable_version"
     state="$root/stable-state"
-    seed_preview "$root/bin/extstream"
-    run_cli "$root/bin/extstream" export > "$root/stable-export.json"
+    seed_stable "$root/bin/extstream"
     install -m 0755 "$root/candidate/extstream" "$root/bin/extstream.new"
     mv -T "$root/bin/extstream.new" "$root/bin/extstream"
     check_candidate "$root/bin/extstream"
     cmp "$root/stable-export.json" "$root/export.json"
-    echo "Published v1.0.0 archive replacement preserved source registry ($arch)"
+    echo "Published v1.0.0 archive replacement preserved installed and backup registry identities ($arch)"
 fi
 
 # Use the preinstalled Homebrew on the disposable Ubuntu 24.04 runner.
@@ -221,5 +258,42 @@ PY
 run_cli "$prefix/bin/extstream" list | grep -F 'No registered sources.'
 test ! -e "$state"
 brew uninstall --force "$qualified"
-brew untap "$tap"
 echo "Homebrew clean install, preview upgrade and state preservation passed ($arch, $mode URLs)"
+
+# A new stable version must also upgrade the actual previous stable release
+# through Homebrew, including mutation-capable registry metadata. Do not use
+# a synthetic formula revision to claim a distinct-version upgrade.
+if [[ "$version" != 0.* && "$version" != "$stable_version" ]]; then
+    cp "$formula_path" "$root/candidate-formula.rb"
+    PYTHONPATH=scripts python3 - "$formula_path" "$root/stable" "$mode" <<'PY'
+import sys
+from pathlib import Path
+from release import formula, REPOSITORY
+hashes = {
+    "x86_64": "2b135958737f66864564eaa368639743cdb27fc01a324b71680b693689c27e5c",
+    "aarch64": "f4943548acf11a858f335a7938e2958fafd4d206e98599a8dec7cda0ad421cdc",
+}
+text = formula("1.0.0", hashes)
+if sys.argv[3] == "local":
+    text = text.replace(f"{REPOSITORY}/releases/download/v1.0.0", Path(sys.argv[2]).as_uri())
+Path(sys.argv[1]).write_text(text)
+PY
+    brew install "$qualified"
+    brew test "$qualified"
+    stable_prefix="$(brew --prefix "$qualified")"
+    test "$("$stable_prefix/bin/extstream" --version)" = "extstream $stable_version"
+    cmp "$root/stable/BUILD-INFO.txt" "$stable_prefix/share/extstream/BUILD-INFO.txt"
+    state="$root/brew-stable-state"
+    seed_stable "$stable_prefix/bin/extstream"
+    cp "$root/candidate-formula.rb" "$formula_path"
+    brew upgrade "$qualified"
+    brew test "$qualified"
+    prefix="$(brew --prefix "$qualified")"
+    check_candidate "$prefix/bin/extstream"
+    cmp "$root/stable-export.json" "$root/export.json"
+    cmp "$root/candidate/BUILD-INFO.txt" "$prefix/share/extstream/BUILD-INFO.txt"
+    brew uninstall --force "$qualified"
+    cmp "$root/before.json" "$state/extstream/state.json"
+    echo "Homebrew v1.0.0 to $version upgrade preserved installed and backup registry identities ($arch, $mode URLs)"
+fi
+brew untap "$tap"
