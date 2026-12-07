@@ -120,7 +120,15 @@ pub(crate) fn check_state_directory(directory: &Path) -> Result<(), DiagnosticEr
         std::env::var_os("HOME").as_deref(),
         std::env::var_os("XDG_DATA_DIRS").as_deref(),
     )?;
-    let base = checked_directory(&base, true)?;
+    check_outside_extension_paths(directory, &base, &system)
+}
+
+fn check_outside_extension_paths(
+    directory: &Path,
+    base: &Path,
+    system: &[PathBuf],
+) -> Result<(), DiagnosticError> {
+    let base = checked_directory(base, true)?;
     let workspace = checked_directory(&base.join("extstream"), false)?;
     if overlap(directory, &workspace) {
         return Err(DiagnosticError("State overlaps package workspace"));
@@ -250,6 +258,20 @@ pub fn setup_directory(
     }
     let base = checked_directory(base, true)?;
     let target = checked_directory(&base.join(relative), false)?;
+    check_state_directory(&target)?;
+    let state_base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/state"))
+        })
+        .ok_or("No absolute XDG_STATE_HOME or HOME")?;
+    if overlap(&target, &registry_directory(&state_base.join("extstream"))?) {
+        return Err("Setup directory overlaps source registry".into());
+    }
     let mut missing = Vec::new();
     for path in target.ancestors() {
         match fs::symlink_metadata(path) {
@@ -809,6 +831,20 @@ mod tests {
         assert_eq!(layout.workspace_parent, data.join("extstream"));
         assert!(!layout.workspace_parent.exists());
         assert!(!data.join("gnome-shell").exists());
+        for target in [
+            data.join("gnome-shell/extensions/test@example.org/systemd/user"),
+            data.join("extstream/applications"),
+            base.join("system/gnome-shell/extension-updates/dbus-1/services"),
+        ] {
+            assert!(
+                check_outside_extension_paths(&target, &data, &[base.join("system")]).is_err()
+            );
+            assert!(!target.exists());
+        }
+        assert!(
+            check_outside_extension_paths(&data.join("applications"), &data, &[base.join("system")])
+                .is_ok()
+        );
         let unsafe_dir = base.join("unsafe");
         fs::create_dir(&unsafe_dir).unwrap();
         fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();

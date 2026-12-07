@@ -193,23 +193,34 @@ fn host_seed_historical_delivery() {
     let sources = registry.list().unwrap();
     assert_eq!(sources.len(), 1);
     let mut historical = sources[0].clone();
-    assert_eq!(historical.uuid.as_str(), "transcode-appsearch@vyachean.github.io");
+    assert_eq!(
+        historical.uuid.as_str(),
+        "transcode-appsearch@vyachean.github.io"
+    );
     assert_eq!(historical.repository.repository_id.get(), 1238782084);
     assert_eq!(historical.repository.owner_id.get(), 66068072);
-    assert_eq!(historical.asset_name, "transcode-appsearch.shell-extension.zip");
+    assert_eq!(
+        historical.asset_name,
+        "transcode-appsearch.shell-extension.zip"
+    );
     historical.release_tag = "v0.1.0".into();
     historical.accepted_asset = AssetIdentity {
         release_id: 470984917.try_into().unwrap(),
         asset_id: 839934070.try_into().unwrap(),
         digest: "sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19"
-            .parse().unwrap(),
+            .parse()
+            .unwrap(),
     };
     assert_ne!(historical.accepted_asset, sources[0].accepted_asset);
     let layout = gnome::ExtensionPaths::resolve(&historical.uuid)
         .unwrap()
         .installation_layout(&historical.uuid)
         .unwrap();
-    assert!(gnome::running_extension(&historical.uuid).unwrap().is_none());
+    assert!(
+        gnome::running_extension(&historical.uuid)
+            .unwrap()
+            .is_none()
+    );
     let (_, bytes) = github::download_registered(&historical, 51).unwrap();
     let package = prepare(
         &bytes,
@@ -218,9 +229,10 @@ fn host_seed_historical_delivery() {
         51,
         &home.join("native-history-seed"),
         layout.destination.parent().unwrap(),
-    ).unwrap();
-    let state_file = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap())
-        .join("extstream/state.json");
+    )
+    .unwrap();
+    let state_file =
+        PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap()).join("extstream/state.json");
     fs::copy(&state_file, home.join("native-original-registry.json")).unwrap();
     fs::rename(&layout.destination, home.join("native-latest-saved")).unwrap();
     fs::rename(&package.candidate, &layout.destination).unwrap();
@@ -232,7 +244,8 @@ fn host_seed_historical_delivery() {
     historical.previous = None;
     let data = serde_json::to_vec_pretty(&serde_json::json!({
         "version": 1, "sources": [historical]
-    })).unwrap();
+    }))
+    .unwrap();
     fs::write(&state_file, &data).unwrap();
     fs::write(home.join("native-historical-registry.json"), data).unwrap();
     assert_eq!(registry.list().unwrap()[0].release_tag, "v0.1.0");

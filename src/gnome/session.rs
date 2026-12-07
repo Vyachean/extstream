@@ -165,7 +165,9 @@ pub fn notification_handler_available() -> Result<(), DiagnosticError> {
         .as_array()
         .ok_or_else(invalid_reply)?;
     if !names.iter().any(|name| name.as_str() == Some(UPDATE_APP)) {
-        return Err(DiagnosticError("Update notification handler is not registered; run extstream setup"));
+        return Err(DiagnosticError(
+            "Update notification handler is not registered; run extstream setup",
+        ));
     }
     Ok(())
 }
@@ -174,10 +176,15 @@ pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
     require_host_buses()?;
     let status = Command::new("/usr/bin/busctl")
         .args([
-            "--user", "--timeout=5s", "--auto-start=no",
-            "--allow-interactive-authorization=no", "call",
-            "org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "ReloadConfig",
+            "--user",
+            "--timeout=5s",
+            "--auto-start=no",
+            "--allow-interactive-authorization=no",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ReloadConfig",
         ])
         .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .stdin(Stdio::null())

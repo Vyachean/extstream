@@ -372,7 +372,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-fn print_release_notes(notes: Option<&str>) {
+pub(super) fn print_release_notes(notes: Option<&str>) {
     let Some(notes) = notes.filter(|notes| !notes.trim().is_empty()) else {
         println!("No release notes supplied.");
         return;

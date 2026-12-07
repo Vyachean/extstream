@@ -685,7 +685,11 @@ fn reconciliation_rotation_does_not_starve_later_sources() {
         })
         .collect();
     let mut state = BackgroundState::default();
-    for (start, end) in [("00@example.org", "09@example.org"), ("10@example.org", "19@example.org"), ("20@example.org", "06@example.org")] {
+    for (start, end) in [
+        ("00@example.org", "09@example.org"),
+        ("10@example.org", "19@example.org"),
+        ("20@example.org", "06@example.org"),
+    ] {
         let batch = state.reconciliation_batch(&records);
         assert_eq!(batch.len(), 10);
         assert_eq!(batch[0].before.uuid.as_str(), start);

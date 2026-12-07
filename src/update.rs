@@ -267,6 +267,11 @@ fn deliver_candidate(
         "{}: {:?} -> {:?}, SHA-256 {}",
         source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
     );
+    if approval.requires_prompt() {
+        println!("Source: {}", target.repository.url);
+        println!("Asset: {:?}", verified.asset_name);
+        super::mutation::print_release_notes(verified.notes.as_deref());
+    }
     if approval.dry_run() {
         println!("Dry run; no files or tracking state changed.");
         return Ok(());
