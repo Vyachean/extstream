@@ -24,7 +24,10 @@ unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
 export GNOME_SHELL_SESSION_MODE=user LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 export WAYLAND_DISPLAY=extstream-registered
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
-systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
+# The headless PAM fixture has no regular GNOME session startup to import
+# the desktop activation environment. Update both activation environments,
+# explicitly excluding the GitHub credential. Keep production host checks.
+dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
 sentinel=extstream-test@example.org
 local_update=transcode-appsearch@vyachean.github.io
 native_fresh=extstream-native-fresh@example.org
@@ -123,6 +126,17 @@ cleanup() {
     kill "$shell_pid" 2>/dev/null || true
     wait "$shell_pid" 2>/dev/null || true
     cat "$HOME/registered-shell.log"
+    if ((status != 0)); then
+        if [[ -f "$HOME/native-action.log" ]]; then
+            printf '\n--- Notification action child ---\n'
+            cat "$HOME/native-action.log"
+        fi
+        if [[ -f "$HOME/native-auto.log" ]]; then
+            printf '\n--- Automatic delivery child ---\n'
+            cat "$HOME/native-auto.log"
+        fi
+        journalctl --user -b --no-pager -n 80 --grep='(Extstream|extstream-notification|extstream-action-ci|Gjs)' || true
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -215,7 +229,7 @@ if [[ "$phase" == before ]]; then
     app_path=/org/extstream/NotificationFixture
     test ! -e "$HOME/notification-action-received"
     busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
-        python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'
+        python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'
     gdbus call --session --dest org.gtk.Notifications --object-path /org/gtk/Notifications \
         --method org.gtk.Notifications.AddNotification "$app_id" fixture \
         "{'title': <'Extstream fixture update'>, 'body': <'Synthetic candidate'>, 'buttons': <[{'label': <'Update'>, 'action': <'app.update'>, 'target': <'fixture-candidate'>}]>}"
@@ -226,7 +240,7 @@ if [[ "$phase" == before ]]; then
     ready=false
     for ((attempt=0; attempt<15; attempt++)); do
         if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
-            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'; then
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'; then
             ready=true
             break
         fi
@@ -331,7 +345,7 @@ PY
     ready=false
     for ((attempt=0; attempt<15; attempt++)); do
         if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
-            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'; then
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'; then
             ready=true
             break
         fi
@@ -366,6 +380,14 @@ PY
     cat > "$HOME/extstream-action-ci" <<'SH'
 #!/bin/bash
 set -euo pipefail
+umask 077
+# Record the activated child independently of the bus broker's stdio.
+# Do not print action arguments, tokens or the full environment.
+exec > "$HOME/native-action.log" 2>&1
+echo 'Notification action child started'
+for key in HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_RUNTIME_DIR; do
+    printf '%s=%s\n' "$key" "${!key-<unset>}"
+done
 export EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")"
 exec "$HOME/extstream" "$@"
 SH
@@ -381,13 +403,19 @@ SH
     for ((attempt=0; attempt<90; attempt++)); do
         if test -f "$queue/metadata.json" &&
             busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
-                python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [False]'; then
+                python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'; then
             ready=true
             break
         fi
         sleep 1
     done
+    if [[ -f "$HOME/native-action.log" ]]; then
+        cat "$HOME/native-action.log"
+    else
+        echo "Notification action child did not create its diagnostic log"
+    fi
     test "$ready" = true
+    grep -F 'Notification action child started' "$HOME/native-action.log"
     sha256sum -c "$HOME/native-history.sha256"
     python3 - "$registry" "$background" <<'PY'
 import json, sys
