@@ -1,0 +1,415 @@
+//! Manual native delivery, shared with future periodic updates.
+use std::ffi::OsStr;
+
+use extstream::delivery::{self, DeliveryStatus};
+use extstream::source::{AssetIdentity, ExtensionUuid, Sha256Digest};
+use extstream::state::{PendingDelivery, Registry, Source};
+use extstream::{github, gnome, prepare};
+
+use super::{parse, prompt};
+
+fn authorize(
+    source: &Source,
+    layout: &gnome::InstallationLayout,
+    major: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != major || major != 51 {
+        return Err("Native delivery currently requires GNOME 51 Wayland".into());
+    }
+    gnome::native_update_policy()?;
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    if paths.installation_layout(&source.uuid)? != *layout {
+        return Err("Installation layout changed".into());
+    }
+    layout.check_workspace(&source.uuid)?;
+    gnome::check_ownership(
+        &paths,
+        gnome::catalog_status(&source.uuid),
+        gnome::running_extension(&source.uuid),
+        false,
+    )?;
+    if gnome::installed_status(&layout.destination, &source.uuid, source.installed.as_ref())?
+        != gnome::InstalledStatus::Matches
+    {
+        return Err("Installed files changed; inspect doctor".into());
+    }
+    Ok(())
+}
+
+pub(super) fn report_pending(
+    registry: &Registry,
+    record: &PendingDelivery,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid = &record.before.uuid;
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    let layout = paths.bookkeeping_layout(uuid)?;
+    layout.check_workspace(uuid)?;
+    let observed = if dry_run {
+        delivery::status(&layout, record)?
+    } else {
+        let guard = registry.transaction()?;
+        delivery::reconcile(&guard, &layout, record)?
+    };
+    match observed {
+        DeliveryStatus::Pending => println!(
+            "{uuid}: {:?} delivered; GNOME update pending.",
+            record.target.release_tag
+        ),
+        DeliveryStatus::Applied => {
+            println!("{uuid}: {:?} observed on disk.", record.target.release_tag)
+        }
+        DeliveryStatus::Prepared => return Err(
+            "Delivery interrupted before publication; prepared files preserved. Inspect doctor."
+                .into(),
+        ),
+        DeliveryStatus::Conflict => {
+            return Err(
+                "Native delivery conflict; inspect doctor. Offline recover-delivery UUID --abort can clear an exact unapplied record."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Exceptional recovery: no Shell ingestion may be in progress. Only remove
+/// the exact unapplied record and revoke automatic/notification permission.
+pub(super) fn abandon_delivery(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let major = gnome::offline_major()?;
+    let registry = Registry::open_default_write()?;
+    let record = registry
+        .pending_delivery(&uuid)?
+        .ok_or("No native delivery recorded")?;
+    let layout = gnome::ExtensionPaths::resolve(&uuid)?.bookkeeping_layout(&uuid)?;
+    layout.check_workspace(&uuid)?;
+    if !delivery::can_abandon(&layout, &record)? {
+        return Err("Delivery cannot be safely abandoned; inspect doctor".into());
+    }
+    println!(
+        "Abandon {:?} for {uuid}; all files will be preserved.",
+        record.target.release_tag
+    );
+    println!("Automatic delivery permission will be revoked.");
+    if !prompt("Clear the unapplied delivery record? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; delivery unchanged.");
+        return Ok(());
+    }
+    let session = registry.background()?;
+    let guard = registry.transaction()?;
+    if gnome::offline_major()? != major
+        || gnome::ExtensionPaths::resolve(&uuid)?.bookkeeping_layout(&uuid)? != layout
+    {
+        return Err("Offline host or layout changed".into());
+    }
+    guard.check_layout(&layout)?;
+    let mut state = session.load()?;
+    if state.revoke_action(&uuid) {
+        session.save(&state)?;
+    }
+    delivery::abandon(&guard, &layout, &record)?;
+    println!("Delivery record cleared; files preserved. Inspect doctor before retrying.");
+    Ok(())
+}
+
+fn resume_prepared(
+    registry: &Registry,
+    record: &PendingDelivery,
+    major: u32,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source = &record.before;
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.installation_layout(&source.uuid)?;
+    authorize(source, &layout, major)?;
+    let mut checker = github::Checker::new();
+    checker.recheck_pin(source)?;
+    checker.recheck_pin(&record.target)?;
+    println!(
+        "{}: interrupted delivery of {:?}; SHA-256 {}",
+        source.uuid, record.target.release_tag, record.target.accepted_asset.digest
+    );
+    if dry_run {
+        println!("Dry run; exact prepared package can be resumed with update.");
+        return Ok(());
+    }
+    if !prompt("Resume the previously approved delivery? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; prepared package preserved.");
+        return Ok(());
+    }
+    let guard = registry.transaction()?;
+    if guard.pending()?.is_some()
+        || registry.pending_delivery(&source.uuid)?.as_ref() != Some(record)
+    {
+        return Err("Pending delivery changed; review again".into());
+    }
+    checker.recheck_pin(source)?;
+    checker.recheck_pin(&record.target)?;
+    authorize(source, &layout, major)?;
+    let metadata = gnome::installed_metadata(
+        &layout.staging(&source.uuid).join("candidate"),
+        &source.uuid,
+    )?;
+    if !metadata
+        .shell_versions
+        .iter()
+        .any(|version| version == &major.to_string())
+    {
+        return Err("Prepared package is incompatible with current GNOME".into());
+    }
+    layout.allocate_pending(&source.uuid)?;
+    delivery::resume(&guard, &layout, record)?;
+    println!(
+        "{}: {:?} delivered; GNOME update pending.",
+        source.uuid, record.target.release_tag
+    );
+    Ok(())
+}
+
+enum Approval {
+    Manual { dry_run: bool },
+    Automatic,
+    Notification,
+}
+
+impl Approval {
+    fn automatic(&self) -> bool {
+        matches!(self, Self::Automatic)
+    }
+
+    fn requires_prompt(&self) -> bool {
+        matches!(self, Self::Manual { .. })
+    }
+
+    fn dry_run(&self) -> bool {
+        matches!(self, Self::Manual { dry_run: true })
+    }
+}
+
+fn update_one(
+    registry: &Registry,
+    source: &Source,
+    major: u32,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(record) = registry.pending_delivery(&source.uuid)? {
+        let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+        let layout = paths.bookkeeping_layout(&source.uuid)?;
+        layout.check_workspace(&source.uuid)?;
+        if delivery::status(&layout, &record)? == DeliveryStatus::Prepared {
+            return resume_prepared(registry, &record, major, dry_run);
+        }
+        return report_pending(registry, &record, dry_run);
+    }
+    if source.installed.is_none() {
+        println!("{}: no recorded installation; skipped.", source.uuid);
+        return Ok(());
+    }
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.installation_layout(&source.uuid)?;
+    authorize(source, &layout, major)?;
+    let (repository, release) = github::discover(&source.repository.url)?;
+    if github::classify_check(source, &repository, &release) == github::CheckStatus::Unchanged
+        && source
+            .installed
+            .as_ref()
+            .is_some_and(|i| i.asset == Some(source.accepted_asset))
+    {
+        println!("{}: up to date.", source.uuid);
+        return Ok(());
+    }
+    let target = github::update_target(source, &repository, &release)?;
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        major,
+        Approval::Manual { dry_run },
+        &mut github::Checker::new(),
+    )
+}
+
+/// The scheduled path receives the exact latest candidate observed by the
+/// bounded Checker. It cannot restore an adopted or rolled-back baseline.
+pub(super) fn automatic_candidate(
+    registry: &Registry,
+    source: &Source,
+    tag: &str,
+    asset: AssetIdentity,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !registry.automatic_updates(&source.uuid)?
+        || source
+            .installed
+            .as_ref()
+            .is_none_or(|entry| entry.asset != Some(source.accepted_asset))
+    {
+        return Err(
+            "Automatic delivery requires a verified installed baseline and explicit permission"
+                .into(),
+        );
+    }
+    let mut target = source.clone();
+    target.release_tag = tag.to_owned();
+    target.accepted_asset = asset;
+    let major = gnome::graphical_major()?;
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        major,
+        Approval::Automatic,
+        checker,
+    )
+}
+
+pub(super) fn notification_candidate(
+    registry: &Registry,
+    source: &Source,
+    result: &github::CheckResult,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if registry.automatic_updates(&source.uuid)?
+        || source
+            .installed
+            .as_ref()
+            .is_none_or(|entry| entry.asset != Some(source.accepted_asset))
+        || result.status != github::CheckStatus::NewerTag
+    {
+        return Err("Notification candidate no longer eligible".into());
+    }
+    let mut target = source.clone();
+    target.release_tag = result.latest_tag.clone().ok_or("Missing candidate tag")?;
+    target.accepted_asset = result.candidate_asset.ok_or("Missing candidate asset")?;
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        gnome::graphical_major()?,
+        Approval::Notification,
+        checker,
+    )
+}
+
+fn deliver_candidate(
+    registry: &Registry,
+    source: &Source,
+    target: Source,
+    major: u32,
+    approval: Approval,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.installation_layout(&source.uuid)?;
+    authorize(source, &layout, major)?;
+    checker.require_delivery_budget()?;
+    checker.recheck_pin(source)?;
+    let (verified, bytes) = checker.download_pin(&target, major)?;
+    println!(
+        "{}: {:?} -> {:?}, SHA-256 {}",
+        source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
+    );
+    if approval.requires_prompt() {
+        println!("Source: {}", target.repository.url);
+        println!("Asset: {:?}", verified.asset_name);
+        super::mutation::print_release_notes(verified.notes.as_deref());
+    }
+    if approval.dry_run() {
+        println!("Dry run; no files or tracking state changed.");
+        return Ok(());
+    }
+    if approval.requires_prompt() {
+        println!(
+            "GNOME applies delivered files; native ingestion is not transactional and creates no new rollback backup."
+        );
+        if !prompt("Deliver this verified update? [y/N] ")?.eq_ignore_ascii_case("y") {
+            println!("Cancelled; no files or tracking state changed.");
+            return Ok(());
+        }
+    }
+    let guard = registry.transaction()?;
+    guard.check_layout(&layout)?;
+    if guard.pending()?.is_some()
+        || registry.pending_delivery(&source.uuid)?.is_some()
+        || !registry.list()?.iter().any(|current| current == source)
+    {
+        return Err("Tracking or pending state changed; review again".into());
+    }
+    if (approval.automatic() && !registry.automatic_updates(&source.uuid)?)
+        || (matches!(approval, Approval::Notification)
+            && registry.automatic_updates(&source.uuid)?)
+    {
+        return Err("Update mode changed; skipping delivery".into());
+    }
+    checker.recheck_pin(source)?;
+    if checker.recheck_pin(&target)?.as_deref() != verified.notes.as_deref() {
+        return Err("Approved release notes changed".into());
+    }
+    authorize(source, &layout, major)?;
+    layout.allocate(&source.uuid)?;
+    let pending = layout.allocate_pending(&source.uuid)?;
+    let prepared = prepare::prepare(
+        &bytes,
+        target.accepted_asset.digest,
+        &source.uuid,
+        major,
+        &layout.staging(&source.uuid),
+        pending.parent().ok_or("Missing pending parent")?,
+    )?;
+    let record = PendingDelivery {
+        before: source.clone(),
+        target,
+        candidate: Sha256Digest::from_bytes(prepared.fingerprint),
+        delivered: Sha256Digest::from_bytes(prepare::fingerprint_delivery(&prepared.candidate)?),
+    };
+    authorize(source, &layout, major)?;
+    delivery::publish(&guard, &layout, &record)?;
+    println!(
+        "{}: {:?} delivered; GNOME will apply the pending update when supported.",
+        source.uuid, record.target.release_tag
+    );
+    Ok(())
+}
+
+pub(super) fn update_sources(
+    uuid: Option<&OsStr>,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let major = gnome::graphical_major()?;
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
+    let mut sources = registry.list()?;
+    if let Some(uuid) = uuid {
+        let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+        sources.retain(|source| source.uuid == uuid);
+        if sources.is_empty() {
+            return Err("UUID is not registered".into());
+        }
+    }
+    if sources.is_empty() {
+        println!("No registered sources.");
+        return Ok(());
+    }
+    sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
+    let mut failed = 0;
+    for source in &sources {
+        if let Err(error) = update_one(&registry, source, major, dry_run) {
+            eprintln!("{}: {error}", source.uuid);
+            failed += 1;
+            if error
+                .downcast_ref::<github::DiscoveryError>()
+                .is_some_and(github::DiscoveryError::stops_batch)
+            {
+                return Err("Update stopped due to GitHub or network error; retry later".into());
+            }
+        }
+    }
+    if failed != 0 {
+        return Err("Some updates could not be delivered; inspect the reported errors".into());
+    }
+    Ok(())
+}

@@ -329,3 +329,33 @@ Release archives previously contained only README and not its linked docs or sys
 ## Stable release and distribution closure (2026-12-07)
 
 PR #31 was squash merged as `bcf3fd22f9cd14d623d81c1923705b329abfba93` after full review and exact-head CI/native preparation. Main CI 47766027375 passed; maintainer authorized and dispatched publication 47767039914, all eight jobs succeeded. Stable v1.0.0 tag points to that source commit; four release assets are public. PR #32 verified the actual published archive identities, SHA-256 and generated formula, and added native installation/upgrade tests using unchanged published HTTPS URLs and a fresh Homebrew cache. Full CI 47768835645 and native preparation 47768835655 passed; jobs 146461785555 (ARM64) and 146461785584 (x86-64) confirmed published URL installation, preview upgrade and registry preservation. PR #32 squash merged as `be9bdb52f9bad9636659bee4f6e023361fb904dd`, final main CI 47769856177 completed successfully (10/10). Maintainer confirmed Homebrew upgrade and `extstream 1.0.0` on Bluefin, and read-only `list`/`doctor` on GNOME 51.1. No physical-host mutation, ARM64 GNOME runtime, independent security audit or physical power-loss certification is claimed. No release assets, tags, runtime code or dependency changes are needed for this documentation follow-up.
+
+
+## Native delivery review follow-up (#41)
+
+Applied the exact previous CI rustfmt corrections. Native delivery recovery is deliberately bookkeeping-only and exceptional: an explicit offline abort requires the original exact installed tree, no user pending entry and an exact or absent staged candidate; applied or ambiguous trees are not cleared. It preserves every tree and the source pin, revokes automatic delivery and invalidates the notification action. If staging remains, inspect doctor and move it intact before preparing another update. A partial or missing installed tree needs manual inspection; this is not a native GNOME rollback guarantee. The registered host fixture exercises refusal while pending and abandonment with an exact preserved candidate. Setup directories now share the scan/workspace overlap guard and exclude the canonical registry path. Manual delivery reuses bounded escaped release notes. Full final-head CI and native preparation remain required; no release or merge authorized by this review alone.
+
+
+### GNOME CI follow-up after 12f8ecfa
+
+CI 47806504240 passed nine jobs, including all normal Rust tests and lint, and native release preparation 47806504440 passed. The registered GNOME fixture successfully published the synthetic pending package and verified conservative abandonment. The valid D-Bus notification action failed its delivery/handler-exit polling deadline (registered fixture line 390); the logs did not capture the activated child. The following TTY test failed because the prior graphical phase had left the shared source registry populated. This does not establish the underlying production failure. Explicitly synchronize the disposable PAM session's D-Bus activation and systemd environments (no credential), capture the activated child's safe diagnostics, and quarantine failed graphical fixture XDG directories after terminating its user manager. Preserve the original failure and all safety gates; do not run the graphical-after phase on a failed before phase. Re-run full GNOME CI to confirm delivery; direct D-Bus action invocation is not a physical click test.
+
+
+### GNOME CI follow-up after efb1b107
+
+CI 47809695268: the graphical notification action still failed, but both independent TTY tests passed after quarantining the failed graphical state. Native preparation 47809695321 passed. The user manager reported two distinct on-demand Extstream service starts; the test-only credential wrapper did not produce a log. A stale Exec registration after editing the service descriptor is a plausible explanation, not a confirmed root cause. Register an unchanged stable executable symlink through production setup, assert the generated descriptor, switch only the disposable symlink to the credential wrapper for the valid action, then restore the original target before the timer test. Verify the descriptor is byte-for-byte unchanged. Collect the complete matching unit journal on failure. No production authorization or delivery checks are altered.
+
+
+### GNOME CI follow-up after 3605833
+
+CI 47812657616 still failed in the valid D-Bus action path with an unchanged service descriptor; both isolated TTY tests and native preparation 47812657609 passed. Therefore descriptor caching is not established as the cause. The handler now emits bounded stage/error diagnostics without printing the token or environment and releases its application hold even if failure notification itself throws. A separate real-user-bus probe launches the installed GJS handler with captured output, exercises a correctly shaped unknown token through ActivateAction and requires CLI refusal, no registry/background mutation, no queue and service exit. The original valid-token D-Bus activation and exact native package/timer assertions remain mandatory. The probe distinguishes handler launch/callback problems from auto-activation problems; it does not establish their cause until tested. Local environment has no GJS or gdbus; GNOME CI is required.
+
+
+### GNOME CI follow-up after 833e142
+
+CI 47815033138 passed nine jobs and native preparation 47815033162 succeeded. The direct diagnostic probe never reached its action: the two new NameHasOwner commands omitted the org.freedesktop.DBus interface, yielding "Invalid interface name: NameHasOwner" and downstream JSON parsing errors. Both commands now use the same complete method signature as the existing working polls; all NameHasOwner calls in the fixture were checked. Both TTY tests still passed. The original delivery failure remains unresolved until the corrected probe and real activation succeed.
+
+
+### Confirmed notification launch defect after a4dd69f
+
+The second attempt of CI 47825080804 (GNOME job 146655422993) established the immediate root cause. The direct installed GJS handler received a correctly shaped token and spawned GNU timeout, but timeout rejected the duration "25min" and exited 125 before invoking Extstream. Use the valid GNU duration "25m" (the same 25-minute limit); systemd's independently parsed TimeoutStartSec=25min is unchanged. Keep the unknown-token regression probe and the real D-Bus delivery and automatic timer acceptance checks. Full final-head CI and native release preparation must pass before merging. This fixes the observed launch failure, not proof of successful end-to-end delivery.

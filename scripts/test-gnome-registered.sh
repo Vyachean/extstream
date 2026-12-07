@@ -24,7 +24,10 @@ unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
 export GNOME_SHELL_SESSION_MODE=user LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 export WAYLAND_DISPLAY=extstream-registered
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
-systemctl --user import-environment HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
+# The headless PAM fixture has no regular GNOME session startup to import
+# the desktop activation environment. Update both activation environments,
+# explicitly excluding the GitHub credential. Keep production host checks.
+dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
 sentinel=extstream-test@example.org
 local_update=transcode-appsearch@vyachean.github.io
 native_fresh=extstream-native-fresh@example.org
@@ -68,6 +71,52 @@ else
     rm -f "$XDG_DATA_HOME/extstream-ci-active-version"
     gsettings set org.gnome.shell enabled-extensions "['$sentinel', '$local_update']"
 fi
+# Research fixture: GNOME's GTK notification path delegates app.* actions
+# to a D-Bus activatable desktop application. This is only a synthetic
+# test app, not a production service or a click simulation.
+if [[ "$phase" == before ]]; then
+    app_id=org.extstream.NotificationFixture
+    mkdir -p "$XDG_DATA_HOME/applications" "$XDG_DATA_HOME/dbus-1/services"
+    cat > "$HOME/notification-fixture.js" <<'JS'
+const Gio = imports.gi.Gio;
+const GLib = imports.gi.GLib;
+const app = new Gio.Application({
+    application_id: 'org.extstream.NotificationFixture',
+    flags: Gio.ApplicationFlags.IS_SERVICE,
+    inactivity_timeout: 1000,
+});
+const action = new Gio.SimpleAction({
+    name: 'update',
+    parameter_type: new GLib.VariantType('s'),
+});
+action.connect('activate', (_action, parameter) => {
+    if (parameter.deep_unpack() !== 'fixture-candidate')
+        throw new Error('Unexpected target');
+    GLib.file_set_contents(GLib.build_filenamev([GLib.get_home_dir(),
+        'notification-action-received']), parameter.deep_unpack());
+});
+app.add_action(action);
+app.run(['notification-fixture']);
+JS
+    cat > "$XDG_DATA_HOME/applications/$app_id.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Extstream notification fixture
+Exec=/usr/bin/gjs $HOME/notification-fixture.js
+DBusActivatable=true
+NoDisplay=true
+Icon=software-update-available
+DESKTOP
+    cat > "$XDG_DATA_HOME/dbus-1/services/$app_id.service" <<SERVICE
+[D-BUS Service]
+Name=$app_id
+Exec=/usr/bin/gjs $HOME/notification-fixture.js
+SERVICE
+    # The session bus may predate the newly created services directory.
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.ReloadConfig
+    busctl --user --activatable --no-legend list | grep -F "$app_id"
+fi
 # A typical Shell umask differs from Extstream's private preparation umask.
 (umask 022; exec gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY") > "$HOME/registered-shell.log" 2>&1 &
 shell_pid=$!
@@ -77,6 +126,22 @@ cleanup() {
     kill "$shell_pid" 2>/dev/null || true
     wait "$shell_pid" 2>/dev/null || true
     cat "$HOME/registered-shell.log"
+    if ((status != 0)); then
+        if [[ -f "$HOME/native-gjs-probe.log" ]]; then
+            printf '\n--- Direct GJS probe ---\n'
+            cat "$HOME/native-gjs-probe.log"
+        fi
+        if [[ -f "$HOME/native-action.log" ]]; then
+            printf '\n--- Notification action child ---\n'
+            cat "$HOME/native-action.log"
+        fi
+        if [[ -f "$HOME/native-auto.log" ]]; then
+            printf '\n--- Automatic delivery child ---\n'
+            cat "$HOME/native-auto.log"
+        fi
+        journalctl --user -b --no-pager -n 100 -u '*io.github.Vyachean.Extstream*' || true
+        journalctl --user -b --no-pager -n 80 --grep='(Extstream|extstream-notification|extstream-action-ci|Gjs)' || true
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -118,7 +183,11 @@ refuse_write() {
         exit 1
     fi
     cat "$HOME/registered-refusal.txt"
-    grep -F 'Log out of GNOME, close preferences and use a local tty session' "$HOME/registered-refusal.txt"
+    if [[ "$command" == update ]]; then
+        grep -F 'UUID is not registered' "$HOME/registered-refusal.txt"
+    else
+        grep -F 'Log out of GNOME, close preferences and use a local tty session' "$HOME/registered-refusal.txt"
+    fi
 }
 for command in install update rollback; do
     refuse_write "$command"
@@ -157,6 +226,36 @@ if [[ "$phase" == before ]]; then
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 
+    # Observe GNOME accepting a real actionable GTK notification, with
+    # the target application initially absent from the bus. Then exercise
+    # the exact standard application activation endpoint used by Shell.
+    # This verifies on-demand activation, not a physical click.
+    app_id=org.extstream.NotificationFixture
+    app_path=/org/extstream/NotificationFixture
+    test ! -e "$HOME/notification-action-received"
+    busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+        python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'
+    gdbus call --session --dest org.gtk.Notifications --object-path /org/gtk/Notifications \
+        --method org.gtk.Notifications.AddNotification "$app_id" fixture \
+        "{'title': <'Extstream fixture update'>, 'body': <'Synthetic candidate'>, 'buttons': <[{'label': <'Update'>, 'action': <'app.update'>, 'target': <'fixture-candidate'>}]>}"
+    test ! -e "$HOME/notification-action-received"
+    gdbus call --session --dest "$app_id" --object-path "$app_path" \
+        --method org.freedesktop.Application.ActivateAction update "[<'fixture-candidate'>]" "{}"
+    grep -Fx fixture-candidate "$HOME/notification-action-received"
+    ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    gdbus call --session --dest org.gtk.Notifications --object-path /org/gtk/Notifications \
+        --method org.gtk.Notifications.RemoveNotification "$app_id" fixture
+    rm "$XDG_DATA_HOME/applications/$app_id.desktop" "$XDG_DATA_HOME/dbus-1/services/$app_id.service" "$HOME/notification-fixture.js"
+    echo "Native notification action endpoint activated on demand and exited"
     # Research only: trusted synthetic ZIPs, actual GNOME tool and real
     # Shell. Do not expose any new production mutation policy yet.
     native_zip="$HOME/native-fresh.zip"
@@ -204,29 +303,11 @@ PY
         echo "native failed schema compilation left no installed directory"
     fi
 
-    # Shell consumes its native pending directory at startup when updates
-    # are supported. This manually seeded fixture is NOT an endorsement of
-    # the directory as a supported external API or a transaction.
-    test -f /usr/share/applications/org.gnome.Extensions.desktop
+    # Production delivery core, synthetic source/ZIP, isolated registry.
     test "$(gsettings get org.gnome.shell allow-extension-installation)" = true
     test ! -e "$native_pending"
-    mkdir -p "$(dirname "$native_pending")"
-    cp -a "$fixture" "$native_pending"
-    python3 - "$native_pending/metadata.json" <<'PY'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-data = json.loads(p.read_text())
-assert data["version"] == 1
-data["version"] = 2
-p.write_text(json.dumps(data))
-PY
-    printf 'prepared version 2\n' > "$native_pending/native-update-marker"
-    mkdir -m 0700 "$native_pending/assets" "$native_pending/assets/empty"
-    printf 'native nested asset\n' > "$native_pending/assets/data"
-    printf '#!/bin/sh\n' > "$native_pending/assets/executable"
-    chmod 0700 "$native_pending" "$native_pending/assets/executable"
-    chmod 0600 "$native_pending/assets/data"
-    EXTSTREAM_NATIVE_DELIVERY_PHASE=before "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=before \
+        "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     python3 - "$fixture/metadata.json" <<'PY'
 import json, sys
 assert json.load(open(sys.argv[1]))["version"] == 1
@@ -243,6 +324,13 @@ PY
     live_extstream() {
         EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" "$HOME/extstream" "$@"
     }
+    # Register the production handler with a stable executable symlink, as
+    # for a package-manager upgrade. The descriptor will never be edited
+    # after registration. Only this disposable fixture's symlink is switched.
+    action_bin="$HOME/native-ci-bin"
+    mkdir -m 0700 "$action_bin"
+    ln -s "$HOME/extstream" "$action_bin/extstream"
+    export PATH="$action_bin:$PATH"
     test ! -e "$installed"
     live_extstream install "$url" --dry-run
     printf 'n\n' | live_extstream install "$url"
@@ -252,6 +340,232 @@ PY
     test -f "$installed/extension.js"
     test -f "$installed/metadata.json"
     "$HOME/extstream" list | grep -F "$local_update"
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
+    app_id=io.github.Vyachean.Extstream
+    test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
+    service_descriptor="$XDG_DATA_HOME/dbus-1/services/$app_id.service"
+    test -f "$service_descriptor"
+    grep -Fx "Exec=/usr/bin/gjs $XDG_DATA_HOME/extstream-notifications/handler.js $action_bin/extstream" "$service_descriptor"
+    cp "$service_descriptor" "$HOME/native-action-service.original"
+    test -f "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    systemctl --user is-enabled extstream-check.timer
+    systemctl --user is-active extstream-check.timer
+    systemctl --user disable --now extstream-check.timer
+    "$HOME/extstream" setup
+    systemctl --user is-active extstream-check.timer
+    systemctl --user disable --now extstream-check.timer
+    systemctl --user stop extstream-check.service
+    gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
+        --method org.freedesktop.Application.ActivateAction update "[<'invalid-token'>]" "{}"
+    ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    # Both production delivery modes against an actual older verified release.
+    # Do not execute downloaded code; all downloaded trees are moved out of
+    # GNOME scan roots before this phase exits.
+    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+        "$HOME/host-test" --ignored --exact host_seed_historical_delivery --nocapture
+    registry="$XDG_STATE_HOME/extstream/state.json"
+    queue="$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    background="$XDG_STATE_HOME/extstream/background.json"
+    historical_snapshot() {
+        find "$installed" -type f -print0 | sort -z | xargs -0 sha256sum
+    }
+    historical_snapshot > "$HOME/native-history.sha256"
+    live_extstream background-reset
+    live_extstream background-check
+    test ! -e "$queue"
+    action_token="$(python3 - "$background" "$local_update" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert len(data["actions"]) == 1 and data["actions"][0]["uuid"] == sys.argv[2]
+print(data["actions"][0]["token"])
+PY
+)"
+    # Test-only scoped read credential for the actual installed GJS handler.
+    # Do not put the credential into the compositor, manager environment,
+    # notification target, service descriptor or diagnostic output.
+    cat > "$HOME/extstream-action-ci" <<'SH'
+#!/bin/bash
+set -euo pipefail
+umask 077
+# Record the activated child independently of the bus broker's stdio.
+# Do not print action arguments, tokens or the full environment.
+exec > "$HOME/native-action.log" 2>&1
+echo 'Notification action child started'
+for key in HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_RUNTIME_DIR; do
+    printf '%s=%s\n' "$key" "${!key-<unset>}"
+done
+export EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")"
+exec "$HOME/extstream" "$@"
+SH
+    chmod 0700 "$HOME/extstream-action-ci"
+    # Preserve the exact Exec argument already registered with D-Bus.
+    # No service descriptor rewrite or activation-cache refresh is needed.
+    ln -sfn "$HOME/extstream-action-ci" "$action_bin/extstream"
+    cmp "$HOME/native-action-service.original" "$service_descriptor"
+
+    # First isolate the GJS action and child launch from D-Bus auto-activation.
+    # The real installed handler owns the normal user-bus application name.
+    # A syntactically valid but unknown token must reach the unmodified CLI,
+    # fail closed without network or mutation, and release the application.
+    probe_token="sha256:$(printf '%064d' 0)"
+    test "$probe_token" != "$action_token"
+    sha256sum "$registry" "$background" > "$HOME/native-probe.sha256"
+    /usr/bin/timeout --kill-after=2s 30s /usr/bin/gjs \
+        "$XDG_DATA_HOME/extstream-notifications/handler.js" "$action_bin/extstream" \
+        > "$HOME/native-gjs-probe.log" 2>&1 &
+    probe_pid=$!
+    ready=false
+    for ((attempt=0; attempt<10; attempt++)); do
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [True])'; then
+            ready=true
+            break
+        fi
+        kill -0 "$probe_pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    if [[ "$ready" != true ]]; then
+        cat "$HOME/native-gjs-probe.log"
+        wait "$probe_pid" || true
+        exit 1
+    fi
+    probe_status=0
+    gdbus call --session --timeout=10 --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
+        --method org.freedesktop.Application.ActivateAction update "[<'$probe_token'>]" "{}" || probe_status=$?
+    wait "$probe_pid" || probe_status=$?
+    cat "$HOME/native-gjs-probe.log"
+    if [[ -f "$HOME/native-action.log" ]]; then
+        cat "$HOME/native-action.log"
+    fi
+    test "$probe_status" = 0
+    grep -F 'Extstream: valid notification action received' "$HOME/native-gjs-probe.log"
+    grep -F 'Extstream: notification update child started' "$HOME/native-gjs-probe.log"
+    grep -F 'Notification action child started' "$HOME/native-action.log"
+    grep -F 'Expired notification action' "$HOME/native-action.log"
+    sha256sum -c "$HOME/native-probe.sha256"
+    test ! -e "$queue"
+    mv "$HOME/native-action.log" "$HOME/native-probe-child.log"
+    busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+        python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'
+    echo "Direct handler probe refused unknown token and exited; testing real D-Bus activation"
+
+    gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
+        --method org.freedesktop.Application.ActivateAction update "[<'$action_token'>]" "{}"
+    ready=false
+    for ((attempt=0; attempt<90; attempt++)); do
+        if test -f "$queue/metadata.json" &&
+            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+                python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    if [[ -f "$HOME/native-action.log" ]]; then
+        cat "$HOME/native-action.log"
+    else
+        echo "Notification action child did not create its diagnostic log"
+    fi
+    test "$ready" = true
+    grep -F 'Notification action child started' "$HOME/native-action.log"
+    ln -sfn "$HOME/extstream" "$action_bin/extstream"
+    cmp "$HOME/native-action-service.original" "$service_descriptor"
+    sha256sum -c "$HOME/native-history.sha256"
+    python3 - "$registry" "$background" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state["sources"][0]["release_tag"] == "v0.1.0"
+assert len(state["deliveries"]) == 1
+assert state["deliveries"][0]["target"]["release_tag"] != "v0.1.0"
+assert not json.load(open(sys.argv[2])).get("actions")
+PY
+    if live_extstream notification-update "$action_token"; then
+        echo "Unexpected replay of consumed notification action"
+        exit 1
+    fi
+    "$HOME/extstream" update "$local_update"
+    echo "Valid notification action delivered exact release; replay refused"
+    mv "$queue" "$HOME/native-notify-delivered"
+
+    # Reset only the disposable registry to the same verified old baseline.
+    # The timer, generated unit and production CLI now exercise auto mode.
+    cp "$HOME/native-historical-registry.json" "$registry"
+    live_extstream background-reset
+    printf 'y\n' | live_extstream mode "$local_update" auto
+    units="$XDG_CONFIG_HOME/systemd/user"
+    mkdir "$units/extstream-check.service.d" "$units/extstream-check.timer.d"
+    printf 'EXTSTREAM_GITHUB_TOKEN=%s\n' "$(cat "$HOME/.extstream-ci-token")" > "$HOME/native-auto-credential"
+    chmod 0600 "$HOME/native-auto-credential"
+    cat > "$units/extstream-check.service.d/ci.conf" <<UNIT
+[Service]
+EnvironmentFile=$HOME/native-auto-credential
+StandardOutput=append:$HOME/native-auto.log
+StandardError=append:$HOME/native-auto.log
+UNIT
+    cat > "$units/extstream-check.timer.d/ci.conf" <<'UNIT'
+[Timer]
+OnStartupSec=
+OnCalendar=
+OnActiveSec=1s
+RandomizedDelaySec=0
+AccuracySec=1s
+UNIT
+    systemctl --user daemon-reload
+    systemctl --user start extstream-check.timer
+    ready=false
+    for ((attempt=0; attempt<90; attempt++)); do
+        if test -f "$queue/metadata.json" &&
+            test "$(systemctl --user show extstream-check.service -p ActiveState --value)" = inactive; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    systemctl --user stop extstream-check.timer
+    cat "$HOME/native-auto.log"
+    test "$ready" = true
+    test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+    sha256sum -c "$HOME/native-history.sha256"
+    python3 - "$registry" "$background" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state["sources"][0]["release_tag"] == "v0.1.0"
+assert len(state["deliveries"]) == 1
+assert state["deliveries"][0]["target"]["release_tag"] != "v0.1.0"
+assert not json.load(open(sys.argv[2])).get("actions")
+PY
+    diff -r "$HOME/native-notify-delivered" "$queue"
+    echo "Timer automatically delivered same verified package without notification approval"
+    mv "$queue" "$HOME/native-auto-delivered"
+    mv "$installed" "$HOME/native-historical-preserved"
+    mv "$HOME/native-latest-saved" "$installed"
+    cp "$HOME/native-original-registry.json" "$registry"
+    live_extstream background-reset
+    rm "$HOME/native-auto-credential" "$units/extstream-check.service.d/ci.conf" \
+        "$units/extstream-check.timer.d/ci.conf" "$HOME/extstream-action-ci"
+    rmdir "$units/extstream-check.service.d" "$units/extstream-check.timer.d"
+    rm "$XDG_CONFIG_HOME/systemd/user/extstream-check.service" "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer" \
+        "$XDG_DATA_HOME/applications/$app_id.desktop" "$XDG_DATA_HOME/dbus-1/services/$app_id.service" \
+        "$XDG_DATA_HOME/extstream-notifications/handler.js"
+    systemctl --user daemon-reload
+    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.ReloadConfig
+    echo "Production update setup and on-demand action handler registration passed"
+    "$HOME/extstream" mode "$local_update" auto <<< n
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
+    printf 'y\n' | live_extstream mode "$local_update" auto
+    "$HOME/extstream" list | grep -F 'Update mode: auto'
+    "$HOME/extstream" mode "$local_update" notify
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
     "$HOME/extstream" doctor "$local_update" > "$HOME/native-url-doctor.txt" 2>&1 || true
     cat "$HOME/native-url-doctor.txt"
     grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/native-url-doctor.txt"
@@ -289,7 +603,8 @@ PY
     test "$(stat -c %a "$fixture/assets/data")" = 600
     test "$(stat -c %a "$fixture/assets/executable")" = 700
     test -d "$fixture/assets/empty"
-    EXTSTREAM_NATIVE_DELIVERY_PHASE=after "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=after \
+        "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-enabled-after.txt"
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     ready=false

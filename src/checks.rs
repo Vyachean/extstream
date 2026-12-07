@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 
-use extstream::source::ExtensionUuid;
+use extstream::source::{ExtensionUuid, Sha256Digest};
 use extstream::state::{Registry, Source};
 use extstream::{background, github, gnome};
 
@@ -102,18 +102,64 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
+    let records = registry.pending_deliveries()?;
+    let reconciliations = state.reconciliation_batch(&records);
+    let reconciled = !reconciliations.is_empty();
+    for record in reconciliations {
+        if let Err(error) = super::update::report_pending(&registry, &record, false) {
+            eprintln!("{}: {error}", record.before.uuid);
+        }
+    }
+    let waiting = registry.pending_deliveries()?;
     let sources = registry.list()?;
     let pruned = state.prune(&sources);
-    let due = state.due(&sources, unix_now()?, interval_hours)?;
+    let mut due = state.due(&sources, unix_now()?, interval_hours)?;
+    due.retain(|source| {
+        !waiting
+            .iter()
+            .any(|record| record.before.uuid == source.uuid)
+    });
     if due.is_empty() && !sources.is_empty() {
-        if pruned {
+        if pruned || reconciled {
             session.save(&state)?;
         }
         println!("No background checks due or checks deferred; no network requests.");
         return Ok(());
     }
     let mut checker = github::Checker::background();
-    let batch = background::check_batch(&due, state.cursor(), |source| checker.check(source));
+    let batch = background::check_batch(&due, state.cursor(), |source| {
+        let mut result = checker.check(source)?;
+        if result.status == github::CheckStatus::NewerTag
+            && registry.automatic_updates(&source.uuid).map_err(|_| {
+                github::DiscoveryError::Invalid("Cannot read automatic delivery permission")
+            })?
+        {
+            let (Some(tag), Some(asset)) = (&result.latest_tag, result.candidate_asset) else {
+                return Err(github::DiscoveryError::Invalid(
+                    "Missing exact candidate identity",
+                ));
+            };
+            if let Err(error) =
+                super::update::automatic_candidate(&registry, source, tag, asset, &mut checker)
+            {
+                return match error.downcast::<github::DiscoveryError>() {
+                    Ok(error) => Err(*error),
+                    Err(error) => {
+                        eprintln!("{}: {error}", source.uuid);
+                        Err(github::DiscoveryError::Invalid(
+                            "Automatic delivery blocked; inspect update or doctor",
+                        ))
+                    }
+                };
+            }
+            // Delivery is complete; do not send a notification asking for
+            // approval or mark the target as installed. The pending record
+            // remains authoritative until GNOME ingestion is observed.
+            result.status = github::CheckStatus::Unchanged;
+            result.candidate_asset = None;
+        }
+        Ok(result)
+    });
     let failures = batch
         .results
         .iter()
@@ -150,14 +196,85 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         for candidate in &pending {
             println!("New candidate: {} {:?}", candidate.uuid, candidate.tag);
         }
-        gnome::notify_candidates(pending.len())?;
-        println!("Desktop notification service acknowledged the candidate summary.");
-        state.acknowledge(&pending);
+        let mut remaining = pending.clone();
+        let mut informational = Vec::new();
+        for candidate in pending {
+            let source = sources
+                .iter()
+                .find(|source| source.uuid == candidate.uuid)
+                .ok_or("Notification source disappeared")?;
+            if source
+                .installed
+                .as_ref()
+                .is_some_and(|installed| installed.asset == Some(source.accepted_asset))
+                && !registry.automatic_updates(&source.uuid)?
+            {
+                // Persist the exact action before showing it. Preserve retry
+                // state until the native notification call succeeds.
+                let action = state.prepare_action(source, &candidate)?;
+                let mut retry = state.clone();
+                retry.defer_notification(&remaining, now);
+                session.save(&retry)?;
+                gnome::notify_update(&source.uuid, &candidate.tag, action.token)?;
+                state.acknowledge(std::slice::from_ref(&candidate));
+                remaining.retain(|item| item.uuid != candidate.uuid);
+                // Persist each acknowledgement without losing retry eligibility
+                // for any later item in this batch.
+                let mut retry = state.clone();
+                if !remaining.is_empty() {
+                    retry.defer_notification(&remaining, now);
+                }
+                session.save(&retry)?;
+            } else {
+                informational.push(candidate);
+            }
+        }
+        if !informational.is_empty() {
+            let mut retry = state.clone();
+            retry.defer_notification(&remaining, now);
+            session.save(&retry)?;
+            gnome::notify_candidates(informational.len())?;
+            println!("Desktop notification service acknowledged the candidate summary.");
+            state.acknowledge(&informational);
+        }
         session.save(&state)?;
     }
     if failures != 0 {
         return Err("Background check incomplete; inspect the reported errors".into());
     }
+    Ok(())
+}
+
+/// Called by the on-demand desktop action handler, never by a timer.
+pub(super) fn notification_update(token: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let token: Sha256Digest = parse(token).ok_or("Invalid notification action")?;
+    let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    let action = state
+        .action(token)
+        .cloned()
+        .ok_or("Expired notification action")?;
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == action.uuid)
+        .ok_or("Notification source removed")?;
+    if registry.automatic_updates(&source.uuid)?
+        || registry.pending_delivery(&source.uuid)?.is_some()
+    {
+        return Err("Notification is no longer applicable".into());
+    }
+    let mut checker = github::Checker::background();
+    let result = checker.check(&source)?;
+    if !action.matches(&source, &result)? {
+        state.revoke_action(&source.uuid);
+        session.save(&state)?;
+        return Err("Notification is stale; check for a new update".into());
+    }
+    super::update::notification_candidate(&registry, &source, &result, &mut checker)?;
+    state.revoke_action(&source.uuid);
+    session.save(&state)?;
     Ok(())
 }
 

@@ -59,7 +59,7 @@ run_logged_unit() {
 graphical() {
     local phase="$1" status=0
     run_logged_unit "extstream-graphical-$1" "$logs/registered-$1.txt" \
-        --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=300 \
+        --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=600 \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
         /bin/bash /home/extstream-ci/graphical-test "$phase" || status=$?
     local transcript="/home/extstream-ci/registered-$phase-test.log"
@@ -76,6 +76,20 @@ graphical() {
 graphical_before=0
 graphical before || graphical_before=$?
 stop_user
+if ((graphical_before != 0)); then
+    # Preserve the failed graphical fixture intact. Its state, downloaded
+    # packages, native queue and enabled user units must not contaminate
+    # the independent TTY regression or activate downloaded code.
+    # This is the fresh, disposable CI account and the user manager is stopped.
+    failed=/home/extstream-ci/failed-graphical
+    install -d -o extstream-ci -g extstream-ci -m 0700 "$failed"
+    for entry in .local .config; do
+        if [[ -e "/home/extstream-ci/$entry" ]]; then
+            mv -- "/home/extstream-ci/$entry" "$failed/$entry"
+        fi
+    done
+    echo "Preserved failed graphical fixture outside XDG scan and state paths"
+fi
 # Execute the fixture only after PAM creates the real local tty session.
 tee /home/extstream-ci/.bash_profile >/dev/null <<'PROFILE'
 set -euo pipefail

@@ -14,7 +14,9 @@ use extstream::{background, github, package};
 mod checks;
 mod diagnostics;
 mod mutation;
+mod setup;
 mod tracking;
+mod update;
 
 use checks::{background_check, background_reset, check_sources};
 use diagnostics::{catalog_status, doctor};
@@ -32,13 +34,16 @@ Usage:
   extstream add <GITHUB_URL> [GNOME_MAJOR]
   extstream adopt <UUID>
   extstream install <GITHUB_URL | UUID> [--dry-run]
-  extstream update <UUID> [--dry-run]
+  extstream update [UUID] [--dry-run]
   extstream rollback <UUID> [--dry-run]
   extstream recover [--dry-run | --abort]
+  extstream recover-delivery UUID --abort
   extstream list
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream check [UUID | --from UUID]
+  extstream mode <UUID> <notify | auto>
+  extstream setup
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
   extstream catalog-status <UUID>
@@ -46,7 +51,7 @@ Usage:
   extstream remove <UUID> [--backup-moved]
   extstream --version
 
-Install by URL supports fresh installation in GNOME Wayland. UUID install/update/rollback/recover require an offline host tty. All writes require explicit consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
+Install by URL supports fresh installation in GNOME Wayland. Updates support GNOME 51 Wayland native delivery. Legacy UUID install/rollback/recover and recover-delivery require an offline host tty. Updates require manual, exact notification, or explicit per-source automatic consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
 verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 fn main() -> ExitCode {
@@ -74,6 +79,9 @@ fn main() -> ExitCode {
         [command, option, uuid] if command == "check" && option == "--from" => {
             run(check_sources(None, Some(uuid)))
         }
+        [command, uuid, value] if command == "mode" && (value == "notify" || value == "auto") => {
+            run(tracking::automatic_updates(uuid, value == "auto"))
+        }
         [arg] if arg == "background-check" => {
             run(background_check(background::DEFAULT_INTERVAL_HOURS))
         }
@@ -86,6 +94,10 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
+        [arg] if arg == "setup" => run(setup::configure(true)),
+        [command, token] if command == "notification-update" => {
+            run(checks::notification_update(token))
+        }
         [command, uuid] if command == "check" => run(check_sources(Some(uuid), None)),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),
@@ -112,6 +124,20 @@ fn main() -> ExitCode {
         {
             run(install_url(url, false))
         }
+        [arg] if arg == "update" => run(update::update_sources(None, false)),
+        [command, option] if command == "update" && option == "--dry-run" => {
+            run(update::update_sources(None, true))
+        }
+        [command, uuid, option]
+            if command == "update"
+                && option == "--dry-run"
+                && extstream::gnome::shell_version().is_ok() =>
+        {
+            run(update::update_sources(Some(uuid), true))
+        }
+        [command, uuid] if command == "update" && extstream::gnome::shell_version().is_ok() => {
+            run(update::update_sources(Some(uuid), false))
+        }
         [command, uuid, option]
             if (command == "install" || command == "update") && option == "--dry-run" =>
         {
@@ -131,6 +157,9 @@ fn main() -> ExitCode {
             run(recover_source(RecoveryMode::Abort))
         }
         [command] if command == "recover" => run(recover_source(RecoveryMode::Resume)),
+        [command, uuid, option] if command == "recover-delivery" && option == "--abort" => {
+            run(update::abandon_delivery(uuid))
+        }
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
         [arg] if arg == "--version" => {

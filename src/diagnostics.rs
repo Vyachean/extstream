@@ -80,6 +80,50 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
     }
     if let Some(uuid) = uuid {
         let paths = gnome::ExtensionPaths::resolve(&uuid)?;
+        let native = Registry::open_default().and_then(|registry| registry.pending_delivery(&uuid));
+        match &native {
+            Ok(Some(record)) => {
+                println!("Recorded native update: {:?}", record.target.release_tag);
+                let observation = paths
+                    .bookkeeping_layout(&uuid)
+                    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                    .and_then(|layout| {
+                        layout.check_workspace(&uuid)?;
+                        extstream::delivery::status(&layout, record)
+                    });
+                match observation {
+                    Ok(extstream::delivery::DeliveryStatus::Prepared) => {
+                        println!(
+                            "Native delivery: prepared; run extstream update {uuid} to review and resume."
+                        );
+                        incomplete = true;
+                    }
+                    Ok(extstream::delivery::DeliveryStatus::Pending) => {
+                        println!("Native delivery: pending GNOME startup.");
+                    }
+                    Ok(extstream::delivery::DeliveryStatus::Applied) => {
+                        println!(
+                            "Native delivery: observed on disk; run extstream update {uuid} to reconcile."
+                        );
+                    }
+                    Ok(extstream::delivery::DeliveryStatus::Conflict) => {
+                        println!(
+                            "Native delivery: conflict; preserve installed, pending and staged files."
+                        );
+                        incomplete = true;
+                    }
+                    Err(error) => {
+                        println!("Native delivery: unknown ({error})");
+                        incomplete = true;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                println!("Native delivery record: unknown ({error})");
+                incomplete = true;
+            }
+        }
         for (label, path) in std::iter::once(("User extension", &paths.user))
             .chain(paths.system.iter().map(|path| ("System extension", path)))
             .chain(paths.pending.iter().map(|path| ("Pending update", path)))
@@ -87,7 +131,10 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
             match gnome::presence(path) {
                 Ok(presence) => {
                     println!("{label}: {path:?}: {presence}");
-                    if label != "User extension" && presence != gnome::Presence::Missing {
+                    if label != "User extension"
+                        && presence != gnome::Presence::Missing
+                        && !(label == "Pending update" && matches!(&native, Ok(Some(_))))
+                    {
                         println!("  Conflict: {label} path exists");
                     }
                     if presence == gnome::Presence::Unexpected {
@@ -123,7 +170,7 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
                     incomplete = true;
                 } else {
                     match staging_nonempty(&staging) {
-                        Ok(true) if matches!(&pending, Ok(None)) => {
+                        Ok(true) if matches!(&pending, Ok(None)) && matches!(&native, Ok(None)) => {
                             println!(
                                 "Orphan staging: stop other Extstream operations, inspect and preserve it; move the intact directory outside all GNOME scan roots and managed workspace before retrying."
                             );

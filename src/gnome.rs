@@ -10,12 +10,14 @@ pub use catalog::{CatalogError, CatalogStatus, catalog_status};
 pub use filesystem::{
     ExtensionPaths, InstallationLayout, InstalledMetadata, InstalledStatus, Presence,
     adoption_snapshot, check_ownership, installed_metadata, installed_status, presence,
+    setup_directory,
 };
 pub(crate) use filesystem::{check_state_directory, registry_directory};
 pub use session::{
-    RunningExtension, graphical_major, notify_candidates, offline_major, offline_session_candidate,
-    running_extension, running_uuids, session_types, shell_processes_present,
-    shell_services_present, shell_version, stable_major,
+    RunningExtension, UPDATE_APP, graphical_major, native_update_policy,
+    notification_handler_available, notify_candidates, notify_update, offline_major,
+    offline_session_candidate, reload_notification_registration, running_extension, running_uuids,
+    session_types, shell_processes_present, shell_services_present, shell_version, stable_major,
 };
 
 #[derive(Debug)]

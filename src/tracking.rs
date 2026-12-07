@@ -300,10 +300,71 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
                 format_installed_identity(Some(installed))
             );
         }
+        println!(
+            "  Update mode: {}",
+            if registry.automatic_updates(&source.uuid)? {
+                "auto"
+            } else {
+                "notify"
+            }
+        );
+        if let Some(delivery) = registry.pending_delivery(&source.uuid)? {
+            println!(
+                "  Recorded native delivery: {:?}; use update to reconcile.",
+                delivery.target.release_tag
+            );
+        }
         if let Some(previous) = &source.previous {
             println!("  Previous: {}", format_installed_identity(Some(previous)));
         }
     }
+    Ok(())
+}
+
+pub(super) fn automatic_updates(
+    uuid: &OsStr,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let registry = Registry::open_default_write()?;
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered")?;
+    if enabled {
+        println!("{}: {}", source.uuid, source.repository.url);
+        println!(
+            "Authorize future verified compatible stable updates from this repository without further prompts."
+        );
+        println!(
+            "Extensions run user code. Native GNOME ingestion is not transactional; no new rollback backup is created."
+        );
+        if !prompt("Allow automatic update delivery? [y/N] ")?.eq_ignore_ascii_case("y") {
+            println!("Cancelled; permission unchanged.");
+            return Ok(());
+        }
+        github::recheck_registered_identity(&source)?;
+        require_catalog_absence(&source.uuid)?;
+        let paths = gnome::ExtensionPaths::resolve(&uuid)?;
+        let layout = paths.bookkeeping_layout(&uuid)?;
+        if gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?
+            != gnome::InstalledStatus::Matches
+        {
+            return Err("Installed files do not match the recorded source; inspect doctor".into());
+        }
+    }
+    registry.recheck_tracking_directory()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    if state.revoke_action(&uuid) {
+        session.save(&state)?;
+    }
+    registry.set_automatic_updates(&source, enabled)?;
+    println!(
+        "{uuid}: update mode {}.",
+        if enabled { "auto" } else { "notify" }
+    );
     Ok(())
 }
 
@@ -313,6 +374,11 @@ pub(super) fn remove_source(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
     let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    let mut state = session.load()?;
+    if state.revoke_action(&uuid) {
+        session.save(&state)?;
+    }
     if backup_moved {
         registry.remove_after_backup_moved(&uuid)?;
     } else {

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::source::ExtensionUuid;
+use crate::source::{ExtensionUuid, Sha256Digest};
 
 use super::DiagnosticError;
 
@@ -17,6 +17,7 @@ const SHELL: &str = "org.gnome.Shell";
 const SHELL_PATH: &str = "/org/gnome/Shell";
 const EXTENSIONS: &str = "org.gnome.Shell.Extensions";
 const MAX_BUS_REPLY: u64 = 2 * 1024 * 1024;
+pub const UPDATE_APP: &str = "io.github.Vyachean.Extstream";
 
 fn invalid_reply() -> DiagnosticError {
     DiagnosticError("Unexpected GNOME D-Bus response")
@@ -143,6 +144,104 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
     {
         return Err(DiagnosticError(
             "Invalid desktop notification acknowledgement",
+        ));
+    }
+    Ok(())
+}
+
+/// Confirm the user bus knows the on-demand handler. Newly created
+/// service directories may not have been watched when the bus started.
+pub fn notification_handler_available() -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListActivatableNames",
+        &[],
+    )?;
+    let names = single_reply(&reply, "as")?
+        .as_array()
+        .ok_or_else(invalid_reply)?;
+    if !names.iter().any(|name| name.as_str() == Some(UPDATE_APP)) {
+        return Err(DiagnosticError(
+            "Update notification handler is not registered; run extstream setup",
+        ));
+    }
+    Ok(())
+}
+
+pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    let status = Command::new("/usr/bin/busctl")
+        .args([
+            "--user",
+            "--timeout=5s",
+            "--auto-start=no",
+            "--allow-interactive-authorization=no",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ReloadConfig",
+        ])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| DiagnosticError("Cannot refresh user D-Bus service registration"))?;
+    if !status.success() {
+        return Err(DiagnosticError("User D-Bus service reload failed"));
+    }
+    notification_handler_available()
+}
+
+/// GNOME GTK notifications support app.* actions that activate a desktop
+/// application after this short-lived checking process has exited.
+pub fn notify_update(
+    uuid: &ExtensionUuid,
+    tag: &str,
+    token: Sha256Digest,
+) -> Result<(), DiagnosticError> {
+    notification_handler_available()?;
+    if tag.is_empty()
+        || tag.len() > 64
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'v' | b'.'))
+    {
+        return Err(DiagnosticError("Invalid notification version tag"));
+    }
+    let notification = format!(
+        "{{'title': <'Extension update available'>, 'body': <'{uuid}: {tag}. GNOME applies delivered files without a new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
+    );
+    let output = Command::new("/usr/bin/timeout")
+        .args([
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/gdbus",
+            "call",
+            "--session",
+            "--dest",
+            "org.gtk.Notifications",
+            "--object-path",
+            "/org/gtk/Notifications",
+            "--method",
+            "org.gtk.Notifications.AddNotification",
+            UPDATE_APP,
+            uuid.as_str(),
+            &notification,
+        ])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| DiagnosticError("Cannot send update notification"))?;
+    if !output.status.success() || output.stdout != b"()\n" {
+        return Err(DiagnosticError(
+            "Actionable GNOME notification not accepted; inspect setup",
         ));
     }
     Ok(())
@@ -480,6 +579,54 @@ pub fn graphical_major() -> Result<u32, DiagnosticError> {
         ));
     }
     Ok(major)
+}
+
+/// Check GNOME 51's native ingestion prerequisites. A desktop file is a
+/// conservative observation, not proof of Shell's internal application lookup.
+pub fn native_update_policy() -> Result<(), DiagnosticError> {
+    let output = Command::new("/usr/bin/timeout")
+        .args([
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/gsettings",
+            "get",
+            "org.gnome.shell",
+            "allow-extension-installation",
+        ])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| DiagnosticError("Cannot inspect GNOME installation policy"))?;
+    if !output.status.success() || output.stdout != b"true\n" {
+        return Err(DiagnosticError(
+            "GNOME extension installation is not allowed",
+        ));
+    }
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|path| PathBuf::from(path).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or(DiagnosticError("No XDG data home"))?;
+    let system = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    if !std::iter::once(data)
+        .chain(std::env::split_paths(&system))
+        .any(|root| {
+            [
+                "org.gnome.Extensions.desktop",
+                "com.mattjakeman.ExtensionManager.desktop",
+            ]
+            .iter()
+            .any(|name| root.join("applications").join(name).is_file())
+        })
+    {
+        return Err(DiagnosticError(
+            "GNOME Extensions or Extension Manager is required for native updates",
+        ));
+    }
+    Ok(())
 }
 
 fn local_tty_session() -> Result<bool, DiagnosticError> {

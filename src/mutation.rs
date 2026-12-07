@@ -33,6 +33,9 @@ pub(super) fn install_source(
     } else {
         Registry::open_default_write()?
     };
+    if registry.pending_delivery(&uuid)?.is_some() {
+        return Err("Native delivery pending; reconcile with update first".into());
+    }
     if registry.pending_intent()?.is_some() {
         return Err("Pending transaction; inspect doctor before proceeding".into());
     }
@@ -255,7 +258,10 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     let status = gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())?;
     match status {
         gnome::InstalledStatus::Matches => {
-            println!("Already managed: {uuid}. Use check to look for updates.");
+            println!("Already managed: {uuid}. Use update to look for updates.");
+            if graphical && !dry_run {
+                super::setup::configure(false)?;
+            }
             return Ok(());
         }
         gnome::InstalledStatus::Unmanaged if graphical => {
@@ -284,6 +290,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             println!(
                 "Existing files adopted for tracking; no extension files or settings changed."
             );
+            println!("Use extstream update to establish a verified installed release.");
             return Ok(());
         }
         gnome::InstalledStatus::Absent => {}
@@ -300,12 +307,21 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
-    if !prompt("Trust this source and install the verified extension? [y/N] ")?
-        .eq_ignore_ascii_case("y")
+    println!("Choose how to receive future verified compatible stable updates.");
+    println!("  y: notify (default), approve each update from a desktop notification");
+    println!("  a: auto, authorize unattended delivery from this exact source");
+    println!("GNOME applies updates without a new Extstream rollback backup.");
+    let automatic = match prompt("Trust this source and install? [y/a/N] ")?
+        .to_ascii_lowercase()
+        .as_str()
     {
-        println!("Cancelled; no source or extension files changed.");
-        return Ok(());
-    }
+        "y" => false,
+        "a" => true,
+        _ => {
+            println!("Cancelled; no source or extension files changed.");
+            return Ok(());
+        }
+    };
     github::recheck_registered(source, verified.notes.as_deref())?;
     if graphical {
         authorize_fresh(uuid, &layout, major)?;
@@ -327,10 +343,36 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         &layout,
         major,
         graphical,
-    )
+    )?;
+    let installed = registry
+        .list()?
+        .into_iter()
+        .find(|entry| entry.uuid == *uuid)
+        .ok_or("Installed source disappeared; review permission")?;
+    if installed.repository != source.repository
+        || installed.asset_name != source.asset_name
+        || installed.release_tag != source.release_tag
+        || installed.accepted_asset != source.accepted_asset
+        || installed.installed.as_ref().is_none_or(|entry| {
+            entry.path != layout.destination || entry.asset != Some(source.accepted_asset)
+        })
+    {
+        return Err("Installed source changed; review automatic permission".into());
+    }
+    registry.recheck_tracking_directory()?;
+    registry.set_automatic_updates(&installed, automatic)?;
+    println!(
+        "Update mode: {}.",
+        if automatic { "auto" } else { "notify" }
+    );
+    if graphical && let Err(error) = super::setup::configure(false) {
+        eprintln!("Extension delivered, but update scheduling is not configured: {error}");
+        eprintln!("Run extstream setup to complete scheduling.");
+    }
+    Ok(())
 }
 
-fn print_release_notes(notes: Option<&str>) {
+pub(super) fn print_release_notes(notes: Option<&str>) {
     let Some(notes) = notes.filter(|notes| !notes.trim().is_empty()) else {
         println!("No release notes supplied.");
         return;
@@ -357,6 +399,9 @@ pub(super) fn rollback_source(
     } else {
         Registry::open_default_write()?
     };
+    if registry.pending_delivery(&uuid)?.is_some() {
+        return Err("Native delivery pending; reconcile with update first".into());
+    }
     if registry.pending_intent()?.is_some() {
         return Err("Pending transaction; inspect recover --dry-run".into());
     }

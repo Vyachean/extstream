@@ -99,6 +99,35 @@ fn roundtrip_and_remove_preserve_other_sources() {
 }
 
 #[test]
+fn automatic_permission_is_explicit_local_and_revoked_on_remove() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let original = source("one@example.org");
+    registry.add(original.clone()).unwrap();
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+    assert!(registry.set_automatic_updates(&original, true).is_err());
+    let identity = InstalledIdentity {
+        path: temp.0.join(original.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([7; 32]),
+        asset: None,
+    };
+    registry.adopt(&original, identity).unwrap();
+    let adopted = registry.list().unwrap().pop().unwrap();
+    assert!(registry.set_automatic_updates(&original, true).is_err());
+    registry.set_automatic_updates(&adopted, true).unwrap();
+    assert!(registry.automatic_updates(&original.uuid).unwrap());
+    let exported = extstream::state::PortableConfig::from_sources(std::slice::from_ref(&adopted));
+    let bytes = exported.encode().unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains("automatic"));
+    registry.set_automatic_updates(&adopted, false).unwrap();
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+    registry.set_automatic_updates(&adopted, true).unwrap();
+    registry.remove(&original.uuid).unwrap();
+    registry.add(original.clone()).unwrap();
+    assert!(!registry.automatic_updates(&original.uuid).unwrap());
+}
+
+#[test]
 fn duplicate_registration_does_not_replace_pin() {
     let temp = Temp::new();
     let registry = temp.registry();
@@ -579,6 +608,144 @@ fn refuses_transaction_if_final_registry_would_exceed_size_limit() {
     assert!(!destination.exists());
     assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
     assert_eq!(fs::read(temp.state()).unwrap(), original);
+}
+
+#[test]
+fn notification_action_is_bound_to_installed_source_and_candidate() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let mut tracked = source("one@example.org");
+    tracked.installed = Some(InstalledIdentity {
+        path: "/home/local/extensions/one@example.org".into(),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    let sources = [tracked.clone()];
+    let mut asset = tracked.accepted_asset;
+    asset.release_id = 10.try_into().unwrap();
+    asset.asset_id = 11.try_into().unwrap();
+    let candidate = || CheckResult {
+        status: CheckStatus::NewerTag,
+        latest_tag: Some("v2".into()),
+        candidate_asset: Some(asset),
+    };
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| Ok(candidate()));
+    let pending = state.observe(&sources, &batch).unwrap();
+    let first = state.prepare_action(&tracked, &pending[0]).unwrap();
+    assert!(first.matches(&tracked, &candidate()).unwrap());
+
+    let mut changed = candidate();
+    changed.latest_tag = Some("v3".into());
+    assert!(!first.matches(&tracked, &changed).unwrap());
+    changed = candidate();
+    changed.candidate_asset.as_mut().unwrap().digest = Sha256Digest::from_bytes([9; 32]);
+    assert!(!first.matches(&tracked, &changed).unwrap());
+    let mut changed_source = tracked.clone();
+    changed_source.installed.as_mut().unwrap().fingerprint = Sha256Digest::from_bytes([2; 32]);
+    assert!(!first.matches(&changed_source, &candidate()).unwrap());
+    changed_source = tracked.clone();
+    changed_source.repository.owner_id = 99.try_into().unwrap();
+    assert!(!first.matches(&changed_source, &candidate()).unwrap());
+
+    let second = state.prepare_action(&tracked, &pending[0]).unwrap();
+    assert_ne!(first.token, second.token);
+    assert!(state.action(first.token).is_none());
+    assert_eq!(state.action(second.token), Some(&second));
+    state.acknowledge(&pending);
+    state.record_attempts(&sources, &batch, 100, None).unwrap();
+    assert!(state.prune(&[changed_source]));
+    assert!(state.action(second.token).is_none());
+    assert_eq!(state.due(&sources, 101, 24).unwrap(), sources);
+    assert_eq!(state.observe(&sources, &batch).unwrap().len(), 1);
+
+    let mut adopted = tracked.clone();
+    adopted.installed.as_mut().unwrap().asset = None;
+    assert!(state.prepare_action(&adopted, &pending[0]).is_err());
+}
+
+#[test]
+fn reconciliation_rotation_does_not_starve_later_sources() {
+    use extstream::background::BackgroundState;
+    use extstream::state::PendingDelivery;
+
+    let records: Vec<_> = (0..23)
+        .rev()
+        .map(|index| {
+            let before = source(&format!("{index:02}@example.org"));
+            let mut target = before.clone();
+            target.release_tag = "v2".into();
+            PendingDelivery {
+                before,
+                target,
+                candidate: Sha256Digest::from_bytes([1; 32]),
+                delivered: Sha256Digest::from_bytes([2; 32]),
+            }
+        })
+        .collect();
+    let mut state = BackgroundState::default();
+    for (start, end) in [
+        ("00@example.org", "09@example.org"),
+        ("10@example.org", "19@example.org"),
+        ("20@example.org", "06@example.org"),
+    ] {
+        let batch = state.reconciliation_batch(&records);
+        assert_eq!(batch.len(), 10);
+        assert_eq!(batch[0].before.uuid.as_str(), start);
+        assert_eq!(batch[9].before.uuid.as_str(), end);
+    }
+}
+
+#[test]
+fn background_revoke_without_action_makes_source_due() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let tracked = source("one@example.org");
+    let sources = [tracked.clone()];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: Some("v1".into()),
+            candidate_asset: None,
+        })
+    });
+    state.record_attempts(&sources, &batch, 100, None).unwrap();
+    assert!(state.due(&sources, 101, 24).unwrap().is_empty());
+    assert!(state.revoke_action(&tracked.uuid));
+    assert_eq!(state.due(&sources, 101, 24).unwrap(), sources);
+    assert!(!state.revoke_action(&tracked.uuid));
+}
+
+#[test]
+fn notification_retry_keeps_all_unsent_sources_due() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let sources = [
+        source("a@example.org"),
+        source("b@example.org"),
+        source("c@example.org"),
+    ];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |source| {
+        let mut asset = source.accepted_asset;
+        asset.release_id = 10.try_into().unwrap();
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v2".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    let pending = state.observe(&sources, &batch).unwrap();
+    state.record_attempts(&sources, &batch, 100, None).unwrap();
+    state.acknowledge(&pending[..1]);
+    let mut retry = state.clone();
+    retry.defer_notification(&pending[1..], 100);
+    assert_eq!(retry.due(&sources, 1901, 168).unwrap(), sources[1..]);
+    assert_eq!(retry.observe(&sources, &batch).unwrap().len(), 2);
 }
 
 #[test]

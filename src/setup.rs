@@ -1,0 +1,276 @@
+//! Register the existing periodic oneshot and an on-demand desktop action.
+//! Refuse unknown files rather than overwrite user configuration.
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use extstream::gnome;
+
+const APP: &str = gnome::UPDATE_APP;
+const SERVICE: &str = "extstream-check.service";
+const TIMER: &str = "extstream-check.timer";
+const HANDLER: &str = include_str!("notification-handler.js");
+
+fn xdg(key: &str, fallback: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(fallback))
+        })
+        .ok_or_else(|| "Missing absolute XDG directory".into())
+}
+
+// Use a stable executable path (e.g. Homebrew's bin symlink), not a Cellar
+// version path. Restrict generated command paths to an unambiguous alphabet
+// shared by systemd, D-Bus and desktop Exec parsers. Never invoke a shell.
+fn command_path(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
+    path.to_str()
+        .filter(|value| {
+            path.is_absolute()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        })
+        .ok_or_else(|| "Setup requires a plain absolute command path (no spaces or escapes)".into())
+}
+
+fn executable() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let current = fs::canonicalize(std::env::current_exe()?)?;
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            let candidate = directory.join("extstream");
+            if command_path(&candidate).is_ok()
+                && fs::canonicalize(&candidate).is_ok_and(|resolved| resolved == current)
+                && !candidate
+                    .components()
+                    .any(|part| part.as_os_str() == "Cellar")
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+    if current
+        .components()
+        .any(|part| part.as_os_str() == "Cellar")
+    {
+        return Err("Put the stable Homebrew bin directory on PATH before setup".into());
+    }
+    command_path(&current)?;
+    Ok(current)
+}
+
+fn inspect(path: &Path, content: &[u8]) -> Result<bool, Box<dyn std::error::Error>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+        || meta.nlink() != 1
+        || meta.len() != content.len() as u64
+    {
+        return Err(format!("Existing setup file conflicts: {}", path.display()).into());
+    }
+    let mut bytes = Vec::new();
+    file.take(content.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes != content {
+        return Err(format!("Existing setup file differs: {}", path.display()).into());
+    }
+    Ok(true)
+}
+
+/// Write a complete file outside the final name, sync, then publish.
+/// Only the exact known previous shipped service may be replaced.
+fn install_file(
+    path: &Path,
+    content: &[u8],
+    previous: Option<&[u8]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let replace = match inspect(path, content) {
+        Ok(true) => return Ok(()),
+        Ok(false) => false,
+        Err(error) => {
+            if let Some(previous) = previous
+                && inspect(path, previous)?
+            {
+                true
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    let parent = path.parent().ok_or("Missing setup file parent")?;
+    let mut nonce = [0u8; 8];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let temporary = parent.join(format!(
+        ".extstream-setup-{:016x}",
+        u64::from_ne_bytes(nonce)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        file.write_all(content)?;
+        file.sync_all()?;
+        if replace {
+            if !inspect(path, previous.ok_or("Missing old setup template")?)? {
+                return Err("Previous setup file changed".into());
+            }
+            // Same-user concurrent writers are outside the trust model.
+            fs::rename(&temporary, path)?;
+        } else {
+            nix::fcntl::renameat2(
+                nix::fcntl::AT_FDCWD,
+                &temporary,
+                nix::fcntl::AT_FDCWD,
+                path,
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+            )?;
+        }
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn systemctl(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new("/usr/bin/timeout")
+        .args(["--kill-after=1s", "15s", "/usr/bin/systemctl", "--user"])
+        .args(args)
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err("Could not configure the systemd user timer".into());
+    }
+    Ok(())
+}
+
+/// Explicit setup resumes a stopped timer. Automatic setup after installation
+/// enables only a newly created timer; do not undo an existing user's pause.
+pub(super) fn configure(explicit: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Update scheduling currently requires GNOME 51 Wayland".into());
+    }
+    for path in ["/usr/bin/gjs", "/usr/bin/gdbus", "/usr/bin/systemctl"] {
+        if !Path::new(path).is_file() {
+            return Err(format!("Required GNOME host executable missing: {path}").into());
+        }
+    }
+    let exe = executable()?;
+    let exe = command_path(&exe)?;
+    let data = xdg("XDG_DATA_HOME", ".local/share")?;
+    let config = xdg("XDG_CONFIG_HOME", ".config")?;
+    let units = gnome::setup_directory(&config, Path::new("systemd/user"))?;
+    let apps = gnome::setup_directory(&data, Path::new("applications"))?;
+    let bus = gnome::setup_directory(&data, Path::new("dbus-1/services"))?;
+    let helper =
+        gnome::setup_directory(&data, Path::new("extstream-notifications"))?.join("handler.js");
+    let handler = command_path(&helper)?;
+    let service = format!(
+        "[Unit]\nDescription=Check and deliver Extstream updates\n\n[Service]\nType=oneshot\nExecStart={exe} background-check\nTimeoutStartSec=25min\nNoNewPrivileges=yes\nUMask=0077\n"
+    );
+    let timer = include_str!("../contrib/systemd/extstream-check.timer");
+    let desktop = format!(
+        "[Desktop Entry]\nType=Application\nName=Extstream\nExec=/usr/bin/gjs {handler} {exe}\nDBusActivatable=true\nNoDisplay=true\nIcon=software-update-available\n"
+    );
+    let activation = format!("[D-BUS Service]\nName={APP}\nExec=/usr/bin/gjs {handler} {exe}\n");
+    let files = [
+        (helper.clone(), HANDLER.as_bytes()),
+        (apps.join(format!("{APP}.desktop")), desktop.as_bytes()),
+        (bus.join(format!("{APP}.service")), activation.as_bytes()),
+        (units.join(SERVICE), service.as_bytes()),
+        (units.join(TIMER), timer.as_bytes()),
+    ];
+    // Migrate only the exact v1.0 example, using the stable executable
+    // already established above. Retain custom files and drop-ins.
+    let old_service = include_str!("../contrib/systemd/extstream-check.service")
+        .replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
+    let service_path = units.join(SERVICE);
+    let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
+    for (path, content) in &files {
+        if let Err(error) = inspect(path, content)
+            && (path != &service_path || !inspect(path, old_service.as_bytes())?)
+        {
+            return Err(error);
+        }
+    }
+    for (path, content) in &files {
+        let previous = (path == &service_path).then_some(old_service.as_bytes());
+        install_file(path, content, previous)?;
+    }
+    systemctl(&["daemon-reload"])?;
+    gnome::reload_notification_registration()?;
+    if explicit || !existing_timer {
+        systemctl(&["enable", "--now", TIMER])?;
+        println!("Periodic updates configured.");
+    } else {
+        println!("Periodic update setup already exists; timer state unchanged.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_migrates_only_known_files_and_never_overwrites_custom_content() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root =
+            std::env::temp_dir().join(format!("extstream-setup-test-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let file = root.join("extstream-check.service");
+        let old = include_str!("../contrib/systemd/extstream-check.service").as_bytes();
+        let new = b"new known service";
+        install_file(&file, old, None).unwrap();
+        install_file(&file, new, Some(old)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), new);
+        install_file(&file, new, Some(old)).unwrap();
+        fs::write(&file, b"custom user service").unwrap();
+        assert!(install_file(&file, new, Some(old)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"custom user service");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn command_paths_are_unambiguous() {
+        assert!(command_path(Path::new("/home/user/.local/bin/extstream")).is_ok());
+        for path in [
+            "relative",
+            "/tmp/a b",
+            "/tmp/a%h",
+            "/tmp/a\nb",
+            "/tmp/a;cmd",
+        ] {
+            assert!(command_path(Path::new(path)).is_err());
+        }
+    }
+}

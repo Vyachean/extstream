@@ -107,11 +107,42 @@ pub struct InstalledIdentity {
     pub asset: Option<AssetIdentity>,
 }
 
+/// An approved package for native delivery, not an installed-version claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingDelivery {
+    pub before: Source,
+    pub target: Source,
+    pub candidate: Sha256Digest,
+    pub delivered: Sha256Digest,
+}
+
+impl PendingDelivery {
+    fn valid_for(&self, source: &Source) -> bool {
+        &self.before == source
+            && source.installed.is_some()
+            && self.target.uuid == source.uuid
+            && self.target.repository == source.repository
+            && self.target.asset_name == source.asset_name
+            && self.target.installed == source.installed
+            && self.target.previous == source.previous
+            && !self.target.release_tag.is_empty()
+            && self.target.release_tag.len() <= 1024
+            && !self.target.release_tag.chars().any(char::is_control)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Data {
     version: u32,
     sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deliveries: Vec<PendingDelivery>,
+    // Local-only permission. Never exported, inherited on re-registration,
+    // or inferred from the read-only/manual consent of existing versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automatic: Vec<ExtensionUuid>,
 }
 
 impl Data {
@@ -119,6 +150,8 @@ impl Data {
         Self {
             version: SCHEMA,
             sources: Vec::new(),
+            deliveries: Vec::new(),
+            automatic: Vec::new(),
         }
     }
 
@@ -166,6 +199,20 @@ impl Data {
                 })
             }) {
                 return Err(StateError::Invalid("Invalid previous tree identity"));
+            }
+        }
+        let mut automatic = HashSet::new();
+        for uuid in &self.automatic {
+            if !automatic.insert(uuid) || !uuids.contains(uuid) {
+                return Err(StateError::Invalid("Invalid automatic update permission"));
+            }
+        }
+        let mut pending = HashSet::new();
+        for delivery in &self.deliveries {
+            if !pending.insert(&delivery.before.uuid)
+                || !self.sources.iter().any(|source| delivery.valid_for(source))
+            {
+                return Err(StateError::Invalid("Invalid or duplicate pending delivery"));
             }
         }
         Ok(())
@@ -273,6 +320,8 @@ impl PortableConfig {
         Data {
             version: SCHEMA,
             sources: self.sources.iter().map(PortableSource::proposal).collect(),
+            deliveries: Vec::new(),
+            automatic: Vec::new(),
         }
         .validate()
     }
@@ -309,6 +358,8 @@ impl PortableConfig {
         Data {
             version: SCHEMA,
             sources: combined,
+            deliveries: Vec::new(),
+            automatic: Vec::new(),
         }
         .encode()?;
         Ok(additions)
@@ -462,6 +513,15 @@ impl Registry {
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;
+        if data
+            .deliveries
+            .iter()
+            .any(|d| d.before.uuid == expected.uuid)
+        {
+            return Err(StateError::Invalid(
+                "Native delivery pending; reconcile with update first",
+            ));
+        }
         let source = data
             .sources
             .iter_mut()
@@ -497,6 +557,11 @@ impl Registry {
             .iter()
             .find(|source| &source.uuid == uuid)
             .ok_or(StateError::NotRegistered)?;
+        if data.deliveries.iter().any(|d| &d.before.uuid == uuid) {
+            return Err(StateError::Invalid(
+                "Native delivery pending; reconcile with update first",
+            ));
+        }
         if source.previous.is_some() {
             if !backup_moved {
                 return Err(StateError::Invalid(
@@ -535,10 +600,69 @@ impl Registry {
         }
         let previous = data.sources.len();
         data.sources.retain(|source| &source.uuid != uuid);
+        data.automatic.retain(|entry| entry != uuid);
         if previous == data.sources.len() {
             return Err(StateError::NotRegistered);
         }
         self.save(&data)
+    }
+
+    /// Local authorization only. A changed or removed source cannot inherit
+    /// consent, and old state with no permission list defaults to notification mode.
+    pub fn automatic_updates(&self, uuid: &ExtensionUuid) -> Result<bool, StateError> {
+        if !self.check_directory()? {
+            return Ok(false);
+        }
+        Ok(self.load()?.automatic.contains(uuid))
+    }
+
+    pub fn set_automatic_updates(
+        &self,
+        expected: &Source,
+        enabled: bool,
+    ) -> Result<(), StateError> {
+        let _lock = self.lock()?;
+        self.require_no_intent()?;
+        let mut data = self.load()?;
+        if !data.sources.iter().any(|source| source == expected) {
+            return Err(StateError::Invalid(
+                "Source changed; review permission again",
+            ));
+        }
+        if enabled && expected.installed.is_none() {
+            return Err(StateError::Invalid("Install or adopt the extension first"));
+        }
+        if data.automatic.contains(&expected.uuid) != enabled {
+            data.automatic.retain(|uuid| uuid != &expected.uuid);
+            if enabled {
+                data.automatic.push(expected.uuid.clone());
+            }
+            self.save(&data)?;
+        }
+        Ok(())
+    }
+
+    /// One bounded registry snapshot for periodic reconciliation.
+    pub fn pending_deliveries(&self) -> Result<Vec<PendingDelivery>, StateError> {
+        if !self.check_directory()? {
+            return Ok(Vec::new());
+        }
+        Ok(self.load()?.deliveries)
+    }
+
+    /// Read-only lookup; portable exports intentionally omit delivery state.
+    pub fn pending_delivery(
+        &self,
+        uuid: &ExtensionUuid,
+    ) -> Result<Option<PendingDelivery>, StateError> {
+        if !self.check_directory()? {
+            return Ok(None);
+        }
+        Ok(self
+            .load()?
+            .deliveries
+            .into_iter()
+            .find(|delivery| &delivery.before.uuid == uuid))
     }
 
     /// Hold the existing registry lock for a transaction or recovery attempt.
@@ -780,6 +904,82 @@ impl RegistryTransaction<'_> {
         self.registry.pending_intent()
     }
 
+    pub(crate) fn verify_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
+        self.registry.require_no_intent()?;
+        if self
+            .registry
+            .pending_delivery(&delivery.before.uuid)?
+            .as_ref()
+            != Some(delivery)
+        {
+            return Err(StateError::Invalid("Pending delivery changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
+        self.registry.require_no_intent()?;
+        let mut data = self.registry.load()?;
+        if !data.sources.iter().any(|source| delivery.valid_for(source))
+            || data
+                .deliveries
+                .iter()
+                .any(|d| d.before.uuid == delivery.before.uuid)
+        {
+            return Err(StateError::Invalid("Source or pending delivery changed"));
+        }
+        let mut future = delivery.target.clone();
+        if let Some(installed) = future.installed.as_mut() {
+            installed.fingerprint = delivery.candidate;
+            installed.asset = Some(future.accepted_asset);
+        }
+        let current = data
+            .sources
+            .iter_mut()
+            .find(|source| delivery.valid_for(source))
+            .ok_or(StateError::NotRegistered)?;
+        *current = future;
+        // Check future representation before exposing the package to Shell.
+        drop(data.encode()?);
+        let current = data
+            .sources
+            .iter_mut()
+            .find(|source| source.uuid == delivery.before.uuid)
+            .ok_or(StateError::NotRegistered)?;
+        *current = delivery.before.clone();
+        data.deliveries.push(delivery.clone());
+        self.registry.save(&data)
+    }
+
+    // Only the delivery coordinator may abandon an exact unapplied record.
+    // Revoke unattended permission so a failed package is not silently retried.
+    pub(crate) fn abandon_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
+        self.verify_delivery(delivery)?;
+        let mut data = self.registry.load()?;
+        data.deliveries.retain(|record| record != delivery);
+        data.automatic.retain(|uuid| uuid != &delivery.before.uuid);
+        self.registry.save(&data)
+    }
+
+    pub(crate) fn finish_delivery(
+        &self,
+        delivery: &PendingDelivery,
+        installed: InstalledIdentity,
+    ) -> Result<(), StateError> {
+        self.verify_delivery(delivery)?;
+        let mut data = self.registry.load()?;
+        let source = data
+            .sources
+            .iter_mut()
+            .find(|source| delivery.valid_for(source))
+            .ok_or(StateError::NotRegistered)?;
+        let mut target = delivery.target.clone();
+        target.installed = Some(installed);
+        *source = target;
+        data.deliveries.retain(|d| d != delivery);
+        self.registry.save(&data)
+    }
+
     pub(crate) fn current(&self, intent: &Intent) -> Result<Source, StateError> {
         let mut data = self.registry.load()?;
         Ok(Self::source(&mut data, intent)?.clone())
@@ -802,6 +1002,15 @@ impl RegistryTransaction<'_> {
     pub(crate) fn record(&self, intent: &Intent, trees: Trees) -> Result<(), StateError> {
         self.registry.require_no_intent()?;
         let mut data = self.registry.load()?;
+        if data
+            .deliveries
+            .iter()
+            .any(|d| d.before.uuid == intent.before.uuid)
+        {
+            return Err(StateError::Invalid(
+                "Native delivery pending; reconcile with update first",
+            ));
+        }
         let source = Self::source(&mut data, intent)?;
         if intent.classify(source, trees) != Recovery::NotApplied {
             return Err(StateError::Invalid("Transaction initial identity conflict"));

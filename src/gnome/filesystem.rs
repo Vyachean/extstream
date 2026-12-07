@@ -120,7 +120,15 @@ pub(crate) fn check_state_directory(directory: &Path) -> Result<(), DiagnosticEr
         std::env::var_os("HOME").as_deref(),
         std::env::var_os("XDG_DATA_DIRS").as_deref(),
     )?;
-    let base = checked_directory(&base, true)?;
+    check_outside_extension_paths(directory, &base, &system)
+}
+
+fn check_outside_extension_paths(
+    directory: &Path,
+    base: &Path,
+    system: &[PathBuf],
+) -> Result<(), DiagnosticError> {
+    let base = checked_directory(base, true)?;
     let workspace = checked_directory(&base.join("extstream"), false)?;
     if overlap(directory, &workspace) {
         return Err(DiagnosticError("State overlaps package workspace"));
@@ -233,6 +241,61 @@ pub(crate) fn registry_directory(path: &Path) -> Result<PathBuf, DiagnosticError
     let directory = checked_directory(&base.join("extstream"), false)?;
     user_directory_if_present(&directory)?;
     Ok(directory)
+}
+
+/// Create a trusted user directory for application registration or user
+/// units. Resolve aliases only at the chosen XDG base, never below it.
+pub fn setup_directory(
+    base: &Path,
+    relative: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("Invalid setup directory suffix".into());
+    }
+    let base = checked_directory(base, true)?;
+    let target = checked_directory(&base.join(relative), false)?;
+    check_state_directory(&target)?;
+    let state_base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/state"))
+        })
+        .ok_or("No absolute XDG_STATE_HOME or HOME")?;
+    if overlap(&target, &registry_directory(&state_base.join("extstream"))?) {
+        return Err("Setup directory overlaps source registry".into());
+    }
+    let mut missing = Vec::new();
+    for path in target.ancestors() {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if trusted_directory(&meta) => break,
+            Ok(_) => return Err("Untrusted setup directory".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for path in missing.into_iter().rev() {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        user_directory_if_present(path)?;
+        File::open(path)?.sync_all()?;
+        File::open(path.parent().ok_or("Missing setup directory parent")?)?.sync_all()?;
+    }
+    if checked_directory(&target, false)? != target {
+        return Err("Setup directory changed".into());
+    }
+    user_directory_if_present(&target)?;
+    Ok(target)
 }
 
 fn user_directory_if_present(path: &Path) -> Result<(), DiagnosticError> {
@@ -441,6 +504,37 @@ impl InstallationLayout {
         }
         self.check_workspace(uuid)?;
         Ok(())
+    }
+
+    pub fn pending_path(&self, uuid: &ExtensionUuid) -> Result<PathBuf, DiagnosticError> {
+        let shell = self
+            .destination
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(DiagnosticError("Missing Shell directory"))?;
+        let updates = checked_directory(&shell.join("extension-updates"), false)?;
+        user_directory_if_present(&updates)?;
+        Ok(updates.join(uuid.as_str()))
+    }
+
+    /// Create only the native queue root, not a visible partial package.
+    pub fn allocate_pending(
+        &self,
+        uuid: &ExtensionUuid,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let pending = self.pending_path(uuid)?;
+        let root = pending.parent().ok_or("Missing pending parent")?;
+        match DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        if self.pending_path(uuid)? != pending || presence(&pending)? != Presence::Missing {
+            return Err("Native pending path conflicts".into());
+        }
+        File::open(root)?.sync_all()?;
+        File::open(root.parent().ok_or("Missing Shell directory")?)?.sync_all()?;
+        Ok(pending)
     }
 
     /// Compare recorded logical paths against the same checked XDG base.
@@ -737,6 +831,22 @@ mod tests {
         assert_eq!(layout.workspace_parent, data.join("extstream"));
         assert!(!layout.workspace_parent.exists());
         assert!(!data.join("gnome-shell").exists());
+        for target in [
+            data.join("gnome-shell/extensions/test@example.org/systemd/user"),
+            data.join("extstream/applications"),
+            base.join("system/gnome-shell/extension-updates/dbus-1/services"),
+        ] {
+            assert!(check_outside_extension_paths(&target, &data, &[base.join("system")]).is_err());
+            assert!(!target.exists());
+        }
+        assert!(
+            check_outside_extension_paths(
+                &data.join("applications"),
+                &data,
+                &[base.join("system")]
+            )
+            .is_ok()
+        );
         let unsafe_dir = base.join("unsafe");
         fs::create_dir(&unsafe_dir).unwrap();
         fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
