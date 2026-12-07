@@ -127,6 +127,10 @@ cleanup() {
     wait "$shell_pid" 2>/dev/null || true
     cat "$HOME/registered-shell.log"
     if ((status != 0)); then
+        if [[ -f "$HOME/native-gjs-probe.log" ]]; then
+            printf '\n--- Direct GJS probe ---\n'
+            cat "$HOME/native-gjs-probe.log"
+        fi
         if [[ -f "$HOME/native-action.log" ]]; then
             printf '\n--- Notification action child ---\n'
             cat "$HOME/native-action.log"
@@ -407,6 +411,53 @@ SH
     # No service descriptor rewrite or activation-cache refresh is needed.
     ln -sfn "$HOME/extstream-action-ci" "$action_bin/extstream"
     cmp "$HOME/native-action-service.original" "$service_descriptor"
+
+    # First isolate the GJS action and child launch from D-Bus auto-activation.
+    # The real installed handler owns the normal user-bus application name.
+    # A syntactically valid but unknown token must reach the unmodified CLI,
+    # fail closed without network or mutation, and release the application.
+    probe_token="sha256:$(printf '%064d' 0)"
+    test "$probe_token" != "$action_token"
+    sha256sum "$registry" "$background" > "$HOME/native-probe.sha256"
+    /usr/bin/timeout --kill-after=2s 30s /usr/bin/gjs \
+        "$XDG_DATA_HOME/extstream-notifications/handler.js" "$action_bin/extstream" \
+        > "$HOME/native-gjs-probe.log" 2>&1 &
+    probe_pid=$!
+    ready=false
+    for ((attempt=0; attempt<10; attempt++)); do
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus NameHasOwner s "$app_id" |
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [True])'; then
+            ready=true
+            break
+        fi
+        kill -0 "$probe_pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    if [[ "$ready" != true ]]; then
+        cat "$HOME/native-gjs-probe.log"
+        wait "$probe_pid" || true
+        exit 1
+    fi
+    probe_status=0
+    gdbus call --session --timeout=10 --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
+        --method org.freedesktop.Application.ActivateAction update "[<'$probe_token'>]" "{}" || probe_status=$?
+    wait "$probe_pid" || probe_status=$?
+    cat "$HOME/native-gjs-probe.log"
+    if [[ -f "$HOME/native-action.log" ]]; then
+        cat "$HOME/native-action.log"
+    fi
+    test "$probe_status" = 0
+    grep -F 'Extstream: valid notification action received' "$HOME/native-gjs-probe.log"
+    grep -F 'Extstream: notification update child started' "$HOME/native-gjs-probe.log"
+    grep -F 'Notification action child started' "$HOME/native-action.log"
+    grep -F 'Expired notification action' "$HOME/native-action.log"
+    sha256sum -c "$HOME/native-probe.sha256"
+    test ! -e "$queue"
+    mv "$HOME/native-action.log" "$HOME/native-probe-child.log"
+    busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus NameHasOwner s "$app_id" |
+        python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'
+    echo "Direct handler probe refused unknown token and exited; testing real D-Bus activation"
+
     gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
         --method org.freedesktop.Application.ActivateAction update "[<'$action_token'>]" "{}"
     ready=false
