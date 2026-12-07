@@ -354,3 +354,8 @@ CI 47812657616 still failed in the valid D-Bus action path with an unchanged ser
 ### GNOME CI follow-up after 833e142
 
 CI 47815033138 passed nine jobs and native preparation 47815033162 succeeded. The direct diagnostic probe never reached its action: the two new NameHasOwner commands omitted the org.freedesktop.DBus interface, yielding "Invalid interface name: NameHasOwner" and downstream JSON parsing errors. Both commands now use the same complete method signature as the existing working polls; all NameHasOwner calls in the fixture were checked. Both TTY tests still passed. The original delivery failure remains unresolved until the corrected probe and real activation succeed.
+
+
+### Confirmed notification launch defect after a4dd69f
+
+The second attempt of CI 47825080804 (GNOME job 146655422993) established the immediate root cause. The direct installed GJS handler received a correctly shaped token and spawned GNU timeout, but timeout rejected the duration "25min" and exited 125 before invoking Extstream. Use the valid GNU duration "25m" (the same 25-minute limit); systemd's independently parsed TimeoutStartSec=25min is unchanged. Keep the unknown-token regression probe and the real D-Bus delivery and automatic timer acceptance checks. Full final-head CI and native release preparation must pass before merging. This fixes the observed launch failure, not proof of successful end-to-end delivery.

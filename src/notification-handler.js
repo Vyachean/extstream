@@ -31,7 +31,7 @@ update.connect('activate', (_action, parameter) => {
     app.hold();
     try {
         const child = Gio.Subprocess.new(
-            ['/usr/bin/timeout', '--kill-after=5s', '25min', executable,
+            ['/usr/bin/timeout', '--kill-after=5s', '25m', executable,
                 'notification-update', token],
             Gio.SubprocessFlags.NONE);
         printerr('Extstream: notification update child started');
