@@ -4,11 +4,11 @@
 
 Extstream is an independent extension updater for GNOME, designed to track and install releases directly from their upstream repositories without relying on a central extension catalog.
 
-> **Status:** [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) is available for Linux. It can inspect GNOME, validate release bundles, register sources and check release candidates. It cannot install, update or roll back extensions yet. The unreleased development branch contains an offline mutation CLI; its integration gates must pass before publication.
+> **Status:** [v0.1.0 preview](https://github.com/Vyachean/extstream/releases/tag/v0.1.0) is available for Linux. It can inspect GNOME, validate release bundles, register sources and check release candidates. It cannot install, update or roll back extensions yet. The unreleased development branch contains the offline mutation CLI, background checks and portable configuration. Their integration gates have passed; the stable release is not published.
 
 ## Supported GNOME versions
 
-Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. The published preview and unreleased mutation CLI have different verification status. Compatibility is defined by Linux host prerequisites, trusted user-owned XDG paths, GNOME session interfaces and filesystem capabilities; background checks additionally require systemd user units and a running notification service. Mutable and atomic desktops are design targets, not a claim that every distribution has been tested.
+Extstream targets current stable GNOME releases (initially GNOME 51). Older versions are not part of the supported/tested compatibility matrix; exact extension metadata compatibility and host safety checks still apply. See [compatibility and evidence](docs/compatibility.md). The published preview and unreleased mutation CLI have different verification status. Compatibility is defined by Linux host prerequisites, trusted user-owned XDG paths, GNOME session interfaces and filesystem capabilities; background checks additionally require systemd user units and a running notification service. Mutable and atomic desktops are design targets, not a claim that every distribution has been tested.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ extstream remove transcode-appsearch@vyachean.github.io
 
 `add` records a verified source and release baseline; it does not install the extension. `check` compares against that baseline, not installed files. `remove` only removes tracking. No account or token is needed for normal public-source use.
 
-Update Extstream itself with `brew update && brew upgrade vyachean/extstream/extstream`. For manual binaries and checksums, see [Releases](https://github.com/Vyachean/extstream/releases). For all commands, run `extstream --help`.
+Update Extstream itself with `brew update && brew upgrade vyachean/extstream/extstream`. For manual binaries and checksums, see [Releases](https://github.com/Vyachean/extstream/releases). For all commands, run `extstream --help`. See the [CLI and state contract](docs/cli-contract.md) for the development build, including automation and preview migration limitations.
 
 ## Why Extstream?
 

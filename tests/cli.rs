@@ -146,6 +146,40 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
             .env("XDG_DATA_DIRS", root.join("system-data"));
         command
     };
+    // Stable exit contract: successful no-op and export, operational errors
+    // for recognized commands, usage errors for unsupported command shapes.
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["list"][..],
+        &["check"][..],
+    ] {
+        assert_eq!(
+            command().args(args).output().unwrap().status.code(),
+            Some(0)
+        );
+    }
+    for args in [
+        &["check", "missing@example.org"][..],
+        &["background-check", "--interval-hours", "0"][..],
+        &["background-check", "--interval-hours", "invalid"][..],
+    ] {
+        assert_eq!(
+            command().args(args).output().unwrap().status.code(),
+            Some(1)
+        );
+    }
+    for args in [
+        &["not-a-command"][..],
+        &["install"][..],
+        &["inspect-source", "https://example.org/owner/repo"][..],
+    ] {
+        assert_eq!(
+            command().args(args).output().unwrap().status.code(),
+            Some(2)
+        );
+    }
+    assert!(!root.join("state").exists());
     let output = command().arg("export").output().unwrap();
     assert!(output.status.success());
     let config = root.join("sources.json");

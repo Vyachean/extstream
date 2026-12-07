@@ -888,7 +888,7 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::open_default()?;
     let sources = registry.list()?;
     if registry.pending_intent()?.is_some() {
-        println!("Pending transaction; inspect doctor.");
+        println!("Pending transaction; inspect recover --dry-run.");
     }
     if sources.is_empty() {
         println!("No registered sources.");
@@ -978,6 +978,9 @@ fn unix_now() -> Result<u64, std::time::SystemTimeError> {
 }
 
 fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error>> {
+    if interval_hours == 0 {
+        return Err("Background interval must be positive".into());
+    }
     let registry = Registry::open_background()?;
     let session = registry.background()?;
     let mut state = session.load()?;
@@ -1047,7 +1050,7 @@ fn background_reset() -> Result<(), Box<dyn std::error::Error>> {
     // to recognized background state and never touches source pins.
     session.load()?;
     session.save(&background::BackgroundState::default())?;
-    println!("Background cursor and notification history reset; source registry unchanged.");
+    println!("Background cursor, check timestamps, retry delay and notification history reset; source registry unchanged.");
     Ok(())
 }
 

@@ -758,3 +758,58 @@ fn portable_export_compacts_at_registry_size_boundary() {
     assert_eq!(bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
     assert_eq!(PortableConfig::decode(&bytes).unwrap(), config);
 }
+
+#[test]
+fn published_preview_schema_one_is_read_without_rewriting_or_adoption() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(temp.0.join("extstream"))
+        .unwrap();
+    // Exact source-only record shape from published v0.1.0 src/state.rs.
+    // Do not generate the fixture using today's Source serializer.
+    let preview = br#"{
+  "version": 1,
+  "sources": [{
+    "uuid": "one@example.org",
+    "repository": {
+      "repository_id": 1,
+      "owner_id": 2,
+      "url": "https://github.com/example/extension"
+    },
+    "asset_name": "extension.zip",
+    "release_tag": "v1",
+    "accepted_asset": {
+      "release_id": 3,
+      "asset_id": 4,
+      "digest": "sha256:abababababababababababababababababababababababababababababababab"
+    }
+  }]
+}"#;
+    private_write(&temp.state(), preview);
+    let tracked = source("one@example.org");
+    assert_eq!(registry.list().unwrap(), vec![tracked.clone()]);
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert!(!temp.0.join("extstream/background.json").exists());
+    assert_eq!(fs::read(temp.state()).unwrap(), preview);
+
+    let exported = extstream::state::PortableConfig::from_sources(&registry.list().unwrap());
+    assert!(
+        exported
+            .new_sources(std::slice::from_ref(&tracked))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fs::read(temp.state()).unwrap(), preview);
+    let next = source("two@example.org");
+    registry.add(next.clone()).unwrap();
+    assert_eq!(registry.list().unwrap(), vec![tracked, next]);
+    let written: serde_json::Value =
+        serde_json::from_slice(&fs::read(temp.state()).unwrap()).unwrap();
+    assert_eq!(written["version"], 1);
+    for entry in written["sources"].as_array().unwrap() {
+        assert!(entry.get("installed").is_none());
+        assert!(entry.get("previous").is_none());
+    }
+}
