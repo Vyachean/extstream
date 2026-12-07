@@ -67,6 +67,29 @@ pub fn publish(
     layout: &InstallationLayout,
     record: &PendingDelivery,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let candidate = checked_candidate(guard, layout, record)?;
+    guard.record_delivery(record)?;
+    publish_candidate(layout, record, &candidate)
+}
+
+/// Retry only a previously recorded, exact prepared package. The CLI must
+/// reauthorize the source and current host layout and obtain fresh consent.
+pub fn resume(
+    guard: &RegistryTransaction<'_>,
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<(), Box<dyn std::error::Error>> {
+    guard.verify_delivery(record)?;
+    guard.sync()?;
+    let candidate = checked_candidate(guard, layout, record)?;
+    publish_candidate(layout, record, &candidate)
+}
+
+fn checked_candidate(
+    guard: &RegistryTransaction<'_>,
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let uuid = &record.before.uuid;
     guard.check_layout(layout)?;
     layout.check_workspace(uuid)?;
@@ -76,10 +99,17 @@ pub fn publish(
     {
         return Err("Prepared delivery identity conflict".into());
     }
-    guard.record_delivery(record)?;
+    Ok(candidate)
+}
+
+fn publish_candidate(
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+    candidate: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     move_tree(
-        &candidate,
-        &layout.pending_path(uuid)?,
+        candidate,
+        &layout.pending_path(&record.before.uuid)?,
         record.candidate,
         None,
     )?;

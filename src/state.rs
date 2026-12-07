@@ -928,6 +928,19 @@ impl RegistryTransaction<'_> {
         {
             return Err(StateError::Invalid("Source or pending delivery changed"));
         }
+        let mut future = delivery.target.clone();
+        if let Some(installed) = future.installed.as_mut() {
+            installed.fingerprint = delivery.candidate;
+            installed.asset = Some(future.accepted_asset);
+        }
+        let current = data.sources.iter_mut().find(|source| delivery.valid_for(source))
+            .ok_or(StateError::NotRegistered)?;
+        *current = future;
+        // Check future representation before exposing the package to Shell.
+        drop(data.encode()?);
+        let current = data.sources.iter_mut().find(|source| source.uuid == delivery.before.uuid)
+            .ok_or(StateError::NotRegistered)?;
+        *current = delivery.before.clone();
         data.deliveries.push(delivery.clone());
         self.registry.save(&data)
     }

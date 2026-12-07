@@ -70,6 +70,53 @@ pub(super) fn report_pending(
     Ok(())
 }
 
+fn resume_prepared(
+    registry: &Registry,
+    record: &PendingDelivery,
+    major: u32,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source = &record.before;
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.installation_layout(&source.uuid)?;
+    authorize(source, &layout, major)?;
+    let mut checker = github::Checker::new();
+    checker.recheck_pin(source)?;
+    checker.recheck_pin(&record.target)?;
+    println!(
+        "{}: interrupted delivery of {:?}; SHA-256 {}",
+        source.uuid, record.target.release_tag, record.target.accepted_asset.digest
+    );
+    if dry_run {
+        println!("Dry run; exact prepared package can be resumed with update.");
+        return Ok(());
+    }
+    if !prompt("Resume the previously approved delivery? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; prepared package preserved.");
+        return Ok(());
+    }
+    let guard = registry.transaction()?;
+    if guard.pending()?.is_some()
+        || registry.pending_delivery(&source.uuid)?.as_ref() != Some(record)
+    {
+        return Err("Pending delivery changed; review again".into());
+    }
+    checker.recheck_pin(source)?;
+    checker.recheck_pin(&record.target)?;
+    authorize(source, &layout, major)?;
+    let metadata = gnome::installed_metadata(
+        &layout.staging(&source.uuid).join("candidate"),
+        &source.uuid,
+    )?;
+    if !metadata.shell_versions.iter().any(|version| version == &major.to_string()) {
+        return Err("Prepared package is incompatible with current GNOME".into());
+    }
+    layout.allocate_pending(&source.uuid)?;
+    delivery::resume(&guard, &layout, record)?;
+    println!("{}: {:?} delivered; GNOME update pending.", source.uuid, record.target.release_tag);
+    Ok(())
+}
+
 enum Approval {
     Manual { dry_run: bool },
     Automatic,
@@ -97,6 +144,12 @@ fn update_one(
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(record) = registry.pending_delivery(&source.uuid)? {
+        let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+        let layout = paths.bookkeeping_layout(&source.uuid)?;
+        layout.check_workspace(&source.uuid)?;
+        if delivery::status(&layout, &record)? == DeliveryStatus::Prepared {
+            return resume_prepared(registry, &record, major, dry_run);
+        }
         return report_pending(registry, &record, dry_run);
     }
     if source.installed.is_none() {
