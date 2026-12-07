@@ -6,7 +6,7 @@ use extstream::gnome;
 use extstream::source::ExtensionUuid;
 use extstream::state::Registry;
 
-use super::parse;
+use super::{parse, staging_nonempty};
 
 pub(super) fn catalog_status(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
@@ -22,7 +22,8 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
         .map(|value| parse::<ExtensionUuid>(value).ok_or("Invalid extension UUID"))
         .transpose()?;
     let mut incomplete = false;
-    match Registry::open_default().and_then(|registry| registry.pending_intent()) {
+    let pending = Registry::open_default().and_then(|registry| registry.pending_intent());
+    match &pending {
         Ok(Some(intent)) => {
             println!(
                 "Pending transaction: {} ({:?})",
@@ -115,6 +116,29 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
             Ok(layout) => {
                 println!("Planned destination: {:?}", layout.destination);
                 println!("Planned workspace parent: {:?}", layout.workspace_parent);
+                let staging = layout.staging(&uuid);
+                println!("Staging: {staging:?}");
+                if let Err(error) = layout.check_workspace(&uuid) {
+                    println!("Staging workspace unknown or untrusted: {error}");
+                    incomplete = true;
+                } else {
+                    match staging_nonempty(&staging) {
+                        Ok(true) if matches!(&pending, Ok(None)) => {
+                            println!(
+                                "Orphan staging: stop other Extstream operations, inspect and preserve it; move the intact directory outside all GNOME scan roots and managed workspace before retrying."
+                            );
+                            incomplete = true;
+                        }
+                        Ok(true) => println!(
+                            "Nonempty staging; inspect transaction state before moving any files."
+                        ),
+                        Ok(false) => println!("Staging absent or empty."),
+                        Err(error) => {
+                            println!("Staging contents unknown: {error}");
+                            incomplete = true;
+                        }
+                    }
+                }
             }
             Err(error) => {
                 println!("Installation layout unavailable: {error}");

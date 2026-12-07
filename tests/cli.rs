@@ -322,3 +322,45 @@ fn all_tracking_writes_reject_overlapping_state_before_network_or_write() {
         }
     }
 }
+
+#[test]
+fn abort_without_journal_preserves_orphan_staging() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!("extstream-orphan-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let data = root.join("data");
+    let state = root.join("state");
+    let staging = data.join("extstream/test@example.org/staging");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&staging)
+        .unwrap();
+    let marker = staging.join("unknown");
+    fs::write(&marker, b"preserve").unwrap();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_extstream"));
+        command
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_DIRS", root.join("system"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+        command
+    };
+    let result = command().args(["recover", "--abort"]).output().unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("No pending transaction"));
+    assert!(!state.exists());
+    assert_eq!(fs::read(marker).unwrap(), b"preserve");
+}

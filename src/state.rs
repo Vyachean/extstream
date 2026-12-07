@@ -825,6 +825,27 @@ impl RegistryTransaction<'_> {
         if intent.classify(Self::source(&mut data, &intent)?, trees) != Recovery::Finish {
             return Err(StateError::Invalid("Transaction final identity conflict"));
         }
+        self.clear_intent()
+    }
+
+    /// Cancel only a proven initial state. Neither registry pins nor any
+    /// extension tree may change; the candidate is retained for inspection.
+    pub(crate) fn abandon(&self, expected: &Intent, trees: Trees) -> Result<(), StateError> {
+        let intent = self
+            .pending()?
+            .ok_or(StateError::Invalid("No pending transaction"))?;
+        let mut data = self.registry.load()?;
+        if &intent != expected
+            || intent.classify(Self::source(&mut data, &intent)?, trees) != Recovery::NotApplied
+        {
+            return Err(StateError::Invalid(
+                "Cannot abandon an applied or conflicting transaction",
+            ));
+        }
+        self.clear_intent()
+    }
+
+    fn clear_intent(&self) -> Result<(), StateError> {
         // Re-sync the registry directory before removing a recovery record,
         // including after a prior state replacement with uncertain durability.
         File::open(&self.registry.directory)?.sync_all()?;

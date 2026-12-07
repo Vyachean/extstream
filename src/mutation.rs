@@ -1,7 +1,6 @@
 //! Explicit offline extension mutation and recovery coordination.
 
 use std::ffi::OsStr;
-use std::io;
 use std::path::Path;
 
 use extstream::source::ExtensionUuid;
@@ -13,17 +12,11 @@ use super::{format_installed_identity, parse, prompt, report_package};
 
 // A nonempty staging directory without a journal is not safe to reuse.
 fn require_empty_staging(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    match std::fs::read_dir(path) {
-        Ok(mut entries) => {
-            if entries.next().transpose()?.is_some() {
-                return Err(format!(
-                    "Unfinished staging at {path:?}; preserve it and inspect recover --dry-run before retrying"
-                )
-                .into());
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if super::staging_nonempty(path)? {
+        return Err(format!(
+            "Unfinished staging at {path:?}; no journal was found. Stop other Extstream operations, inspect and preserve it, then move the intact directory outside all GNOME scan roots and managed workspace before retrying. Do not delete unknown files."
+        )
+        .into());
     }
     Ok(())
 }
@@ -208,8 +201,15 @@ pub(super) fn rollback_source(
     complete_transaction(&guard, &intent, &layout, major)
 }
 
-pub(super) fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = if dry_run {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecoveryMode {
+    Inspect,
+    Resume,
+    Abort,
+}
+
+pub(super) fn recover_source(mode: RecoveryMode) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = if mode == RecoveryMode::Inspect {
         Registry::open_default()?
     } else {
         Registry::open_default_write()?
@@ -254,11 +254,40 @@ pub(super) fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Er
     if action == Recovery::Conflict {
         return Err("Transaction identity conflict; preserve all trees".into());
     }
-    if dry_run {
+    if action == Recovery::NotApplied {
+        println!(
+            "To abandon the unapplied operation without changing extension trees, use recover --abort."
+        );
+    } else if mode == RecoveryMode::Abort {
+        return Err("Only a recognized not-applied transaction can be abandoned".into());
+    }
+    if mode == RecoveryMode::Inspect {
         println!("Dry run only; no extension files or tracking state changed.");
         return Ok(());
     }
     let major = operation_major(false)?;
+    if mode == RecoveryMode::Abort {
+        println!(
+            "Abandoning clears only the journal; all extension trees and source pins remain unchanged."
+        );
+        if !prompt("Abandon this unapplied transaction? [y/N] ")?.eq_ignore_ascii_case("y") {
+            println!("Cancelled; journal and all trees preserved.");
+            return Ok(());
+        }
+        registry.check_mutation_layout(&layout)?;
+        let guard = registry.transaction()?;
+        guard.check_layout(&layout)?;
+        authorize_local_layout(uuid, &layout, major)?;
+        transaction::abandon(&guard, &intent)?;
+        println!("Transaction abandoned; installed files, backups and registry pins unchanged.");
+        if intent.operation != transaction::Operation::Rollback {
+            println!(
+                "Preserved staging: {:?}. Inspect and move it intact outside all GNOME scan roots and managed workspace before retrying.",
+                layout.staging(uuid)
+            );
+        }
+        return Ok(());
+    }
     if intent.operation == transaction::Operation::Rollback {
         println!(
             "Rollback may proceed if remote catalog status is unknown; known listings still block it."
@@ -442,7 +471,8 @@ mod tests {
         assert!(require_empty_staging(&staging).is_ok());
         std::fs::write(&marker, b"preserve").unwrap();
         let error = require_empty_staging(&staging).unwrap_err();
-        assert!(error.to_string().contains("recover --dry-run"));
+        assert!(error.to_string().contains("no journal was found"));
+        assert!(error.to_string().contains("move the intact directory"));
         assert_eq!(std::fs::read(&marker).unwrap(), b"preserve");
         std::fs::remove_dir_all(&root).unwrap();
     }

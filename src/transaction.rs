@@ -436,6 +436,30 @@ pub fn begin(
     Ok(())
 }
 
+/// Abandon a fully recognized, not-yet-applied transaction. The caller must
+/// hold the registry lock and authorize the exact local paths and offline
+/// session. No remote identity or target compatibility is needed because
+/// no extension files or source pins are changed. Preserve every tree.
+pub fn abandon(
+    guard: &RegistryTransaction<'_>,
+    expected: &Intent,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if guard.pending()?.as_ref() != Some(expected) {
+        return Err("Pending transaction changed; review recovery again".into());
+    }
+    let current = guard.current(expected)?;
+    let observed = observe_intent(expected, false)?;
+    if expected.classify(&current, observed) != Recovery::NotApplied {
+        return Err("Only a recognized not-applied transaction can be abandoned".into());
+    }
+    let synced = observe_intent(expected, true)?;
+    if observed != synced {
+        return Err("Transaction trees changed; preserve all trees".into());
+    }
+    guard.abandon(expected, synced)?;
+    Ok(())
+}
+
 /// Execute a single recovery step using real observations, not caller-supplied
 /// fingerprints. All paths and the session must already be authorized by the
 /// production coordinator. A caller must explicitly authorize resuming
@@ -848,6 +872,64 @@ mod tests {
                 current = after;
             }
             assert!(crate::faults::consumed(), "{point} not exercised");
+        }
+    }
+
+    #[test]
+    fn abandonment_failures_preserve_the_initial_state_and_candidate() {
+        use crate::state::Registry;
+        use std::os::unix::fs::DirBuilderExt;
+
+        for point in ["intent-remove", "intent-final-sync"] {
+            let root = std::env::temp_dir()
+                .join(format!("extstream-abort-{}-{point}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let registry = Registry::new(root.join("state")).unwrap();
+            let before = source(None);
+            registry.add(before.clone()).unwrap();
+            let destination = root.join(before.uuid.as_str());
+            let candidate = root.join("candidate");
+            fs::create_dir(&candidate).unwrap();
+            fs::write(candidate.join("extension.js"), b"candidate").unwrap();
+            let fingerprint = observe_tree(&candidate).unwrap().unwrap();
+            let mut after = before.clone();
+            after.installed = Some(InstalledIdentity {
+                path: destination.clone(),
+                fingerprint,
+                asset: Some(after.accepted_asset),
+            });
+            let intent = Intent {
+                operation: Operation::Replace,
+                before: before.clone(),
+                after,
+                candidate: candidate.clone(),
+                previous: root.join("previous"),
+            };
+            let guard = registry.transaction().unwrap();
+            begin(&guard, &intent).unwrap();
+            crate::faults::arm(point);
+            assert!(abandon(&guard, &intent).is_err());
+            assert!(crate::faults::consumed());
+            assert_eq!(registry.list().unwrap(), vec![before.clone()]);
+            assert!(!destination.exists());
+            assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
+            drop(guard);
+            let reopened = Registry::new(root.join("state")).unwrap();
+            let guard = reopened.transaction().unwrap();
+            if let Some(pending) = guard.pending().unwrap() {
+                assert_eq!(pending, intent);
+                abandon(&guard, &intent).unwrap();
+            }
+            assert!(guard.pending().unwrap().is_none());
+            assert_eq!(reopened.list().unwrap(), vec![before]);
+            assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
         }
     }
 

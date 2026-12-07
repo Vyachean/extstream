@@ -140,6 +140,14 @@ fn require_catalog_absence(uuid: &ExtensionUuid) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn parse_zip_selection(answer: &str) -> Result<Option<usize>, std::num::ParseIntError> {
+    if answer.is_empty() {
+        Ok(None)
+    } else {
+        answer.parse().map(Some)
+    }
+}
+
 pub(super) fn add_source(
     url: &OsStr,
     major: Option<&OsStr>,
@@ -172,7 +180,11 @@ pub(super) fn add_source(
                 }
             );
         }
-        let index: usize = prompt("Select ZIP number (empty cancels): ")?.parse()?;
+        let Some(index) = parse_zip_selection(&prompt("Select ZIP number (empty cancels): ")?)?
+        else {
+            println!("Cancelled; no source registered.");
+            return Ok(());
+        };
         release
             .assets
             .get(index.checked_sub(1).ok_or("Invalid selection")?)
@@ -300,6 +312,13 @@ pub(super) fn remove_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_selection_distinguishes_cancellation_and_invalid_input() {
+        assert_eq!(parse_zip_selection("").unwrap(), None);
+        assert_eq!(parse_zip_selection("2").unwrap(), Some(2));
+        assert!(parse_zip_selection("invalid").is_err());
+    }
 
     #[test]
     fn import_budget_rejects_oversized_batches_and_expired_phases() {

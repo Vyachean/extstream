@@ -342,7 +342,7 @@ fn durable_intent_serializes_tracking_and_survives_reopening() {
 
 #[test]
 fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
-    use extstream::transaction::{Intent, Operation, Recovery, advance, begin, observe_tree};
+    use extstream::transaction::{Intent, Operation, Recovery, abandon, advance, begin, observe_tree};
 
     let temp = Temp::new();
     let registry = temp.registry();
@@ -374,6 +374,25 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
             let guard = registry.transaction().unwrap();
             begin(&guard, &intent).unwrap();
             assert_eq!(advance(&guard, false).unwrap(), Recovery::NotApplied);
+            let before_trees = [
+                observe_tree(&destination).unwrap(),
+                observe_tree(&candidate).unwrap(),
+                observe_tree(&previous).unwrap(),
+            ];
+            let before_state = fs::read(temp.state()).unwrap();
+            abandon(&guard, &intent).unwrap();
+            assert!(guard.pending().unwrap().is_none());
+            assert_eq!(fs::read(temp.state()).unwrap(), before_state);
+            assert_eq!(
+                before_trees,
+                [
+                    observe_tree(&destination).unwrap(),
+                    observe_tree(&candidate).unwrap(),
+                    observe_tree(&previous).unwrap(),
+                ]
+            );
+            // Re-recording the same recognized intent is safe in this fixture.
+            begin(&guard, &intent).unwrap();
         }
         // Reopen the registry and release the OS lock after every action,
         // simulating interruption at each completed operation boundary.
@@ -389,6 +408,10 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
             let reopened = temp.registry();
             let guard = reopened.transaction().unwrap();
             assert_eq!(advance(&guard, true).unwrap(), expected);
+            if expected == Recovery::NotApplied {
+                assert!(abandon(&guard, &intent).is_err());
+                assert_eq!(guard.pending().unwrap(), Some(intent.clone()));
+            }
         }
         assert!(registry.pending_intent().unwrap().is_none());
         assert_eq!(registry.list().unwrap(), vec![after.clone()]);
@@ -419,6 +442,15 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
         extstream::transaction::inspect_recovery(&registry, &intent).unwrap(),
         Recovery::NotApplied
     );
+    {
+        let guard = registry.transaction().unwrap();
+        abandon(&guard, &intent).unwrap();
+        assert_eq!(registry.list().unwrap(), vec![current.clone()]);
+        assert!(guard.pending().unwrap().is_none());
+        assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [3]);
+        assert_eq!(fs::read(previous.join("extension.js")).unwrap(), [2]);
+        begin(&guard, &intent).unwrap();
+    }
     fs::write(previous.join("extension.js"), b"external edit").unwrap();
     assert_eq!(
         extstream::transaction::inspect_recovery(&registry, &intent).unwrap(),
@@ -427,7 +459,8 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
     {
         let guard = registry.transaction().unwrap();
         assert!(advance(&guard, true).is_err());
-        assert_eq!(guard.pending().unwrap(), Some(intent));
+        assert!(abandon(&guard, &intent).is_err());
+        assert_eq!(guard.pending().unwrap(), Some(intent.clone()));
     }
     assert_eq!(registry.list().unwrap(), vec![current]);
     assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [3]);
@@ -446,10 +479,39 @@ fn full_transaction_cycle_reopens_at_every_step_and_preserves_conflicts() {
         let guard = reopened.transaction().unwrap();
         assert_eq!(advance(&guard, true).unwrap(), expected);
     }
-    assert_eq!(registry.list().unwrap(), vec![after]);
+    assert_eq!(registry.list().unwrap(), vec![after.clone()]);
     assert!(registry.pending_intent().unwrap().is_none());
     assert_eq!(fs::read(destination.join("extension.js")).unwrap(), [2]);
     assert_eq!(fs::read(previous.join("extension.js")).unwrap(), [3]);
+
+    fs::create_dir(&candidate).unwrap();
+    fs::write(candidate.join("extension.js"), [2]).unwrap();
+    let mut refreshed = after.clone();
+    refreshed.accepted_asset.release_id = 9.try_into().unwrap();
+    refreshed.release_tag = "v9".into();
+    refreshed.installed.as_mut().unwrap().asset = Some(refreshed.accepted_asset);
+    let intent = Intent {
+        operation: Operation::Refresh,
+        before: after.clone(),
+        after: refreshed,
+        candidate: candidate.clone(),
+        previous: previous.clone(),
+    };
+    let guard = registry.transaction().unwrap();
+    begin(&guard, &intent).unwrap();
+    abandon(&guard, &intent).unwrap();
+    assert_eq!(registry.list().unwrap(), vec![after.clone()]);
+    assert_eq!(fs::read(candidate.join("extension.js")).unwrap(), [2]);
+    assert_eq!(fs::read(previous.join("extension.js")).unwrap(), [3]);
+    assert!(guard.pending().unwrap().is_none());
+    drop(guard);
+    // Abandonment releases the global registry mutation gate.
+    registry.add(source("other@example.org")).unwrap();
+    let guard = registry.transaction().unwrap();
+    begin(&guard, &intent).unwrap();
+    assert_eq!(advance(&guard, true).unwrap(), Recovery::NotApplied);
+    assert!(abandon(&guard, &intent).is_err());
+    assert_eq!(guard.pending().unwrap(), Some(intent));
 }
 
 #[test]

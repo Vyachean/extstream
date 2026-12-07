@@ -18,7 +18,7 @@ mod tracking;
 
 use checks::{background_check, background_reset, check_sources};
 use diagnostics::{catalog_status, doctor};
-use mutation::{install_source, recover_source, rollback_source};
+use mutation::{RecoveryMode, install_source, recover_source, rollback_source};
 use tracking::{
     add_source, adopt_source, export_sources, import_sources, list_sources, remove_source,
 };
@@ -34,7 +34,7 @@ Usage:
   extstream install <UUID> [--dry-run]
   extstream update <UUID> [--dry-run]
   extstream rollback <UUID> [--dry-run]
-  extstream recover [--dry-run]
+  extstream recover [--dry-run | --abort]
   extstream list
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
@@ -108,9 +108,12 @@ fn main() -> ExitCode {
         }
         [command, uuid] if command == "rollback" => run(rollback_source(uuid, false)),
         [command, option] if command == "recover" && option == "--dry-run" => {
-            run(recover_source(true))
+            run(recover_source(RecoveryMode::Inspect))
         }
-        [command] if command == "recover" => run(recover_source(false)),
+        [command, option] if command == "recover" && option == "--abort" => {
+            run(recover_source(RecoveryMode::Abort))
+        }
+        [command] if command == "recover" => run(recover_source(RecoveryMode::Resume)),
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
         [arg] if arg == "--version" => {
@@ -300,6 +303,14 @@ fn format_installed_identity(identity: Option<&extstream::state::InstalledIdenti
         None => "adopted local files; release provenance unverified".into(),
     };
     format!("tree {}; {provenance}", identity.fingerprint)
+}
+
+fn staging_nonempty(path: &Path) -> io::Result<bool> {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn read_package(path: &Path) -> io::Result<Vec<u8>> {
