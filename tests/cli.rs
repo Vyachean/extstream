@@ -153,6 +153,7 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
         &["--version"][..],
         &["list"][..],
         &["check"][..],
+        &["check", "--from", "missing@example.org"][..],
     ] {
         assert_eq!(
             command().args(args).output().unwrap().status.code(),
@@ -161,6 +162,7 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
     }
     for args in [
         &["check", "missing@example.org"][..],
+        &["check", "--from", "invalid"][..],
         &["background-check", "--interval-hours", "0"][..],
         &["background-check", "--interval-hours", "invalid"][..],
     ] {

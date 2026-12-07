@@ -28,7 +28,7 @@ Usage:
   extstream list
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
-  extstream check [UUID]
+  extstream check [UUID | --from UUID]
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
   extstream catalog-status <UUID>
@@ -60,7 +60,10 @@ fn main() -> ExitCode {
         [command, path, major, option, uuid] if command == "import" && option == "--uuid" => {
             run(import_sources(Path::new(path), Some(major), Some(uuid)))
         }
-        [arg] if arg == "check" => run(check_sources(None)),
+        [arg] if arg == "check" => run(check_sources(None, None)),
+        [command, option, uuid] if command == "check" && option == "--from" => {
+            run(check_sources(None, Some(uuid)))
+        }
         [arg] if arg == "background-check" => {
             run(background_check(background::DEFAULT_INTERVAL_HOURS))
         }
@@ -73,7 +76,7 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
-        [command, uuid] if command == "check" => run(check_sources(Some(uuid))),
+        [command, uuid] if command == "check" => run(check_sources(Some(uuid), None)),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),
         [command, uuid] if command == "doctor" => run(doctor(Some(uuid))),
@@ -927,7 +930,13 @@ fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
+fn check_sources(
+    uuid: Option<&OsStr>,
+    from: Option<&OsStr>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let from: Option<ExtensionUuid> = from
+        .map(|value| parse(value).ok_or("Invalid check continuation UUID"))
+        .transpose()?;
     let mut sources = Registry::open_default()?.list()?;
     if let Some(uuid) = uuid {
         let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
@@ -936,8 +945,16 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
             return Err("UUID is not registered".into());
         }
     }
+    if let Some(from) = &from {
+        sources.retain(|source| source.uuid.as_str() >= from.as_str());
+    }
+    sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     if sources.is_empty() {
-        println!("No registered sources.");
+        if from.is_some() {
+            println!("No registered sources at or after the continuation UUID.");
+        } else {
+            println!("No registered sources.");
+        }
         return Ok(());
     }
     let mut checker = github::Checker::new();
@@ -968,6 +985,10 @@ fn check_sources(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>>
                 // A forbidden response may indicate a secondary rate limit.
                 // Stop rather than repeatedly requesting more resources.
                 if error.stops_batch() {
+                    if uuid.is_none() {
+                        println!("Retry this source and the remaining sources with:");
+                        println!("  extstream check --from {}", source.uuid);
+                    }
                     break;
                 }
             }
