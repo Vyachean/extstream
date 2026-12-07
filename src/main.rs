@@ -310,7 +310,7 @@ fn import_sources(
     if let Some(uuid) = uuid {
         config.select(&parse(uuid).ok_or("Invalid extension UUID")?)?;
     }
-    let registry = Registry::open_background()?;
+    let registry = Registry::open_default_write()?;
     let current = registry.list()?;
     let additions = config.new_sources(&current)?;
     if additions.is_empty() {
@@ -382,6 +382,7 @@ fn require_catalog_absence(uuid: &ExtensionUuid) -> Result<(), Box<dyn std::erro
 
 fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
+    let writer = Registry::open_default_write()?;
     let major = registration_major(major)?;
     let (repository, release) = github::discover(&url)?;
     println!(
@@ -443,7 +444,9 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
         installed: None,
         previous: None,
     };
-    let writer = Registry::open_default_write()?;
+    github::recheck_registered_identity(&source)?;
+    require_catalog_absence(&source.uuid)?;
+    writer.recheck_tracking_directory()?;
     writer.add(source)?;
     println!("Source registered. No extension was installed.");
     Ok(())
@@ -451,7 +454,7 @@ fn add_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::err
 
 fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
-    let registry = Registry::open_default()?;
+    let registry = Registry::open_default_write()?;
     let source = registry
         .list()?
         .into_iter()
@@ -482,8 +485,8 @@ fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::adoption_snapshot(&uuid)? != identity {
         return Err("Installed files changed; review adoption again".into());
     }
-    let writer = Registry::open_default_write()?;
-    writer.adopt(&source, identity)?;
+    registry.recheck_tracking_directory()?;
+    registry.adopt(&source, identity)?;
     println!("Local installed identity recorded. No extension files or settings changed.");
     Ok(())
 }
@@ -495,7 +498,11 @@ fn install_source(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
     let major = operation_major(dry_run)?;
-    let registry = Registry::open_default()?;
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
     if registry.pending_intent()?.is_some() {
         return Err("Pending transaction; inspect doctor before proceeding".into());
     }
@@ -557,7 +564,7 @@ fn install_source(
         println!("Cancelled; no extension files changed.");
         return Ok(());
     }
-    let registry = Registry::open_for_mutation(&layout)?;
+    registry.check_mutation_layout(&layout)?;
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;
     ensure_current(&registry, &guard, &source)?;
@@ -599,7 +606,11 @@ fn print_release_notes(notes: Option<&str>) {
 fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
     let major = operation_major(dry_run)?;
-    let registry = Registry::open_default()?;
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
     if registry.pending_intent()?.is_some() {
         return Err("Pending transaction; inspect recover --dry-run".into());
     }
@@ -645,7 +656,7 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
         println!("Cancelled; no extension files changed.");
         return Ok(());
     }
-    let registry = Registry::open_for_mutation(&layout)?;
+    registry.check_mutation_layout(&layout)?;
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;
     ensure_current(&registry, &guard, &source)?;
@@ -655,7 +666,11 @@ fn rollback_source(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error
 }
 
 fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = Registry::open_default()?;
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
     let Some(intent) = registry.pending_intent()? else {
         println!("No pending transaction.");
         return Ok(());
@@ -710,7 +725,7 @@ fn recover_source(dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
         println!("Cancelled; journal and all trees preserved.");
         return Ok(());
     }
-    let registry = Registry::open_for_mutation(&layout)?;
+    registry.check_mutation_layout(&layout)?;
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;
     if guard.pending()?.as_ref() != Some(&intent) {
@@ -981,7 +996,7 @@ fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error
     if interval_hours == 0 {
         return Err("Background interval must be positive".into());
     }
-    let registry = Registry::open_background()?;
+    let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
     let sources = registry.list()?;
@@ -1044,7 +1059,7 @@ fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error
 }
 
 fn background_reset() -> Result<(), Box<dyn std::error::Error>> {
-    let registry = Registry::open_background()?;
+    let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     // Preserve unknown or unsafe files; this explicit reset applies only
     // to recognized background state and never touches source pins.

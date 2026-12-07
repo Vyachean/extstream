@@ -228,3 +228,48 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
     );
     assert!(!root.join("state").exists());
 }
+
+#[test]
+fn all_tracking_writes_reject_overlapping_state_before_network_or_write() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-overlap-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let data = root.join("data");
+    for state in [
+        data.join("gnome-shell/extensions/test@example.org"),
+        data.join("extstream"),
+        root.join("system-data/gnome-shell/extensions/test@example.org"),
+    ] {
+        for args in [
+            &["add", "https://github.com/example/extension", "51"][..],
+            &["adopt", "test@example.org"][..],
+            &["remove", "test@example.org"][..],
+            &["background-check"][..],
+            &["background-reset"][..],
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+                .args(args)
+                .env("XDG_STATE_HOME", &state)
+                .env("XDG_DATA_HOME", &data)
+                .env("XDG_DATA_DIRS", root.join("system-data"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("overlapping state directory"),
+                "{output:?}"
+            );
+            assert!(!state.exists());
+        }
+    }
+}

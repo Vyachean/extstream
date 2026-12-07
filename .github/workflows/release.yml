@@ -232,7 +232,7 @@ jobs:
 
   publish:
     needs: [plan, assemble, installation]
-    if: needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -273,12 +273,12 @@ jobs:
             release_flags+=(--prerelease)
             title="$title (preview)"
           fi
-          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft "${release_flags[@]}" --title "$title" --notes "Source commit: $SOURCE_SHA. Verify SHA256SUMS before manual installation. See README, compatibility and CLI contract at $SOURCE_SHA for tested host prerequisites and limitations. Extension file changes require explicit consent and a supported offline session; no automatic installation or activation."
+          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft "${release_flags[@]}" --title "$title" --notes "Source commit: $SOURCE_SHA. Verify SHA256SUMS before manual installation. See https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/README.md and https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/docs/compatibility.md for tested host prerequisites and limitations. Extension file changes require explicit consent and a supported offline session; no automatic installation or activation."
           gh release edit "$tag" --draft=false
 
   homebrew:
     needs: [plan, publish]
-    if: needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && needs.plan.outputs.publish == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -40,7 +40,7 @@ extstream remove transcode-appsearch@vyachean.github.io
 
 `add` records a verified source and release baseline; it does not install the extension. `check` compares against that baseline, not installed files. `remove` only removes tracking. No account or token is needed for normal public-source use.
 
-Update Extstream itself with `brew update && brew upgrade vyachean/extstream/extstream`. For manual binaries and checksums, see [Releases](https://github.com/Vyachean/extstream/releases). For all commands, run `extstream --help`. See the [CLI and state contract](docs/cli-contract.md) for the development build, including automation and preview migration limitations.
+Before upgrading Extstream itself, stop its optional timer/service and finish pending recovery; see the [upgrade and migration instructions](docs/cli-contract.md). Then use `brew update && brew upgrade vyachean/extstream/extstream`. For manual binaries and checksums, see [Releases](https://github.com/Vyachean/extstream/releases). For all commands, run `extstream --help`. See the [CLI and state contract](docs/cli-contract.md) for the development build, including automation and preview migration limitations.
 
 ## Why Extstream?
 

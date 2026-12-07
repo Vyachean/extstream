@@ -69,7 +69,6 @@ PY
 }
 check_candidate() {
     test "$("$1" --version)" = "extstream $version"
-    cmp "$root/candidate/extstream" "$1"
     run_cli "$1" list | grep -F 'keep@example.org'
     run_cli "$1" export > "$root/export.json"
     python3 - "$root/export.json" <<'PY'
@@ -94,6 +93,7 @@ test "$("$root/bin/extstream" --version)" = "extstream 0.1.0"
 seed_preview "$root/bin/extstream"
 install -m 0755 "$root/candidate/extstream" "$root/bin/extstream.new"
 mv -T "$root/bin/extstream.new" "$root/bin/extstream"
+cmp "$root/candidate/extstream" "$root/bin/extstream"
 check_candidate "$root/bin/extstream"
 echo "Native archive clean install and preview replacement passed ($arch)"
 
@@ -130,8 +130,11 @@ git -C "$root/tap" -c user.name=CI -c user.email=ci@example.invalid commit -qm p
 brew tap "$tap" "$root/tap"
 brew install "$qualified"
 brew test "$qualified"
+preview_prefix="$(brew --prefix "$qualified")"
+test "$("$preview_prefix/bin/extstream" --version)" = "extstream 0.1.0"
+cmp "$root/preview/BUILD-INFO.txt" "$preview_prefix/share/extstream/BUILD-INFO.txt"
 state="$root/brew-state"
-seed_preview "$(brew --prefix "$qualified")/bin/extstream"
+seed_preview "$preview_prefix/bin/extstream"
 formula_path="$(brew --repo "$tap")/Formula/extstream.rb"
 python3 - "$dist/extstream.rb" "$formula_path" "$dist" "$version" <<'PY'
 import sys
@@ -159,7 +162,14 @@ state="$root/brew-clean-state"
 brew install "$qualified"
 brew test "$qualified"
 prefix="$(brew --prefix "$qualified")"
-cmp "$root/candidate/extstream" "$prefix/bin/extstream"
+cmp "$root/candidate/BUILD-INFO.txt" "$prefix/share/extstream/BUILD-INFO.txt"
+run_cli "$prefix/bin/extstream" export > "$root/clean-export.json"
+python3 - "$root/clean-export.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as f:
+    assert json.load(f) == {"format": "extstream-sources", "version": 1, "sources": []}
+PY
 run_cli "$prefix/bin/extstream" list | grep -F 'No registered sources.'
 test ! -e "$state"
 brew uninstall --force "$qualified"

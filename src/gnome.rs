@@ -799,10 +799,10 @@ fn data_directories(
     Ok((base, system_dirs))
 }
 
-/// Check that scheduled state writes cannot land inside an extension scan
-/// directory or package workspace. Resolve trusted XDG aliases without
+/// All registry and scheduler writes must remain outside extension scan
+/// directories and the package workspace. Resolve trusted XDG aliases without
 /// creating any directories; no Shell/session authorization is needed.
-pub(crate) fn check_background_directory(directory: &Path) -> Result<(), DiagnosticError> {
+pub(crate) fn check_state_directory(directory: &Path) -> Result<(), DiagnosticError> {
     let (base, system) = data_directories(
         std::env::var_os("XDG_DATA_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -812,7 +812,7 @@ pub(crate) fn check_background_directory(directory: &Path) -> Result<(), Diagnos
     let workspace = checked_directory(&base.join("extstream"), false)?;
     if overlap(directory, &workspace) {
         return Err(DiagnosticError(
-            "Background state overlaps package workspace",
+            "State overlaps package workspace",
         ));
     }
     for root in std::iter::once(&base).chain(system.iter()) {
@@ -821,7 +821,7 @@ pub(crate) fn check_background_directory(directory: &Path) -> Result<(), Diagnos
         let shell = checked_directory(&root.join("gnome-shell"), true)?;
         if overlap(directory, &shell) {
             return Err(DiagnosticError(
-                "Background state overlaps GNOME scan paths",
+                "State overlaps GNOME scan paths",
             ));
         }
     }

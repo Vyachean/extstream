@@ -352,24 +352,28 @@ impl Registry {
         let registry = Self::open_default()?;
         let directory = crate::gnome::registry_directory(&registry.directory)
             .map_err(|_| StateError::Invalid("Untrusted registry directory ancestry"))?;
+        crate::gnome::check_state_directory(&directory)
+            .map_err(|_| StateError::Invalid("Untrusted or overlapping state directory"))?;
         Self::new(directory)
-    }
-
-    /// Scheduled writes are limited to private, non-overlapping state paths.
-    pub fn open_background() -> Result<Self, StateError> {
-        let registry = Self::open_default_write()?;
-        crate::gnome::check_background_directory(&registry.directory)
-            .map_err(|_| StateError::Invalid("Untrusted or overlapping background directory"))?;
-        Ok(registry)
     }
 
     /// Re-establish the canonical, non-overlapping state path after review.
     pub fn recheck_tracking_directory(&self) -> Result<(), StateError> {
-        if Self::open_background()?.directory != self.directory {
+        if Self::open_default_write()?.directory != self.directory {
             return Err(StateError::Invalid(
-                "Registry directory changed; review import again",
+                "Registry directory changed; review operation again",
             ));
         }
+        Ok(())
+    }
+
+    /// Authorize a previously resolved registry against the checked layout.
+    pub fn check_mutation_layout(
+        &self,
+        layout: &crate::gnome::InstallationLayout,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.recheck_tracking_directory()?;
+        layout.check_registry(&self.directory)?;
         Ok(())
     }
 
