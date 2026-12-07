@@ -108,12 +108,19 @@ fn resume_prepared(
         &layout.staging(&source.uuid).join("candidate"),
         &source.uuid,
     )?;
-    if !metadata.shell_versions.iter().any(|version| version == &major.to_string()) {
+    if !metadata
+        .shell_versions
+        .iter()
+        .any(|version| version == &major.to_string())
+    {
         return Err("Prepared package is incompatible with current GNOME".into());
     }
     layout.allocate_pending(&source.uuid)?;
     delivery::resume(&guard, &layout, record)?;
-    println!("{}: {:?} delivered; GNOME update pending.", source.uuid, record.target.release_tag);
+    println!(
+        "{}: {:?} delivered; GNOME update pending.",
+        source.uuid, record.target.release_tag
+    );
     Ok(())
 }
 

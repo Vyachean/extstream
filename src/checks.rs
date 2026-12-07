@@ -114,7 +114,11 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let sources = registry.list()?;
     let pruned = state.prune(&sources);
     let mut due = state.due(&sources, unix_now()?, interval_hours)?;
-    due.retain(|source| !waiting.iter().any(|record| record.before.uuid == source.uuid));
+    due.retain(|source| {
+        !waiting
+            .iter()
+            .any(|record| record.before.uuid == source.uuid)
+    });
     if due.is_empty() && !sources.is_empty() {
         if pruned || reconciled {
             session.save(&state)?;

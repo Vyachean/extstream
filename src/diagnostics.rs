@@ -84,7 +84,8 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
         match &native {
             Ok(Some(record)) => {
                 println!("Recorded native update: {:?}", record.target.release_tag);
-                let observation = paths.bookkeeping_layout(&uuid)
+                let observation = paths
+                    .bookkeeping_layout(&uuid)
                     .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
                     .and_then(|layout| {
                         layout.check_workspace(&uuid)?;
@@ -92,17 +93,23 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
                     });
                 match observation {
                     Ok(extstream::delivery::DeliveryStatus::Prepared) => {
-                        println!("Native delivery: prepared; run extstream update {uuid} to review and resume.");
+                        println!(
+                            "Native delivery: prepared; run extstream update {uuid} to review and resume."
+                        );
                         incomplete = true;
                     }
                     Ok(extstream::delivery::DeliveryStatus::Pending) => {
                         println!("Native delivery: pending GNOME startup.");
                     }
                     Ok(extstream::delivery::DeliveryStatus::Applied) => {
-                        println!("Native delivery: observed on disk; run extstream update {uuid} to reconcile.");
+                        println!(
+                            "Native delivery: observed on disk; run extstream update {uuid} to reconcile."
+                        );
                     }
                     Ok(extstream::delivery::DeliveryStatus::Conflict) => {
-                        println!("Native delivery: conflict; preserve installed, pending and staged files.");
+                        println!(
+                            "Native delivery: conflict; preserve installed, pending and staged files."
+                        );
                         incomplete = true;
                     }
                     Err(error) => {

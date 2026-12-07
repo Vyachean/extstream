@@ -637,7 +637,11 @@ fn notification_retry_keeps_all_unsent_sources_due() {
     use extstream::background::{BackgroundState, check_batch};
     use extstream::github::{CheckResult, CheckStatus};
 
-    let sources = [source("a@example.org"), source("b@example.org"), source("c@example.org")];
+    let sources = [
+        source("a@example.org"),
+        source("b@example.org"),
+        source("c@example.org"),
+    ];
     let mut state = BackgroundState::default();
     let batch = check_batch(&sources, None, |source| {
         let mut asset = source.accepted_asset;

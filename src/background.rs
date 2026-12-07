@@ -226,7 +226,8 @@ impl BackgroundState {
         let start = self.delivery_cursor.as_ref().map_or(0, |uuid| {
             ordered.partition_point(|record| record.before.uuid.as_str() <= uuid.as_str())
         });
-        let batch: Vec<_> = ordered.iter()
+        let batch: Vec<_> = ordered
+            .iter()
             .skip(start)
             .chain(ordered.iter().take(start))
             .take(MAX_BATCH_SOURCES)
@@ -243,12 +244,17 @@ impl BackgroundState {
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
         self.notified
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
-        let invalid: Vec<_> = self.actions.iter().filter(|action| {
-            !sources.iter().any(|source| {
-                source.uuid == action.uuid
-                    && source_key(source).is_ok_and(|key| key == action.source)
+        let invalid: Vec<_> = self
+            .actions
+            .iter()
+            .filter(|action| {
+                !sources.iter().any(|source| {
+                    source.uuid == action.uuid
+                        && source_key(source).is_ok_and(|key| key == action.source)
+                })
             })
-        }).map(|action| action.uuid.clone()).collect();
+            .map(|action| action.uuid.clone())
+            .collect();
         for uuid in invalid {
             self.revoke_action(&uuid);
         }

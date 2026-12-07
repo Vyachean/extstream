@@ -116,7 +116,10 @@ fn install_file(
     let parent = path.parent().ok_or("Missing setup file parent")?;
     let mut nonce = [0u8; 8];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-    let temporary = parent.join(format!(".extstream-setup-{:016x}", u64::from_ne_bytes(nonce)));
+    let temporary = parent.join(format!(
+        ".extstream-setup-{:016x}",
+        u64::from_ne_bytes(nonce)
+    ));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
