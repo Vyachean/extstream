@@ -203,9 +203,10 @@ impl Data {
                 return Err(StateError::Invalid("Invalid recorded installed path"));
             }
             if source.previous.as_ref().is_some_and(|previous| {
-                source.installed.as_ref().is_none_or(|installed| {
-                    previous.path != installed.path || previous.fingerprint == installed.fingerprint
-                })
+                source
+                    .installed
+                    .as_ref()
+                    .is_none_or(|installed| previous.path != installed.path)
             }) {
                 return Err(StateError::Invalid("Invalid previous tree identity"));
             }
@@ -1145,6 +1146,102 @@ fn check_file(path: &Path) -> Result<bool, StateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_reconciliation_preserves_backup_when_exact_fingerprints_converge() {
+        let root = std::env::temp_dir().join(format!(
+            "extstream-backup-convergence-{}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let registry = Registry::new(root.join("state/extstream")).unwrap();
+        let uuid: ExtensionUuid = "test@example.org".parse().unwrap();
+        let asset = crate::source::AssetIdentity {
+            release_id: 1.try_into().unwrap(),
+            asset_id: 2.try_into().unwrap(),
+            digest: Sha256Digest::from_bytes([1; 32]),
+        };
+        let mut before = Source {
+            uuid: uuid.clone(),
+            repository: crate::source::RepositoryIdentity {
+                repository_id: 3.try_into().unwrap(),
+                owner_id: 4.try_into().unwrap(),
+                url: "https://github.com/test/example".parse().unwrap(),
+            },
+            asset_name: "extension.zip".into(),
+            release_tag: "v1".into(),
+            accepted_asset: asset,
+            installed: None,
+            previous: None,
+        };
+        registry.add(before.clone()).unwrap();
+        let path = root.join(uuid.as_str());
+        before.installed = Some(InstalledIdentity {
+            path: path.clone(),
+            fingerprint: Sha256Digest::from_bytes([2; 32]),
+            asset: Some(asset),
+        });
+        before.previous = Some(InstalledIdentity {
+            path: path.clone(),
+            fingerprint: Sha256Digest::from_bytes([3; 32]),
+            asset: Some(asset),
+        });
+        let mut data = registry.load().unwrap();
+        data.sources = vec![before.clone()];
+        registry.save(&data).unwrap();
+        let mut target = before.clone();
+        target.release_tag = "v2".into();
+        target.accepted_asset.release_id = 5.try_into().unwrap();
+        target.accepted_asset.asset_id = 6.try_into().unwrap();
+        let record = PendingDelivery {
+            before: before.clone(),
+            target: target.clone(),
+            candidate: Sha256Digest::from_bytes([4; 32]),
+            delivered: Sha256Digest::from_bytes([5; 32]),
+        };
+        let guard = registry.transaction().unwrap();
+        guard.record_delivery(&record).unwrap();
+        // Model the exact observed fingerprint after GNOME recreates
+        // directories. This used to be rejected by Data::validate.
+        let installed = InstalledIdentity {
+            path,
+            fingerprint: before.previous.as_ref().unwrap().fingerprint,
+            asset: Some(target.accepted_asset),
+        };
+        guard.finish_delivery(&record, installed.clone()).unwrap();
+        target.installed = Some(installed);
+        assert_eq!(registry.list().unwrap(), vec![target.clone()]);
+        assert_eq!(target.previous, before.previous);
+        assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+        // A subsequent delivery must remain representable as well.
+        let mut next = target.clone();
+        next.release_tag = "v3".into();
+        next.accepted_asset.release_id = 7.try_into().unwrap();
+        next.accepted_asset.asset_id = 8.try_into().unwrap();
+        let next_record = PendingDelivery {
+            before: target,
+            target: next.clone(),
+            candidate: Sha256Digest::from_bytes([6; 32]),
+            delivered: Sha256Digest::from_bytes([7; 32]),
+        };
+        guard.record_delivery(&next_record).unwrap();
+        let mut identity = next.installed.clone().unwrap();
+        identity.fingerprint = Sha256Digest::from_bytes([8; 32]);
+        identity.asset = Some(next.accepted_asset);
+        guard
+            .finish_delivery(&next_record, identity.clone())
+            .unwrap();
+        next.installed = Some(identity);
+        assert_eq!(registry.list().unwrap(), vec![next]);
+        assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+    }
 
     #[test]
     fn retry_flushes_existing_registry_ancestors() {

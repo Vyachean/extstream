@@ -12,12 +12,11 @@ mkdir -p "$logs" "$root/seed"
 trap 'rm -rf -- "$root"' EXIT
 printf '%s' "$EXTSTREAM_GITHUB_TOKEN" > "$root/seed/github-token"
 unset EXTSTREAM_GITHUB_TOKEN
-image=Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
-base=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images
-# Pinned official Fedora download: https://fedoraproject.org/cloud/download/
-curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --max-time 300 \
-    "$base/$image" -o "$root/$image"
-printf '50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0  %s\n' "$root/$image" | sha256sum -c -
+# The cache contains only the exact original image; reverify on every use.
+# The VM always gets a separate copy before resize or boot.
+base_image="$(bash scripts/fetch-fedora-ci-image.sh "${RUNNER_TEMP}/extstream-fedora-base")"
+image=guest.qcow2
+cp --reflink=auto -- "$base_image" "$root/$image"
 qemu-img resize "$root/$image" 20G
 install -m 0755 "$1" "$root/seed/extstream"
 install -m 0755 "$2" "$root/seed/host-test"

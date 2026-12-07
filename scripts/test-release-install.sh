@@ -103,6 +103,42 @@ cmp "$root/candidate/extstream" "$root/bin/extstream"
 check_candidate "$root/bin/extstream"
 echo "Native archive clean install and preview replacement passed ($arch)"
 
+# Also exercise the currently published stable binary, not just the preview.
+# Keep its historical bytes and release identity fixed independently of latest.
+if [[ "$version" != 0.* ]]; then
+    stable_version=1.0.0
+    stable_commit=bcf3fd22f9cd14d623d81c1923705b329abfba93
+    case "$arch" in
+        x86_64) stable_hash=2b135958737f66864564eaa368639743cdb27fc01a324b71680b693689c27e5c ;;
+        aarch64) stable_hash=f4943548acf11a858f335a7938e2958fafd4d206e98599a8dec7cda0ad421cdc ;;
+    esac
+    mkdir "$root/stable"
+    stable_archive="extstream-$stable_version-linux-$arch.tar.gz"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 90 --max-filesize 8388608 \
+        "https://github.com/Vyachean/extstream/releases/download/v$stable_version/$stable_archive" \
+        -o "$root/stable/$stable_archive"
+    printf '%s  %s\n' "$stable_hash" "$root/stable/$stable_archive" | sha256sum -c -
+    PYTHONPATH=scripts python3 - "$root/stable/$stable_archive" "$stable_version" "$arch" "$stable_commit" <<'PY'
+import sys
+from pathlib import Path
+from release import validate_archive
+archive, version, arch, commit = sys.argv[1:]
+validate_archive(Path(archive), version, arch, commit)
+PY
+    tar -xzf "$root/stable/$stable_archive" -C "$root/stable"
+    install -m 0755 "$root/stable/extstream" "$root/bin/extstream"
+    test "$("$root/bin/extstream" --version)" = "extstream $stable_version"
+    state="$root/stable-state"
+    seed_preview "$root/bin/extstream"
+    run_cli "$root/bin/extstream" export > "$root/stable-export.json"
+    install -m 0755 "$root/candidate/extstream" "$root/bin/extstream.new"
+    mv -T "$root/bin/extstream.new" "$root/bin/extstream"
+    check_candidate "$root/bin/extstream"
+    cmp "$root/stable-export.json" "$root/export.json"
+    echo "Published v1.0.0 archive replacement preserved source registry ($arch)"
+fi
+
 # Use the preinstalled Homebrew on the disposable Ubuntu 24.04 runner.
 # Create a private local tap. Local preparation uses checked local archives;
 # published mode retains the actual HTTPS URLs and uses a fresh download

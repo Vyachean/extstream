@@ -64,10 +64,12 @@ pub(super) fn report_pending(
                 .into(),
         ),
         DeliveryStatus::Conflict => {
-            return Err(
-                "Native delivery conflict; inspect doctor. Offline recover-delivery UUID --abort can clear an exact unapplied record."
-                    .into(),
-            );
+            let guidance = if delivery::can_abandon(&layout, record).unwrap_or(false) {
+                "Native delivery conflict; exact old tree preserved. Offline recover-delivery UUID --abort can clear the unapplied record."
+            } else {
+                "Native delivery conflict; preserve all installed, pending and staged files and inspect doctor. Automatic recovery is not safe."
+            };
+            return Err(guidance.into());
         }
     }
     Ok(())
