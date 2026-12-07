@@ -1,0 +1,107 @@
+//! Publish complete verified packages to GNOME's native pending directory.
+use std::fs::File;
+use std::path::Path;
+
+use crate::gnome::{self, InstallationLayout, Presence};
+use crate::prepare::{fingerprint_delivery, sync_installed};
+use crate::source::Sha256Digest;
+use crate::state::{InstalledIdentity, PendingDelivery, RegistryTransaction};
+use crate::transaction::{move_tree, observe_tree};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    Prepared,
+    Pending,
+    Applied,
+    Conflict,
+}
+
+fn exact(path: &Path) -> Result<Option<Sha256Digest>, Box<dyn std::error::Error>> {
+    match gnome::presence(path)? {
+        Presence::Missing => Ok(None),
+        Presence::Directory => Ok(observe_tree(path)?),
+        Presence::Unexpected => Err("Unexpected delivery tree type".into()),
+    }
+}
+
+/// Classify only recognized trees; missing or partial delivery is not success.
+pub fn status(
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<DeliveryStatus, Box<dyn std::error::Error>> {
+    let uuid = &record.before.uuid;
+    let old = record.before.installed.as_ref().ok_or("Missing installed identity")?;
+    if old.path != layout.destination {
+        return Err("Recorded delivery path changed".into());
+    }
+    let pending = exact(&layout.pending_path(uuid)?)?;
+    let staged = exact(&layout.staging(uuid).join("candidate"))?;
+    let installed = exact(&layout.destination)?;
+    if installed == Some(old.fingerprint) {
+        if pending == Some(record.candidate) && staged.is_none() {
+            return Ok(DeliveryStatus::Pending);
+        }
+        if pending.is_none() && staged == Some(record.candidate) {
+            return Ok(DeliveryStatus::Prepared);
+        }
+    }
+    if pending.is_none() && staged.is_none() && installed.is_some()
+        && Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination)?) == record.delivered
+    {
+        return Ok(DeliveryStatus::Applied);
+    }
+    Ok(DeliveryStatus::Conflict)
+}
+
+/// Publish after the approved record is durable. Never overwrite a pending
+/// entry or touch the live tree. Caller holds the lock and authorizes source,
+/// package, session and paths before calling this low-level operation.
+pub fn publish(
+    guard: &RegistryTransaction<'_>,
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid = &record.before.uuid;
+    guard.check_layout(layout)?;
+    layout.check_workspace(uuid)?;
+    let candidate = layout.staging(uuid).join("candidate");
+    if status(layout, record)? != DeliveryStatus::Prepared
+        || Sha256Digest::from_bytes(fingerprint_delivery(&candidate)?) != record.delivered
+    {
+        return Err("Prepared delivery identity conflict".into());
+    }
+    guard.record_delivery(record)?;
+    move_tree(&candidate, &layout.pending_path(uuid)?, record.candidate, None)?;
+    Ok(())
+}
+
+/// Observe completed ingestion, recording the actual exact installed hash.
+/// No extension file mutation takes place during reconciliation.
+pub fn reconcile(
+    guard: &RegistryTransaction<'_>,
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<DeliveryStatus, Box<dyn std::error::Error>> {
+    guard.check_layout(layout)?;
+    layout.check_workspace(&record.before.uuid)?;
+    guard.verify_delivery(record)?;
+    let observed = status(layout, record)?;
+    if observed == DeliveryStatus::Applied {
+        let fingerprint = Sha256Digest::from_bytes(sync_installed(&layout.destination)?);
+        File::open(layout.destination.parent().ok_or("Missing installed parent")?)?.sync_all()?;
+        if status(layout, record)? != DeliveryStatus::Applied
+            || exact(&layout.destination)? != Some(fingerprint)
+        {
+            return Err("Delivered files changed during reconciliation".into());
+        }
+        guard.finish_delivery(
+            record,
+            InstalledIdentity {
+                path: layout.destination.clone(),
+                fingerprint,
+                asset: Some(record.target.accepted_asset),
+            },
+        )?;
+    }
+    Ok(observed)
+}

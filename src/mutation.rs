@@ -33,6 +33,9 @@ pub(super) fn install_source(
     } else {
         Registry::open_default_write()?
     };
+    if registry.pending_delivery(&uuid)?.is_some() {
+        return Err("Native delivery pending; reconcile with update first".into());
+    }
     if registry.pending_intent()?.is_some() {
         return Err("Pending transaction; inspect doctor before proceeding".into());
     }
@@ -357,6 +360,9 @@ pub(super) fn rollback_source(
     } else {
         Registry::open_default_write()?
     };
+    if registry.pending_delivery(&uuid)?.is_some() {
+        return Err("Native delivery pending; reconcile with update first".into());
+    }
     if registry.pending_intent()?.is_some() {
         return Err("Pending transaction; inspect recover --dry-run".into());
     }

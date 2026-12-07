@@ -15,6 +15,7 @@ mod checks;
 mod diagnostics;
 mod mutation;
 mod tracking;
+mod update;
 
 use checks::{background_check, background_reset, check_sources};
 use diagnostics::{catalog_status, doctor};
@@ -32,7 +33,7 @@ Usage:
   extstream add <GITHUB_URL> [GNOME_MAJOR]
   extstream adopt <UUID>
   extstream install <GITHUB_URL | UUID> [--dry-run]
-  extstream update <UUID> [--dry-run]
+  extstream update [UUID] [--dry-run]
   extstream rollback <UUID> [--dry-run]
   extstream recover [--dry-run | --abort]
   extstream list
@@ -46,7 +47,7 @@ Usage:
   extstream remove <UUID> [--backup-moved]
   extstream --version
 
-Install by URL supports fresh installation in GNOME Wayland. UUID install/update/rollback/recover require an offline host tty. All writes require explicit consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
+Install by URL supports fresh installation in GNOME Wayland. Updates support GNOME 51 Wayland native delivery. Legacy UUID install/rollback/recover require an offline host tty. All writes require explicit consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
 verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 fn main() -> ExitCode {
@@ -111,6 +112,18 @@ fn main() -> ExitCode {
                     .is_some_and(|value| value.starts_with("https://")) =>
         {
             run(install_url(url, false))
+        }
+        [arg] if arg == "update" => run(update::update_sources(None, false)),
+        [command, option] if command == "update" && option == "--dry-run" => {
+            run(update::update_sources(None, true))
+        }
+        [command, uuid, option]
+            if command == "update" && option == "--dry-run" && extstream::gnome::shell_version().is_ok() =>
+        {
+            run(update::update_sources(Some(uuid), true))
+        }
+        [command, uuid] if command == "update" && extstream::gnome::shell_version().is_ok() => {
+            run(update::update_sources(Some(uuid), false))
         }
         [command, uuid, option]
             if (command == "install" || command == "update") && option == "--dry-run" =>

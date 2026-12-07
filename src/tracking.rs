@@ -300,6 +300,9 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
                 format_installed_identity(Some(installed))
             );
         }
+        if let Some(delivery) = registry.pending_delivery(&source.uuid)? {
+            println!("  Recorded native delivery: {:?}; use update to reconcile.", delivery.target.release_tag);
+        }
         if let Some(previous) = &source.previous {
             println!("  Previous: {}", format_installed_identity(Some(previous)));
         }

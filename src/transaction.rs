@@ -244,7 +244,7 @@ fn open_parent(path: &Path) -> Result<File, PackageError> {
 /// are synced after the syscall; an error then means recover from the journal.
 /// Caller must hold the registry lock, have a durable intent, sync tree
 /// contents and authorize actual paths/session; not a production entrypoint.
-fn move_tree(
+pub(crate) fn move_tree(
     from: &Path,
     to: &Path,
     expected_from: Sha256Digest,

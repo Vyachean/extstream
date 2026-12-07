@@ -443,6 +443,34 @@ impl InstallationLayout {
         Ok(())
     }
 
+    pub fn pending_path(&self, uuid: &ExtensionUuid) -> Result<PathBuf, DiagnosticError> {
+        let shell = self
+            .destination
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(DiagnosticError("Missing Shell directory"))?;
+        let updates = checked_directory(&shell.join("extension-updates"), false)?;
+        user_directory_if_present(&updates)?;
+        Ok(updates.join(uuid.as_str()))
+    }
+
+    /// Create only the native queue root, not a visible partial package.
+    pub fn allocate_pending(&self, uuid: &ExtensionUuid) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let pending = self.pending_path(uuid)?;
+        let root = pending.parent().ok_or("Missing pending parent")?;
+        match DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        if self.pending_path(uuid)? != pending || presence(&pending)? != Presence::Missing {
+            return Err("Native pending path conflicts".into());
+        }
+        File::open(root)?.sync_all()?;
+        File::open(root.parent().ok_or("Missing Shell directory")?)?.sync_all()?;
+        Ok(pending)
+    }
+
     /// Compare recorded logical paths against the same checked XDG base.
     /// Do not canonicalize arbitrary untrusted installed-tree symlinks.
     pub fn matches_destination(&self, path: &Path) -> bool {

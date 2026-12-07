@@ -179,30 +179,115 @@ fn native_delivery_accepts_only_safe_directory_mode_changes() {
 #[test]
 #[ignore = "registered GNOME native pending delivery fixture only"]
 fn host_native_delivery_fingerprint() {
+    use extstream::delivery::{self, DeliveryStatus};
+    use extstream::gnome;
+    use extstream::source::{AssetIdentity, RepositoryIdentity};
+    use extstream::state::{InstalledIdentity, PendingDelivery, Registry, Source};
+
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     assert_eq!(home, PathBuf::from("/home/extstream-ci"));
-    let data = home.join(".local/share/gnome-shell");
-    let uuid = "extstream-test@example.org";
-    let record = home.join("native-delivery-fingerprint.txt");
+    let uuid: ExtensionUuid = "extstream-test@example.org".parse().unwrap();
+    let paths = gnome::ExtensionPaths::resolve(&uuid).unwrap();
+    let registry = Registry::open_default_write().unwrap();
+    let record_file = home.join("native-delivery-fingerprint.txt");
     match std::env::var("EXTSTREAM_NATIVE_DELIVERY_PHASE")
         .unwrap()
         .as_str()
     {
         "before" => {
-            let pending = data.join("extension-updates").join(uuid);
-            let exact = Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap());
-            let delivered = Sha256Digest::from_bytes(fingerprint_delivery(&pending).unwrap());
-            fs::write(record, format!("{exact}\n{delivered}\n")).unwrap();
+            let layout = paths.installation_layout(&uuid).unwrap();
+            let old = Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let metadata = format!(
+                r#"{{"uuid":"{uuid}","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":2}}"#
+            );
+            for (name, bytes) in [
+                ("metadata.json", metadata.into_bytes()),
+                ("extension.js", fs::read(layout.destination.join("extension.js")).unwrap()),
+                ("prefs.js", fs::read(layout.destination.join("prefs.js")).unwrap()),
+                ("native-update-marker", b"prepared version 2\n".to_vec()),
+                ("assets/data", b"native nested asset\n".to_vec()),
+            ] {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(&bytes).unwrap();
+            }
+            zip.add_directory("assets/empty/", SimpleFileOptions::default()).unwrap();
+            zip.start_file("assets/executable", SimpleFileOptions::default().unix_permissions(0o755)).unwrap();
+            zip.write_all(b"#!/bin/sh\n").unwrap();
+            let bytes = zip.finish().unwrap().into_inner();
+            let source = Source {
+                uuid: uuid.clone(),
+                repository: RepositoryIdentity {
+                    repository_id: 1.try_into().unwrap(),
+                    owner_id: 2.try_into().unwrap(),
+                    url: "https://github.com/test/fixture".parse().unwrap(),
+                },
+                asset_name: "fixture.zip".into(),
+                release_tag: "v1".into(),
+                accepted_asset: AssetIdentity {
+                    release_id: 1.try_into().unwrap(),
+                    asset_id: 1.try_into().unwrap(),
+                    digest: Sha256Digest::from_bytes([0; 32]),
+                },
+                installed: None,
+                previous: None,
+            };
+            registry.register_adopted(source, InstalledIdentity {
+                path: layout.destination.clone(), fingerprint: old, asset: None,
+            }).unwrap();
+            let source = registry.list().unwrap().pop().unwrap();
+            let mut target = source.clone();
+            target.release_tag = "v2".into();
+            target.accepted_asset = AssetIdentity {
+                release_id: 2.try_into().unwrap(),
+                asset_id: 2.try_into().unwrap(),
+                digest: digest(&bytes),
+            };
+            let guard = registry.transaction().unwrap();
+            layout.allocate(&uuid).unwrap();
+            let pending = layout.allocate_pending(&uuid).unwrap();
+            let package = prepare(
+                &bytes, digest(&bytes), &uuid, 51,
+                &layout.staging(&uuid), pending.parent().unwrap(),
+            ).unwrap();
+            let record = PendingDelivery {
+                before: source.clone(),
+                target,
+                candidate: Sha256Digest::from_bytes(package.fingerprint),
+                delivered: Sha256Digest::from_bytes(fingerprint_delivery(&package.candidate).unwrap()),
+            };
+            assert_eq!(delivery::status(&layout, &record).unwrap(), DeliveryStatus::Prepared);
+            // Competing pending directory must not be overwritten.
+            fs::create_dir(&pending).unwrap();
+            fs::write(pending.join("external"), b"preserve").unwrap();
+            assert!(delivery::publish(&guard, &layout, &record).is_err());
+            assert_eq!(fs::read(pending.join("external")).unwrap(), b"preserve");
+            assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+            fs::remove_file(pending.join("external")).unwrap();
+            fs::remove_dir(&pending).unwrap();
+            delivery::publish(&guard, &layout, &record).unwrap();
+            assert_eq!(delivery::reconcile(&guard, &layout, &record).unwrap(), DeliveryStatus::Pending);
+            assert_eq!(registry.list().unwrap(), vec![source]);
+            assert_eq!(registry.pending_delivery(&uuid).unwrap(), Some(record.clone()));
+            assert_eq!(Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()), old);
+            fs::write(record_file, format!("{}\n{}\n", record.candidate, record.delivered)).unwrap();
+            println!("Native package published without touching installed files");
         }
         "after" => {
-            let installed = data.join("extensions").join(uuid);
-            let exact = Sha256Digest::from_bytes(fingerprint_installed(&installed).unwrap());
-            let delivered = Sha256Digest::from_bytes(fingerprint_delivery(&installed).unwrap());
-            let expected = fs::read_to_string(record).unwrap();
-            let mut lines = expected.lines();
-            assert_ne!(exact.to_string(), lines.next().unwrap());
-            assert_eq!(delivered.to_string(), lines.next().unwrap());
-            assert!(lines.next().is_none());
+            let layout = paths.bookkeeping_layout(&uuid).unwrap();
+            let record = registry.pending_delivery(&uuid).unwrap().unwrap();
+            let exact = Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
+            let delivered = Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination).unwrap());
+            assert_ne!(exact, record.candidate);
+            assert_eq!(delivered, record.delivered);
+            let guard = registry.transaction().unwrap();
+            assert_eq!(delivery::reconcile(&guard, &layout, &record).unwrap(), DeliveryStatus::Applied);
+            let installed = registry.list().unwrap().pop().unwrap();
+            assert_eq!(installed.release_tag, "v2");
+            assert_eq!(installed.installed.unwrap().fingerprint, exact);
+            assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+            drop(guard);
+            registry.remove(&uuid).unwrap();
             println!("Native delivery verified despite recreated directory modes");
         }
         phase => panic!("Unexpected native delivery fixture phase {phase}"),

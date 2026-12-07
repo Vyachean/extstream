@@ -118,7 +118,11 @@ refuse_write() {
         exit 1
     fi
     cat "$HOME/registered-refusal.txt"
-    grep -F 'Log out of GNOME, close preferences and use a local tty session' "$HOME/registered-refusal.txt"
+    if [[ "$command" == update ]]; then
+        grep -F 'UUID is not registered' "$HOME/registered-refusal.txt"
+    else
+        grep -F 'Log out of GNOME, close preferences and use a local tty session' "$HOME/registered-refusal.txt"
+    fi
 }
 for command in install update rollback; do
     refuse_write "$command"
@@ -204,29 +208,11 @@ PY
         echo "native failed schema compilation left no installed directory"
     fi
 
-    # Shell consumes its native pending directory at startup when updates
-    # are supported. This manually seeded fixture is NOT an endorsement of
-    # the directory as a supported external API or a transaction.
-    test -f /usr/share/applications/org.gnome.Extensions.desktop
+    # Production delivery core, synthetic source/ZIP, isolated registry.
     test "$(gsettings get org.gnome.shell allow-extension-installation)" = true
     test ! -e "$native_pending"
-    mkdir -p "$(dirname "$native_pending")"
-    cp -a "$fixture" "$native_pending"
-    python3 - "$native_pending/metadata.json" <<'PY'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-data = json.loads(p.read_text())
-assert data["version"] == 1
-data["version"] = 2
-p.write_text(json.dumps(data))
-PY
-    printf 'prepared version 2\n' > "$native_pending/native-update-marker"
-    mkdir -m 0700 "$native_pending/assets" "$native_pending/assets/empty"
-    printf 'native nested asset\n' > "$native_pending/assets/data"
-    printf '#!/bin/sh\n' > "$native_pending/assets/executable"
-    chmod 0700 "$native_pending" "$native_pending/assets/executable"
-    chmod 0600 "$native_pending/assets/data"
-    EXTSTREAM_NATIVE_DELIVERY_PHASE=before "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=before \
+        "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     python3 - "$fixture/metadata.json" <<'PY'
 import json, sys
 assert json.load(open(sys.argv[1]))["version"] == 1
@@ -289,7 +275,8 @@ PY
     test "$(stat -c %a "$fixture/assets/data")" = 600
     test "$(stat -c %a "$fixture/assets/executable")" = 700
     test -d "$fixture/assets/empty"
-    EXTSTREAM_NATIVE_DELIVERY_PHASE=after "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=after \
+        "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-enabled-after.txt"
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     ready=false

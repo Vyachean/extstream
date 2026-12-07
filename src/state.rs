@@ -107,11 +107,38 @@ pub struct InstalledIdentity {
     pub asset: Option<AssetIdentity>,
 }
 
+/// An approved package for native delivery, not an installed-version claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingDelivery {
+    pub before: Source,
+    pub target: Source,
+    pub candidate: Sha256Digest,
+    pub delivered: Sha256Digest,
+}
+
+impl PendingDelivery {
+    fn valid_for(&self, source: &Source) -> bool {
+        &self.before == source
+            && source.installed.is_some()
+            && self.target.uuid == source.uuid
+            && self.target.repository == source.repository
+            && self.target.asset_name == source.asset_name
+            && self.target.installed == source.installed
+            && self.target.previous == source.previous
+            && !self.target.release_tag.is_empty()
+            && self.target.release_tag.len() <= 1024
+            && !self.target.release_tag.chars().any(char::is_control)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Data {
     version: u32,
     sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deliveries: Vec<PendingDelivery>,
 }
 
 impl Data {
@@ -119,6 +146,7 @@ impl Data {
         Self {
             version: SCHEMA,
             sources: Vec::new(),
+            deliveries: Vec::new(),
         }
     }
 
@@ -166,6 +194,14 @@ impl Data {
                 })
             }) {
                 return Err(StateError::Invalid("Invalid previous tree identity"));
+            }
+        }
+        let mut pending = HashSet::new();
+        for delivery in &self.deliveries {
+            if !pending.insert(&delivery.before.uuid)
+                || !self.sources.iter().any(|source| delivery.valid_for(source))
+            {
+                return Err(StateError::Invalid("Invalid or duplicate pending delivery"));
             }
         }
         Ok(())
@@ -273,6 +309,7 @@ impl PortableConfig {
         Data {
             version: SCHEMA,
             sources: self.sources.iter().map(PortableSource::proposal).collect(),
+            deliveries: Vec::new(),
         }
         .validate()
     }
@@ -309,6 +346,7 @@ impl PortableConfig {
         Data {
             version: SCHEMA,
             sources: combined,
+            deliveries: Vec::new(),
         }
         .encode()?;
         Ok(additions)
@@ -462,6 +500,9 @@ impl Registry {
         let _lock = self.lock()?;
         self.require_no_intent()?;
         let mut data = self.load()?;
+        if data.deliveries.iter().any(|d| d.before.uuid == expected.uuid) {
+            return Err(StateError::Invalid("Native delivery pending; reconcile with update first"));
+        }
         let source = data
             .sources
             .iter_mut()
@@ -497,6 +538,9 @@ impl Registry {
             .iter()
             .find(|source| &source.uuid == uuid)
             .ok_or(StateError::NotRegistered)?;
+        if data.deliveries.iter().any(|d| &d.before.uuid == uuid) {
+            return Err(StateError::Invalid("Native delivery pending; reconcile with update first"));
+        }
         if source.previous.is_some() {
             if !backup_moved {
                 return Err(StateError::Invalid(
@@ -539,6 +583,21 @@ impl Registry {
             return Err(StateError::NotRegistered);
         }
         self.save(&data)
+    }
+
+    /// Read-only lookup; portable exports intentionally omit delivery state.
+    pub fn pending_delivery(
+        &self,
+        uuid: &ExtensionUuid,
+    ) -> Result<Option<PendingDelivery>, StateError> {
+        if !self.check_directory()? {
+            return Ok(None);
+        }
+        Ok(self
+            .load()?
+            .deliveries
+            .into_iter()
+            .find(|delivery| &delivery.before.uuid == uuid))
     }
 
     /// Hold the existing registry lock for a transaction or recovery attempt.
@@ -780,6 +839,45 @@ impl RegistryTransaction<'_> {
         self.registry.pending_intent()
     }
 
+    pub(crate) fn verify_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
+        self.registry.require_no_intent()?;
+        if self.registry.pending_delivery(&delivery.before.uuid)?.as_ref() != Some(delivery) {
+            return Err(StateError::Invalid("Pending delivery changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
+        self.registry.require_no_intent()?;
+        let mut data = self.registry.load()?;
+        if !data.sources.iter().any(|source| delivery.valid_for(source))
+            || data.deliveries.iter().any(|d| d.before.uuid == delivery.before.uuid)
+        {
+            return Err(StateError::Invalid("Source or pending delivery changed"));
+        }
+        data.deliveries.push(delivery.clone());
+        self.registry.save(&data)
+    }
+
+    pub(crate) fn finish_delivery(
+        &self,
+        delivery: &PendingDelivery,
+        installed: InstalledIdentity,
+    ) -> Result<(), StateError> {
+        self.verify_delivery(delivery)?;
+        let mut data = self.registry.load()?;
+        let source = data
+            .sources
+            .iter_mut()
+            .find(|source| delivery.valid_for(source))
+            .ok_or(StateError::NotRegistered)?;
+        let mut target = delivery.target.clone();
+        target.installed = Some(installed);
+        *source = target;
+        data.deliveries.retain(|d| d != delivery);
+        self.registry.save(&data)
+    }
+
     pub(crate) fn current(&self, intent: &Intent) -> Result<Source, StateError> {
         let mut data = self.registry.load()?;
         Ok(Self::source(&mut data, intent)?.clone())
@@ -802,6 +900,9 @@ impl RegistryTransaction<'_> {
     pub(crate) fn record(&self, intent: &Intent, trees: Trees) -> Result<(), StateError> {
         self.registry.require_no_intent()?;
         let mut data = self.registry.load()?;
+        if data.deliveries.iter().any(|d| d.before.uuid == intent.before.uuid) {
+            return Err(StateError::Invalid("Native delivery pending; reconcile with update first"));
+        }
         let source = Self::source(&mut data, intent)?;
         if intent.classify(source, trees) != Recovery::NotApplied {
             return Err(StateError::Invalid("Transaction initial identity conflict"));
