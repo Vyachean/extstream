@@ -59,17 +59,30 @@ fn command_path(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
         .ok_or_else(|| "Setup requires a plain absolute command path (no spaces or escapes)".into())
 }
 
+fn stable_launcher(candidate: &Path, current: &Path) -> bool {
+    command_path(candidate).is_ok()
+        && !candidate
+            .components()
+            .any(|part| part.as_os_str() == "Cellar")
+        && fs::canonicalize(candidate).is_ok_and(|resolved| resolved == current)
+}
+
 fn executable() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let current = fs::canonicalize(std::env::current_exe()?)?;
+    // A systemd unit launches the recorded absolute path, but the user
+    // manager's PATH need not include that directory. argv[0] is only a
+    // candidate: prove it resolves to the running binary before using it.
+    if let Some(invoked) = std::env::args_os().next().map(PathBuf::from)
+        && invoked != current
+        && invoked.file_name().is_some_and(|name| name == "extstream")
+        && stable_launcher(&invoked, &current)
+    {
+        return Ok(invoked);
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path) {
             let candidate = directory.join("extstream");
-            if command_path(&candidate).is_ok()
-                && fs::canonicalize(&candidate).is_ok_and(|resolved| resolved == current)
-                && !candidate
-                    .components()
-                    .any(|part| part.as_os_str() == "Cellar")
-            {
+            if stable_launcher(&candidate, &current) {
                 return Ok(candidate);
             }
         }

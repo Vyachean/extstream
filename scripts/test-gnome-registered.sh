@@ -605,7 +605,10 @@ UNIT
         "$HOME/extstream" list | grep -F 'Update mode: notify'
     }
     seed_legacy_setup
-    live_extstream background-check
+    # Model the stable absolute ExecStart of a Homebrew user unit, without
+    # the interactive shell's bin directory on PATH.
+    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+        PATH=/usr/bin:/bin "$action_bin/extstream" background-check
     check_migration_files
     systemctl --user is-enabled extstream-check.timer
     systemctl --user is-active extstream-check.timer
@@ -865,6 +868,7 @@ PY
     cat > "$units/extstream-check.service.d/ci.conf" <<UNIT
 [Service]
 EnvironmentFile=$HOME/native-auto-credential
+Environment=PATH=/usr/bin:/bin
 StandardOutput=append:$HOME/native-auto.log
 StandardError=append:$HOME/native-auto.log
 UNIT
@@ -889,6 +893,10 @@ UNIT
     done
     systemctl --user stop extstream-check.timer
     cat "$HOME/native-auto.log"
+    if grep -F 'Existing update integration not migrated' "$HOME/native-auto.log"; then
+        echo "Unexpected setup conflict under systemd user-manager PATH"
+        exit 1
+    fi
     test "$ready" = true
     test "$(systemctl --user show extstream-check.service -p Result --value)" = success
     sha256sum -c "$HOME/native-history.sha256"
