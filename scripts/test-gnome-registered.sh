@@ -135,6 +135,7 @@ cleanup() {
             printf '\n--- Automatic delivery child ---\n'
             cat "$HOME/native-auto.log"
         fi
+        journalctl --user -b --no-pager -n 100 -u '*io.github.Vyachean.Extstream*' || true
         journalctl --user -b --no-pager -n 80 --grep='(Extstream|extstream-notification|extstream-action-ci|Gjs)' || true
     fi
     exit "$status"
@@ -319,6 +320,13 @@ PY
     live_extstream() {
         EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" "$HOME/extstream" "$@"
     }
+    # Register the production handler with a stable executable symlink, as
+    # for a package-manager upgrade. The descriptor will never be edited
+    # after registration. Only this disposable fixture's symlink is switched.
+    action_bin="$HOME/native-ci-bin"
+    mkdir -m 0700 "$action_bin"
+    ln -s "$HOME/extstream" "$action_bin/extstream"
+    export PATH="$action_bin:$PATH"
     test ! -e "$installed"
     live_extstream install "$url" --dry-run
     printf 'n\n' | live_extstream install "$url"
@@ -331,7 +339,10 @@ PY
     "$HOME/extstream" list | grep -F 'Update mode: notify'
     app_id=io.github.Vyachean.Extstream
     test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
-    test -f "$XDG_DATA_HOME/dbus-1/services/$app_id.service"
+    service_descriptor="$XDG_DATA_HOME/dbus-1/services/$app_id.service"
+    test -f "$service_descriptor"
+    grep -Fx "Exec=/usr/bin/gjs $XDG_DATA_HOME/extstream-notifications/handler.js $action_bin/extstream" "$service_descriptor"
+    cp "$service_descriptor" "$HOME/native-action-service.original"
     test -f "$XDG_DATA_HOME/extstream-notifications/handler.js"
     systemctl --user is-enabled extstream-check.timer
     systemctl --user is-active extstream-check.timer
@@ -392,11 +403,10 @@ export EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")"
 exec "$HOME/extstream" "$@"
 SH
     chmod 0700 "$HOME/extstream-action-ci"
-    service_descriptor="$XDG_DATA_HOME/dbus-1/services/$app_id.service"
-    sed -i "s| $HOME/extstream$| $HOME/extstream-action-ci|" "$service_descriptor"
-    grep -F " $HOME/extstream-action-ci" "$service_descriptor"
-    gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-        --method org.freedesktop.DBus.ReloadConfig
+    # Preserve the exact Exec argument already registered with D-Bus.
+    # No service descriptor rewrite or activation-cache refresh is needed.
+    ln -sfn "$HOME/extstream-action-ci" "$action_bin/extstream"
+    cmp "$HOME/native-action-service.original" "$service_descriptor"
     gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
         --method org.freedesktop.Application.ActivateAction update "[<'$action_token'>]" "{}"
     ready=false
@@ -416,6 +426,8 @@ SH
     fi
     test "$ready" = true
     grep -F 'Notification action child started' "$HOME/native-action.log"
+    ln -sfn "$HOME/extstream" "$action_bin/extstream"
+    cmp "$HOME/native-action-service.original" "$service_descriptor"
     sha256sum -c "$HOME/native-history.sha256"
     python3 - "$registry" "$background" <<'PY'
 import json, sys
