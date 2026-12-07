@@ -116,6 +116,56 @@ fn publish_candidate(
     Ok(())
 }
 
+/// A missing queue is not proof of success. Allow explicit abandonment only
+/// when the old tree is exact and any staged candidate is exact or absent.
+/// The caller must establish an offline host session before abandonment.
+pub fn can_abandon(
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let uuid = &record.before.uuid;
+    let old = record
+        .before
+        .installed
+        .as_ref()
+        .ok_or("Missing installed identity")?;
+    if old.path != layout.destination
+        || exact(&layout.destination)? != Some(old.fingerprint)
+        || exact(&layout.pending_path(uuid)?)?.is_some()
+        || status(layout, record)? == DeliveryStatus::Applied
+    {
+        return Ok(false);
+    }
+    let staged = exact(&layout.staging(uuid).join("candidate"))?;
+    Ok(staged.is_none() || staged == Some(record.candidate))
+}
+
+/// Clear only bookkeeping. Never remove a staged, installed or pending tree.
+pub fn abandon(
+    guard: &RegistryTransaction<'_>,
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<(), Box<dyn std::error::Error>> {
+    guard.check_layout(layout)?;
+    layout.check_workspace(&record.before.uuid)?;
+    guard.verify_delivery(record)?;
+    if !can_abandon(layout, record)? {
+        return Err("Delivery cannot be safely abandoned; preserve all files".into());
+    }
+    let old = record
+        .before
+        .installed
+        .as_ref()
+        .ok_or("Missing installed identity")?;
+    if Sha256Digest::from_bytes(sync_installed(&layout.destination)?) != old.fingerprint
+        || !can_abandon(layout, record)?
+    {
+        return Err("Delivery files changed during abandonment".into());
+    }
+    guard.abandon_delivery(record)?;
+    Ok(())
+}
+
 /// Observe completed ingestion, recording the actual exact installed hash.
 /// No extension file mutation takes place during reconciliation.
 pub fn reconcile(

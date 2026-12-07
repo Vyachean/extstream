@@ -64,9 +64,52 @@ pub(super) fn report_pending(
                 .into(),
         ),
         DeliveryStatus::Conflict => {
-            return Err("Native delivery conflict; preserve all files and inspect doctor.".into());
+            return Err(
+                "Native delivery conflict; inspect doctor. Offline recover-delivery UUID --abort can clear an exact unapplied record."
+                    .into(),
+            );
         }
     }
+    Ok(())
+}
+
+/// Exceptional recovery: no Shell ingestion may be in progress. Only remove
+/// the exact unapplied record and revoke automatic/notification permission.
+pub(super) fn abandon_delivery(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
+    let major = gnome::offline_major()?;
+    let registry = Registry::open_default_write()?;
+    let record = registry
+        .pending_delivery(&uuid)?
+        .ok_or("No native delivery recorded")?;
+    let layout = gnome::ExtensionPaths::resolve(&uuid)?.bookkeeping_layout(&uuid)?;
+    layout.check_workspace(&uuid)?;
+    if !delivery::can_abandon(&layout, &record)? {
+        return Err("Delivery cannot be safely abandoned; inspect doctor".into());
+    }
+    println!(
+        "Abandon {:?} for {uuid}; all files will be preserved.",
+        record.target.release_tag
+    );
+    println!("Automatic delivery permission will be revoked.");
+    if !prompt("Clear the unapplied delivery record? [y/N] ")?.eq_ignore_ascii_case("y") {
+        println!("Cancelled; delivery unchanged.");
+        return Ok(());
+    }
+    let session = registry.background()?;
+    let guard = registry.transaction()?;
+    if gnome::offline_major()? != major
+        || gnome::ExtensionPaths::resolve(&uuid)?.bookkeeping_layout(&uuid)? != layout
+    {
+        return Err("Offline host or layout changed".into());
+    }
+    guard.check_layout(&layout)?;
+    let mut state = session.load()?;
+    if state.revoke_action(&uuid) {
+        session.save(&state)?;
+    }
+    delivery::abandon(&guard, &layout, &record)?;
+    println!("Delivery record cleared; files preserved. Inspect doctor before retrying.");
     Ok(())
 }
 

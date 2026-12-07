@@ -370,6 +370,19 @@ fn host_native_delivery_fingerprint() {
             fs::remove_file(pending.join("external")).unwrap();
             fs::remove_dir(&pending).unwrap();
             delivery::publish(&guard, &layout, &record).unwrap();
+            assert!(!delivery::can_abandon(&layout, &record).unwrap());
+            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            let staged = layout.staging(&uuid).join("candidate");
+            fs::rename(&pending, &staged).unwrap();
+            assert!(delivery::can_abandon(&layout, &record).unwrap());
+            delivery::abandon(&guard, &layout, &record).unwrap();
+            assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+            assert_eq!(registry.list().unwrap(), vec![source.clone()]);
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&staged).unwrap()),
+                record.candidate
+            );
+            delivery::publish(&guard, &layout, &record).unwrap();
             assert_eq!(
                 delivery::reconcile(&guard, &layout, &record).unwrap(),
                 DeliveryStatus::Pending

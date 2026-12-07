@@ -37,6 +37,7 @@ Usage:
   extstream update [UUID] [--dry-run]
   extstream rollback <UUID> [--dry-run]
   extstream recover [--dry-run | --abort]
+  extstream recover-delivery UUID --abort
   extstream list
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
@@ -156,6 +157,9 @@ fn main() -> ExitCode {
             run(recover_source(RecoveryMode::Abort))
         }
         [command] if command == "recover" => run(recover_source(RecoveryMode::Resume)),
+        [command, uuid, option] if command == "recover-delivery" && option == "--abort" => {
+            run(update::abandon_delivery(uuid))
+        }
         [command, url] if command == "add" => run(add_source(url, None)),
         [command, url, major] if command == "add" => run(add_source(url, Some(major))),
         [arg] if arg == "--version" => {

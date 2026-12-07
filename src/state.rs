@@ -951,6 +951,16 @@ impl RegistryTransaction<'_> {
         self.registry.save(&data)
     }
 
+    // Only the delivery coordinator may abandon an exact unapplied record.
+    // Revoke unattended permission so a failed package is not silently retried.
+    pub(crate) fn abandon_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
+        self.verify_delivery(delivery)?;
+        let mut data = self.registry.load()?;
+        data.deliveries.retain(|record| record != delivery);
+        data.automatic.retain(|uuid| uuid != &delivery.before.uuid);
+        self.registry.save(&data)
+    }
+
     pub(crate) fn finish_delivery(
         &self,
         delivery: &PendingDelivery,
