@@ -104,6 +104,57 @@ end
 '''
 
 
+# README uses ordinary inline Markdown links, not reference-style links.
+# Convert its repository-relative file links at packaging time; keep the
+# source README navigable locally and pin the installed copy to BUILD-INFO.
+README_LINK = re.compile(r"\]\(([^)\n]+)\)")
+REQUIRED_README_PATHS = {
+    "docs/changes-1.0.md",
+    "docs/cli-contract.md",
+    "docs/compatibility.md",
+    "docs/background-checks.md",
+    "SECURITY.md",
+    "contrib/systemd/extstream-check.service",
+    "contrib/systemd/extstream-check.timer",
+}
+
+
+def validate_release_readme(text, commit):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Expected full README source commit SHA")
+    prefix = f"{REPOSITORY}/blob/{commit}/"
+    targets = set(README_LINK.findall(text))
+    for target in targets:
+        if not target.startswith(("https://", "#")):
+            raise ValueError(f"Relative or unsupported packaged README link: {target!r}")
+        if target.startswith(f"{REPOSITORY}/blob/") and not target.startswith(prefix):
+            raise ValueError("Packaged README points to a different source revision")
+    if not {prefix + path for path in REQUIRED_README_PATHS} <= targets:
+        raise ValueError("Packaged README is missing commit-pinned documentation or units")
+
+
+def render_release_readme(source, commit):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("Expected full README source commit SHA")
+
+    def replace(match):
+        target = match.group(1)
+        if target.startswith(("https://", "#")):
+            return match.group(0)
+        path, _, _ = target.partition("#")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", path)
+            or any(part in (".", "..") for part in path.split("/"))
+            or not (source.parent / path).is_file()
+        ):
+            raise ValueError(f"Invalid repository-relative README link: {target!r}")
+        return f"]({REPOSITORY}/blob/{commit}/{target})"
+
+    text = README_LINK.sub(replace, source.read_text(encoding="utf-8"))
+    validate_release_readme(text, commit)
+    return text
+
+
 def validate_archive(path, version, arch, commit):
     expected = {"extstream", "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", "README.md"}
     with tarfile.open(path, "r:gz") as archive:
@@ -120,6 +171,14 @@ def validate_archive(path, version, arch, commit):
             raise ValueError("Incomplete release archive")
         if not members["extstream"].mode & 0o111:
             raise ValueError("Release binary is not executable")
+        # Published 0.x archives predate the commit-pinned documentation.
+        # Preserve the historical preview upgrade path without accepting
+        # broken documentation in a stable candidate.
+        if version_number(version).split(".")[0] != "0":
+            if members["README.md"].size > 256 * 1024:
+                raise ValueError("Release README exceeds size limit")
+            readme = archive.extractfile(members["README.md"]).read().decode("utf-8")
+            validate_release_readme(readme, commit)
         info = archive.extractfile(members["BUILD-INFO.txt"]).read().decode("utf-8")
         fields = info.splitlines()
         if fields[:3] != [f"Version: {version}", f"Commit: {commit}", f"Architecture: {arch}"]:

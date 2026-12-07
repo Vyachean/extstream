@@ -160,7 +160,16 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           install -m 0755 target/release/extstream package/extstream
-          cp LICENSE README.md package/
+          cp LICENSE package/
+          python3 - "$SOURCE_SHA" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from release import render_release_readme
+          Path("package/README.md").write_text(
+              render_release_readme(Path("README.md"), sys.argv[1]), encoding="utf-8"
+          )
+          PY
           printf 'Version: %s\nCommit: %s\nArchitecture: %s\nRust: %s\n' "$VERSION" "$SOURCE_SHA" "$ARCH" "$(rustc +1.89.0 --version)" > package/BUILD-INFO.txt
           mkdir -p dist
           tar -C package -czf "dist/extstream-$VERSION-linux-$ARCH.tar.gz" extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md

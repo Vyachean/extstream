@@ -5,13 +5,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release import ARCHES, asset_name, prepare, validate_published_release, version_number, version_status
+from release import (
+    ARCHES, REPOSITORY, REQUIRED_README_PATHS, asset_name, prepare,
+    render_release_readme, validate_archive, validate_published_release,
+    version_number, version_status,
+)
 
 COMMIT = "a" * 40
 VERSION = "0.1.0"
 
 
-def make_archive(path, arch, commit=COMMIT, machine=None, extra=None):
+def make_archive(path, arch, commit=COMMIT, machine=None, extra=None,
+                 version=VERSION, readme=b"Preview"):
     if machine is None:
         machine = {"x86_64": 62, "aarch64": 183}[arch]
     binary = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
@@ -19,8 +24,8 @@ def make_archive(path, arch, commit=COMMIT, machine=None, extra=None):
         "extstream": binary,
         "LICENSE": b"MIT",
         "THIRD-PARTY-LICENSES.txt": b"Notices",
-        "README.md": b"Preview",
-        "BUILD-INFO.txt": f"Version: {VERSION}\nCommit: {commit}\nArchitecture: {arch}\nRust: 1.89.0\n".encode(),
+        "README.md": readme,
+        "BUILD-INFO.txt": f"Version: {version}\nCommit: {commit}\nArchitecture: {arch}\nRust: 1.89.0\n".encode(),
     }
     with tarfile.open(path, "w:gz") as archive:
         for name, data in contents.items():
@@ -86,6 +91,36 @@ class ReleaseTest(unittest.TestCase):
             (path / "unexpected.tar.gz").write_bytes(b"bad")
             with self.assertRaises(ValueError):
                 prepare(VERSION, path, COMMIT)
+
+    def test_stable_archive_requires_pinned_documentation(self):
+        source = Path(__file__).resolve().parent.parent / "README.md"
+        readme = render_release_readme(source, COMMIT)
+        prefix = f"{REPOSITORY}/blob/{COMMIT}/"
+        for path in REQUIRED_README_PATHS:
+            self.assertIn(f"]({prefix}{path})", readme)
+            self.assertNotIn(f"]({path})", readme)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "stable.tar.gz"
+            make_archive(archive, "x86_64", version="1.0.0", readme=readme.encode())
+            validate_archive(archive, "1.0.0", "x86_64", COMMIT)
+            for broken in (
+                readme.replace(prefix + "docs/cli-contract.md", "docs/cli-contract.md"),
+                readme.replace(prefix, f"{REPOSITORY}/blob/main/"),
+                "No documentation",
+            ):
+                make_archive(archive, "x86_64", version="1.0.0", readme=broken.encode())
+                with self.assertRaises(ValueError):
+                    validate_archive(archive, "1.0.0", "x86_64", COMMIT)
+            # The already published preview has no pinned links.
+            make_archive(archive, "x86_64")
+            validate_archive(archive, VERSION, "x86_64", COMMIT)
+
+    def test_readme_rejects_missing_relative_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "README.md"
+            source.write_text("[missing](docs/missing.md)", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid repository-relative"):
+                render_release_readme(source, COMMIT)
 
     def test_rejects_wrong_commit_machine_and_extra_member(self):
         with tempfile.TemporaryDirectory() as directory:
