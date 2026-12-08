@@ -13,7 +13,7 @@ extstream --version
 extstream doctor
 ```
 
-These native-delivery instructions target version 1.1.0; check the installed version and release availability. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For a manual installation, download the archive for your architecture and SHA256SUMS from the same [release](https://github.com/Vyachean/extstream/releases), verify the selected archive's SHA-256 against the manifest before extracting it, and install the verified executable into a user-owned directory on PATH. Keep the supplied license notices, README and BUILD-INFO together with the package. Do not run an unverified archive or upstream installer.
+These guided-installation and lifecycle instructions describe the development branch after 1.1.0, not an already published release. For the published binary see [v1.1.0](https://github.com/Vyachean/extstream/tree/v1.1.0); check the installed version and release availability. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For manual installation, follow the [verified archive installation commands](../README.md#without-homebrew). They use a stable user-owned executable path and preserve the supplied notices. Do not run an unverified archive or upstream installer.
 
 ## 2. Install directly or register a source
 
@@ -23,7 +23,7 @@ For a fresh extension in a normal GNOME Wayland session:
 extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
 ```
 
-Review the source and select notification approval (`y`, recommended) or unattended delivery (`a`). Enter or `n` cancels installation. The verified files are placed without replacing existing files; GNOME recognizes them at the next Shell startup. Existing files can only be explicitly adopted. Adoption prints the separate verified-update and scheduling steps; no upstream code or automatic permission is approved by adoption. If the same repository is already registered at another release, follow the printed check/update or offline UUID installation guidance rather than re-registering. `--dry-run` previews without registering or installing. If installation fails after registration, inspect the error and retry the same pin. Fresh graphical installation attempts to configure the periodic timer; use `extstream setup` if setup fails. There is no automatic activation. This workflow requires 1.1.0, not the 1.0.0 binary.
+For a new extension, select notifications (`y`, recommended) or unattended delivery (`a`), then explicitly approve scheduling if offered. Enter or `n` declines. For an existing unmanaged extension, choose `y` to keep the files or `r` to queue the verified release when replacement is eligible. Local provenance remains unverified until the verified release is applied and observed; unattended permission is not granted at adoption. A known lower numeric metadata version blocks guided replacement; unknown version order is not proof of an upgrade. Native queued delivery preserves the old tree until GNOME applies it and does not create a new rollback backup. A repeated URL install checks the recorded state first, reports pending deliveries without another download, offers a newer release with consent, or resumes a uniquely registered but uninstalled pin. `--dry-run` does not register, install, reconcile, or configure scheduling. After an error, follow the reported local outcome and recovery guidance. If installation succeeds but scheduling fails, fix the integration and use `extstream resume`. Declining scheduling does not undo installation. There is no automatic activation.
 
 To register a source without installing, run:
 
@@ -118,7 +118,7 @@ For interrupted native delivery, inspect `extstream doctor UUID`. A prepared pac
 
 ## 7. Notifications, portable configuration and removal
 
-Run `extstream setup` in GNOME 51 Wayland to configure scheduling explicitly. Use `extstream mode UUID notify` or `extstream mode UUID auto` to select how a source is updated. Automatic delivery requires a verified installed baseline and explicit authorization; imported or legacy registrations are not automatically authorized. See the [background notifications guide](background-checks.md) for status, pause, resume and removal.
+Run `extstream status` to inspect local scheduling and recorded check outcomes; `extstream resume` (or `setup`) explicitly enables or resumes scheduling in GNOME 51 Wayland. Use `extstream mode UUID notify` or `extstream mode UUID auto` to select how a source is updated. Automatic delivery requires a verified installed baseline and explicit authorization; imported or legacy registrations are not automatically authorized. See the [background notifications guide](background-checks.md) for status, pause, resume and removal.
 
 Export a source-only list to a new file, or verify and import a previously exported list:
 
@@ -149,7 +149,7 @@ extstream list
 extstream doctor
 ```
 
-Re-enable your optional timer only if it was previously enabled. To remove Extstream itself, first stop and remove any user units you installed following the [background checks guide](background-checks.md), resolve pending transactions, then use `brew uninstall vyachean/extstream/extstream`. The source registry, installed extensions, settings and retained backups are not automatically deleted.
+Re-enable your optional timer only if it was previously enabled. For a manual upgrade, repeat the verified archive installation at the same stable executable path after stopping work and resolving pending recovery. To remove Extstream itself, first run `extstream unsetup` using a binary that supports it; for older binaries follow the version-specific [background checks guide](background-checks.md). Resolve any reported conflicts or pending recovery before removing the executable. For Homebrew, use `brew uninstall vyachean/extstream/extstream`; for manual installation, remove the exact installed executable and supplied notices after checking their paths. The source registry, installed extensions, settings and retained backups are not automatically deleted.
 
 ## Command details and troubleshooting
 

@@ -1350,10 +1350,44 @@ mod tests {
         assert_eq!(checker.budget, 51 - 23);
         let cdn = CDN_CALLS.load(Ordering::Relaxed);
         assert!(cdn <= 1);
+        // Exercise the production fresh URL retrieval and final consent
+        // recheck sequence, separately from native update measurement.
+        let before = calls();
+        let before_cdn = cdn;
+        checker.budget = CHECK_REQUEST_BUDGET;
+        let additional_ms = started.elapsed().as_millis();
+        let started_install = Instant::now();
+        let (repository, release) = checker.discover(&source.repository.url).unwrap();
+        let asset = release.assets.iter()
+            .find(|asset| asset.name == source.asset_name)
+            .unwrap().identity(release.id).unwrap();
+        let (verified, _) = checker.download_release(&repository, asset, 51).unwrap();
+        let mut fresh = target.clone();
+        fresh.repository = repository;
+        fresh.release_tag = release.tag;
+        fresh.accepted_asset = asset;
+        checker.recheck_registered(&fresh, verified.notes.as_deref()).unwrap();
+        assert_eq!(calls() - before, 11);
+        let install_ms = started_install.elapsed().as_millis();
+        let before = calls();
+        let started_repeat = Instant::now();
+        assert_eq!(checker.check(&fresh).unwrap().status, CheckStatus::Unchanged);
+        assert_eq!(calls() - before, 3);
+        let repeat_ms = started_repeat.elapsed().as_millis();
+        let before = calls();
+        let started_resume = Instant::now();
+        let (verified, _) = checker.download_pin(&fresh, 51).unwrap();
+        checker.recheck_registered(&fresh, verified.notes.as_deref()).unwrap();
+        assert_eq!(calls() - before, 8);
+        println!(
+            "live install request cost: fresh_api=11 fresh_ms={install_ms} repeat_api=3 repeat_ms={repeat_ms} resume_api=8 resume_ms={} additional_cdn={}",
+            started_resume.elapsed().as_millis(),
+            CDN_CALLS.load(Ordering::Relaxed) - before_cdn
+        );
         println!(
             "live request cost: delivery_api=17 delivery_ms={delivery_ms} \
              additional_api=6 additional_ms={} cdn={cdn}",
-            started.elapsed().as_millis()
+            additional_ms
         );
     }
 
