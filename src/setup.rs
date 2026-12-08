@@ -375,10 +375,22 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         let handler = root.join("handler.js");
         install_file(&handler, PREVIOUS_HANDLER.as_bytes(), None).unwrap();
-        install_file(&handler, HANDLER.as_bytes(), Some(PREVIOUS_HANDLER.as_bytes())).unwrap();
+        install_file(
+            &handler,
+            HANDLER.as_bytes(),
+            Some(PREVIOUS_HANDLER.as_bytes()),
+        )
+        .unwrap();
         assert_eq!(fs::read(&handler).unwrap(), HANDLER.as_bytes());
         fs::write(&handler, b"custom handler").unwrap();
-        assert!(install_file(&handler, HANDLER.as_bytes(), Some(PREVIOUS_HANDLER.as_bytes())).is_err());
+        assert!(
+            install_file(
+                &handler,
+                HANDLER.as_bytes(),
+                Some(PREVIOUS_HANDLER.as_bytes())
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&handler).unwrap(), b"custom handler");
     }
 
