@@ -1303,6 +1303,30 @@ fn refused_tracking_changes_preserve_notification_history() {
     let mut stale = tracked.clone();
     stale.release_tag = "v0".into();
     assert!(session.set_automatic_updates(&stale, true).is_err());
+
+    let mut target = tracked.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset = asset;
+    assert!(session.retrust(&stale, &target).is_err());
+
+    let registry_before = fs::read(temp.state()).unwrap();
+    let delivery = extstream::state::PendingDelivery {
+        before: tracked.clone(),
+        target: target.clone(),
+        candidate: Sha256Digest::from_bytes([2; 32]),
+        delivered: Sha256Digest::from_bytes([3; 32]),
+    };
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked], "deliveries": [&delivery]
+        }))
+        .unwrap(),
+    );
+    assert!(session.remove_source(&tracked.uuid, false).is_err());
+    assert!(session.retrust(&tracked, &target).is_err());
+    private_write(&temp.state(), &registry_before);
+
     let guard = registry.transaction().unwrap();
     assert!(matches!(
         session.set_automatic_updates(&tracked, true),
@@ -1314,6 +1338,17 @@ fn refused_tracking_changes_preserve_notification_history() {
         before
     );
     assert_eq!(session.load().unwrap().action(action.token), Some(&action));
+
+    // A file conflict after the pre-commit invalidation is conservative:
+    // the source is unchanged and the capability is never resurrected.
+    let blocked_temp = temp.0.join("extstream/state.json.tmp");
+    fs::create_dir(&blocked_temp).unwrap();
+    assert!(session.set_automatic_updates(&tracked, true).is_err());
+    assert_eq!(fs::read(temp.state()).unwrap(), registry_before);
+    assert!(blocked_temp.is_dir());
+    assert!(session.load().unwrap().action(action.token).is_none());
+    fs::remove_dir(&blocked_temp).unwrap();
+
     session.set_automatic_updates(&tracked, true).unwrap();
     assert!(session.load().unwrap().action(action.token).is_none());
     assert!(registry.automatic_updates(&tracked.uuid).unwrap());

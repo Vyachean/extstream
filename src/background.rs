@@ -268,6 +268,13 @@ impl BackgroundState {
         if self.checked.iter().any(|entry| !uuids.insert(&entry.uuid)) {
             return Err(StateError::Invalid("Duplicate background check UUID"));
         }
+        if self.checked.iter().any(|entry| {
+            entry.outcome.is_some_and(|outcome| {
+                entry.failed != matches!(outcome, CheckOutcome::Failed | CheckOutcome::SharedFailure)
+            })
+        }) {
+            return Err(StateError::Invalid("Inconsistent background check outcome"));
+        }
         uuids.clear();
         let mut tokens = HashSet::new();
         if self

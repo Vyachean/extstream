@@ -425,9 +425,13 @@ fn host_native_delivery_fingerprint() {
             fs::remove_file(pending.join("external")).unwrap();
             fs::remove_dir(&pending).unwrap();
             delivery::publish(&guard, &layout, &record).unwrap();
-            // A refused abandonment must not consume the saved update action.
+            // Simulate a stale action from a formerly verified baseline;
+            // keep the original fixture's adopted files and legacy permission.
+            // Refused abandonment must not alter even stale saved history.
             let mut history = extstream::background::BackgroundState::default();
-            let sources = [source.clone()];
+            let mut verified_source = source.clone();
+            verified_source.installed.as_mut().unwrap().asset = Some(source.accepted_asset);
+            let sources = [verified_source.clone()];
             let batch = extstream::background::check_batch(&sources, None, |_| {
                 Ok(extstream::github::CheckResult {
                     status: extstream::github::CheckStatus::NewerTag,
@@ -436,7 +440,7 @@ fn host_native_delivery_fingerprint() {
                 })
             });
             let notices = history.observe(&sources, &batch).unwrap();
-            let action = history.prepare_action(&source, &notices[0]).unwrap();
+            let action = history.prepare_action(&verified_source, &notices[0]).unwrap();
             history.acknowledge(&notices);
             background.save(&history).unwrap();
             assert!(!delivery::can_abandon(&layout, &record).unwrap());
