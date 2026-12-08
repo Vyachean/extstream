@@ -58,10 +58,31 @@ jobs:
           git merge-base --is-ancestor "$previous" "$SOURCE"
           test "$previous" != "$SOURCE"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          python3 scripts/release_bump.py --source "$SOURCE" --bump "$BUMP" \
+            --output "$RUNNER_TEMP/release-bump"
+          # Check the generated Cargo files in a disposable checkout; no
+          # branch, commit, PR, tag or release is created on GitHub.
+          work="$RUNNER_TEMP/release-candidate"
+          git worktree add --detach "$work" "$SOURCE"
+          cp "$RUNNER_TEMP/release-bump/"{Cargo.toml,Cargo.lock,README.md} "$work/"
+          (
+            cd "$work"
+            cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/release-metadata.json"
+            python3 - "$RUNNER_TEMP/release-plan.json" "$RUNNER_TEMP/release-metadata.json" <<'PY'
+          import json, sys
+          plan, metadata = (json.load(open(path)) for path in sys.argv[1:])
+          assert [package["version"] for package in metadata["packages"] if package["name"] == "extstream"] == [plan["version"]]
+          PY
+            git add Cargo.toml Cargo.lock README.md
+            git -c user.name='Release planner' -c user.email='release-planner@example.invalid' -c commit.gpgsign=false commit -m "release: candidate version"
+          )
+          candidate=$(git -C "$work" rev-parse HEAD)
+          python3 scripts/release_bump.py --source "$SOURCE" --bump "$BUMP" --candidate "$candidate"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
           cat "$RUNNER_TEMP/release-plan.json"
           {
             echo '### Read-only release plan'
-            echo 'No version, branch, tag, release or formula was modified.'
+            echo 'Generated and verified a disposable local candidate; no remote branch, tag, release or formula was modified.'
             echo '~~~json'
             cat "$RUNNER_TEMP/release-plan.json"
             echo '~~~'
