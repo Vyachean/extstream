@@ -1215,3 +1215,141 @@ fn published_preview_schema_one_is_read_without_rewriting_or_adoption() {
         assert!(entry.get("previous").is_none());
     }
 }
+
+#[test]
+fn snapshot_keeps_source_mode_and_delivery_from_one_read() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let empty = registry.snapshot().unwrap();
+    assert!(empty.sources().is_empty());
+    assert!(!temp.0.join("extstream").exists());
+
+    let mut tracked = source("one@example.org");
+    registry.add(tracked.clone()).unwrap();
+    tracked.installed = Some(InstalledIdentity {
+        path: temp.0.join(tracked.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    let mut target = tracked.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset.release_id = 5.try_into().unwrap();
+    target.accepted_asset.asset_id = 6.try_into().unwrap();
+    let delivery = extstream::state::PendingDelivery {
+        before: tracked.clone(),
+        target,
+        candidate: Sha256Digest::from_bytes([2; 32]),
+        delivered: Sha256Digest::from_bytes([3; 32]),
+    };
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked], "automatic": [&tracked.uuid],
+            "deliveries": [&delivery]
+        }))
+        .unwrap(),
+    );
+    let snapshot = registry.snapshot().unwrap();
+    // No filesystem reads through the snapshot, even if a later read fails.
+    private_write(&temp.state(), b"invalid JSON");
+    assert!(registry.snapshot().is_err());
+    assert_eq!(snapshot.sources(), std::slice::from_ref(&tracked));
+    assert!(snapshot.automatic_updates(&tracked.uuid));
+    assert_eq!(snapshot.pending_delivery(&tracked.uuid), Some(&delivery));
+}
+
+#[test]
+fn refused_tracking_changes_preserve_notification_history() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut tracked = source("one@example.org");
+    registry.add(tracked.clone()).unwrap();
+    tracked.installed = Some(InstalledIdentity {
+        path: temp.0.join(tracked.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    tracked.previous = tracked.installed.clone();
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked]
+        }))
+        .unwrap(),
+    );
+    let sources = [tracked.clone()];
+    let mut asset = tracked.accepted_asset;
+    asset.release_id = 5.try_into().unwrap();
+    asset.asset_id = 6.try_into().unwrap();
+    let batch = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v2".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    let mut state = BackgroundState::default();
+    let notices = state.observe(&sources, &batch).unwrap();
+    let action = state.prepare_action(&tracked, &notices[0]).unwrap();
+    state.acknowledge(&notices);
+    state.record_attempts(&sources, &batch, 100, None).unwrap();
+    let session = registry.background().unwrap();
+    session.save(&state).unwrap();
+    let before = fs::read(temp.0.join("extstream/background.json")).unwrap();
+    assert!(session.remove_source(&tracked.uuid, false).is_err());
+    let mut stale = tracked.clone();
+    stale.release_tag = "v0".into();
+    assert!(session.set_automatic_updates(&stale, true).is_err());
+
+    let mut target = tracked.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset = asset;
+    assert!(session.retrust(&stale, &target).is_err());
+
+    let registry_before = fs::read(temp.state()).unwrap();
+    let delivery = extstream::state::PendingDelivery {
+        before: tracked.clone(),
+        target: target.clone(),
+        candidate: Sha256Digest::from_bytes([2; 32]),
+        delivered: Sha256Digest::from_bytes([3; 32]),
+    };
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked], "deliveries": [&delivery]
+        }))
+        .unwrap(),
+    );
+    assert!(session.remove_source(&tracked.uuid, false).is_err());
+    assert!(session.retrust(&tracked, &target).is_err());
+    private_write(&temp.state(), &registry_before);
+
+    let guard = registry.transaction().unwrap();
+    assert!(matches!(
+        session.set_automatic_updates(&tracked, true),
+        Err(StateError::Busy)
+    ));
+    drop(guard);
+    assert_eq!(
+        fs::read(temp.0.join("extstream/background.json")).unwrap(),
+        before
+    );
+    assert_eq!(session.load().unwrap().action(action.token), Some(&action));
+
+    // A file conflict after the pre-commit invalidation is conservative:
+    // the source is unchanged and the capability is never resurrected.
+    let blocked_temp = temp.0.join("extstream/state.json.tmp");
+    fs::create_dir(&blocked_temp).unwrap();
+    assert!(session.set_automatic_updates(&tracked, true).is_err());
+    assert_eq!(fs::read(temp.state()).unwrap(), registry_before);
+    assert!(blocked_temp.is_dir());
+    assert!(session.load().unwrap().action(action.token).is_none());
+    fs::remove_dir(&blocked_temp).unwrap();
+
+    session.set_automatic_updates(&tracked, true).unwrap();
+    assert!(session.load().unwrap().action(action.token).is_none());
+    assert!(registry.automatic_updates(&tracked.uuid).unwrap());
+}

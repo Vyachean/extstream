@@ -18,6 +18,55 @@ pub struct Batch {
     pub cursor: Option<ExtensionUuid>,
     pub results: Vec<(ExtensionUuid, Result<CheckResult, DiscoveryError>)>,
     pub skipped: usize,
+    queued: HashSet<ExtensionUuid>,
+}
+
+impl Batch {
+    /// Native delivery is not a GitHub discovery outcome. Preserve the
+    /// observed candidate and record its separate delivery disposition.
+    pub fn mark_queued(&mut self, uuid: ExtensionUuid) -> Result<(), StateError> {
+        if !self.results.iter().any(|(key, result)| {
+            key == &uuid
+                && result
+                    .as_ref()
+                    .is_ok_and(|result| result.status == CheckStatus::NewerTag)
+        }) {
+            return Err(StateError::Invalid(
+                "Queued update has no observed candidate",
+            ));
+        }
+        self.queued.insert(uuid);
+        Ok(())
+    }
+
+    pub fn outcome(
+        &self,
+        uuid: &ExtensionUuid,
+        result: &Result<CheckResult, DiscoveryError>,
+    ) -> CheckOutcome {
+        match result {
+            Ok(_) if self.queued.contains(uuid) => CheckOutcome::Queued,
+            Ok(result) => CheckOutcome::Observed(result.status),
+            Err(error) if error.stops_batch() => CheckOutcome::SharedFailure,
+            Err(_) => CheckOutcome::Failed,
+        }
+    }
+}
+
+/// Last observation for local health reporting, not proof of current
+/// remote availability or installation. Old checked entries have no outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckOutcome {
+    Observed(CheckStatus),
+    Queued,
+    Failed,
+    SharedFailure,
+}
+
+impl CheckOutcome {
+    pub fn requires_review(self) -> bool {
+        matches!(self, Self::Observed(status) if status.requires_review())
+    }
 }
 
 /// Resume strictly after the last attempted UUID in sorted order and wrap.
@@ -38,6 +87,7 @@ pub fn check_batch(
         cursor: None,
         results: Vec::new(),
         skipped: sources.len(),
+        queued: HashSet::new(),
     };
     for source in ordered
         .iter()
@@ -79,6 +129,8 @@ struct Checked {
     baseline: Sha256Digest,
     at: u64,
     failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<CheckOutcome>,
 }
 
 /// Separate from source pins and transaction intents. Only successful
@@ -216,6 +268,14 @@ impl BackgroundState {
         if self.checked.iter().any(|entry| !uuids.insert(&entry.uuid)) {
             return Err(StateError::Invalid("Duplicate background check UUID"));
         }
+        if self.checked.iter().any(|entry| {
+            entry.outcome.is_some_and(|outcome| {
+                entry.failed
+                    != matches!(outcome, CheckOutcome::Failed | CheckOutcome::SharedFailure)
+            })
+        }) {
+            return Err(StateError::Invalid("Inconsistent background check outcome"));
+        }
         uuids.clear();
         let mut tokens = HashSet::new();
         if self
@@ -343,7 +403,9 @@ impl BackgroundState {
                 .iter()
                 .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline);
             let is_due = entry.is_none_or(|entry| {
-                let interval = if entry.failed {
+                let interval = if entry.outcome == Some(CheckOutcome::SharedFailure) {
+                    0 // Global backoff above controls retries for shared failures.
+                } else if entry.failed {
                     RETRY_MAX
                 } else {
                     interval_hours.saturating_mul(3600)
@@ -370,10 +432,7 @@ impl BackgroundState {
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
         let mut stopped = false;
         for (uuid, result) in &batch.results {
-            if result.as_ref().is_err_and(DiscoveryError::stops_batch) {
-                stopped = true;
-                break;
-            }
+            let outcome = batch.outcome(uuid, result);
             let source = sources
                 .iter()
                 .find(|source| &source.uuid == uuid)
@@ -384,7 +443,12 @@ impl BackgroundState {
                 baseline: baseline_key(source)?,
                 at: now,
                 failed: result.is_err(),
+                outcome: Some(outcome),
             });
+            if outcome == CheckOutcome::SharedFailure {
+                stopped = true;
+                break;
+            }
         }
         if stopped || quota_retry_at.is_some_and(|at| at > now) {
             self.defer(now, quota_retry_at);
@@ -394,6 +458,33 @@ impl BackgroundState {
             self.failures = 0;
         }
         Ok(())
+    }
+
+    /// The last recorded outcome for this exact baseline, if known.
+    pub fn last_outcome(&self, source: &Source) -> Result<Option<CheckOutcome>, StateError> {
+        let baseline = baseline_key(source)?;
+        Ok(self
+            .checked
+            .iter()
+            .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
+            .and_then(|entry| entry.outcome))
+    }
+
+    /// A known transient pre-publication action failure consumes the old
+    /// capability and permits a new check, never unattended delivery.
+    pub fn retry_action(&mut self, uuid: &ExtensionUuid, now: u64, remote: Option<u64>) {
+        if !self.revoke_action(uuid) {
+            return;
+        }
+        if now >= self.retry_from && now < self.retry_at {
+            if let Some(remote) = remote {
+                self.retry_at = self
+                    .retry_at
+                    .max(remote.min(self.retry_from.saturating_add(MAX_REMOTE_DELAY)));
+            }
+        } else {
+            self.defer(now, remote);
+        }
     }
 
     fn defer(&mut self, now: u64, remote: Option<u64>) {
@@ -436,6 +527,9 @@ impl BackgroundState {
             let Some(source) = sources.iter().find(|source| &source.uuid == uuid) else {
                 return Err(StateError::Invalid("Background result has no source"));
             };
+            if batch.queued.contains(uuid) {
+                continue;
+            }
             if result.status != CheckStatus::NewerTag {
                 // A temporarily blocked or unavailable release must not
                 // cause another notification when the same candidate returns.
@@ -469,12 +563,7 @@ impl BackgroundState {
         source: &Source,
         notification: &Notification,
     ) -> Result<UpdateAction, StateError> {
-        if notification.uuid != source.uuid
-            || source
-                .installed
-                .as_ref()
-                .is_none_or(|installed| installed.asset != Some(source.accepted_asset))
-        {
+        if notification.uuid != source.uuid || !source.has_verified_baseline() {
             return Err(StateError::Invalid(
                 "Notification requires verified installed baseline",
             ));

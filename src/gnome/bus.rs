@@ -1,0 +1,99 @@
+//! Bounded host D-Bus calls, response parsing and host-bus identity checks.
+
+use std::ffi::OsStr;
+use std::io::Read;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use super::DiagnosticError;
+
+const MAX_BUS_REPLY: u64 = 2 * 1024 * 1024;
+
+pub(super) fn invalid_reply() -> DiagnosticError {
+    DiagnosticError("Unexpected GNOME D-Bus response")
+}
+
+pub(super) fn bus_call(
+    scope: &str,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    args: &[&str],
+) -> Result<Value, DiagnosticError> {
+    let mut child = Command::new("/usr/bin/busctl")
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .args([
+            scope,
+            "--json=short",
+            "--no-pager",
+            "--timeout=5s",
+            "--auto-start=no",
+            "--allow-interactive-authorization=no",
+            "call",
+            destination,
+            path,
+            interface,
+            method,
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| DiagnosticError("Cannot launch host busctl"))?;
+    let mut bytes = Vec::new();
+    let result = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(MAX_BUS_REPLY + 1)
+        .read_to_end(&mut bytes);
+    if result.is_err() || bytes.len() as u64 > MAX_BUS_REPLY {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(DiagnosticError(
+            "Host D-Bus response unreadable or too large",
+        ));
+    }
+    if !child
+        .wait()
+        .map_err(|_| DiagnosticError("Cannot wait for busctl"))?
+        .success()
+    {
+        return Err(DiagnosticError(
+            "Requested D-Bus service unavailable or call failed",
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid_reply())
+}
+
+pub(super) fn variant<'a>(value: &'a Value, kind: &str) -> Result<&'a Value, DiagnosticError> {
+    if value.get("type").and_then(Value::as_str) != Some(kind) {
+        return Err(invalid_reply());
+    }
+    value.get("data").ok_or_else(invalid_reply)
+}
+
+pub(super) fn single_reply<'a>(value: &'a Value, kind: &str) -> Result<&'a Value, DiagnosticError> {
+    let values = variant(value, kind)?.as_array().ok_or_else(invalid_reply)?;
+    match values.as_slice() {
+        [value] => Ok(value),
+        _ => Err(invalid_reply()),
+    }
+}
+
+pub(super) fn require_host_buses() -> Result<(), DiagnosticError> {
+    let uid = nix::unistd::geteuid().as_raw();
+    let runtime = format!("/run/user/{uid}");
+    let address = format!("unix:path={runtime}/bus");
+    if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(OsStr::new(&runtime))
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            .is_some_and(|value| value != OsStr::new(&address))
+        || std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some()
+    {
+        return Err(DiagnosticError("Use the normal host user and system buses"));
+    }
+    Ok(())
+}

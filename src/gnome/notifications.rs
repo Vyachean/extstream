@@ -1,0 +1,172 @@
+//! Desktop notification transport and on-demand action registration.
+
+use std::ffi::OsStr;
+use std::process::{Command, Stdio};
+
+use crate::source::{ExtensionUuid, Sha256Digest};
+
+use super::DiagnosticError;
+use super::bus::{bus_call, invalid_reply, require_host_buses, single_reply};
+
+pub const UPDATE_APP: &str = "io.github.Vyachean.Extstream";
+
+/// Submit a single aggregate candidate notification to the already-running
+/// desktop notification service. No markup from upstream metadata, activation
+/// of a service, actions, or installed-file changes.
+pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
+    if count == 0 || count > 10 {
+        return Err(DiagnosticError("Invalid notification candidate count"));
+    }
+    let message = format!(
+        "{count} source(s) have new release candidates. Run extstream check to review. Packages not verified or installed."
+    );
+    notify_summary("Extension release candidates", &message)
+}
+
+pub fn notify_delivery_conflicts(count: usize) -> Result<(), DiagnosticError> {
+    if count == 0 || count > 10 {
+        return Err(DiagnosticError("Invalid delivery warning count"));
+    }
+    let message = format!(
+        "{count} pending delivery(s) need review. Run extstream update or doctor; preserve conflicting files."
+    );
+    notify_summary("Extension update needs review", &message)
+}
+
+fn notify_summary(title: &str, message: &str) -> Result<(), DiagnosticError> {
+    let runtime = format!("/run/user/{}", nix::unistd::geteuid().as_raw());
+    let address = format!("unix:path={runtime}/bus");
+    if std::env::var_os("XDG_RUNTIME_DIR").as_deref() != Some(OsStr::new(&runtime))
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+            .is_some_and(|value| value != OsStr::new(&address))
+    {
+        return Err(DiagnosticError(
+            "Use the normal host user bus for notifications",
+        ));
+    }
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        &[
+            "susssasa{sv}i",
+            "Extstream",
+            "0",
+            "software-update-available",
+            title,
+            message,
+            "0",
+            "0",
+            "5000",
+        ],
+    )?;
+    if single_reply(&reply, "u")?
+        .as_u64()
+        .is_none_or(|id| id == 0 || id > u64::from(u32::MAX))
+    {
+        return Err(DiagnosticError(
+            "Invalid desktop notification acknowledgement",
+        ));
+    }
+    Ok(())
+}
+
+/// Confirm the user bus knows the on-demand handler. Newly created
+/// service directories may not have been watched when the bus started.
+pub fn notification_handler_available() -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListActivatableNames",
+        &[],
+    )?;
+    let names = single_reply(&reply, "as")?
+        .as_array()
+        .ok_or_else(invalid_reply)?;
+    if !names.iter().any(|name| name.as_str() == Some(UPDATE_APP)) {
+        return Err(DiagnosticError(
+            "Update notification handler is not registered; run extstream setup",
+        ));
+    }
+    Ok(())
+}
+
+pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
+    require_host_buses()?;
+    let status = Command::new("/usr/bin/busctl")
+        .args([
+            "--user",
+            "--timeout=5s",
+            "--auto-start=no",
+            "--allow-interactive-authorization=no",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ReloadConfig",
+        ])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| DiagnosticError("Cannot refresh user D-Bus service registration"))?;
+    if !status.success() {
+        return Err(DiagnosticError("User D-Bus service reload failed"));
+    }
+    notification_handler_available()
+}
+
+/// GNOME GTK notifications support app.* actions that activate a desktop
+/// application after this short-lived checking process has exited.
+pub fn notify_update(
+    uuid: &ExtensionUuid,
+    tag: &str,
+    token: Sha256Digest,
+) -> Result<(), DiagnosticError> {
+    notification_handler_available()?;
+    if tag.is_empty()
+        || tag.len() > 64
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'v' | b'.'))
+    {
+        return Err(DiagnosticError("Invalid notification version tag"));
+    }
+    let notification = format!(
+        "{{'title': <'Extension update available'>, 'body': <'{uuid}: {tag}. GNOME applies delivered files without a new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
+    );
+    let output = Command::new("/usr/bin/timeout")
+        .args([
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/gdbus",
+            "call",
+            "--session",
+            "--dest",
+            "org.gtk.Notifications",
+            "--object-path",
+            "/org/gtk/Notifications",
+            "--method",
+            "org.gtk.Notifications.AddNotification",
+            UPDATE_APP,
+            uuid.as_str(),
+            &notification,
+        ])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| DiagnosticError("Cannot send update notification"))?;
+    if !output.status.success() || output.stdout != b"()\n" {
+        return Err(DiagnosticError(
+            "Actionable GNOME notification not accepted; inspect setup",
+        ));
+    }
+    Ok(())
+}

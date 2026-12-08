@@ -14,6 +14,7 @@ use extstream::{background, github, package};
 mod checks;
 mod diagnostics;
 mod mutation;
+mod notification;
 mod setup;
 mod tracking;
 mod update;
@@ -107,7 +108,7 @@ fn main() -> ExitCode {
         [arg] if arg == "background-reset" => run(background_reset()),
         [arg] if arg == "setup" => run(setup::configure(setup::SetupMode::Resume)),
         [command, token] if command == "notification-update" => {
-            run(checks::notification_update(token))
+            run(notification::notification_update(token))
         }
         [command, uuid] if command == "check" => run(check_sources(Some(uuid), None)),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
@@ -328,6 +329,12 @@ fn run(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn unix_now() -> Result<u64, std::time::SystemTimeError> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
 }
 
 fn prompt(message: &str) -> Result<String, io::Error> {

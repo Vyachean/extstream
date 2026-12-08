@@ -241,7 +241,7 @@ fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => return Err(error.into()),
         }
     }
-    if !exists || !gnome::graphical_major().is_ok_and(|major| major == 51) {
+    if !exists {
         return Ok(());
     }
     configure(SetupMode::Migrate)
@@ -250,8 +250,13 @@ fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
 /// Explicit setup resumes a stopped timer. Installation enables only a
 /// newly created timer. Migration never enables or starts a timer.
 pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
-    if gnome::graphical_major()? != 51 {
-        return Err("Update scheduling currently requires GNOME 51 Wayland".into());
+    // Migration is best-effort outside a supported graphical session.
+    // Check the session once here, before any integration writes.
+    match gnome::graphical_major() {
+        Ok(51) => {}
+        _ if matches!(mode, SetupMode::Migrate) => return Ok(()),
+        Ok(_) => return Err("Update scheduling currently requires GNOME 51 Wayland".into()),
+        Err(error) => return Err(error.into()),
     }
     for path in ["/usr/bin/gjs", "/usr/bin/gdbus", "/usr/bin/systemctl"] {
         if !Path::new(path).is_file() {

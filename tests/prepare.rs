@@ -352,6 +352,7 @@ fn host_native_delivery_fingerprint() {
                 asset_id: 2.try_into().unwrap(),
                 digest: digest(&bytes),
             };
+            let background = registry.background().unwrap();
             let guard = registry.transaction().unwrap();
             layout.allocate(&uuid).unwrap();
             let pending = layout.allocate_pending(&uuid).unwrap();
@@ -424,12 +425,34 @@ fn host_native_delivery_fingerprint() {
             fs::remove_file(pending.join("external")).unwrap();
             fs::remove_dir(&pending).unwrap();
             delivery::publish(&guard, &layout, &record).unwrap();
+            // Simulate a stale action from a formerly verified baseline;
+            // keep the original fixture's adopted files and legacy permission.
+            // Refused abandonment must not alter even stale saved history.
+            let mut history = extstream::background::BackgroundState::default();
+            let mut verified_source = source.clone();
+            verified_source.installed.as_mut().unwrap().asset = Some(source.accepted_asset);
+            let sources = [verified_source.clone()];
+            let batch = extstream::background::check_batch(&sources, None, |_| {
+                Ok(extstream::github::CheckResult {
+                    status: extstream::github::CheckStatus::NewerTag,
+                    latest_tag: Some(record.target.release_tag.clone()),
+                    candidate_asset: Some(record.target.accepted_asset),
+                })
+            });
+            let notices = history.observe(&sources, &batch).unwrap();
+            let action = history
+                .prepare_action(&verified_source, &notices[0])
+                .unwrap();
+            history.acknowledge(&notices);
+            background.save(&history).unwrap();
             assert!(!delivery::can_abandon(&layout, &record).unwrap());
-            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert!(delivery::abandon(&guard, &background, &layout, &record).is_err());
+            assert_eq!(background.load().unwrap(), history);
             let staged = layout.staging(&uuid).join("candidate");
             fs::rename(&pending, &staged).unwrap();
             assert!(delivery::can_abandon(&layout, &record).unwrap());
-            delivery::abandon(&guard, &layout, &record).unwrap();
+            delivery::abandon(&guard, &background, &layout, &record).unwrap();
+            assert!(background.load().unwrap().action(action.token).is_none());
             assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             assert!(!registry.automatic_updates(&uuid).unwrap());
             assert_eq!(registry.list().unwrap(), vec![source.clone()]);
@@ -471,7 +494,7 @@ fn host_native_delivery_fingerprint() {
             // the candidate. Neither absent nor partial trees are applied.
             assert_conflict();
             assert!(!delivery::can_abandon(&layout, &record).unwrap());
-            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert!(delivery::abandon(&guard, &background, &layout, &record).is_err());
             assert!(!layout.destination.exists());
             assert!(!pending.exists());
 
@@ -490,7 +513,7 @@ fn host_native_delivery_fingerprint() {
                 Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap());
             assert_conflict();
             assert!(!delivery::can_abandon(&layout, &record).unwrap());
-            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert!(delivery::abandon(&guard, &background, &layout, &record).is_err());
             assert_eq!(
                 Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
                 partial
@@ -505,7 +528,7 @@ fn host_native_delivery_fingerprint() {
             .unwrap();
             let remainder = Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap());
             assert_conflict();
-            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert!(delivery::abandon(&guard, &background, &layout, &record).is_err());
             assert_eq!(
                 Sha256Digest::from_bytes(fingerprint_installed(&pending).unwrap()),
                 remainder
@@ -779,13 +802,14 @@ fn host_native_mover_failure() {
                 Sha256Digest::from_bytes(observed),
                 record.before.installed.as_ref().unwrap().fingerprint
             );
+            let background = registry.background().unwrap();
             let guard = registry.transaction().unwrap();
             assert_eq!(
                 delivery::reconcile(&guard, &layout, &record).unwrap(),
                 DeliveryStatus::Conflict
             );
             assert!(!delivery::can_abandon(&layout, &record).unwrap());
-            assert!(delivery::abandon(&guard, &layout, &record).is_err());
+            assert!(delivery::abandon(&guard, &background, &layout, &record).is_err());
             assert_eq!(registry.list().unwrap(), vec![record.before.clone()]);
             assert_eq!(
                 registry.pending_delivery(&uuid).unwrap(),

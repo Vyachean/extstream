@@ -21,7 +21,8 @@ qemu-img resize "$root/$image" 20G
 install -m 0755 "$1" "$root/seed/extstream"
 install -m 0755 "$2" "$root/seed/host-test"
 cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-registered.sh \
-    scripts/test-background-host.sh contrib/systemd/extstream-check.{service,timer} "$root/seed/"
+    scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
+    contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config
 ssh_pwauth: false
