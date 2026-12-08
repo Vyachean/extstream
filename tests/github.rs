@@ -754,3 +754,23 @@ fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
         .unwrap();
     assert_eq!(state.shared_problem(), None);
 }
+
+#[test]
+fn local_budget_stop_leaves_sources_due_without_remote_backoff() {
+    let source = pinned_source();
+    let sources = [source];
+    let batch = check_batch(&sources, None, |_| Err(DiscoveryError::BudgetExhausted));
+    let mut state = BackgroundState::default();
+    for now in [90_000, 91_800, 93_600] {
+        state.record_attempts(&sources, &batch, now, None).unwrap();
+        assert_eq!(state.retry_deadline(now), None);
+        assert_eq!(state.due(&sources, now, 24).unwrap(), sources);
+        assert_eq!(state.shared_problem(), None);
+    }
+    // A separate known remote deadline remains authoritative.
+    state
+        .record_attempts(&sources, &batch, 95_400, Some(99_000))
+        .unwrap();
+    assert_eq!(state.retry_deadline(95_400), Some(99_000));
+    assert!(state.due(&sources, 95_400, 24).unwrap().is_empty());
+}
