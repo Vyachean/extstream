@@ -62,17 +62,23 @@ pub(super) fn check_sources(
                 }
             }
             Err(error) => {
-                eprintln!("{}: {error}", source.uuid);
+                eprintln!("Check failed for {}: {error}", source.uuid);
                 failures += 1;
                 // A forbidden response may indicate a secondary rate limit.
                 // Stop rather than repeatedly requesting more resources.
                 if error.stops_batch() {
-                    if uuid.is_none() {
-                        println!("Retry this source and the remaining sources with:");
-                        println!("  extstream check --from {}", source.uuid);
-                    }
+                    let retry = if uuid.is_none() {
+                        format!("extstream check --from {}", source.uuid)
+                    } else {
+                        format!("extstream check {}", source.uuid)
+                    };
+                    eprintln!("After the reported problem clears, retry: {retry}");
                     break;
                 }
+                eprintln!(
+                    "Review the source and release at {}/releases before retrying.",
+                    source.repository.url
+                );
             }
         }
     }
@@ -81,7 +87,7 @@ pub(super) fn check_sources(
         "Checked: {checked}; newer-tag candidates: {candidates}; review or blocked: {review}; failed: {failures}; skipped: {skipped}."
     );
     println!(
-        "Compared with accepted source baselines, not installed extensions. No packages downloaded."
+        "Compared with accepted source baselines, not installed extensions. No packages downloaded. No extension files or source registrations changed."
     );
     if failures != 0 || skipped != 0 {
         return Err("Check incomplete; inspect the reported errors".into());
