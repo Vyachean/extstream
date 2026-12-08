@@ -427,8 +427,9 @@ pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
     let now = super::unix_now()?;
     if let Some(deadline) = history.retry_deadline(now) {
         println!(
-            "Checks deferred for about {} more minute(s).",
-            (deadline - now).div_ceil(60)
+            "Checks deferred for about {} more minute(s), until {}.",
+            (deadline - now).div_ceil(60),
+            super::local_deadline(deadline)
         );
     }
     if let Some(problem) = history.shared_problem() {
