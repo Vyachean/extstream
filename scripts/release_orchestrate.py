@@ -172,7 +172,10 @@ def prepare_version(source, bump, version):
             if verify_candidate(source, head, bump) != version:
                 raise ValueError("Unexpected candidate version")
             require_main(source)
-            git("-C", str(work), "push", "origin", f"HEAD:refs/heads/{branch}")
+            # Empty expected lease requires the branch to be absent at the
+            # server, so an existing ref is never updated even on a race.
+            git("-C", str(work), "push", f"--force-with-lease=refs/heads/{branch}:",
+                "origin", f"HEAD:refs/heads/{branch}")
         finally:
             git("worktree", "remove", "--force", str(work))
     gh("pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
@@ -218,6 +221,12 @@ def merged_revision(pr, branch, base, verify):
     sha = pr.get("merge_commit_sha")
     if not sha:
         raise ValueError("Missing recorded squash merge")
+    number = positive_id(pr.get("number"))
+    head = pr["head"]["sha"]
+    git("fetch", "--no-tags", "origin", f"refs/pull/{number}/head")
+    if git("rev-parse", "FETCH_HEAD").decode().strip() != head:
+        raise ValueError("Previous release PR head changed")
+    verify(base, head)
     verify(base, sha)
     return sha
 
@@ -262,7 +271,10 @@ def create_formula_branch(branch, base, expected):
             head = git("-C", str(work), "rev-parse", "HEAD").decode().strip()
             verify_tree(base, head, expected)
             require_main(base)
-            git("-C", str(work), "push", "origin", f"HEAD:refs/heads/{branch}")
+            # Empty expected lease requires the branch to be absent at the
+            # server, so an existing ref is never updated even on a race.
+            git("-C", str(work), "push", f"--force-with-lease=refs/heads/{branch}:",
+                "origin", f"HEAD:refs/heads/{branch}")
             return head
         finally:
             git("worktree", "remove", "--force", str(work))
@@ -307,15 +319,15 @@ def require_prior_publication(sha):
     return proven[0]
 
 
-def require_prior_formula_checks(pr, branch):
+def require_prior_pr_checks(pr, branch, published=False):
     sha = pr["head"]["sha"]
     for workflow in ("ci.yml", "release.yml"):
         successes = [item for item in completed_runs(workflow, branch, sha)
                      if item.get("conclusion") == "success"]
         if not successes:
-            raise ValueError(f"No successful prior formula {workflow}; inspect merged PR")
+            raise ValueError(f"No successful prior PR {workflow}; inspect merged PR")
         check(REPO, workflow, positive_id(successes[0]["id"]), branch, sha,
-              "workflow_dispatch", published_formula=workflow == "release.yml")
+              "workflow_dispatch", published_formula=published and workflow == "release.yml")
 
 
 def publish_candidate(merged, plan):
@@ -341,6 +353,7 @@ def resume(source, bump, approved, source_ci, source_event):
     pr = get_pr(version_branch)
     if pr is not None and pr.get("merged_at"):
         merged = merged_revision(pr, version_branch, source, verify_version)
+        require_prior_pr_checks(pr, version_branch)
     else:
         if published_sha is not None:
             raise ValueError("Published candidate without verified version PR merge")
@@ -369,7 +382,7 @@ def resume(source, bump, approved, source_ci, source_event):
     if pr is not None and pr.get("merged_at"):
         final = merged_revision(pr, formula_branch, merged, verify_formula)
         require_main(final)
-        require_prior_formula_checks(pr, formula_branch)
+        require_prior_pr_checks(pr, formula_branch, published=True)
     else:
         head = recover_open_pr(formula_branch, merged, verify_formula,
                                lambda: create_formula_branch(formula_branch, merged, expected))
@@ -418,6 +431,7 @@ def orchestrate(source, bump, source_ci, source_event):
     final = merge_checked(branch, merged, head,
                           lambda base, candidate: verify_tree(base, candidate, expected))
     dispatch("ci.yml", "main", final)
+    require_main(final)
     print(f"Release v{version} and Homebrew delivery complete: {final}", flush=True)
 
 
