@@ -24,7 +24,15 @@ pub enum DiscoveryError {
     Network(Box<ureq::Error>),
     AssetTransport,
     Http(u16),
-    RateLimited,
+    LatestReleaseUnavailable,
+    RateLimited {
+        retry_at: Option<u64>,
+    },
+    InsufficientQuota {
+        remaining: u32,
+        required: u32,
+        retry_at: Option<u64>,
+    },
     BudgetExhausted,
     Json(serde_json::Error),
     Package(PackageError),
@@ -34,14 +42,42 @@ pub enum DiscoveryError {
 impl fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network(_) => f.write_str("GitHub request failed (network or TLS error)"),
+            Self::Network(error) => match error.as_ref() {
+                ureq::Error::Timeout(_) => f.write_str("GitHub request timed out"),
+                ureq::Error::HostNotFound => {
+                    f.write_str("GitHub hostname could not be resolved (DNS)")
+                }
+                ureq::Error::Tls(_) | ureq::Error::Rustls(_) => f.write_str(
+                    "GitHub TLS connection failed; check the network and certificate trust",
+                ),
+                ureq::Error::ConnectionFailed => f.write_str("Could not connect to GitHub"),
+                _ => f.write_str("GitHub request failed (network or HTTP transport error)"),
+            },
             Self::AssetTransport => f.write_str("Asset download failed or exceeded its size limit"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
-            Self::RateLimited => {
-                f.write_str("GitHub API rate limit reached; stop checking and retry later")
+            Self::LatestReleaseUnavailable => f.write_str(
+                "No accessible stable release found (GitHub latest-release endpoint returned 404)",
+            ),
+            Self::RateLimited { retry_at } => {
+                f.write_str("GitHub API rate limit reached")?;
+                write_retry(f, *retry_at)
+            }
+            Self::InsufficientQuota {
+                remaining,
+                required,
+                retry_at,
+            } => {
+                write!(
+                    f,
+                    "Insufficient GitHub API quota: {remaining} remaining, {required} required (including any reserve)"
+                )?;
+                write_retry(f, *retry_at)
             }
             Self::BudgetExhausted => {
-                f.write_str("Check request budget exhausted; check remaining sources separately")
+                f.write_str("Local request budget exhausted; retry this operation separately")
+            }
+            Self::Http(401) => {
+                f.write_str("GitHub rejected authentication; check the optional token")
             }
             Self::Http(403) => {
                 f.write_str("GitHub request forbidden (possibly a secondary rate limit)")
@@ -58,13 +94,22 @@ impl fmt::Display for DiscoveryError {
 }
 
 impl DiscoveryError {
+    /// Validated remote deadline, if supplied by quota accounting.
+    pub fn retry_deadline(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_at } | Self::InsufficientQuota { retry_at, .. } => *retry_at,
+            _ => None,
+        }
+    }
+
     /// Known transient failures before publication. Do not use this to
     /// infer that an arbitrary I/O or transaction failure is safe to retry.
     pub fn retryable(&self) -> bool {
         matches!(
             self,
             Self::Network(_)
-                | Self::RateLimited
+                | Self::RateLimited { .. }
+                | Self::InsufficientQuota { .. }
                 | Self::BudgetExhausted
                 | Self::Http(403 | 408 | 429 | 500..=599)
         )
@@ -74,11 +119,30 @@ impl DiscoveryError {
     pub fn stops_batch(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited
+            Self::RateLimited { .. }
+                | Self::InsufficientQuota { .. }
                 | Self::BudgetExhausted
                 | Self::Http(401 | 403 | 500..=599)
                 | Self::Network(_)
         )
+    }
+}
+
+const MAX_QUOTA_DELAY: u64 = 7 * 24 * 60 * 60;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn write_retry(f: &mut fmt::Formatter<'_>, retry_at: Option<u64>) -> fmt::Result {
+    let now = unix_now();
+    if let Some(at) = retry_at.filter(|at| *at > now) {
+        let minutes = (at - now).div_ceil(60);
+        write!(f, "; retry in about {minutes} minute(s) or later")
+    } else {
+        f.write_str("; retry later (reset time unknown or elapsed)")
     }
 }
 
@@ -392,9 +456,83 @@ pub struct CheckResult {
 pub struct Checker {
     agent: ureq::Agent,
     budget: u32,
-    remaining: Option<u32>,
+    quota: Quota,
     reserve: u32,
+}
+
+/// In-memory observations for one credential and operation. Never persist
+/// tokens or mix API and CDN headers. Missing headers cannot replenish quota.
+#[derive(Default)]
+struct Quota {
+    remaining: Option<u32>,
+    reset_at: Option<u64>,
     retry_at: Option<u64>,
+    retry_code: Option<u16>,
+    insufficient: bool,
+}
+
+impl Quota {
+    fn expire(&mut self, now: u64) {
+        if self.reset_at.is_some_and(|at| at <= now) {
+            self.remaining = None;
+            self.reset_at = None;
+            self.insufficient = false;
+        }
+        if self.retry_at.is_some_and(|at| at <= now) {
+            self.retry_at = None;
+            self.retry_code = None;
+        }
+    }
+
+    fn observe(&mut self, headers: &ureq::http::HeaderMap, code: u16, now: u64) {
+        self.expire(now);
+        if let Some(left) =
+            number(headers, "x-ratelimit-remaining").and_then(|left| u32::try_from(left).ok())
+        {
+            self.remaining = Some(left);
+        }
+        if let Some(reset) = valid_deadline(number(headers, "x-ratelimit-reset"), now) {
+            self.reset_at = Some(reset);
+        }
+        if matches!(code, 403 | 429 | 500..=599)
+            && let Some(at) = retry_after(headers, now)
+            && self.retry_at.is_none_or(|old| at >= old)
+        {
+            self.retry_at = Some(at);
+            self.retry_code = Some(code);
+        }
+    }
+
+    fn require(&mut self, required: u32, now: u64) -> Result<(), DiscoveryError> {
+        self.expire(now);
+        if self.retry_at.is_some() {
+            return Err(match self.retry_code {
+                Some(code @ 500..=599) => DiscoveryError::Http(code),
+                _ => DiscoveryError::RateLimited {
+                    retry_at: self.retry_at,
+                },
+            });
+        }
+        if let Some(remaining) = self.remaining.filter(|left| *left < required) {
+            self.insufficient = true;
+            return Err(DiscoveryError::InsufficientQuota {
+                remaining,
+                required,
+                retry_at: self.reset_at,
+            });
+        }
+        self.insufficient = false;
+        Ok(())
+    }
+
+    fn deadline(&self, reserve: u32, now: u64) -> Option<u64> {
+        let reset = if self.insufficient || self.remaining.is_some_and(|left| left < reserve + 3) {
+            self.reset_at
+        } else {
+            None
+        };
+        reset.max(self.retry_at).filter(|at| *at > now)
+    }
 }
 
 impl Checker {
@@ -402,9 +540,8 @@ impl Checker {
         Self {
             agent: crate::https_agent(),
             budget: CHECK_REQUEST_BUDGET,
-            remaining: None,
+            quota: Quota::default(),
             reserve: 0,
-            retry_at: None,
         }
     }
 
@@ -427,20 +564,13 @@ impl Checker {
     }
 
     pub fn retry_at(&self) -> Option<u64> {
-        self.retry_at
+        self.quota.deadline(self.reserve, unix_now())
     }
 
     pub fn check(&mut self, source: &Source) -> Result<CheckResult, DiscoveryError> {
         // Do not start another three-request identity check if the observed
         // shared quota or local budget cannot cover it.
-        if self.reserve != 0 {
-            if self.remaining.is_some_and(|left| left < self.reserve + 3) {
-                return Err(DiscoveryError::RateLimited);
-            }
-            if self.budget < 3 {
-                return Err(DiscoveryError::BudgetExhausted);
-            }
-        }
+        self.require_requests(3)?;
         let path = repository_path(&source.repository.url);
         let before = parse_repository(&source.repository.url, &self.get(&path)?)?;
         let change = source.repository.compare(&before);
@@ -451,7 +581,8 @@ impl Checker {
                 candidate_asset: None,
             });
         }
-        let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
+        self.require_requests(2)?;
+        let release = self.latest_release(&path)?;
         let after = parse_repository(&source.repository.url, &self.get(&path)?)?;
         let status = classify_check(source, &after, &release);
         let candidate_asset = if status == CheckStatus::NewerTag {
@@ -476,23 +607,22 @@ impl Checker {
     }
 
     fn charge(&mut self) -> Result<(), DiscoveryError> {
-        if self.remaining.is_some_and(|left| left <= self.reserve) {
-            return Err(DiscoveryError::RateLimited);
+        self.require_requests(1)?;
+        self.budget -= 1;
+        if let Some(left) = &mut self.quota.remaining {
+            *left = left.saturating_sub(1);
         }
-        self.budget = self
-            .budget
-            .checked_sub(1)
-            .ok_or(DiscoveryError::BudgetExhausted)?;
         Ok(())
+    }
+
+    fn latest_release(&mut self, repository_path: &str) -> Result<Release, DiscoveryError> {
+        let result = self.get(&format!("{repository_path}/releases/latest"));
+        parse_release(&result.map_err(latest_release_error)?)
     }
 
     fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         self.charge()?;
-        get_with_quota(
-            &self.agent,
-            url,
-            Some((&mut self.remaining, &mut self.retry_at, self.reserve)),
-        )
+        get_with_quota(&self.agent, url, Some(&mut self.quota))
     }
 }
 
@@ -501,9 +631,11 @@ impl Checker {
         &mut self,
         source: &RepositoryUrl,
     ) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
+        self.require_requests(3)?;
         let path = repository_path(source);
         let repository = parse_repository(source, &self.get(&path)?)?;
-        let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
+        self.require_requests(2)?;
+        let release = self.latest_release(&path)?;
         self.check_repository(&path, &repository)?;
         Ok((repository, release))
     }
@@ -521,8 +653,10 @@ impl Checker {
     }
 
     pub fn recheck_pin(&mut self, source: &Source) -> Result<Option<String>, DiscoveryError> {
+        self.require_requests(3)?;
         let path = repository_path(&source.repository.url);
         self.check_repository(&path, &source.repository)?;
+        self.require_requests(2)?;
         let response = self.get(&format!(
             "{path}/releases/{}",
             source.accepted_asset.release_id
@@ -540,8 +674,10 @@ impl Checker {
     /// historical release lookup. A repository 404, quota, malformed response,
     /// transient transport error or changed asset is never absence evidence.
     pub fn missing_pin(&mut self, source: &Source) -> Result<MissingPin, DiscoveryError> {
+        self.require_requests(3)?;
         let path = repository_path(&source.repository.url);
         self.check_repository(&path, &source.repository)?;
+        self.require_requests(2)?;
         let evidence = match self.get(&format!(
             "{path}/releases/{}",
             source.accepted_asset.release_id
@@ -577,31 +713,46 @@ impl Checker {
         Ok((verified, bytes))
     }
 
-    /// Reserve the complete remaining delivery request budget before staging.
-    /// The per-request quota guard remains authoritative as responses arrive.
-    pub fn require_delivery_budget(&self) -> Result<(), DiscoveryError> {
-        // Old pin 3 + verified download 5 + old and target pin rechecks 6.
-        const REQUIRED: u32 = 14;
-        if self.budget < REQUIRED {
+    /// Check a known remaining request cost before expensive or durable
+    /// phases. The per-request guard remains authoritative as responses arrive.
+    pub fn require_requests(&mut self, required: u32) -> Result<(), DiscoveryError> {
+        if self.budget < required {
             return Err(DiscoveryError::BudgetExhausted);
         }
-        if self
-            .remaining
-            .is_some_and(|left| left < self.reserve + REQUIRED)
-        {
-            return Err(DiscoveryError::RateLimited);
+        self.quota
+            .require(self.reserve.saturating_add(required), unix_now())
+    }
+
+    /// Old pin 3 + verified download 5 + old and target pin rechecks 6.
+    pub fn require_delivery_budget(&mut self) -> Result<(), DiscoveryError> {
+        self.require_requests(14)
+    }
+
+    /// Verify a selected asset and discover its UUID without registering it.
+    pub fn download_release(
+        &mut self,
+        repository: &RepositoryIdentity,
+        asset: AssetIdentity,
+        major: u32,
+    ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
+        retrieve_with_checker(self, repository, asset, None, major)
+    }
+
+    /// Recheck exactly the approved pin and displayed notes after consent.
+    pub fn recheck_registered(
+        &mut self,
+        source: &Source,
+        approved_notes: Option<&str>,
+    ) -> Result<(), DiscoveryError> {
+        if self.recheck_pin(source)?.as_deref() != approved_notes {
+            return Err(DiscoveryError::Invalid("Approved release notes changed"));
         }
         Ok(())
     }
 
     fn download_asset(&mut self, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
         self.charge()?;
-        download_with_quota(
-            &self.agent,
-            url,
-            size,
-            Some((&mut self.remaining, &mut self.retry_at, self.reserve)),
-        )
+        download_with_quota(&self.agent, url, size, Some(&mut self.quota))
     }
 }
 
@@ -683,7 +834,7 @@ fn configured_authorization(url: &str) -> Result<Option<HeaderValue>, DiscoveryE
 fn get_with_quota(
     agent: &ureq::Agent,
     url: &str,
-    quota: Option<(&mut Option<u32>, &mut Option<u64>, u32)>,
+    quota: Option<&mut Quota>,
 ) -> Result<Vec<u8>, DiscoveryError> {
     let mut request = agent
         .get(url)
@@ -699,9 +850,11 @@ fn get_with_quota(
     let mut response = request
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
-    observe_quota(response.headers(), response.status().as_u16(), quota);
-    if response.status().as_u16() != 200 {
-        return Err(api_error(response.status().as_u16(), response.headers()));
+    let code = response.status().as_u16();
+    let now = unix_now();
+    let reset = observe_quota(response.headers(), code, quota, now);
+    if code != 200 {
+        return Err(api_error(code, response.headers(), reset, now));
     }
     response
         .body_mut()
@@ -714,62 +867,65 @@ fn get_with_quota(
 fn observe_quota(
     headers: &ureq::http::HeaderMap,
     code: u16,
-    quota: Option<(&mut Option<u32>, &mut Option<u64>, u32)>,
-) {
-    if let Some((remaining, retry_at, reserve)) = quota {
-        let observed = headers
-            .get("x-ratelimit-remaining")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u32>().ok());
-        if let Some(observed) = observed {
-            *remaining = Some(observed);
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs());
-        *retry_at = quota_retry(headers, code, *remaining, reserve, now);
+    quota: Option<&mut Quota>,
+    now: u64,
+) -> Option<u64> {
+    quota.and_then(|quota| {
+        quota.observe(headers, code, now);
+        quota.reset_at
+    })
+}
+
+fn number(headers: &ureq::http::HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.parse().ok()
+}
+
+fn valid_deadline(deadline: Option<u64>, now: u64) -> Option<u64> {
+    deadline.filter(|at| *at > now && *at - now <= MAX_QUOTA_DELAY)
+}
+
+fn retry_after(headers: &ureq::http::HeaderMap, now: u64) -> Option<u64> {
+    valid_deadline(
+        number(headers, "retry-after").and_then(|delay| now.checked_add(delay)),
+        now,
+    )
+}
+
+// The repository was resolved before requesting its latest release. A
+// 404 here does not prove that no release exists: access can change.
+fn latest_release_error(error: DiscoveryError) -> DiscoveryError {
+    match error {
+        DiscoveryError::Http(404) => DiscoveryError::LatestReleaseUnavailable,
+        other => other,
     }
 }
 
-/// Interpret GitHub's numeric quota reset and retry delay headers. The
-/// persisted scheduler bounds untrusted remote delays to one week.
-fn quota_retry(
-    headers: &ureq::http::HeaderMap,
+fn api_error(
     code: u16,
-    remaining: Option<u32>,
-    reserve: u32,
+    headers: &ureq::http::HeaderMap,
+    observed_reset: Option<u64>,
     now: u64,
-) -> Option<u64> {
-    let number = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-    };
-    let reset = if remaining.is_some_and(|left| left < reserve + 3) {
-        number("x-ratelimit-reset").filter(|at| *at > now)
-    } else {
-        None
-    };
-    let retry = if matches!(code, 403 | 429 | 500..=599) {
-        number("retry-after").map(|seconds| now.saturating_add(seconds))
-    } else {
-        None
-    };
-    reset.max(retry)
-}
-
-fn api_error(code: u16, headers: &ureq::http::HeaderMap) -> DiscoveryError {
-    // A successful request with remaining=0 is still a valid response.
-    // A caller performing a batch must stop on RateLimited (or 403).
-    if code == 429
-        || (code == 403
-            && (headers
-                .get("x-ratelimit-remaining")
-                .is_some_and(|value| value == "0")
-                || headers.contains_key("retry-after")))
-    {
-        DiscoveryError::RateLimited
+) -> DiscoveryError {
+    // Only actual API throttling evidence is classified as a remote limit.
+    // An ordinary forbidden response or a CDN error is not proof of it.
+    let exhausted = number(headers, "x-ratelimit-remaining") == Some(0);
+    if code == 429 || (code == 403 && (exhausted || number(headers, "retry-after").is_some())) {
+        let reset = if exhausted {
+            // The failing response may omit the reset even though this
+            // operation observed it earlier. Only current primary-limit
+            // evidence allows reuse; an explicit invalid reset stays unknown.
+            let reset = if headers.contains_key("x-ratelimit-reset") {
+                number(headers, "x-ratelimit-reset")
+            } else {
+                observed_reset
+            };
+            valid_deadline(reset, now)
+        } else {
+            None
+        };
+        DiscoveryError::RateLimited {
+            retry_at: reset.max(retry_after(headers, now)),
+        }
     } else {
         DiscoveryError::Http(code)
     }
@@ -829,7 +985,7 @@ pub fn download_release(
     asset: AssetIdentity,
     gnome_major: u32,
 ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
-    retrieve_release(repository, asset, None, gnome_major)
+    Checker::new().download_release(repository, asset, gnome_major)
 }
 
 pub struct VerifiedRelease {
@@ -853,10 +1009,7 @@ pub fn recheck_registered(
     source: &Source,
     approved_notes: Option<&str>,
 ) -> Result<(), DiscoveryError> {
-    if recheck_registered_identity(source)?.as_deref() != approved_notes {
-        return Err(DiscoveryError::Invalid("Approved release notes changed"));
-    }
-    Ok(())
+    Checker::new().recheck_registered(source, approved_notes)
 }
 
 /// Revalidate an already approved journal pin before a not-applied recovery.
@@ -922,13 +1075,18 @@ fn retrieve_with_checker(
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
+    checker.require_requests(5)?;
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
     checker.check_repository(&path, repository)?;
+    checker.require_requests(4)?;
     let response = checker.get(&release_path)?;
     let before = parse_release(&response)?;
     let notes = release_notes(&response)?;
     let selected = selected_asset(&before, asset)?;
+    // Avoid an archive transfer when updated quota cannot cover the
+    // asset API request and the two mandatory post-download rechecks.
+    checker.require_requests(3)?;
     let bytes = checker.download_asset(
         &format!("{path}/releases/assets/{}", asset.asset_id),
         selected.size,
@@ -1010,7 +1168,7 @@ fn download_with_quota(
     agent: &ureq::Agent,
     url: &str,
     size: u64,
-    quota: Option<(&mut Option<u32>, &mut Option<u64>, u32)>,
+    quota: Option<&mut Quota>,
 ) -> Result<Vec<u8>, DiscoveryError> {
     if size == 0 || size > MAX_ARCHIVE_BYTES {
         return Err(DiscoveryError::Invalid("Invalid asset size"));
@@ -1030,9 +1188,10 @@ fn download_with_quota(
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     let code = response.status().as_u16();
-    observe_quota(response.headers(), code, quota);
+    let now = unix_now();
+    let reset = observe_quota(response.headers(), code, quota, now);
     if !matches!(code, 200 | 302) {
-        return Err(api_error(code, response.headers()));
+        return Err(api_error(code, response.headers(), reset, now));
     }
     if code == 302 {
         let mut locations = response.headers().get_all("location").iter();
@@ -1072,14 +1231,93 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn install_preflight_checks_remaining_phase_cost_without_dispatch() {
+        let mut checker = Checker::new();
+        for remaining in 0..=14 {
+            checker.quota.remaining = Some(remaining);
+            for required in [3, 5, 6, 14] {
+                assert_eq!(
+                    checker.require_requests(required).is_ok(),
+                    remaining >= required
+                );
+            }
+        }
+        assert_eq!(checker.budget, CHECK_REQUEST_BUDGET);
+        checker.quota.remaining = None;
+        checker.budget = 4;
+        assert!(checker.require_requests(3).is_ok());
+        assert!(matches!(
+            checker.require_requests(5),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+        assert_eq!(checker.budget, 4);
+    }
+
+    #[test]
+    fn known_insufficient_quota_stops_complete_phases_before_dispatch() {
+        let source = Source {
+            uuid: "test@example.org".parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 1.try_into().unwrap(),
+                owner_id: 2.try_into().unwrap(),
+                url: "https://github.com/example/extension".parse().unwrap(),
+            },
+            asset_name: "extension.zip".into(),
+            release_tag: "v1".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 3.try_into().unwrap(),
+                asset_id: 4.try_into().unwrap(),
+                digest: Sha256Digest::from_bytes([0; 32]),
+            },
+            installed: None,
+            previous: None,
+        };
+        let mut checker = Checker::new();
+        checker.quota.remaining = Some(2);
+        assert!(matches!(
+            checker.discover(&source.repository.url),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        assert!(matches!(
+            checker.check(&source),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        assert!(matches!(
+            checker.recheck_pin(&source),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        assert!(matches!(
+            checker.missing_pin(&source),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        checker.quota.remaining = Some(4);
+        assert!(matches!(
+            checker.download_pin(&source, 51),
+            Err(DiscoveryError::InsufficientQuota { required: 5, .. })
+        ));
+        assert!(matches!(
+            checker.download_release(&source.repository, source.accepted_asset, 51),
+            Err(DiscoveryError::InsufficientQuota { required: 5, .. })
+        ));
+        assert_eq!(checker.budget, CHECK_REQUEST_BUDGET);
+        checker.quota.remaining = None;
+        checker.budget = 2;
+        assert!(matches!(
+            checker.check(&source),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+        assert_eq!(checker.budget, 2);
+    }
+
+    #[test]
     fn delivery_budget_keeps_shared_quota_reserve() {
         let mut checker = Checker::background();
-        checker.remaining = Some(19);
+        checker.quota.remaining = Some(19);
         assert!(matches!(
             checker.require_delivery_budget(),
-            Err(DiscoveryError::RateLimited)
+            Err(DiscoveryError::InsufficientQuota { .. })
         ));
-        checker.remaining = Some(20);
+        checker.quota.remaining = Some(20);
         assert!(checker.require_delivery_budget().is_ok());
         checker.budget = 13;
         assert!(matches!(
@@ -1116,10 +1354,10 @@ mod tests {
             Checker::manual_updates(usize::MAX).budget,
             crate::state::MAX_SOURCES as u32 * 17
         );
-        checker.remaining = Some(13);
+        checker.quota.remaining = Some(13);
         assert!(matches!(
             checker.require_delivery_budget(),
-            Err(DiscoveryError::RateLimited)
+            Err(DiscoveryError::InsufficientQuota { .. })
         ));
     }
 
@@ -1206,14 +1444,14 @@ mod tests {
 
         // Simulate exhausted observed quota at the real delivery boundary:
         // the guard must not issue a request. Restore only the test value.
-        let observed = checker.remaining;
-        checker.remaining = Some(13);
+        let observed = checker.quota.remaining;
+        checker.quota.remaining = Some(13);
         assert!(matches!(
             checker.require_delivery_budget(),
-            Err(DiscoveryError::RateLimited)
+            Err(DiscoveryError::InsufficientQuota { .. })
         ));
         assert_eq!(calls(), 3);
-        checker.remaining = observed;
+        checker.quota.remaining = observed;
         checker.require_delivery_budget().unwrap();
         checker.recheck_pin(&source).unwrap();
         let (verified, _) = checker.download_pin(&target, 51).unwrap();
@@ -1238,23 +1476,68 @@ mod tests {
         assert_eq!(checker.budget, 51 - 23);
         let cdn = CDN_CALLS.load(Ordering::Relaxed);
         assert!(cdn <= 1);
+        // Exercise the production fresh URL retrieval and final consent
+        // recheck sequence, separately from native update measurement.
+        let before = calls();
+        let before_cdn = cdn;
+        checker.budget = CHECK_REQUEST_BUDGET;
+        let additional_ms = started.elapsed().as_millis();
+        let started_install = Instant::now();
+        let (repository, release) = checker.discover(&source.repository.url).unwrap();
+        let asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == source.asset_name)
+            .unwrap()
+            .identity(release.id)
+            .unwrap();
+        let (verified, _) = checker.download_release(&repository, asset, 51).unwrap();
+        let mut fresh = target.clone();
+        fresh.repository = repository;
+        fresh.release_tag = release.tag;
+        fresh.accepted_asset = asset;
+        checker
+            .recheck_registered(&fresh, verified.notes.as_deref())
+            .unwrap();
+        assert_eq!(calls() - before, 11);
+        let install_ms = started_install.elapsed().as_millis();
+        let before = calls();
+        let started_repeat = Instant::now();
+        assert_eq!(
+            checker.check(&fresh).unwrap().status,
+            CheckStatus::Unchanged
+        );
+        assert_eq!(calls() - before, 3);
+        let repeat_ms = started_repeat.elapsed().as_millis();
+        let before = calls();
+        let started_resume = Instant::now();
+        let (verified, _) = checker.download_pin(&fresh, 51).unwrap();
+        checker
+            .recheck_registered(&fresh, verified.notes.as_deref())
+            .unwrap();
+        assert_eq!(calls() - before, 8);
+        println!(
+            "live install request cost: fresh_api=11 fresh_ms={install_ms} repeat_api=3 repeat_ms={repeat_ms} resume_api=8 resume_ms={} additional_cdn={}",
+            started_resume.elapsed().as_millis(),
+            CDN_CALLS.load(Ordering::Relaxed) - before_cdn
+        );
         println!(
             "live request cost: delivery_api=17 delivery_ms={delivery_ms} \
              additional_api=6 additional_ms={} cdn={cdn}",
-            started.elapsed().as_millis()
+            additional_ms
         );
     }
 
     #[test]
     fn exhausted_check_budget_stops_before_network_request() {
         let mut checker = Checker::new();
-        checker.remaining = Some(0);
+        checker.quota.remaining = Some(0);
         assert!(matches!(
             checker.get("https://invalid.invalid/"),
-            Err(DiscoveryError::RateLimited)
+            Err(DiscoveryError::InsufficientQuota { .. })
         ));
         assert_eq!(checker.budget, CHECK_REQUEST_BUDGET);
-        checker.remaining = None;
+        checker.quota.remaining = None;
         checker.budget = 0;
         assert!(matches!(
             checker.get("https://invalid.invalid/"),
@@ -1265,43 +1548,177 @@ mod tests {
     #[test]
     fn background_quota_reserve_and_retry_headers() {
         let mut checker = Checker::background();
-        checker.remaining = Some(6);
+        checker.quota.remaining = Some(6);
         assert!(matches!(
             checker.get("https://invalid.invalid/"),
-            Err(DiscoveryError::RateLimited)
+            Err(DiscoveryError::InsufficientQuota { .. })
         ));
         assert_eq!(checker.budget, 30);
 
         let mut headers = ureq::http::HeaderMap::new();
         headers.insert("x-ratelimit-reset", "5000".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "19".parse().unwrap());
+        let mut quota = Quota::default();
+        quota.observe(&headers, 200, 2000);
+        assert_eq!(quota.deadline(6, 2000), None);
+        assert!(matches!(
+            quota.require(20, 2000),
+            Err(DiscoveryError::InsufficientQuota {
+                remaining: 19,
+                required: 20,
+                retry_at: Some(5000),
+            })
+        ));
+        assert_eq!(quota.deadline(6, 2000), Some(5000));
+        // Missing headers do not erase a known reset or replenish quota.
+        quota.observe(&ureq::http::HeaderMap::new(), 200, 2001);
+        assert_eq!(quota.deadline(6, 2001), Some(5000));
+        assert!(quota.require(20, 5000).is_ok());
+        assert_eq!(quota.remaining, None);
+        assert_eq!(quota.deadline(6, 5000), None);
+
+        headers.clear();
         headers.insert("retry-after", "4000".parse().unwrap());
-        assert_eq!(quota_retry(&headers, 429, Some(0), 6, 2000), Some(6000));
-        assert_eq!(quota_retry(&headers, 200, Some(8), 6, 2000), Some(5000));
-        assert_eq!(quota_retry(&headers, 200, Some(9), 6, 2000), None);
-        assert_eq!(quota_retry(&headers, 200, Some(0), 6, 6000), None);
+        quota.observe(&headers, 429, 2000);
+        assert_eq!(quota.deadline(6, 2000), Some(6000));
+        assert!(matches!(
+            quota.require(1, 2000),
+            Err(DiscoveryError::RateLimited {
+                retry_at: Some(6000)
+            })
+        ));
+        assert!(quota.require(1, 6000).is_ok());
+        quota.observe(&headers, 503, 6000);
+        assert!(matches!(
+            quota.require(1, 6000),
+            Err(DiscoveryError::Http(503))
+        ));
+        assert_eq!(quota.deadline(6, 6000), Some(10000));
+        assert!(quota.require(1, 10000).is_ok());
+        for invalid in ["invalid", "0", "9999999999999999999"] {
+            headers.insert("retry-after", invalid.parse().unwrap());
+            quota.observe(&headers, 429, 10000);
+            assert_eq!(quota.deadline(6, 10000), None);
+        }
+    }
+
+    #[test]
+    fn latest_release_absence_does_not_reclassify_other_failures() {
+        assert!(matches!(
+            latest_release_error(DiscoveryError::Http(404)),
+            DiscoveryError::LatestReleaseUnavailable
+        ));
+        assert!(matches!(
+            latest_release_error(DiscoveryError::Http(403)),
+            DiscoveryError::Http(403)
+        ));
+        assert!(matches!(
+            latest_release_error(DiscoveryError::RateLimited { retry_at: None }),
+            DiscoveryError::RateLimited { .. }
+        ));
+        assert!(!DiscoveryError::LatestReleaseUnavailable.stops_batch());
+        assert!(!DiscoveryError::LatestReleaseUnavailable.retryable());
+    }
+
+    #[test]
+    fn network_diagnostics_do_not_include_raw_error_details() {
+        for (error, expected) in [
+            (ureq::Error::HostNotFound, "DNS"),
+            (ureq::Error::Timeout(ureq::Timeout::Global), "timed out"),
+            (
+                ureq::Error::Tls("secret diagnostic"),
+                "TLS connection failed",
+            ),
+            (ureq::Error::ConnectionFailed, "Could not connect"),
+        ] {
+            let message = DiscoveryError::Network(Box::new(error)).to_string();
+            assert!(message.contains(expected));
+            assert!(!message.contains("secret diagnostic"));
+        }
     }
 
     #[test]
     fn rate_limit_is_distinguished_from_forbidden() {
         let mut headers = ureq::http::HeaderMap::new();
         assert!(matches!(
-            api_error(403, &headers),
+            api_error(403, &headers, None, 2000),
             DiscoveryError::Http(403)
         ));
         assert!(matches!(
-            api_error(429, &headers),
-            DiscoveryError::RateLimited
+            api_error(429, &headers, None, 2000),
+            DiscoveryError::RateLimited { .. }
         ));
         headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
         assert!(matches!(
-            api_error(403, &headers),
-            DiscoveryError::RateLimited
+            api_error(403, &headers, None, 2000),
+            DiscoveryError::RateLimited { .. }
         ));
         headers.clear();
+        headers.insert("retry-after", "invalid".parse().unwrap());
+        assert!(matches!(
+            api_error(403, &headers, None, 2000),
+            DiscoveryError::Http(403)
+        ));
         headers.insert("retry-after", "60".parse().unwrap());
         assert!(matches!(
-            api_error(403, &headers),
-            DiscoveryError::RateLimited
+            api_error(403, &headers, None, 2000),
+            DiscoveryError::RateLimited { retry_at: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn primary_limit_preserves_observed_reset_only_when_currently_exhausted() {
+        let mut quota = Quota::default();
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("x-ratelimit-reset", "5000".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "8".parse().unwrap());
+        assert_eq!(
+            observe_quota(&headers, 200, Some(&mut quota), 2000),
+            Some(5000)
+        );
+
+        headers.clear();
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        let reset = observe_quota(&headers, 403, Some(&mut quota), 2001);
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::RateLimited {
+                retry_at: Some(5000)
+            }
+        ));
+        assert!(matches!(
+            api_error(429, &headers, reset, 2001),
+            DiscoveryError::RateLimited {
+                retry_at: Some(5000)
+            }
+        ));
+        headers.insert("retry-after", "4000".parse().unwrap());
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::RateLimited {
+                retry_at: Some(6001)
+            }
+        ));
+
+        headers.clear();
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::Http(403)
+        ));
+        assert!(matches!(
+            api_error(429, &headers, reset, 2001),
+            DiscoveryError::RateLimited { retry_at: None }
+        ));
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "invalid".parse().unwrap());
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::RateLimited { retry_at: None }
+        ));
+        headers.remove("x-ratelimit-reset");
+        assert!(matches!(
+            api_error(403, &headers, reset, 5000),
+            DiscoveryError::RateLimited { retry_at: None }
         ));
     }
 
@@ -1458,7 +1875,7 @@ mod tests {
             "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         assert!(matches!(
             mock_download(response, 3),
-            Err(DiscoveryError::RateLimited)
+            Err(DiscoveryError::RateLimited { .. })
         ));
     }
 }

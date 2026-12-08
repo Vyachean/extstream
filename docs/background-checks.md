@@ -1,10 +1,10 @@
 # Periodic updates and notifications
 
-This guide targets Extstream 1.1.0. Published 1.0.0 supports read-only periodic checks; use the documentation at that release tag for the older workflow.
+This guide targets the development branch after Extstream 1.1.0. See [v1.1.0](https://github.com/Vyachean/extstream/tree/v1.1.0) for the published binary. Published 1.0.0 supports read-only periodic checks; use the documentation at that release tag for the older workflow.
 
 ## Enable
 
-Fresh graphical URL installation attempts to configure the existing systemd user timer and the on-demand desktop notification action. If it reports a setup error, or for existing sources, run:
+Graphical URL installation offers to configure or resume periodic checks and notifications if needed. Decline to leave scheduling unchanged. If it reports a setup error, resolve the issue before enabling scheduling explicitly:
 
 ```sh
 extstream setup
@@ -24,13 +24,12 @@ A customized service, timer or notification file is a conflict, not permission t
 ## Status, pause and resume
 
 ```sh
-systemctl --user list-timers extstream-check.timer
-journalctl --user -u extstream-check.service
-systemctl --user disable --now extstream-check.timer
-systemctl --user stop extstream-check.service
+extstream status
+extstream pause
+extstream resume
 ```
 
-Use `extstream setup` to resume. Pausing scheduling does not cancel a package already delivered to GNOME or revoke per-source authorization. To revoke automatic delivery, use `extstream mode UUID notify`. Manual `extstream update` remains independent of the timer. Do not start competing extension-file operations during delivery.
+Status is read-only and shows observed scheduling and recorded check outcomes. Pausing stops future timer invocations; a busy background operation can require retrying after it finishes. It does not stop an active delivery, cancel a package already delivered to GNOME or revoke per-source authorization. To revoke automatic delivery, use `extstream mode UUID notify`. Manual `extstream update` remains independent of the timer. Do not start competing extension-file operations during delivery.
 
 The timer evaluates due sources after user-manager startup and at approximately 30-minute intervals plus jitter. A source is normally checked every 24 hours, or after its accepted pin or verified-installation eligibility changes. Previously recorded notification/check keys may be refreshed once after upgrading; old actions cannot authorize a different candidate. The existing oneshot service has a 25-minute ceiling, and a run attempts up to ten sources within a 30-request API budget while trying to preserve six requests of observed shared quota. There is no resident daemon, wake-up from suspend or root requirement. The desired interval is not a guarantee for a large registry, an unavailable network or exhausted quota. To change the interval, use a systemd user-service drop-in with a stable absolute executable path:
 
@@ -44,14 +43,15 @@ Failures use bounded retries; the scheduler rotates its cursor and deduplicates 
 
 ## Reset and remove
 
-Stop the timer and service before running `extstream background-reset` to clear recognized history, cursors and notification actions. Source pins, automatic permission and extension files remain unchanged. To remove scheduling and notification registration completely, stop the timer/service and remove only the Extstream-managed files (inspect first):
+Pause scheduling and wait for existing work to finish before `extstream background-reset`. This clears recognized history, cursors and notification actions, not source pins or permissions.
 
-- `$XDG_CONFIG_HOME/systemd/user/extstream-check.service` and `extstream-check.timer`
-- `$XDG_DATA_HOME/applications/io.github.Vyachean.Extstream.desktop`
-- `$XDG_DATA_HOME/dbus-1/services/io.github.Vyachean.Extstream.service`
-- `$XDG_DATA_HOME/extstream-notifications/handler.js`
+```sh
+extstream unsetup
+```
 
-The defaults are `~/.config` and `~/.local/share`. Preserve unrelated user configuration; reload the systemd user manager with `systemctl --user daemon-reload` and log out/in to refresh desktop registration. Do not remove lock or registry files. The original [service](../contrib/systemd/extstream-check.service) and [timer](../contrib/systemd/extstream-check.timer) examples remain for the older manual setup. Never put a broad GitHub token in the unit files or logs.
+Unsetup pauses the recognized timer, refuses a busy service/handler or unknown competing integration, and removes only exact recognized integration files. Custom drop-ins, directories, extension files, settings, source pins and pending records remain. If removal stops partway, review the reported error and retry only after resolving it. Do not delete registry, locks, pending packages or unknown configuration. Use `journalctl --user -u extstream-check.service` for additional diagnosis. Never put a broad GitHub token in unit files or logs.
+
+Persistent problems are reported after at least six hours and two observations for a source or three observations for a shared connection/quota problem. Local request-budget exhaustion alone does not raise an alert. An acknowledged episode is not repeatedly announced; changed problems and observed recovery reset it. Names in update notifications come from bounded local display metadata and fall back to UUID.
 
 Pending packages are normal and do not fail a background check. A reconciliation error (including an interrupted prepared delivery or conflicting/missing installed files) makes the oneshot report failure even when no network checks are due. The independent cursor still rotates; an aggregate desktop warning is deduplicated by exact delivery record until a successful observation or changed record. A failed notification is retried on a later bounded batch. Inspect the journal and `extstream doctor UUID`; do not overwrite unknown files.
 

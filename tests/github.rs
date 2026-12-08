@@ -368,7 +368,7 @@ fn background_batches_stop_on_shared_errors_and_advance_cursor() {
     b.uuid = "b@example.org".parse().unwrap();
     let sources = [b, a];
     for error in [
-        DiscoveryError::RateLimited,
+        DiscoveryError::RateLimited { retry_at: None },
         DiscoveryError::BudgetExhausted,
         DiscoveryError::Http(401),
         DiscoveryError::Http(403),
@@ -423,7 +423,9 @@ fn notification_history_tracks_exact_identity_not_rotating_batches() {
     state.acknowledge(&pending);
     assert!(state.observe(&sources, &batch).unwrap().is_empty());
 
-    let failed = check_batch(&sources, None, |_| Err(DiscoveryError::RateLimited));
+    let failed = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
     assert!(state.observe(&sources, &failed).unwrap().is_empty());
     assert!(state.observe(&sources, &batch).unwrap().is_empty());
 
@@ -507,7 +509,9 @@ fn scheduled_checks_use_daily_source_age_and_bounded_backoff() {
         state.due(&changed_sources, now, interval).unwrap(),
         vec![changed.clone()]
     );
-    let batch = check_batch(&[changed], None, |_| Err(DiscoveryError::RateLimited));
+    let batch = check_batch(&[changed], None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
     state
         .record_attempts(&changed_sources, &batch, now, Some(now + 4000))
         .unwrap();
@@ -627,7 +631,9 @@ fn background_health_distinguishes_blocked_failed_and_queued() {
     assert!(state.due(&sources, 100 + 86_399, 24).unwrap().is_empty());
     assert!(state.observe(&sources, &blocked).unwrap().is_empty());
 
-    let failed = check_batch(&sources, None, |_| Err(DiscoveryError::RateLimited));
+    let failed = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
     state
         .record_attempts(&sources, &failed, 90_000, None)
         .unwrap();
@@ -675,4 +681,99 @@ fn background_health_distinguishes_blocked_failed_and_queued() {
     let serialized = serde_json::to_vec(&state).unwrap();
     let restored: BackgroundState = serde_json::from_slice(&serialized).unwrap();
     assert_eq!(restored, state);
+}
+
+#[test]
+fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
+    use extstream::background::{BackgroundState, HealthProblem, check_batch};
+    use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
+
+    let a = pinned_source();
+    let mut b = a.clone();
+    b.uuid = "second@example.org".parse().unwrap();
+    let sources = [a.clone(), b.clone()];
+    let mut state = BackgroundState::default();
+    let quota = |_: &extstream::state::Source| Err(DiscoveryError::RateLimited { retry_at: None });
+    for (time, cursor) in [(100, None), (3700, Some(&a.uuid)), (7300, None)] {
+        let batch = check_batch(&sources, cursor, quota);
+        state.record_attempts(&sources, &batch, time, None).unwrap();
+        assert!(state.health_warnings(&sources, time).unwrap().is_empty());
+    }
+    let batch = check_batch(&sources, Some(&a.uuid), quota);
+    state
+        .record_attempts(&sources, &batch, 22_000, None)
+        .unwrap();
+    let warnings = state.health_warnings(&sources, 22_000).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].uuid, None);
+    assert_eq!(warnings[0].problem, HealthProblem::Quota);
+    let mut state: BackgroundState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(state.health_warnings(&sources, 22_000).unwrap(), warnings);
+    state.acknowledge_health(&warnings);
+    assert!(state.health_warnings(&sources, 23_000).unwrap().is_empty());
+    let blocked = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::AssetUnavailable,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    });
+    state
+        .record_attempts(&sources, &blocked, 30_000, None)
+        .unwrap();
+    assert_eq!(state.shared_problem(), None);
+    assert!(state.health_warnings(&sources, 60_000).unwrap().is_empty());
+    state
+        .record_attempts(&sources, &blocked, 120_000, None)
+        .unwrap();
+    let warnings = state.health_warnings(&sources, 120_000).unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings.iter().all(|warning| warning.uuid.is_some()));
+    state.acknowledge_health(&warnings);
+    let recovered = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    });
+    state
+        .record_attempts(&sources, &recovered, 210_000, None)
+        .unwrap();
+    state
+        .record_attempts(&sources, &blocked, 300_000, None)
+        .unwrap();
+    state
+        .record_attempts(&sources, &blocked, 390_000, None)
+        .unwrap();
+    assert_eq!(state.health_warnings(&sources, 390_000).unwrap().len(), 2);
+    let budget = check_batch(&sources, None, |_| Err(DiscoveryError::BudgetExhausted));
+    state
+        .record_attempts(&sources, &budget, 480_000, None)
+        .unwrap();
+    assert_eq!(state.shared_problem(), None);
+}
+
+#[test]
+fn local_budget_stop_leaves_sources_due_without_remote_backoff() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::DiscoveryError;
+
+    let source = pinned_source();
+    let sources = [source];
+    let batch = check_batch(&sources, None, |_| Err(DiscoveryError::BudgetExhausted));
+    let mut state = BackgroundState::default();
+    for now in [90_000, 91_800, 93_600] {
+        state.record_attempts(&sources, &batch, now, None).unwrap();
+        assert_eq!(state.retry_deadline(now), None);
+        assert_eq!(state.due(&sources, now, 24).unwrap(), sources);
+        assert_eq!(state.shared_problem(), None);
+    }
+    // A separate known remote deadline remains authoritative.
+    state
+        .record_attempts(&sources, &batch, 95_400, Some(99_000))
+        .unwrap();
+    assert_eq!(state.retry_deadline(95_400), Some(99_000));
+    assert!(state.due(&sources, 95_400, 24).unwrap().is_empty());
 }

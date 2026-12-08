@@ -40,12 +40,16 @@ Usage:
   extstream rollback <UUID> [--dry-run]
   extstream recover [--dry-run | --abort]
   extstream recover-delivery UUID --abort
-  extstream list
+  extstream list [--details]
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream check [UUID | --from UUID]
   extstream mode <UUID> <notify | auto>
   extstream setup
+  extstream status
+  extstream pause
+  extstream resume
+  extstream unsetup
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
   extstream catalog-status <UUID>
@@ -75,7 +79,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     match args.as_slice() {
-        [arg] if arg == "list" => run(list_sources()),
+        [arg] if arg == "list" => run(list_sources(false)),
+        [command, option] if command == "list" && option == "--details" => run(list_sources(true)),
         [arg] if arg == "export" => run(export_sources()),
         [command, path] if command == "import" => run(import_sources(Path::new(path), None, None)),
         [command, path, major] if command == "import" => {
@@ -106,7 +111,12 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
-        [arg] if arg == "setup" => run(setup::configure(setup::SetupMode::Resume)),
+        [arg] if arg == "setup" || arg == "resume" => {
+            run(setup::configure(setup::SetupMode::Resume))
+        }
+        [arg] if arg == "pause" => run(setup::pause(false)),
+        [arg] if arg == "unsetup" => run(setup::pause(true)),
+        [arg] if arg == "status" => run(setup::status()),
         [command, token] if command == "notification-update" => {
             run(notification::notification_update(token))
         }
@@ -215,6 +225,7 @@ fn main() -> ExitCode {
                 }
                 Err(error) => {
                     eprintln!("{error}");
+                    report_retry_deadline(&error);
                     ExitCode::FAILURE
                 }
             }
@@ -326,9 +337,48 @@ fn run(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
+            if let Some(cause) = error.downcast_ref::<github::DiscoveryError>() {
+                report_retry_deadline(cause);
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+/// Local time is presentation only. Keep the quota logic independent of
+/// the timezone and avoid a new dependency or unsafe libc conversion.
+fn report_retry_deadline(error: &github::DiscoveryError) {
+    if let Some(at) = error.retry_deadline()
+        && unix_now().is_ok_and(|now| at > now)
+    {
+        eprintln!("Earliest suggested retry: {}.", local_deadline(at));
+    }
+}
+
+fn local_deadline(at: u64) -> String {
+    let output = std::process::Command::new("/usr/bin/timeout")
+        .args(["--kill-after=1s", "2s", "/usr/bin/date"])
+        .arg(format!("--date=@{at}"))
+        .arg("+%Y-%m-%d %H:%M:%S %z")
+        .env("LC_ALL", "C")
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(output) = output
+        && output.status.success()
+        && let Ok(value) = std::str::from_utf8(&output.stdout)
+    {
+        let value = value.trim_end_matches('\n');
+        if value.len() == 25
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b':' | b'-' | b'+'))
+        {
+            return format!("{value} (local time)");
+        }
+    }
+    format!("Unix timestamp {at} (local time unavailable)")
 }
 
 fn unix_now() -> Result<u64, std::time::SystemTimeError> {
@@ -409,6 +459,40 @@ fn read_bounded_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_deadline_is_distinct_from_other_failures() {
+        let limited = github::DiscoveryError::RateLimited {
+            retry_at: Some(1234),
+        };
+        assert_eq!(limited.retry_deadline(), Some(1234));
+        let insufficient = github::DiscoveryError::InsufficientQuota {
+            remaining: 2,
+            required: 3,
+            retry_at: None,
+        };
+        assert_eq!(insufficient.retry_deadline(), None);
+        assert_eq!(
+            github::DiscoveryError::BudgetExhausted.retry_deadline(),
+            None
+        );
+        assert_eq!(github::DiscoveryError::Http(403).retry_deadline(), None);
+    }
+
+    #[test]
+    fn deadline_display_includes_timezone_or_explicit_fallback() {
+        let displayed = local_deadline(1_800_000_000);
+        if displayed.ends_with(" (local time)") {
+            let value = displayed.strip_suffix(" (local time)").unwrap();
+            assert_eq!(value.len(), 25);
+            assert!(matches!(value.as_bytes()[20], b'+' | b'-'));
+        } else {
+            assert_eq!(
+                displayed,
+                "Unix timestamp 1800000000 (local time unavailable)"
+            );
+        }
+    }
 
     #[test]
     fn format_installed_identity_distinguishes_adopted_and_verified_trees() {

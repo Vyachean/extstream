@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use extstream::source::{ExtensionUuid, RepositoryUrl};
+use extstream::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl};
 use extstream::state::{MAX_PORTABLE_BYTES, PortableConfig, Registry, Source};
 use extstream::{github, gnome};
 
@@ -154,16 +154,18 @@ type DiscoveredSource = (Source, github::VerifiedRelease, Vec<u8>);
 pub(super) fn discover_source(
     url: &OsStr,
     major: u32,
+    checker: &mut github::Checker,
+    details: bool,
 ) -> Result<Option<DiscoveredSource>, Box<dyn std::error::Error>> {
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
-    let (repository, release) = github::discover(&url)?;
-    println!(
-        "Source: {} (repository {}, owner {})",
-        repository.url, repository.repository_id, repository.owner_id
-    );
-    println!("Stable release: {:?}", release.tag);
+    println!("Finding a stable release at {url}...");
+    let (repository, release) = checker.discover(&url)?;
     if release.assets.is_empty() {
-        return Err("No supported ZIP assets".into());
+        return Err(format!(
+            "Release {:?} has no supported extension ZIP. The publisher must provide one at {}/releases.",
+            release.tag, repository.url
+        )
+        .into());
     }
     let selected = if release.assets.len() == 1 {
         &release.assets[0]
@@ -193,19 +195,17 @@ pub(super) fn discover_source(
     };
     let asset = selected
         .identity(release.id)
-        .ok_or("Selected ZIP has no published SHA-256")?;
-    let (verified, bytes) = github::download_release(&repository, asset, major)?;
+        .ok_or(
+            "GitHub release asset metadata lacks a SHA-256 for this ZIP; choose an asset with a GitHub-reported digest",
+        )?;
+    // Non-preview registration/installation will need a final pin check.
+    // Do not download when the known quota cannot cover that minimum.
+    checker.require_requests(if details { 5 } else { 8 })?;
+    println!("Downloading and verifying the selected ZIP...");
+    let (verified, bytes) = checker.download_release(&repository, asset, major)?;
     let info = &verified.package;
     require_catalog_absence(&info.uuid)?;
-    println!("Verified release: {:?}", verified.release_tag);
-    println!("Verified archive: {:?} ({})", info.name, info.uuid);
-    println!(
-        "Asset: {:?}; SHA-256: {}",
-        verified.asset_name, asset.digest
-    );
-    println!(
-        "Integrity checked; publisher authenticity and extension code safety are not established."
-    );
+    report_candidate(&repository, &verified, &asset, details);
     let source = Source {
         uuid: info.uuid.clone(),
         repository,
@@ -218,13 +218,83 @@ pub(super) fn discover_source(
     Ok(Some((source, verified, bytes)))
 }
 
+/// Show exact identifiers and digest in a preview, not routine consent output.
+pub(super) fn report_candidate(
+    repository: &RepositoryIdentity,
+    verified: &github::VerifiedRelease,
+    asset: &AssetIdentity,
+    details: bool,
+) {
+    println!(
+        "Extension: {:?} ({})",
+        verified.package.name, verified.package.uuid
+    );
+    println!("Source: {}", repository.url);
+    println!("Release: {:?}", verified.release_tag);
+    println!("Package: {:?}", verified.asset_name);
+    if details {
+        println!(
+            "Repository ID: {}; owner ID: {}",
+            repository.repository_id, repository.owner_id
+        );
+        println!(
+            "Release ID: {}; asset ID: {}",
+            asset.release_id, asset.asset_id
+        );
+        println!("SHA-256: {}", asset.digest);
+    }
+    println!(
+        "Checksum and GNOME compatibility checked. This does not prove the publisher's identity or that the extension code is safe."
+    );
+}
+
 pub(super) fn add_source(
     url: &OsStr,
     major: Option<&OsStr>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let requested: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
+    println!("Register source: {requested}");
+    let result = register_source(url, major);
+    if let Err(error) = &result {
+        eprintln!("Registration from {requested} did not complete.");
+        eprintln!("This command does not install or replace extension files.");
+        match Registry::open_default().and_then(|registry| registry.list()) {
+            Ok(sources) => {
+                let mut matching = sources
+                    .iter()
+                    .filter(|source| source.repository.url == requested)
+                    .peekable();
+                if matching.peek().is_none() {
+                    eprintln!("No matching source is recorded.");
+                }
+                for source in matching {
+                    eprintln!(
+                        "Recorded source: {} at {:?}.",
+                        source.uuid, source.release_tag
+                    );
+                }
+                if error
+                    .downcast_ref::<github::DiscoveryError>()
+                    .is_some_and(github::DiscoveryError::retryable)
+                {
+                    eprintln!(
+                        "After the reported problem clears, inspect the recorded sources with extstream list before retrying registration."
+                    );
+                } else {
+                    eprintln!("Review the reported problem and extstream list before retrying.");
+                }
+            }
+            Err(_) => eprintln!("Local registration state unknown; inspect extstream doctor."),
+        }
+    }
+    result
+}
+
+fn register_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
     let writer = Registry::open_default_write()?;
     let major = registration_major(major)?;
-    let Some((source, _, _)) = discover_source(url, major)? else {
+    let mut checker = github::Checker::new();
+    let Some((source, _, _)) = discover_source(url, major, &mut checker, false)? else {
         return Ok(());
     };
     if !prompt("Trust this source and register it for tracking? [y/N] ")?.eq_ignore_ascii_case("y")
@@ -232,7 +302,8 @@ pub(super) fn add_source(
         println!("Cancelled; no source registered.");
         return Ok(());
     }
-    github::recheck_registered_identity(&source)?;
+    checker.require_requests(3)?;
+    checker.recheck_pin(&source)?;
     require_catalog_absence(&source.uuid)?;
     writer.recheck_tracking_directory()?;
     writer.add(source)?;
@@ -283,7 +354,72 @@ pub(super) fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn list_sources(details: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !details {
+        return list_compact();
+    }
+    list_details()
+}
+
+fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_default()?;
+    let snapshot = registry.snapshot()?;
+    if registry.pending_intent()?.is_some() {
+        println!("Pending transaction; inspect recover --dry-run.");
+    }
+    if snapshot.sources().is_empty() {
+        println!("No registered sources.");
+        return Ok(());
+    }
+    for source in snapshot.sources() {
+        let uuid = &source.uuid;
+        let label = gnome::extension_name(source)
+            .map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
+        println!("{label}");
+        match &source.installed {
+            None => println!("  Registered only; no recorded installation."),
+            Some(_) if source.has_verified_baseline() => {
+                println!("  Recorded installed release: {:?}", source.release_tag);
+            }
+            Some(installed) if installed.asset.is_none() => {
+                println!("  Installed: adopted local files; release provenance unverified");
+                println!("  Accepted release: {:?}", source.release_tag);
+            }
+            Some(_) => {
+                println!(
+                    "  Recorded installed release differs from accepted release; inspect doctor."
+                );
+                println!("  Accepted release: {:?}", source.release_tag);
+            }
+        }
+        println!(
+            "  Update mode: {}",
+            match (
+                snapshot.automatic_updates(uuid),
+                source.has_verified_baseline()
+            ) {
+                (true, true) => "auto",
+                (true, false) => "auto (blocked: installed baseline is unverified)",
+                (false, _) => "notify",
+            }
+        );
+        if let Some(delivery) = snapshot.pending_delivery(uuid) {
+            println!(
+                "  Recorded delivery: {:?}; may be queued or already applied, not confirmed installed.",
+                delivery.target.release_tag
+            );
+        }
+    }
+    println!("Recorded state only; no live activation or remote freshness check.");
+    match super::setup::scheduling() {
+        Ok(status) => println!("Scheduled updates: {status}."),
+        Err(_) => println!("Scheduled updates: unknown; inspect extstream status."),
+    }
+    println!("For technical details: extstream list --details.");
+    Ok(())
+}
+
+fn list_details() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::open_default()?;
     let snapshot = registry.snapshot()?;
     let sources = snapshot.sources();

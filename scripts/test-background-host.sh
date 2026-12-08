@@ -51,7 +51,7 @@ if offline background-check > "$root/offline.log" 2>&1; then
     exit 1
 fi
 cat "$root/offline.log"
-grep -F 'GitHub request failed (network or TLS error)' "$root/offline.log"
+grep -Ex 'transcode-appsearch@vyachean\.github\.io: (GitHub request failed \(network or HTTP transport error\)|GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub)' "$root/offline.log"
 cp "$state" "$root/deferred.json"
 offline background-check | grep -F 'No background checks due or checks deferred; no network requests.'
 cmp "$state" "$root/deferred.json"

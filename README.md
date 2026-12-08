@@ -14,37 +14,63 @@ brew install vyachean/extstream/extstream
 extstream --version
 ```
 
-Or download a binary and checksums from [Releases](https://github.com/Vyachean/extstream/releases).
+For a manual installation, use the archive and manifest from [Releases](https://github.com/Vyachean/extstream/releases).
+
+### Without Homebrew
+
+Download the archive for your architecture and `SHA256SUMS` from the **same published release**. In the directory containing the downloads, run the following (Linux, Bash). Replace the example version with the published version you downloaded.
+
+```bash
+(
+    set -euo pipefail
+    version=1.1.0
+    case "$(uname -m)" in
+        x86_64) arch=x86_64 ;;
+        aarch64) arch=aarch64 ;;
+        *) echo 'Unsupported architecture' >&2; exit 1 ;;
+    esac
+    archive="extstream-$version-linux-$arch.tar.gz"
+    awk -v name="$archive" '$2 == name || $2 == "*" name {print}' SHA256SUMS |
+        sha256sum --check --strict
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    tar -xzf "$archive" -C "$work" -- extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md
+    install -d -m 0755 "$HOME/.local/bin" "$HOME/.local/share/extstream-package"
+    install -m 0755 "$work/extstream" "$HOME/.local/bin/extstream"
+    install -m 0644 "$work/"{LICENSE,THIRD-PARTY-LICENSES.txt,BUILD-INFO.txt,README.md} \
+        "$HOME/.local/share/extstream-package/"
+    "$HOME/.local/bin/extstream" --version
+)
+```
+
+Ensure `$HOME/.local/bin` is on PATH in your normal login environment. Keep the same executable path when upgrading. The manifest verifies integrity against the publisher's release; it does not independently authenticate the publisher. See the [user guide](docs/user-guide.md#8-upgrade-or-remove-extstream-itself) before upgrading. Do not run as root.
 
 ## Quick start
 
-Install an extension directly from its GitHub repository, then list sources and check for updates. For example:
+Install an extension directly from its GitHub repository:
 
 ```sh
 extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
-extstream list
-extstream update
 ```
 
-Review the source and choose notification approval (recommended) or explicitly authorize automatic delivery. Enter cancels installation. In GNOME Wayland, Extstream places fresh files without replacing existing files or offers explicit adoption. GNOME recognizes fresh files and applies native pending updates on its own schedule. New native updates do not create an Extstream rollback backup. `add` only registers a source. Extstream supports compatible release ZIPs, not source archives or extensions listed in the official GNOME catalog.
+Review the verified release, choose notifications (recommended) or explicitly authorize automatic delivery, and choose whether to enable periodic checks. Existing unmanaged files can be kept for tracking or explicitly replaced through GNOME's native update queue if eligible. Existing managed sources are checked before downloading another archive. Enter declines a confirmation. After installation, log out and back in normally if needed, then enable the extension through GNOME's normal extension tools. Extstream never activates extensions or changes their settings.
 
-This documentation targets 1.1.0. Check `extstream --version` and Releases before following it; 1.0.0 uses the older offline update workflow described at its [release tag](https://github.com/Vyachean/extstream/tree/v1.0.0).
-
-Use the UUID printed by Extstream:
+**Version note:** the guided installation, status and lifecycle commands below describe the development branch after 1.1.0; they are not available in the published 1.1.0 binary until a new release is published. For that binary use the [v1.1.0 documentation](https://github.com/Vyachean/extstream/tree/v1.1.0).
 
 | Command | What it does |
 | --- | --- |
-| `extstream adopt UUID` | Track existing local extension files |
-| `extstream install UUID --dry-run` | Preview a new installation |
+| `extstream list` / `list --details` | Recorded extensions, accepted releases and update modes |
+| `extstream status` | Observed scheduler health and recorded background results |
 | `extstream update [UUID]` | Deliver compatible updates from trusted sources |
-| `extstream mode UUID notify` / `auto` | Choose the update mode |
-| `extstream retrust UUID --dry-run` | Preview exceptional source re-trust after historical pin loss |
-| `extstream setup` | Configure or resume periodic updates |
-| `extstream rollback UUID --dry-run` | Preview a rollback |
-| `extstream doctor [UUID]` | Inspect GNOME or an extension |
+| `extstream mode UUID notify` / `auto` | Change per-source update authorization |
+| `extstream pause` / `resume` | Pause or resume scheduled checks |
+| `extstream unsetup` | Remove recognized scheduling/notification integration; retain extension data |
+| `extstream doctor [UUID]` | Inspect local state and GNOME conflicts |
 | `extstream remove UUID` | Stop tracking; keep extension files |
 
-**Normal updates:** run `extstream update` in GNOME 51 Wayland to deliver newer verified releases without another prompt, approve the notification, or choose automatic delivery for trusted sources. Use `--dry-run` to preview. Adopted or rolled-back baselines without matching release provenance and interrupted deliveries still require explicit confirmation. Fresh URL installation attempts to configure daily periodic checks; if it fails, run `extstream setup`. Adoption preserves existing files and prints the verified-update and scheduling steps. UUID-based installation, legacy rollback and exceptional offline recovery still require a local text console with GNOME logged out. Extstream never activates extensions or changes their settings.
+A queued update is not yet installed. GNOME applies queued packages at a later supported Shell startup, usually after logout/login, without a new rollback backup. Manual updates remain available when scheduling is disabled. If setup fails after installation, resolve the reported problem and use `extstream resume`; do not reinstall unnecessarily. If a GitHub quota error occurs, follow the reported retry guidance rather than repeatedly retrying. Public repositories do not require an account or token; anonymous quota is shared by IP and can be exhausted.
+
+Extstream requires a compatible publisher-provided release ZIP and published SHA-256. It does not install source archives or take over extensions in the official GNOME catalog. Integrity verification does not establish publisher authenticity or code safety. Exceptional re-trust and offline recovery are described in the user guide.
 
 ## Learn more
 

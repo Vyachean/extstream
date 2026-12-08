@@ -8,7 +8,7 @@ use extstream::{github, gnome, prepare};
 
 use super::{parse, prompt};
 
-fn authorize(
+pub(super) fn authorize(
     source: &Source,
     layout: &gnome::InstallationLayout,
     major: u32,
@@ -181,6 +181,7 @@ fn resume_prepared(
 
 enum Approval {
     Manual { dry_run: bool, routine: bool },
+    Guided { dry_run: bool },
     Automatic,
     Notification,
 }
@@ -191,15 +192,21 @@ impl Approval {
     }
 
     fn requires_prompt(&self) -> bool {
-        matches!(self, Self::Manual { routine: false, .. })
+        matches!(
+            self,
+            Self::Manual { routine: false, .. } | Self::Guided { .. }
+        )
     }
 
     fn manual(&self) -> bool {
-        matches!(self, Self::Manual { .. })
+        matches!(self, Self::Manual { .. } | Self::Guided { .. })
     }
 
     fn dry_run(&self) -> bool {
-        matches!(self, Self::Manual { dry_run: true, .. })
+        matches!(
+            self,
+            Self::Manual { dry_run: true, .. } | Self::Guided { dry_run: true }
+        )
     }
 }
 
@@ -249,6 +256,27 @@ fn update_one(
             dry_run,
             routine: verified_baseline && status == github::CheckStatus::NewerTag,
         },
+        checker,
+    )
+}
+
+/// Repeated URL installation is a guided operation, not an implicit
+/// manual update authorization. Keep the ordinary native delivery path and
+/// require an explicit decision even for a verified newer release.
+pub(super) fn guided_candidate(
+    registry: &Registry,
+    source: &Source,
+    target: Source,
+    major: u32,
+    dry_run: bool,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        major,
+        Approval::Guided { dry_run },
         checker,
     )
 }
@@ -318,7 +346,16 @@ fn deliver_candidate(
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
     let layout = paths.installation_layout(&source.uuid)?;
     authorize(source, &layout, major)?;
-    checker.require_delivery_budget()?;
+    // Preview does not publish. A same-pin replacement also needs only
+    // one final pin recheck, rather than two distinct identity checks.
+    let final_cost = if approval.dry_run() {
+        0
+    } else if source == &target {
+        3
+    } else {
+        6
+    };
+    checker.require_requests(8 + final_cost)?;
     if let Err(error) = checker.recheck_pin(source) {
         if matches!(
             error,
@@ -332,14 +369,39 @@ fn deliver_candidate(
         }
         return Err(error.into());
     }
+    checker.require_requests(5 + final_cost)?;
     let (verified, bytes) = checker.download_pin(&target, major)?;
-    println!(
-        "{}: {:?} -> {:?}, SHA-256 {}",
-        source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
-    );
+    let guided = matches!(approval, Approval::Guided { .. });
+    if guided {
+        super::tracking::report_candidate(
+            &target.repository,
+            &verified,
+            &target.accepted_asset,
+            approval.dry_run(),
+        );
+        println!("Previously accepted release: {:?}", source.release_tag);
+    } else {
+        println!(
+            "{}: {:?} -> {:?}, SHA-256 {}",
+            source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
+        );
+    }
+    if matches!(approval, Approval::Guided { .. })
+        && !source.has_verified_baseline()
+        && super::mutation::replacement_downgrade(
+            &layout.destination,
+            &source.uuid,
+            &verified,
+            &target.release_tag,
+        )?
+    {
+        return Err("Choose a release that is not older than the installed extension".into());
+    }
     if approval.manual() {
-        println!("Source: {}", target.repository.url);
-        println!("Asset: {:?}", verified.asset_name);
+        if !guided {
+            println!("Source: {}", target.repository.url);
+            println!("Asset: {:?}", verified.asset_name);
+        }
         super::mutation::print_release_notes(verified.notes.as_deref());
     }
     if approval.dry_run() {
@@ -357,8 +419,63 @@ fn deliver_candidate(
         println!("Cancelled; no files or tracking state changed.");
         return Ok(());
     }
+    publish_verified(
+        registry,
+        source,
+        target,
+        (&verified, &bytes),
+        (&layout, major),
+        approval,
+        checker,
+    )
+}
+
+/// Already approved adopted baseline: reuse the downloaded verified archive.
+/// No automatic permission is granted until GNOME applies the verified files.
+pub(super) fn deliver_adopted(
+    registry: &Registry,
+    source: &Source,
+    package: (&github::VerifiedRelease, &[u8]),
+    host: (&gnome::InstallationLayout, u32),
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if source
+        .installed
+        .as_ref()
+        .is_none_or(|entry| entry.asset.is_some())
+    {
+        return Err("Expected an adopted, unverified installation".into());
+    }
+    publish_verified(
+        registry,
+        source,
+        source.clone(),
+        package,
+        host,
+        Approval::Guided { dry_run: false },
+        checker,
+    )
+}
+
+fn publish_verified(
+    registry: &Registry,
+    source: &Source,
+    target: Source,
+    package: (&github::VerifiedRelease, &[u8]),
+    host: (&gnome::InstallationLayout, u32),
+    approval: Approval,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (verified, bytes) = package;
+    if verified.package.uuid != target.uuid
+        || verified.release_tag != target.release_tag
+        || verified.asset_name != target.asset_name
+    {
+        return Err("Verified archive does not match the approved source".into());
+    }
+    let (layout, major) = host;
     let guard = registry.transaction()?;
-    guard.check_layout(&layout)?;
+    guard.check_layout(layout)?;
     if guard.pending()?.is_some()
         || registry.pending_delivery(&source.uuid)?.is_some()
         || !registry.list()?.iter().any(|current| current == source)
@@ -371,15 +488,16 @@ fn deliver_candidate(
     {
         return Err("Update mode changed; skipping delivery".into());
     }
-    checker.recheck_pin(source)?;
-    if checker.recheck_pin(&target)?.as_deref() != verified.notes.as_deref() {
-        return Err("Approved release notes changed".into());
+    checker.require_requests(if source == &target { 3 } else { 6 })?;
+    if source != &target {
+        checker.recheck_pin(source)?;
     }
-    authorize(source, &layout, major)?;
+    checker.recheck_registered(&target, verified.notes.as_deref())?;
+    authorize(source, layout, major)?;
     layout.allocate(&source.uuid)?;
     let pending = layout.allocate_pending(&source.uuid)?;
     let prepared = prepare::prepare(
-        &bytes,
+        bytes,
         target.accepted_asset.digest,
         &source.uuid,
         major,
@@ -392,12 +510,16 @@ fn deliver_candidate(
         candidate: Sha256Digest::from_bytes(prepared.fingerprint),
         delivered: Sha256Digest::from_bytes(prepare::fingerprint_delivery(&prepared.candidate)?),
     };
-    authorize(source, &layout, major)?;
-    delivery::publish(&guard, &layout, &record)?;
+    authorize(source, layout, major)?;
+    delivery::publish(&guard, layout, &record)?;
     println!(
         "{}: {:?} verified and queued for GNOME; apply at the next supported Shell startup. Not yet recorded as installed.",
         source.uuid, record.target.release_tag
     );
+    drop(guard);
+    if matches!(approval, Approval::Guided { .. }) {
+        super::setup::offer_updates();
+    }
     Ok(())
 }
 
@@ -424,28 +546,32 @@ pub(super) fn update_sources(
         return Ok(());
     }
     if !dry_run {
-        super::setup::migrate_if_configured();
+        match registry.background() {
+            Ok(session) => super::setup::migrate_if_configured(&session),
+            Err(error) => eprintln!("Existing update integration not migrated: {error}"),
+        }
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut failed = 0;
     let mut checker = github::Checker::manual_updates(sources.len());
-    for source in &sources {
+    for (index, source) in sources.iter().enumerate() {
         if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
-            eprintln!("{}: {error}", source.uuid);
-            eprintln!(
-                "Inspect extstream doctor {} before retrying; preserve pending or staged files.",
-                source.uuid
-            );
+            eprintln!("Update failed for {}: {error}", source.uuid);
+            if let Some(cause) = error.downcast_ref::<github::DiscoveryError>() {
+                super::report_retry_deadline(cause);
+            }
+            report_update_outcome(&registry, source);
             failed += 1;
             if error
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
             {
                 eprintln!(
-                    "Remaining sources were not attempted; retry {} separately or retry the batch later.",
-                    source.uuid
+                    "Attempted: {}; failed: {failed}; not attempted: {}. Earlier successful operations are not rolled back.",
+                    index + 1,
+                    sources.len() - index - 1
                 );
-                return Err("Update stopped due to GitHub or network error; retry later".into());
+                return Err("Update stopped; inspect the reported cause before retrying".into());
             }
         }
     }
@@ -453,4 +579,32 @@ pub(super) fn update_sources(
         return Err("Some updates could not be delivered; inspect the reported errors".into());
     }
     Ok(())
+}
+
+// Re-observe durable records, without reconciling or claiming a package
+// is installed merely because a delivery was recorded.
+fn report_update_outcome(registry: &Registry, source: &Source) {
+    let uuid = &source.uuid;
+    if let (Ok(snapshot), Ok(intent)) = (registry.snapshot(), registry.pending_intent()) {
+        if intent.is_some() {
+            eprintln!("A transaction is recorded; inspect extstream recover --dry-run.");
+            return;
+        }
+        if let Some(record) = snapshot.pending_delivery(uuid) {
+            eprintln!(
+                "Recorded delivery: {:?}; not confirmed installed.",
+                record.target.release_tag
+            );
+        } else if let Some(current) = snapshot.sources().iter().find(|entry| &entry.uuid == uuid) {
+            eprintln!(
+                "Recorded accepted release: {:?}; no pending delivery recorded. Installed files have not been reverified.",
+                current.release_tag
+            );
+        } else {
+            eprintln!("Source is no longer recorded; local files have not been reverified.");
+        }
+    } else {
+        eprintln!("Local update outcome could not be established.");
+    }
+    eprintln!("Inspect extstream doctor {uuid} before retrying; preserve pending or staged files.");
 }

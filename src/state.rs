@@ -498,6 +498,10 @@ impl Registry {
 
     fn insert(&self, source: Source) -> Result<(), StateError> {
         let _lock = self.lock()?;
+        self.insert_locked(source)
+    }
+
+    fn insert_locked(&self, source: Source) -> Result<(), StateError> {
         self.require_no_intent()?;
         let mut data = self.load()?;
         if data.sources.iter().any(|item| item.uuid == source.uuid) {
@@ -767,6 +771,19 @@ impl Registry {
             .find(|delivery| &delivery.before.uuid == uuid))
     }
 
+    /// Read-only atomic-file snapshot; do not create locks or directories.
+    pub fn background_snapshot(&self) -> Result<crate::background::BackgroundState, StateError> {
+        if !self.check_directory()? {
+            return Ok(crate::background::BackgroundState::default());
+        }
+        let Some(bytes) = read_private(&self.directory.join("background.json"))? else {
+            return Ok(crate::background::BackgroundState::default());
+        };
+        let state: crate::background::BackgroundState = serde_json::from_slice(&bytes)?;
+        state.validate()?;
+        Ok(state)
+    }
+
     /// Hold the existing registry lock for a transaction or recovery attempt.
     /// No extension paths or session state are authorized by obtaining this guard.
     pub fn transaction(&self) -> Result<RegistryTransaction<'_>, StateError> {
@@ -1017,12 +1034,7 @@ impl BackgroundSession<'_> {
     }
 
     pub fn load(&self) -> Result<crate::background::BackgroundState, StateError> {
-        let Some(bytes) = read_private(&self.registry.directory.join("background.json"))? else {
-            return Ok(crate::background::BackgroundState::default());
-        };
-        let state: crate::background::BackgroundState = serde_json::from_slice(&bytes)?;
-        state.validate()?;
-        Ok(state)
+        self.registry.background_snapshot()
     }
 
     pub fn save(&self, state: &crate::background::BackgroundState) -> Result<(), StateError> {
@@ -1042,6 +1054,17 @@ pub struct RegistryTransaction<'a> {
 }
 
 impl RegistryTransaction<'_> {
+    /// Register a newly approved pin under the existing transaction lock.
+    /// The caller must have freshly verified the remote pin and local layout.
+    pub fn register(&self, source: Source) -> Result<(), StateError> {
+        if source.installed.is_some() || source.previous.is_some() {
+            return Err(StateError::Invalid(
+                "Registration cannot record installed files",
+            ));
+        }
+        self.registry.insert_locked(source)
+    }
+
     pub fn check_layout(
         &self,
         layout: &crate::gnome::InstallationLayout,

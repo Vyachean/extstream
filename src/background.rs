@@ -69,6 +69,110 @@ impl CheckOutcome {
     }
 }
 
+impl std::fmt::Display for CheckOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Observed(status) => write!(f, "{status}"),
+            Self::Queued => f.write_str("update queued at last check"),
+            Self::Failed => f.write_str("check or delivery failed"),
+            Self::SharedFailure => f.write_str("check interrupted by a shared failure or budget"),
+        }
+    }
+}
+
+/// Structured, bounded health identity. Never persist remote response text,
+/// command arguments, credentials or arbitrary error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HealthProblem {
+    Review(CheckStatus),
+    Network,
+    Quota,
+    Http(u16),
+    Package,
+    AssetTransport,
+    InvalidResponse,
+    LocalOrPolicy,
+}
+
+impl HealthProblem {
+    fn from_error(error: &DiscoveryError) -> Option<Self> {
+        Some(match error {
+            DiscoveryError::BudgetExhausted => return None,
+            DiscoveryError::RateLimited { .. } | DiscoveryError::InsufficientQuota { .. } => {
+                Self::Quota
+            }
+            DiscoveryError::Network(_) => Self::Network,
+            DiscoveryError::Http(code) => Self::Http(*code),
+            // Preserve the existing serialized health category for a 404.
+            DiscoveryError::LatestReleaseUnavailable => Self::Http(404),
+            DiscoveryError::Package(_) => Self::Package,
+            DiscoveryError::AssetTransport => Self::AssetTransport,
+            DiscoveryError::Json(_) => Self::InvalidResponse,
+            DiscoveryError::Invalid(_) => Self::LocalOrPolicy,
+        })
+    }
+}
+
+impl std::fmt::Display for HealthProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Review(status) => write!(f, "{status}"),
+            Self::Network => f.write_str("GitHub connection repeatedly failed"),
+            Self::Quota => f.write_str("GitHub quota repeatedly prevented checks"),
+            Self::Http(code) => write!(f, "GitHub HTTP {code}"),
+            Self::Package => f.write_str("package validation failed"),
+            Self::AssetTransport => f.write_str("archive retrieval failed"),
+            Self::InvalidResponse => f.write_str("invalid GitHub response"),
+            Self::LocalOrPolicy => f.write_str("check or automatic delivery blocked"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthEpisode {
+    problem: HealthProblem,
+    since: u64,
+    attempts: u8,
+    acknowledged: bool,
+}
+
+impl HealthEpisode {
+    fn observe(previous: Option<Self>, problem: HealthProblem, now: u64) -> Self {
+        if let Some(mut old) = previous
+            && old.problem == problem
+            && now >= old.since
+        {
+            old.attempts = (old.attempts + 1).min(3);
+            return old;
+        }
+        Self {
+            problem,
+            since: now,
+            attempts: 1,
+            acknowledged: false,
+        }
+    }
+
+    fn warning_due(&self, now: u64, shared: bool) -> bool {
+        let required = if shared { 3 } else { 2 };
+        !self.acknowledged
+            && self.attempts >= required
+            && now.saturating_sub(self.since) >= RETRY_MAX
+    }
+
+    fn valid(&self) -> bool {
+        (1..=3).contains(&self.attempts)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthWarning {
+    pub uuid: Option<ExtensionUuid>,
+    pub problem: HealthProblem,
+    since: u64,
+}
+
 /// Resume strictly after the last attempted UUID in sorted order and wrap.
 /// A deleted cursor remains a useful ordering boundary. On a failed attempt
 /// advance past that source as well, so it cannot starve the rest forever.
@@ -131,6 +235,8 @@ struct Checked {
     failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outcome: Option<CheckOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<HealthEpisode>,
 }
 
 /// Separate from source pins and transaction intents. Only successful
@@ -156,6 +262,8 @@ pub struct BackgroundState {
     retry_from: u64,
     #[serde(default)]
     failures: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_health: Option<HealthEpisode>,
 }
 
 impl Default for BackgroundState {
@@ -171,6 +279,7 @@ impl Default for BackgroundState {
             retry_at: 0,
             retry_from: 0,
             failures: 0,
+            shared_health: None,
         }
     }
 }
@@ -243,6 +352,16 @@ impl BackgroundState {
             || self.actions.len() > MAX_NOTIFIED
             || self.checked.len() > MAX_NOTIFIED
             || self.failures > 5
+            || self
+                .shared_health
+                .as_ref()
+                .is_some_and(|episode| !episode.valid())
+            || self.checked.iter().any(|entry| {
+                entry
+                    .health
+                    .as_ref()
+                    .is_some_and(|episode| !episode.valid())
+            })
             || self.retry_at < self.retry_from
             || self.retry_at - self.retry_from > MAX_REMOTE_DELAY
         {
@@ -431,24 +550,64 @@ impl BackgroundState {
         self.checked
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
         let mut stopped = false;
+        let mut shared = None;
+        let mut successful_observation = false;
         for (uuid, result) in &batch.results {
             let outcome = batch.outcome(uuid, result);
             let source = sources
                 .iter()
                 .find(|source| &source.uuid == uuid)
                 .ok_or(StateError::Invalid("Background result has no source"))?;
+            let baseline = baseline_key(source)?;
+            let previous = self
+                .checked
+                .iter()
+                .find(|entry| &entry.uuid == uuid && entry.baseline == baseline)
+                .and_then(|entry| entry.health.clone());
+            let health = match result {
+                Err(error) if error.stops_batch() => {
+                    shared = HealthProblem::from_error(error);
+                    previous
+                }
+                Err(error) => HealthProblem::from_error(error)
+                    .map(|problem| HealthEpisode::observe(previous, problem, now)),
+                Ok(result) if result.status.requires_review() => {
+                    successful_observation = true;
+                    Some(HealthEpisode::observe(
+                        previous,
+                        HealthProblem::Review(result.status),
+                        now,
+                    ))
+                }
+                Ok(_) => {
+                    successful_observation = true;
+                    None
+                }
+            };
             self.checked.retain(|entry| &entry.uuid != uuid);
             self.checked.push(Checked {
                 uuid: uuid.clone(),
-                baseline: baseline_key(source)?,
+                baseline,
                 at: now,
                 failed: result.is_err(),
                 outcome: Some(outcome),
+                health,
             });
             if outcome == CheckOutcome::SharedFailure {
-                stopped = true;
+                // The ordinary timer already spaces fresh local budgets.
+                // Do not compound remote-failure backoff for a local stop.
+                stopped = !matches!(result, Err(DiscoveryError::BudgetExhausted));
                 break;
             }
+        }
+        if let Some(problem) = shared {
+            self.shared_health = Some(HealthEpisode::observe(
+                self.shared_health.take(),
+                problem,
+                now,
+            ));
+        } else if successful_observation || sources.is_empty() {
+            self.shared_health = None;
         }
         if stopped || quota_retry_at.is_some_and(|at| at > now) {
             self.defer(now, quota_retry_at);
@@ -460,14 +619,99 @@ impl BackgroundState {
         Ok(())
     }
 
-    /// The last recorded outcome for this exact baseline, if known.
-    pub fn last_outcome(&self, source: &Source) -> Result<Option<CheckOutcome>, StateError> {
+    /// At most one aggregate desktop alert per attempted batch. A failed
+    /// notification is not acknowledged; an unchanged episode stays quiet
+    /// after acknowledgement, and a successful observation clears it.
+    pub fn health_warnings(
+        &self,
+        sources: &[Source],
+        now: u64,
+    ) -> Result<Vec<HealthWarning>, StateError> {
+        let mut warnings = Vec::new();
+        if let Some(episode) = &self.shared_health
+            && episode.warning_due(now, true)
+            && !sources.is_empty()
+        {
+            warnings.push(HealthWarning {
+                uuid: None,
+                problem: episode.problem,
+                since: episode.since,
+            });
+        }
+        for source in sources {
+            if warnings.len() == MAX_BATCH_SOURCES {
+                break;
+            }
+            let baseline = baseline_key(source)?;
+            if let Some(episode) = self
+                .checked
+                .iter()
+                .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
+                .and_then(|entry| entry.health.as_ref())
+                .filter(|episode| episode.warning_due(now, false))
+            {
+                warnings.push(HealthWarning {
+                    uuid: Some(source.uuid.clone()),
+                    problem: episode.problem,
+                    since: episode.since,
+                });
+            }
+        }
+        Ok(warnings)
+    }
+
+    pub fn acknowledge_health(&mut self, warnings: &[HealthWarning]) {
+        for warning in warnings {
+            let episode = match &warning.uuid {
+                Some(uuid) => self
+                    .checked
+                    .iter_mut()
+                    .find(|entry| &entry.uuid == uuid)
+                    .and_then(|entry| entry.health.as_mut()),
+                None => self.shared_health.as_mut(),
+            };
+            if let Some(episode) = episode
+                && episode.problem == warning.problem
+                && episode.since == warning.since
+            {
+                episode.acknowledged = true;
+            }
+        }
+    }
+
+    pub fn last_check(
+        &self,
+        source: &Source,
+    ) -> Result<Option<(u64, Option<CheckOutcome>)>, StateError> {
         let baseline = baseline_key(source)?;
         Ok(self
             .checked
             .iter()
             .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
-            .and_then(|entry| entry.outcome))
+            .map(|entry| (entry.at, entry.outcome)))
+    }
+
+    pub fn retry_deadline(&self, now: u64) -> Option<u64> {
+        (now >= self.retry_from && now < self.retry_at).then_some(self.retry_at)
+    }
+
+    pub fn source_problem(&self, source: &Source) -> Result<Option<HealthProblem>, StateError> {
+        let baseline = baseline_key(source)?;
+        Ok(self
+            .checked
+            .iter()
+            .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
+            .and_then(|entry| entry.health.as_ref())
+            .map(|episode| episode.problem))
+    }
+
+    pub fn shared_problem(&self) -> Option<HealthProblem> {
+        self.shared_health.as_ref().map(|episode| episode.problem)
+    }
+
+    /// The last recorded outcome for this exact baseline, if known.
+    pub fn last_outcome(&self, source: &Source) -> Result<Option<CheckOutcome>, StateError> {
+        Ok(self.last_check(source)?.and_then(|(_, outcome)| outcome))
     }
 
     /// A known transient pre-publication action failure consumes the old

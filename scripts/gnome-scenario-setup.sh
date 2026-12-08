@@ -48,7 +48,22 @@ UNIT
     systemctl --user is-active extstream-check.timer
     echo "Legacy setup migration preserved enabled active timer and source permissions"
 
-    systemctl --user disable --now extstream-check.timer
+    live_extstream pause
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    systemctl --user stop extstream-check.service
+    live_extstream status | grep -F 'Scheduled updates: paused'
+    live_extstream unsetup
+    test ! -e "$migration_units/extstream-check.service"
+    test ! -e "$migration_units/extstream-check.timer"
+    test ! -e "$service_descriptor"
+    sha256sum -c "$HOME/native-migration-dropin.sha256"
+    sha256sum -c "$HOME/native-migration-registry.sha256"
+    live_extstream unsetup
+    live_extstream resume
+    check_migration_files
+    systemctl --user is-enabled extstream-check.timer
+    live_extstream pause
     systemctl --user stop extstream-check.service
     # Refuse mismatched configuration before writing or resuming a timer.
     mismatch_config="$HOME/extstream-mismatched-config"
@@ -80,10 +95,11 @@ UNIT
     systemctl --user daemon-reload
     # The normal default root remains usable when the invoking variable is
     # unset; the manager's explicit equivalent value is not a mismatch.
-    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+    printf 'n\n' | EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
         env -u XDG_CONFIG_HOME "$HOME/extstream" install "$url" > "$HOME/native-config-default.log" 2>&1
     grep -F "Already managed: $local_update" "$HOME/native-config-default.log"
-    grep -F 'timer enablement and start state unchanged' "$HOME/native-config-default.log"
+    grep -F 'Update timer: disabled; inactive.' "$HOME/native-config-default.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-config-default.log"
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
     seed_legacy_setup

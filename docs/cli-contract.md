@@ -1,6 +1,6 @@
 # CLI and state contract (1.1)
 
-This document targets 1.1.0 with additive native-delivery and re-trust commands. The earlier v0.1.0 is read-only, and 1.0.0 does not provide the native-delivery commands. Check Releases and the installed binary version; source documentation alone does not establish publication.
+This document describes the development branch after 1.1.0; new guided installation and lifecycle commands are not a claim of publication. See the v1.1.0 tag for the published contract. The earlier v0.1.0 is read-only, and 1.0.0 does not provide the native-delivery commands. Check Releases and the installed binary version; source documentation alone does not establish publication.
 
 ## Commands and exit status
 
@@ -35,3 +35,5 @@ A native delivery may converge on the same exact fingerprint as a separately rec
 `retrust UUID [--dry-run]` is a pin-only exceptional workflow in a supported GNOME 51 Wayland session. See [source re-trust](source-retrust.md). Ordinary updates retain historical pin checks on both native and legacy paths. Manual native batches share the observed API quota and a budget of 17 requests per selected source; background API limits remain unchanged; the default discovery interval is 24 hours (explicit overrides remain supported).
 
 Background outcome metadata added after 1.1.0 is optional when reading older histories; older binaries may reject newer private `background.json` records. Metadata blocks remain successful observations requiring review, not proof of update availability. Queued delivery remains distinct from installation. Explicit tracking changes and exceptional abandonment validate before invalidating old actions; a later persistence failure can conservatively invalidate history even when the registry change did not commit.
+
+`list` is compact; `list --details` retains the previous human-readable details. `status` observes local scheduler and history without network requests or writes; unknown scheduler health returns failure while preserving useful local observations. `pause` and `unsetup` refuse unknown integration and busy background work rather than interrupt delivery; `resume` is an alias for explicit `setup`. Integration removal does not remove source data or authorize updates. Scheduling consent is separate from code installation and unattended delivery; EOF at the optional scheduling prompt declines. URL installation can resume a unique registered-only pin, report an already pending delivery, or offer verified native replacement. Older binaries may reject optional health episode fields in private background history.

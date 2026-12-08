@@ -3,7 +3,10 @@
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 
-use crate::source::{ExtensionUuid, Sha256Digest};
+use crate::source::Sha256Digest;
+use crate::state::Source;
+
+use super::filesystem::extension_name;
 
 use super::DiagnosticError;
 use super::bus::{bus_call, invalid_reply, require_host_buses, single_reply};
@@ -21,6 +24,25 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
         "{count} source(s) have new release candidates. Run extstream check to review. Packages not verified or installed."
     );
     notify_summary("Extension release candidates", &message)
+}
+
+/// Aggregate persisted health warnings. Only fixed problem descriptions
+/// and validated UUIDs enter notification text; no remote messages or tokens.
+pub fn notify_health(warnings: &[crate::background::HealthWarning]) -> Result<(), DiagnosticError> {
+    if warnings.is_empty() || warnings.len() > 10 {
+        return Err(DiagnosticError("Invalid health warning count"));
+    }
+    let mut message = String::new();
+    for warning in warnings {
+        match &warning.uuid {
+            Some(uuid) => message.push_str(&format!(
+                "{uuid}: {}. Inspect extstream doctor {uuid}.\n",
+                warning.problem
+            )),
+            None => message.push_str(&format!("{}. Inspect extstream status.\n", warning.problem)),
+        }
+    }
+    notify_summary("Extstream updates need attention", message.trim_end())
 }
 
 pub fn notify_delivery_conflicts(count: usize) -> Result<(), DiagnosticError> {
@@ -76,6 +98,16 @@ fn notify_summary(title: &str, message: &str) -> Result<(), DiagnosticError> {
 /// Confirm the user bus knows the on-demand handler. Newly created
 /// service directories may not have been watched when the bus started.
 pub fn notification_handler_available() -> Result<(), DiagnosticError> {
+    if notification_handler_registered()? {
+        Ok(())
+    } else {
+        Err(DiagnosticError(
+            "Update notification handler is not registered; run extstream setup",
+        ))
+    }
+}
+
+pub fn notification_handler_registered() -> Result<bool, DiagnosticError> {
     require_host_buses()?;
     let reply = bus_call(
         "--user",
@@ -88,15 +120,30 @@ pub fn notification_handler_available() -> Result<(), DiagnosticError> {
     let names = single_reply(&reply, "as")?
         .as_array()
         .ok_or_else(invalid_reply)?;
-    if !names.iter().any(|name| name.as_str() == Some(UPDATE_APP)) {
-        return Err(DiagnosticError(
-            "Update notification handler is not registered; run extstream setup",
-        ));
-    }
-    Ok(())
+    Ok(names.iter().any(|name| name.as_str() == Some(UPDATE_APP)))
+}
+
+pub fn notification_handler_active() -> Result<bool, DiagnosticError> {
+    require_host_buses()?;
+    let reply = bus_call(
+        "--user",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        &["s", UPDATE_APP],
+    )?;
+    single_reply(&reply, "b")?
+        .as_bool()
+        .ok_or_else(invalid_reply)
 }
 
 pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
+    reload_notification_bus()?;
+    notification_handler_available()
+}
+
+pub fn reload_notification_bus() -> Result<(), DiagnosticError> {
     require_host_buses()?;
     let status = Command::new("/usr/bin/busctl")
         .args([
@@ -119,13 +166,13 @@ pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
     if !status.success() {
         return Err(DiagnosticError("User D-Bus service reload failed"));
     }
-    notification_handler_available()
+    Ok(())
 }
 
 /// GNOME GTK notifications support app.* actions that activate a desktop
 /// application after this short-lived checking process has exited.
 pub fn notify_update(
-    uuid: &ExtensionUuid,
+    source: &Source,
     tag: &str,
     token: Sha256Digest,
 ) -> Result<(), DiagnosticError> {
@@ -138,8 +185,11 @@ pub fn notify_update(
     {
         return Err(DiagnosticError("Invalid notification version tag"));
     }
+    let uuid = &source.uuid;
+    let label =
+        extension_name(source).map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
     let notification = format!(
-        "{{'title': <'Extension update available'>, 'body': <'{uuid}: {tag}. GNOME applies delivered files without a new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
+        "{{'title': <'Extension update available'>, 'body': <'{label}: {tag} available. GNOME applies queued files after normal logout and login. No new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
     );
     let output = Command::new("/usr/bin/timeout")
         .args([

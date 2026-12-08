@@ -66,6 +66,8 @@ impl From<std::io::Error> for PackageError {
 pub struct PackageInfo {
     pub uuid: ExtensionUuid,
     pub name: String,
+    pub version: Option<serde_json::Number>,
+    pub version_name: Option<String>,
     pub shell_versions: Vec<String>,
     pub entries: usize,
     pub expanded_bytes: u64,
@@ -80,10 +82,9 @@ struct Metadata {
     shell_versions: Vec<String>,
     // The installed-tree diagnostic also parses these optional fields.
     // Reject incompatible types before a package can create an intent.
-    #[serde(rename = "version")]
-    _version: Option<serde_json::Number>,
+    version: Option<serde_json::Number>,
     #[serde(rename = "version-name")]
-    _version_name: Option<String>,
+    version_name: Option<String>,
 }
 
 /// Validate a package against an explicitly chosen digest, UUID and stable
@@ -293,6 +294,8 @@ fn inspect_with_layout(
         PackageInfo {
             uuid,
             name: meta.name,
+            version: meta.version,
+            version_name: meta.version_name,
             shell_versions: meta.shell_versions,
             entries: count,
             expanded_bytes: expanded,

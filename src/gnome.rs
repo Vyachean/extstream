@@ -12,13 +12,14 @@ mod systemd;
 pub use catalog::{CatalogError, CatalogStatus, catalog_status};
 pub use filesystem::{
     ExtensionPaths, InstallationLayout, InstalledMetadata, InstalledStatus, Presence,
-    adoption_snapshot, check_ownership, installed_metadata, installed_status, presence,
-    setup_directory,
+    adoption_snapshot, check_ownership, extension_name, installed_metadata, installed_status,
+    presence, setup_directory, setup_path,
 };
 pub(crate) use filesystem::{check_state_directory, registry_directory};
 pub use notifications::{
-    UPDATE_APP, notification_handler_available, notify_candidates, notify_delivery_conflicts,
-    notify_update, reload_notification_registration,
+    UPDATE_APP, notification_handler_active, notification_handler_available,
+    notification_handler_registered, notify_candidates, notify_delivery_conflicts, notify_health,
+    notify_update, reload_notification_bus, reload_notification_registration,
 };
 pub use session::{
     RunningExtension, graphical_major, native_update_policy, offline_major,

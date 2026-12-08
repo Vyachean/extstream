@@ -53,7 +53,8 @@ const request = home + '/native-ui-request';
 const permit = home + '/native-ui-go';
 const result = home + '/native-ui-result';
 const expectedTitle = 'Extension update available';
-const expectedBody = 'transcode-appsearch@vyachean.github.io: ';
+const candidateUuid = 'transcode-appsearch@vyachean.github.io';
+const candidateMetadata = home + '/.local/share/gnome-shell/extensions/' + candidateUuid + '/metadata.json';
 
 export default class Fixture extends Extension {
     enable() {
@@ -223,9 +224,21 @@ export default class Fixture extends Extension {
             }
             return;
         }
-        const notification = source?.notifications.find(n =>
-            n.id === 'transcode-appsearch@vyachean.github.io' &&
-            n.title === expectedTitle && n.body?.startsWith(expectedBody));
+        // The historical fixture is a pinned verified package. Require
+        // its human-readable name AND exact UUID in the notification;
+        // the old UUID-only matcher cannot recognize the new UX.
+        const candidate = source?.notifications.find(n =>
+            n.id === candidateUuid && n.title === expectedTitle);
+        let notification = null;
+        if (candidate) {
+            const [ok, bytes] = GLib.file_get_contents(candidateMetadata);
+            if (!ok)
+                throw new Error('Historical fixture metadata unavailable');
+            const name = JSON.parse(new TextDecoder().decode(bytes)).name.trim();
+            if (!candidate.body?.startsWith(name + ' (' + candidateUuid + '): '))
+                throw new Error('Candidate notification missing expected name and UUID');
+            notification = candidate;
+        }
         const dateMenu = Main.panel.statusArea.dateMenu;
         this._observe({
             source: !!source,
@@ -579,6 +592,8 @@ PY
     # execute downloaded extension code: remove the tree from scan paths
     # before the next startup. TTY tests still use their own synthetic tree.
     url=https://github.com/Vyachean/gnome-extension-transcode-searchapp
+    # RepositoryUrl normalizes both owner and repository to lowercase.
+    normalized_url=https://github.com/vyachean/gnome-extension-transcode-searchapp
     installed="$XDG_DATA_HOME/gnome-shell/extensions/$local_update"
     live_extstream() {
         EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" "$HOME/extstream" "$@"
@@ -591,12 +606,28 @@ PY
     ln -s "$HOME/extstream" "$action_bin/extstream"
     export PATH="$action_bin:$PATH"
     test ! -e "$installed"
-    live_extstream install "$url" --dry-run
-    printf 'n\n' | live_extstream install "$url"
+    live_extstream install "$url" --dry-run > "$HOME/native-install-preview.log"
+    grep -F 'Extension: ' "$HOME/native-install-preview.log"
+    grep -Fx "Source: $normalized_url" "$HOME/native-install-preview.log"
+    grep -F 'Repository ID: ' "$HOME/native-install-preview.log"
+    grep -F 'Release ID: ' "$HOME/native-install-preview.log"
+    grep -F 'SHA-256: ' "$HOME/native-install-preview.log"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-install-cancel.log"
+    grep -F 'Extension: ' "$HOME/native-install-cancel.log"
+    grep -Fx "Source: $normalized_url" "$HOME/native-install-cancel.log"
+    grep -F 'Release: ' "$HOME/native-install-cancel.log"
+    grep -F 'Package: ' "$HOME/native-install-cancel.log"
+    grep -F 'This does not prove the publisher' "$HOME/native-install-cancel.log"
+    grep -F 'notify me about updates (recommended)' "$HOME/native-install-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-install-cancel.log"
+    if grep -E '^(Repository ID:|Release ID:|SHA-256:)' "$HOME/native-install-cancel.log"; then
+        echo "Routine installation exposed technical candidate details"
+        exit 1
+    fi
     printf '\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$installed"
-    printf 'y\n' | live_extstream install "$url"
+    printf 'y\ny\n' | live_extstream install "$url"
     test -f "$installed/extension.js"
     test -f "$installed/metadata.json"
     "$HOME/extstream" list | grep -F "$local_update"
@@ -629,9 +660,9 @@ PY
     "$HOME/extstream" remove "$local_update"
     printf 'n\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
-    printf 'y\n' | live_extstream install "$url" > "$HOME/native-adoption-guidance.log"
-    grep -F "extstream update $local_update --dry-run" "$HOME/native-adoption-guidance.log"
-    grep -F 'run extstream setup' "$HOME/native-adoption-guidance.log"
+    printf 'y\nn\n' | live_extstream install "$url" > "$HOME/native-adoption-guidance.log"
+    grep -F 'Automatic delivery is blocked' "$HOME/native-adoption-guidance.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-adoption-guidance.log"
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
     sha256sum "$registry" > "$HOME/native-adoption-mode.sha256"
@@ -644,9 +675,71 @@ PY
     "$HOME/extstream" list | grep -F 'Update mode: notify'
     sha256sum -c "$HOME/native-url.sha256"
     "$HOME/extstream" remove "$local_update"
+    # Verify the replacement option separately, without executing the
+    # downloaded code or exposing it at a subsequent Shell startup.
+    printf 'r\nn\n' | live_extstream install "$url" > "$HOME/native-adoption-replace.log"
+    grep -F 'verified and queued for GNOME' "$HOME/native-adoption-replace.log"
+    sha256sum -c "$HOME/native-url.sha256"
+    python3 - "$registry" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+source, = state["sources"]
+delivery, = state["deliveries"]
+assert source["installed"].get("asset") is None
+assert delivery["before"] == source
+assert delivery["target"]["accepted_asset"] == source["accepted_asset"]
+assert not state.get("automatic")
+PY
+    # Move the entire disposable test registry and pending package aside.
+    # This is fixture teardown, not a production recovery operation.
+    test -d "$queue"
+    mv "$queue" "$HOME/native-adoption-replace-queue"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-adoption-replace-state"
     mv "$installed" "$HOME/native-url-preserved"
     "$HOME/extstream" list | grep -F 'No registered sources.'
+    # Fresh installation may explicitly select automatic delivery without
+    # enabling the scheduler. Confirm both outcomes independently.
+    printf 'a\nn\n' | live_extstream install "$url" > "$HOME/native-fresh-auto.log"
+    grep -F 'Update mode: auto.' "$HOME/native-fresh-auto.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-fresh-auto.log"
+    test -f "$installed/extension.js"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    "$HOME/extstream" list | grep -F 'Update mode: auto'
+    sha256sum "$registry" > "$HOME/native-fresh-auto.sha256"
+    live_extstream status > "$HOME/native-fresh-auto-status.log"
+    grep -F 'Scheduled updates: not configured' "$HOME/native-fresh-auto-status.log"
+    sha256sum -c "$HOME/native-fresh-auto.sha256"
+    mv "$installed" "$HOME/native-fresh-auto-preserved"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-fresh-auto-state"
+    "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    # Hold the background lock across installation to fail only the
+    # post-install mode configuration. The verified installed pin must
+    # survive, and retry must not silently grant unattended permission.
+    live_extstream background-reset
+    exec 9>"$XDG_STATE_HOME/extstream/background.lock"
+    flock -n 9
+    if printf 'a\n' | live_extstream install "$url" > "$HOME/native-partial-mode.log" 2>&1; then
+        echo "Unexpected mode configuration under a busy background lock"
+        exit 1
+    fi
+    flock -u 9
+    exec 9>&-
+    grep -F 'Installation completed, but the requested update mode could not be confirmed' "$HOME/native-partial-mode.log"
+    grep -F "extstream mode $local_update auto" "$HOME/native-partial-mode.log"
+    grep -F 'Recorded update mode: notify.' "$HOME/native-partial-mode.log"
+    test -f "$installed/extension.js"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-partial-mode.sha256"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-partial-retry.log"
+    grep -F "Already managed: $local_update" "$HOME/native-partial-retry.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-partial-retry.log"
+    sha256sum -c "$HOME/native-partial-mode.sha256"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    mv "$installed" "$HOME/native-partial-mode-preserved"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-partial-mode-state"
     echo "one-command graphical URL install and adoption passed"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
