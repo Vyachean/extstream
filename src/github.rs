@@ -850,9 +850,11 @@ fn get_with_quota(
     let mut response = request
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
-    observe_quota(response.headers(), response.status().as_u16(), quota);
-    if response.status().as_u16() != 200 {
-        return Err(api_error(response.status().as_u16(), response.headers()));
+    let code = response.status().as_u16();
+    let now = unix_now();
+    let reset = observe_quota(response.headers(), code, quota, now);
+    if code != 200 {
+        return Err(api_error(code, response.headers(), reset, now));
     }
     response
         .body_mut()
@@ -862,10 +864,16 @@ fn get_with_quota(
         .map_err(|error| DiscoveryError::Network(Box::new(error)))
 }
 
-fn observe_quota(headers: &ureq::http::HeaderMap, code: u16, quota: Option<&mut Quota>) {
-    if let Some(quota) = quota {
-        quota.observe(headers, code, unix_now());
-    }
+fn observe_quota(
+    headers: &ureq::http::HeaderMap,
+    code: u16,
+    quota: Option<&mut Quota>,
+    now: u64,
+) -> Option<u64> {
+    quota.and_then(|quota| {
+        quota.observe(headers, code, now);
+        quota.reset_at
+    })
 }
 
 fn number(headers: &ureq::http::HeaderMap, name: &str) -> Option<u64> {
@@ -892,14 +900,26 @@ fn latest_release_error(error: DiscoveryError) -> DiscoveryError {
     }
 }
 
-fn api_error(code: u16, headers: &ureq::http::HeaderMap) -> DiscoveryError {
+fn api_error(
+    code: u16,
+    headers: &ureq::http::HeaderMap,
+    observed_reset: Option<u64>,
+    now: u64,
+) -> DiscoveryError {
     // Only actual API throttling evidence is classified as a remote limit.
     // An ordinary forbidden response or a CDN error is not proof of it.
     let exhausted = number(headers, "x-ratelimit-remaining") == Some(0);
     if code == 429 || (code == 403 && (exhausted || number(headers, "retry-after").is_some())) {
-        let now = unix_now();
         let reset = if exhausted {
-            valid_deadline(number(headers, "x-ratelimit-reset"), now)
+            // The failing response may omit the reset even though this
+            // operation observed it earlier. Only current primary-limit
+            // evidence allows reuse; an explicit invalid reset stays unknown.
+            let reset = if headers.contains_key("x-ratelimit-reset") {
+                number(headers, "x-ratelimit-reset")
+            } else {
+                observed_reset
+            };
+            valid_deadline(reset, now)
         } else {
             None
         };
@@ -1168,9 +1188,10 @@ fn download_with_quota(
         .call()
         .map_err(|error| DiscoveryError::Network(Box::new(error)))?;
     let code = response.status().as_u16();
-    observe_quota(response.headers(), code, quota);
+    let now = unix_now();
+    let reset = observe_quota(response.headers(), code, quota, now);
     if !matches!(code, 200 | 302) {
-        return Err(api_error(code, response.headers()));
+        return Err(api_error(code, response.headers(), reset, now));
     }
     if code == 302 {
         let mut locations = response.headers().get_all("location").iter();
@@ -1620,28 +1641,84 @@ mod tests {
     fn rate_limit_is_distinguished_from_forbidden() {
         let mut headers = ureq::http::HeaderMap::new();
         assert!(matches!(
-            api_error(403, &headers),
+            api_error(403, &headers, None, 2000),
             DiscoveryError::Http(403)
         ));
         assert!(matches!(
-            api_error(429, &headers),
+            api_error(429, &headers, None, 2000),
             DiscoveryError::RateLimited { .. }
         ));
         headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
         assert!(matches!(
-            api_error(403, &headers),
+            api_error(403, &headers, None, 2000),
             DiscoveryError::RateLimited { .. }
         ));
         headers.clear();
         headers.insert("retry-after", "invalid".parse().unwrap());
         assert!(matches!(
-            api_error(403, &headers),
+            api_error(403, &headers, None, 2000),
             DiscoveryError::Http(403)
         ));
         headers.insert("retry-after", "60".parse().unwrap());
         assert!(matches!(
-            api_error(403, &headers),
+            api_error(403, &headers, None, 2000),
             DiscoveryError::RateLimited { retry_at: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn primary_limit_preserves_observed_reset_only_when_currently_exhausted() {
+        let mut quota = Quota::default();
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("x-ratelimit-reset", "5000".parse().unwrap());
+        headers.insert("x-ratelimit-remaining", "8".parse().unwrap());
+        assert_eq!(
+            observe_quota(&headers, 200, Some(&mut quota), 2000),
+            Some(5000)
+        );
+
+        headers.clear();
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        let reset = observe_quota(&headers, 403, Some(&mut quota), 2001);
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::RateLimited {
+                retry_at: Some(5000)
+            }
+        ));
+        assert!(matches!(
+            api_error(429, &headers, reset, 2001),
+            DiscoveryError::RateLimited {
+                retry_at: Some(5000)
+            }
+        ));
+        headers.insert("retry-after", "4000".parse().unwrap());
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::RateLimited {
+                retry_at: Some(6001)
+            }
+        ));
+
+        headers.clear();
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::Http(403)
+        ));
+        assert!(matches!(
+            api_error(429, &headers, reset, 2001),
+            DiscoveryError::RateLimited { retry_at: None }
+        ));
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "invalid".parse().unwrap());
+        assert!(matches!(
+            api_error(403, &headers, reset, 2001),
+            DiscoveryError::RateLimited { retry_at: None }
+        ));
+        headers.remove("x-ratelimit-reset");
+        assert!(matches!(
+            api_error(403, &headers, reset, 5000),
+            DiscoveryError::RateLimited { retry_at: None }
         ));
     }
 
