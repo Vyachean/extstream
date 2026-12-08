@@ -579,6 +579,8 @@ PY
     # execute downloaded extension code: remove the tree from scan paths
     # before the next startup. TTY tests still use their own synthetic tree.
     url=https://github.com/Vyachean/gnome-extension-transcode-searchapp
+    # RepositoryUrl normalizes both owner and repository to lowercase.
+    normalized_url=https://github.com/vyachean/gnome-extension-transcode-searchapp
     installed="$XDG_DATA_HOME/gnome-shell/extensions/$local_update"
     live_extstream() {
         EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" "$HOME/extstream" "$@"
@@ -593,13 +595,13 @@ PY
     test ! -e "$installed"
     live_extstream install "$url" --dry-run > "$HOME/native-install-preview.log"
     grep -F 'Extension: ' "$HOME/native-install-preview.log"
-    grep -F "Source: $url" "$HOME/native-install-preview.log"
+    grep -Fx "Source: $normalized_url" "$HOME/native-install-preview.log"
     grep -F 'Repository ID: ' "$HOME/native-install-preview.log"
     grep -F 'Release ID: ' "$HOME/native-install-preview.log"
     grep -F 'SHA-256: ' "$HOME/native-install-preview.log"
     printf 'n\n' | live_extstream install "$url" > "$HOME/native-install-cancel.log"
     grep -F 'Extension: ' "$HOME/native-install-cancel.log"
-    grep -F "Source: $url" "$HOME/native-install-cancel.log"
+    grep -Fx "Source: $normalized_url" "$HOME/native-install-cancel.log"
     grep -F 'Release: ' "$HOME/native-install-cancel.log"
     grep -F 'Package: ' "$HOME/native-install-cancel.log"
     grep -F 'This does not prove the publisher' "$HOME/native-install-cancel.log"
