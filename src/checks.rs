@@ -63,6 +63,7 @@ pub(super) fn check_sources(
             }
             Err(error) => {
                 eprintln!("Check failed for {}: {error}", source.uuid);
+                super::report_retry_deadline(&error);
                 failures += 1;
                 // A forbidden response may indicate a secondary rate limit.
                 // Stop rather than repeatedly requesting more resources.
