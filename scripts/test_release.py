@@ -8,7 +8,7 @@ from pathlib import Path
 from release import (
     ARCHES, REPOSITORY, REQUIRED_README_PATHS, asset_name, prepare,
     render_release_readme, validate_archive, validate_published_release,
-    version_number, version_status,
+    version_number, version_status, release_record, validate_uploaded_release,
 )
 
 COMMIT = "a" * 40
@@ -139,3 +139,36 @@ class ReleaseTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UploadedReleaseTest(unittest.TestCase):
+    def test_compare_remote_draft_and_published_metadata_to_exact_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = [asset_name(VERSION, arch) for arch in ARCHES] + ["SHA256SUMS", "extstream.rb"]
+            assets = []
+            for name in names:
+                data = name.encode()
+                (root / name).write_bytes(data)
+                assets.append({"name": name, "state": "uploaded", "size": len(data),
+                               "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
+            draft = {"tag_name": f"v{VERSION}", "draft": True, "prerelease": True, "assets": assets}
+            validate_uploaded_release(VERSION, draft, root, draft=True)
+            validate_uploaded_release(VERSION, dict(draft, draft=False), root, draft=False)
+            for change in (
+                {"draft": False}, {"prerelease": False},
+                {"assets": assets[:-1]}, {"assets": assets + assets[:1]},
+                {"assets": [dict(assets[0], digest="sha256:" + "a" * 64)] + assets[1:]},
+                {"assets": [dict(assets[0], size=1)] + assets[1:]},
+                {"assets": [dict(assets[0], digest=None)] + assets[1:]},
+            ):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    validate_uploaded_release(VERSION, dict(draft, **change), root, draft=True)
+
+    def test_release_record_refuses_existing_or_ambiguous_draft(self):
+        draft = {"tag_name": f"v{VERSION}", "draft": True}
+        self.assertIsNone(release_record([[]], VERSION, required=False))
+        self.assertEqual(release_record([[draft]], VERSION, required=True), draft)
+        for pages, required in (([[draft]], False), ([[]], True), ([[draft], [draft]], True)):
+            with self.assertRaises(ValueError):
+                release_record(pages, VERSION, required=required)
