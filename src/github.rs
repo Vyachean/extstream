@@ -561,9 +561,7 @@ impl Checker {
     pub fn check(&mut self, source: &Source) -> Result<CheckResult, DiscoveryError> {
         // Do not start another three-request identity check if the observed
         // shared quota or local budget cannot cover it.
-        if self.reserve != 0 {
-            self.require_requests(3)?;
-        }
+        self.require_requests(3)?;
         let path = repository_path(&source.repository.url);
         let before = parse_repository(&source.repository.url, &self.get(&path)?)?;
         let change = source.repository.compare(&before);
@@ -574,6 +572,7 @@ impl Checker {
                 candidate_asset: None,
             });
         }
+        self.require_requests(2)?;
         let release = self.latest_release(&path)?;
         let after = parse_repository(&source.repository.url, &self.get(&path)?)?;
         let status = classify_check(source, &after, &release);
@@ -623,8 +622,10 @@ impl Checker {
         &mut self,
         source: &RepositoryUrl,
     ) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
+        self.require_requests(3)?;
         let path = repository_path(source);
         let repository = parse_repository(source, &self.get(&path)?)?;
+        self.require_requests(2)?;
         let release = self.latest_release(&path)?;
         self.check_repository(&path, &repository)?;
         Ok((repository, release))
@@ -643,8 +644,10 @@ impl Checker {
     }
 
     pub fn recheck_pin(&mut self, source: &Source) -> Result<Option<String>, DiscoveryError> {
+        self.require_requests(3)?;
         let path = repository_path(&source.repository.url);
         self.check_repository(&path, &source.repository)?;
+        self.require_requests(2)?;
         let response = self.get(&format!(
             "{path}/releases/{}",
             source.accepted_asset.release_id
@@ -662,8 +665,10 @@ impl Checker {
     /// historical release lookup. A repository 404, quota, malformed response,
     /// transient transport error or changed asset is never absence evidence.
     pub fn missing_pin(&mut self, source: &Source) -> Result<MissingPin, DiscoveryError> {
+        self.require_requests(3)?;
         let path = repository_path(&source.repository.url);
         self.check_repository(&path, &source.repository)?;
+        self.require_requests(2)?;
         let evidence = match self.get(&format!(
             "{path}/releases/{}",
             source.accepted_asset.release_id
@@ -721,7 +726,6 @@ impl Checker {
         asset: AssetIdentity,
         major: u32,
     ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
-        self.require_requests(5)?;
         retrieve_with_checker(self, repository, asset, None, major)
     }
 
@@ -1042,13 +1046,18 @@ fn retrieve_with_checker(
     if gnome_major < 45 {
         return Err(DiscoveryError::Invalid("Unsupported GNOME major"));
     }
+    checker.require_requests(5)?;
     let path = repository_path(&repository.url);
     let release_path = format!("{path}/releases/{}", asset.release_id);
     checker.check_repository(&path, repository)?;
+    checker.require_requests(4)?;
     let response = checker.get(&release_path)?;
     let before = parse_release(&response)?;
     let notes = release_notes(&response)?;
     let selected = selected_asset(&before, asset)?;
+    // Avoid an archive transfer when updated quota cannot cover the
+    // asset API request and the two mandatory post-download rechecks.
+    checker.require_requests(3)?;
     let bytes = checker.download_asset(
         &format!("{path}/releases/assets/{}", asset.asset_id),
         selected.size,
