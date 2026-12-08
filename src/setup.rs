@@ -624,7 +624,7 @@ pub(super) fn pause(remove: bool) -> Result<(), Box<dyn std::error::Error>> {
 /// Refresh an existing integration only, in a supported graphical session.
 /// Never create scheduling for users who have not configured it, and never
 /// make manual delivery depend on an unrelated custom setup.
-pub(super) fn migrate_if_configured() {
+pub(super) fn migrate_if_configured(_session: &extstream::state::BackgroundSession<'_>) {
     if let Err(error) = migrate_existing() {
         eprintln!("Existing update integration not migrated: {error}");
     }

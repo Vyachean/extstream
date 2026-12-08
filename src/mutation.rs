@@ -675,7 +675,12 @@ fn install_requested(
         return Err("Installed source changed; review automatic permission".into());
     }
     registry.recheck_tracking_directory()?;
-    registry.set_automatic_updates(&installed, automatic)?;
+    // Use the same background-before-registry ordering as explicit mode
+    // changes; stale notification actions must not survive the new policy.
+    {
+        let session = registry.background()?;
+        session.set_automatic_updates(&installed, automatic)?;
+    }
     println!(
         "Update mode: {}.",
         if automatic { "auto" } else { "notify" }

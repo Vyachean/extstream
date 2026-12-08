@@ -523,7 +523,10 @@ pub(super) fn update_sources(
         return Ok(());
     }
     if !dry_run {
-        super::setup::migrate_if_configured();
+        match registry.background() {
+            Ok(session) => super::setup::migrate_if_configured(&session),
+            Err(error) => eprintln!("Existing update integration not migrated: {error}"),
+        }
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut failed = 0;

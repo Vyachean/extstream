@@ -98,7 +98,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let mut state = session.load()?;
     // Serialize migration with setup, pause and removal using the same
     // lock as notification actions and periodic delivery.
-    super::setup::migrate_if_configured();
+    super::setup::migrate_if_configured(&session);
     let records = registry.pending_deliveries()?;
     let reconciliations = state.reconciliation_batch(&records);
     let reconciled = !reconciliations.is_empty();

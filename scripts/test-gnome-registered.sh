@@ -666,6 +666,21 @@ PY
     mv "$XDG_STATE_HOME/extstream" "$HOME/native-adoption-replace-state"
     mv "$installed" "$HOME/native-url-preserved"
     "$HOME/extstream" list | grep -F 'No registered sources.'
+    # Fresh installation may explicitly select automatic delivery without
+    # enabling the scheduler. Confirm both outcomes independently.
+    printf 'a\nn\n' | live_extstream install "$url" > "$HOME/native-fresh-auto.log"
+    grep -F 'Update mode: auto.' "$HOME/native-fresh-auto.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-fresh-auto.log"
+    test -f "$installed/extension.js"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    "$HOME/extstream" list | grep -F 'Update mode: auto'
+    sha256sum "$registry" > "$HOME/native-fresh-auto.sha256"
+    live_extstream status > "$HOME/native-fresh-auto-status.log"
+    grep -F 'Scheduled updates: not configured' "$HOME/native-fresh-auto-status.log"
+    sha256sum -c "$HOME/native-fresh-auto.sha256"
+    mv "$installed" "$HOME/native-fresh-auto-preserved"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-fresh-auto-state"
+    "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"
     echo "one-command graphical URL install and adoption passed"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
