@@ -1249,7 +1249,12 @@ mod tests {
             request: ureq::http::Request<ureq::SendBody<'_>>,
             _next: ureq::middleware::MiddlewareNext<'_>,
         ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-            let expected = self.0.lock().unwrap().pop_front().expect("unexpected dispatch");
+            let expected = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected dispatch");
             assert_eq!(request.method(), ureq::http::Method::GET);
             assert_eq!(request.uri().to_string(), expected.url);
             if request.uri().host() != Some("api.github.com") {
@@ -1259,11 +1264,16 @@ mod tests {
             for (name, value) in expected.headers {
                 response = response.header(name, value);
             }
-            Ok(response.body(ureq::Body::builder().data(expected.bytes)).unwrap())
+            Ok(response
+                .body(ureq::Body::builder().data(expected.bytes))
+                .unwrap())
         }
     }
 
-    fn scripted_checker(mut checker: Checker, steps: Vec<ScriptedResponse>) -> (Checker, ResponseQueue) {
+    fn scripted_checker(
+        mut checker: Checker,
+        steps: Vec<ScriptedResponse>,
+    ) -> (Checker, ResponseQueue) {
         let queue = std::sync::Arc::new(std::sync::Mutex::new(steps.into()));
         checker.agent = ureq::Agent::config_builder()
             .https_only(true)
@@ -1295,10 +1305,18 @@ mod tests {
 
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, data) in [
-            ("metadata.json", &br#"{"uuid":"test@example.org","name":"Test","description":"Test extension","shell-version":["51"]}"#[..]),
+            (
+                "metadata.json",
+                &br#"{"uuid":"test@example.org","name":"Test","description":"Test extension","shell-version":["51"]}"#[..],
+            ),
             ("extension.js", &b"export default class {}"[..]),
         ] {
-            writer.start_file(name, SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .unwrap();
             writer.write_all(data).unwrap();
         }
         let bytes = writer.finish().unwrap().into_inner();
@@ -1325,7 +1343,8 @@ mod tests {
             "body": "Reviewed notes",
             "assets": [{"id": 4, "name": "extension.zip", "state": "uploaded",
                 "size": bytes.len(), "digest": digest.to_string()}]
-        })).unwrap();
+        }))
+        .unwrap();
         (source, release, bytes)
     }
 
@@ -1347,7 +1366,10 @@ mod tests {
 
     fn retrieval_steps(release: &[u8], bytes: &[u8]) -> Vec<ScriptedResponse> {
         let mut redirect = api_step("/releases/assets/4", 302, Vec::new());
-        redirect.headers.push(("location", "https://release-assets.githubusercontent.com/fixture".into()));
+        redirect.headers.push((
+            "location",
+            "https://release-assets.githubusercontent.com/fixture".into(),
+        ));
         vec![
             api_step("", 200, fixture_repo()),
             api_step("/releases/3", 200, release.to_vec()),
@@ -1382,15 +1404,25 @@ mod tests {
         let (verified, archive) = checker.download_release(&repository, asset, 51).unwrap();
         assert_eq!(verified.package.uuid, source.uuid);
         assert_eq!(archive, bytes);
-        checker.recheck_registered(&source, verified.notes.as_deref()).unwrap();
+        checker
+            .recheck_registered(&source, verified.notes.as_deref())
+            .unwrap();
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 11);
-        assert_eq!(checker.check(&source).unwrap().status, CheckStatus::Unchanged);
+        assert_eq!(
+            checker.check(&source).unwrap().status,
+            CheckStatus::Unchanged
+        );
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 14);
         let (verified, _) = checker.download_pin(&source, 51).unwrap();
-        checker.recheck_registered(&source, verified.notes.as_deref()).unwrap();
+        checker
+            .recheck_registered(&source, verified.notes.as_deref())
+            .unwrap();
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 22);
         for _ in 0..4 {
-            assert_eq!(checker.check(&source).unwrap().status, CheckStatus::Unchanged);
+            assert_eq!(
+                checker.check(&source).unwrap().status,
+                CheckStatus::Unchanged
+            );
         }
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 34);
         assert!(queue.lock().unwrap().is_empty());
@@ -1400,10 +1432,14 @@ mod tests {
     fn deterministic_failures_stop_dispatch_at_first_or_mid_operation() {
         let (source, release, bytes) = fixture_package();
         for code in [403, 429, 404] {
-            let (mut checker, queue) = scripted_checker(Checker::new(), vec![api_step("", code, Vec::new())]);
+            let (mut checker, queue) =
+                scripted_checker(Checker::new(), vec![api_step("", code, Vec::new())]);
             let error = checker.discover(&source.repository.url).unwrap_err();
             if code == 429 {
-                assert!(matches!(error, DiscoveryError::RateLimited { retry_at: None }));
+                assert!(matches!(
+                    error,
+                    DiscoveryError::RateLimited { retry_at: None }
+                ));
             } else {
                 assert!(matches!(error, DiscoveryError::Http(actual) if actual == code));
             }
@@ -1413,7 +1449,14 @@ mod tests {
         let mut first = api_step("", 200, fixture_repo());
         first.headers.push(("x-ratelimit-remaining", "1".into()));
         let (mut checker, queue) = scripted_checker(Checker::new(), vec![first]);
-        assert!(matches!(checker.discover(&source.repository.url), Err(DiscoveryError::InsufficientQuota { remaining: 1, required: 2, .. })));
+        assert!(matches!(
+            checker.discover(&source.repository.url),
+            Err(DiscoveryError::InsufficientQuota {
+                remaining: 1,
+                required: 2,
+                ..
+            })
+        ));
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 1);
         assert!(queue.lock().unwrap().is_empty());
 
@@ -1427,9 +1470,15 @@ mod tests {
         let (repository, latest) = checker.discover(&source.repository.url).unwrap();
         let asset = latest.assets[0].identity(latest.id).unwrap();
         let (verified, _) = checker.download_release(&repository, asset, 51).unwrap();
-        assert!(matches!(checker.recheck_registered(&source, verified.notes.as_deref()), Err(DiscoveryError::RateLimited { retry_at: Some(_) })));
+        assert!(matches!(
+            checker.recheck_registered(&source, verified.notes.as_deref()),
+            Err(DiscoveryError::RateLimited { retry_at: Some(_) })
+        ));
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
-        assert!(matches!(checker.recheck_pin(&source), Err(DiscoveryError::RateLimited { .. })));
+        assert!(matches!(
+            checker.recheck_pin(&source),
+            Err(DiscoveryError::RateLimited { .. })
+        ));
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
         assert!(queue.lock().unwrap().is_empty());
     }
