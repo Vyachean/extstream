@@ -1,7 +1,7 @@
 name: Release
 
-# Read-only planning is intentionally separate from explicit publication.
-# No write-capable credential or release side effect in this initial stage.
+# Planning is read-only. Only explicit publication on main grants the
+# orchestration job the standard repository-scoped write permissions.
 on:
   workflow_dispatch:
     inputs:
@@ -13,6 +13,10 @@ on:
           - patch
           - minor
           - major
+      publish:
+        description: Explicitly authorize version bump, publication and Homebrew delivery
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,7 +53,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE"
           main=$(git ls-remote origin refs/heads/main | cut -f1)
           test "$main" = "$SOURCE"
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion' | grep -x success
+          # A prior release bot merge may have suppressed push CI. Use only
+          # an exact successful main push or explicit dispatch, never a PR.
+          ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE&branch=main&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0] | [.id,.event] | @tsv')
+          read -r run_id event <<< "$ci_run"
+          python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --run-id "$run_id" --event "$event"
           git ls-remote --tags --refs origin 'refs/tags/v*' > "$RUNNER_TEMP/release-tags"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/release-pages.json"
           python3 scripts/release_plan.py --source "$SOURCE" --main "$main" --bump "$BUMP" \
@@ -86,5 +94,37 @@ jobs:
             echo '~~~json'
             cat "$RUNNER_TEMP/release-plan.json"
             echo '~~~'
-            echo 'Publication is not implemented by this planning workflow.'
+            echo 'Publication requires the explicit publish option and successful checks.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: plan
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Run explicitly authorized release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.sha }}
+          BUMP: ${{ inputs.bump }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 scripts/release_orchestrate.py --source "$SOURCE" --bump "$BUMP"
+      - name: Report failure and recovery
+        if: failure()
+        run: |
+          {
+            echo '### Release incomplete'
+            echo 'Inspect the last successful step, remote version PR, tags/releases and Homebrew PR.'
+            echo 'Do not bump again or overwrite tags/assets. Use the recovery instructions in docs/releasing.md.'
+            echo 'If GitHub refuses creation or merging of a PR, preserve its protection and approval requirements.'
           } >> "$GITHUB_STEP_SUMMARY"
