@@ -19,18 +19,13 @@ const LEGACY_SERVICE_V1: &str = include_str!("setup-templates/v1.0.0.service");
 
 #[derive(Clone, Copy)]
 pub(super) enum SetupMode {
-    Install,
     Resume,
     Migrate,
 }
 
 impl SetupMode {
-    fn enable_timer(self, existing_timer: bool) -> bool {
-        match self {
-            Self::Install => !existing_timer,
-            Self::Resume => true,
-            Self::Migrate => false,
-        }
+    fn enable_timer(self) -> bool {
+        matches!(self, Self::Resume)
     }
 }
 
@@ -257,14 +252,36 @@ impl Integration {
         let desktop = format!(
             "[Desktop Entry]\nType=Application\nName=Extstream\nExec=/usr/bin/gjs {handler} {exe}\nDBusActivatable=true\nNoDisplay=true\nIcon=software-update-available\n"
         );
-        let activation = format!("[D-BUS Service]\nName={APP}\nExec=/usr/bin/gjs {handler} {exe}\n");
-        let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
+        let activation =
+            format!("[D-BUS Service]\nName={APP}\nExec=/usr/bin/gjs {handler} {exe}\n");
+        let old_service =
+            LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
         Ok([
-            SetupFile { path: helper, content: HANDLER.into(), previous: Some(PREVIOUS_HANDLER.into()) },
-            SetupFile { path: apps.join(format!("{APP}.desktop")), content: desktop, previous: None },
-            SetupFile { path: bus.join(format!("{APP}.service")), content: activation, previous: None },
-            SetupFile { path: units.join(SERVICE), content: service, previous: Some(old_service) },
-            SetupFile { path: units.join(TIMER), content: include_str!("../contrib/systemd/extstream-check.timer").into(), previous: None },
+            SetupFile {
+                path: helper,
+                content: HANDLER.into(),
+                previous: Some(PREVIOUS_HANDLER.into()),
+            },
+            SetupFile {
+                path: apps.join(format!("{APP}.desktop")),
+                content: desktop,
+                previous: None,
+            },
+            SetupFile {
+                path: bus.join(format!("{APP}.service")),
+                content: activation,
+                previous: None,
+            },
+            SetupFile {
+                path: units.join(SERVICE),
+                content: service,
+                previous: Some(old_service),
+            },
+            SetupFile {
+                path: units.join(TIMER),
+                content: include_str!("../contrib/systemd/extstream-check.timer").into(),
+                previous: None,
+            },
         ])
     }
 }
@@ -283,7 +300,9 @@ impl std::fmt::Display for Scheduling {
             Self::Missing => "not configured (manual updates only)",
             Self::Incomplete => "integration incomplete or outdated",
             Self::Paused => "paused or not enabled persistently",
-            Self::Running => "configured; timer enabled and active, notification handler registered",
+            Self::Running => {
+                "configured; timer enabled and active, notification handler registered"
+            }
         })
     }
 }
@@ -292,7 +311,14 @@ impl std::fmt::Display for Scheduling {
 // or desktop notification has succeeded.
 fn timer_state(command: &str) -> Result<String, Box<dyn std::error::Error>> {
     let output = Command::new("/usr/bin/timeout")
-        .args(["--kill-after=1s", "5s", "/usr/bin/systemctl", "--user", command, TIMER])
+        .args([
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/systemctl",
+            "--user",
+            command,
+            TIMER,
+        ])
         .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -321,9 +347,11 @@ pub(super) fn scheduling() -> Result<Scheduling, Box<dyn std::error::Error>> {
             Ok(true) => current += 1,
             Ok(false) => {}
             Err(error) => {
-                if file.previous.as_deref().is_some_and(|old| {
-                    inspect(&file.path, old.as_bytes()).is_ok_and(|known| known)
-                }) {
+                if file
+                    .previous
+                    .as_deref()
+                    .is_some_and(|old| inspect(&file.path, old.as_bytes()).is_ok_and(|known| known))
+                {
                     previous += 1;
                 } else {
                     return Err(error);
@@ -423,8 +451,8 @@ fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
     configure(SetupMode::Migrate)
 }
 
-/// Explicit setup resumes a stopped timer. Installation enables only a
-/// newly created timer. Migration never enables or starts a timer.
+/// Explicitly approved setup enables or resumes the timer.
+/// Migration never enables or starts a timer.
 pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
     // Migration is best-effort outside a supported graphical session.
     // Check the session once here, before any integration writes.
@@ -451,7 +479,6 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     }
     let files = integration.files()?;
     let config = &integration.config;
-    let existing_timer = inspect(&files[4].path, files[4].content.as_bytes())?;
     let mut changed = false;
     for file in &files {
         match inspect(&file.path, file.content.as_bytes()) {
@@ -486,7 +513,7 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     systemctl(&["daemon-reload"])?;
     gnome::check_setup_config(config, true)?;
     gnome::reload_notification_registration()?;
-    if mode.enable_timer(existing_timer) {
+    if mode.enable_timer() {
         systemctl(&["enable", "--now", TIMER])?;
         println!("Periodic updates configured.");
     } else {
@@ -549,11 +576,8 @@ mod tests {
 
     #[test]
     fn migration_never_enables_or_resumes_timer() {
-        for exists in [false, true] {
-            assert!(!SetupMode::Migrate.enable_timer(exists));
-            assert!(SetupMode::Resume.enable_timer(exists));
-            assert_eq!(SetupMode::Install.enable_timer(exists), !exists);
-        }
+        assert!(!SetupMode::Migrate.enable_timer());
+        assert!(SetupMode::Resume.enable_timer());
     }
 
     #[test]

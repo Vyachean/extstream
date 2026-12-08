@@ -244,10 +244,7 @@ pub(crate) fn registry_directory(path: &Path) -> Result<PathBuf, DiagnosticError
 }
 
 /// Resolve a trusted integration directory without creating it.
-pub fn setup_path(
-    base: &Path,
-    relative: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub fn setup_path(base: &Path, relative: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if relative.is_absolute()
         || relative
             .components()

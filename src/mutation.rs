@@ -369,7 +369,10 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         );
         checker.require_requests(5)?;
         let (verified, bytes) = checker.download_pin(source, major)?;
-        println!("Verified archive: {:?} ({})", verified.package.name, source.uuid);
+        println!(
+            "Verified archive: {:?} ({})",
+            verified.package.name, source.uuid
+        );
         println!(
             "Integrity checked; publisher authenticity and extension code safety are not established."
         );
@@ -449,7 +452,9 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             println!(
                 "Existing files adopted for tracking; no extension files or settings changed."
             );
-            println!("Update mode: notify. Automatic delivery is blocked until the installed files have a verified release identity.");
+            println!(
+                "Update mode: notify. Automatic delivery is blocked until the installed files have a verified release identity."
+            );
             super::setup::offer_updates();
             return Ok(());
         }

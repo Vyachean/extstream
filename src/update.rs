@@ -192,7 +192,10 @@ impl Approval {
     }
 
     fn requires_prompt(&self) -> bool {
-        matches!(self, Self::Manual { routine: false, .. } | Self::Guided { .. })
+        matches!(
+            self,
+            Self::Manual { routine: false, .. } | Self::Guided { .. }
+        )
     }
 
     fn manual(&self) -> bool {
@@ -200,7 +203,10 @@ impl Approval {
     }
 
     fn dry_run(&self) -> bool {
-        matches!(self, Self::Manual { dry_run: true, .. } | Self::Guided { dry_run: true })
+        matches!(
+            self,
+            Self::Manual { dry_run: true, .. } | Self::Guided { dry_run: true }
+        )
     }
 }
 
