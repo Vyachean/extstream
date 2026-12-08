@@ -136,6 +136,19 @@ end
 '''
 
 
+def published_index(version, release):
+    """Derive both published index files from the release archive digests."""
+    validate_published_release(version, release)
+    assets = {asset["name"]: asset["digest"][7:] for asset in release["assets"]}
+    hashes = {arch: assets[asset_name(version, arch)] for arch in ARCHES}
+    expected = formula(version, hashes)
+    checksums = "".join(f"{hashes[arch]}  {asset_name(version, arch)}\n" for arch in ARCHES)
+    for name, content in (("extstream.rb", expected), ("SHA256SUMS", checksums)):
+        if assets[name] != hashlib.sha256(content.encode("ascii")).hexdigest():
+            raise ValueError(f"Published {name} digest differs from archive metadata")
+    return expected, checksums
+
+
 # README uses ordinary inline Markdown links, not reference-style links.
 # Convert its repository-relative file links at packaging time; keep the
 # source README navigable locally and pin the installed copy to BUILD-INFO.
