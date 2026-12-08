@@ -38,14 +38,20 @@ def validate_run(run, workflow_id, repository, branch, sha, event):
     return run.get("status") == "completed"
 
 
-def validate_jobs(workflow, run, jobs, published_formula=False, publication=False):
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
+def validate_jobs(workflow, run, jobs, published_formula=False, publication=False,
+                  recovery=False):
+    if recovery and (workflow != "release.yml" or not publication or published_formula):
+        raise ValueError("Recovery evidence requires native publication")
+    conclusions = {"success", "failure", "cancelled"} if recovery else {"success"}
+    if run.get("status") != "completed" or run.get("conclusion") not in conclusions:
         raise ValueError("Required workflow did not succeed")
     required = WORKFLOWS[workflow]
     if publication:
         if workflow != "release.yml":
             raise ValueError("Publication requires the release workflow")
-        required = required | {"publish", "homebrew"}
+        # A completed publish job is sufficient evidence for recovering the
+        # separate formula delivery. All preceding native gates still must pass.
+        required = required | ({"publish"} if recovery else {"publish", "homebrew"})
     if published_formula and (workflow != "release.yml" or publication):
         raise ValueError("Published formula test requires native preparation only")
     expected = {name: [] for name in required}
