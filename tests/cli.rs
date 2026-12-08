@@ -382,3 +382,38 @@ fn url_install_error_reports_operation_and_preserves_unknown_local_state() {
     assert!(stderr.contains("Local outcome could not be established"));
     assert!(!stderr.contains("no files changed"));
 }
+
+#[test]
+fn registration_failure_reports_unknown_state_without_claiming_rollback() {
+    let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args(["add", "https://github.com/Example/Repo", "51"])
+        .env("XDG_STATE_HOME", "/dev/null/extstream-test")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stdout.contains("Register source: https://github.com/example/repo"));
+    assert!(stderr.contains("Registration from https://github.com/example/repo did not complete."));
+    assert!(stderr.contains("This command does not install or replace extension files."));
+    assert!(stderr.contains("Local registration state unknown"));
+    assert!(!stderr.contains("No matching source is recorded"));
+}
+
+#[test]
+fn setup_failure_does_not_claim_scheduling_is_active() {
+    for command in ["setup", "resume"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .arg(command)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("Update scheduling setup did not complete."));
+        assert!(stderr.contains("Scheduled update state could not be established."));
+        assert!(stderr.contains("Inspect extstream status"));
+        assert!(!stdout.contains("Periodic updates configured."));
+    }
+}
