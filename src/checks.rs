@@ -222,6 +222,23 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let now = unix_now()?;
     let pending = state.observe(&sources, &batch)?;
     state.record_attempts(&sources, &batch, now, checker.retry_at())?;
+    let health = state.health_warnings(&sources, now)?;
+    if !health.is_empty() {
+        // Persist before the desktop call, preserving candidate retry
+        // eligibility even if the process stops during health notification.
+        let mut retry = state.clone();
+        if !pending.is_empty() {
+            retry.defer_notification(&pending, now);
+        }
+        session.save(&retry)?;
+        match gnome::notify_health(&health) {
+            Ok(()) => {
+                state.acknowledge_health(&health);
+                println!("Desktop notification acknowledged persistent update problems.");
+            }
+            Err(error) => eprintln!("Cannot report persistent update problems: {error}"),
+        }
+    }
     // Persist a retryable state BEFORE delivery. A killed process or failed
     // acknowledgement save must not postpone an undelivered candidate for a
     // full normal interval. Success replaces it with the completed state.

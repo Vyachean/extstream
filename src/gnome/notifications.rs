@@ -26,6 +26,22 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
     notify_summary("Extension release candidates", &message)
 }
 
+/// Aggregate persisted health warnings. Only fixed problem descriptions
+/// and validated UUIDs enter notification text; no remote messages or tokens.
+pub fn notify_health(warnings: &[crate::background::HealthWarning]) -> Result<(), DiagnosticError> {
+    if warnings.is_empty() || warnings.len() > 10 {
+        return Err(DiagnosticError("Invalid health warning count"));
+    }
+    let mut message = String::new();
+    for warning in warnings {
+        match &warning.uuid {
+            Some(uuid) => message.push_str(&format!("{uuid}: {}. Inspect extstream doctor {uuid}.\n", warning.problem)),
+            None => message.push_str(&format!("{}. Inspect extstream status.\n", warning.problem)),
+        }
+    }
+    notify_summary("Extstream updates need attention", message.trim_end())
+}
+
 pub fn notify_delivery_conflicts(count: usize) -> Result<(), DiagnosticError> {
     if count == 0 || count > 10 {
         return Err(DiagnosticError("Invalid delivery warning count"));

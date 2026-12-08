@@ -771,6 +771,19 @@ impl Registry {
             .find(|delivery| &delivery.before.uuid == uuid))
     }
 
+    /// Read-only atomic-file snapshot; do not create locks or directories.
+    pub fn background_snapshot(&self) -> Result<crate::background::BackgroundState, StateError> {
+        if !self.check_directory()? {
+            return Ok(crate::background::BackgroundState::default());
+        }
+        let Some(bytes) = read_private(&self.directory.join("background.json"))? else {
+            return Ok(crate::background::BackgroundState::default());
+        };
+        let state: crate::background::BackgroundState = serde_json::from_slice(&bytes)?;
+        state.validate()?;
+        Ok(state)
+    }
+
     /// Hold the existing registry lock for a transaction or recovery attempt.
     /// No extension paths or session state are authorized by obtaining this guard.
     pub fn transaction(&self) -> Result<RegistryTransaction<'_>, StateError> {
@@ -1021,12 +1034,7 @@ impl BackgroundSession<'_> {
     }
 
     pub fn load(&self) -> Result<crate::background::BackgroundState, StateError> {
-        let Some(bytes) = read_private(&self.registry.directory.join("background.json"))? else {
-            return Ok(crate::background::BackgroundState::default());
-        };
-        let state: crate::background::BackgroundState = serde_json::from_slice(&bytes)?;
-        state.validate()?;
-        Ok(state)
+        self.registry.background_snapshot()
     }
 
     pub fn save(&self, state: &crate::background::BackgroundState) -> Result<(), StateError> {
