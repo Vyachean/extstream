@@ -368,7 +368,10 @@ fn deliver_candidate(
     if matches!(approval, Approval::Guided { .. })
         && !source.has_verified_baseline()
         && super::mutation::replacement_downgrade(
-            &layout.destination, &source.uuid, &verified, &target.release_tag,
+            &layout.destination,
+            &source.uuid,
+            &verified,
+            &target.release_tag,
         )?
     {
         return Err("Choose a release that is not older than the installed extension".into());
@@ -393,7 +396,15 @@ fn deliver_candidate(
         println!("Cancelled; no files or tracking state changed.");
         return Ok(());
     }
-    publish_verified(registry, source, target, (&verified, &bytes), (&layout, major), approval, checker)
+    publish_verified(
+        registry,
+        source,
+        target,
+        (&verified, &bytes),
+        (&layout, major),
+        approval,
+        checker,
+    )
 }
 
 /// Already approved adopted baseline: reuse the downloaded verified archive.
@@ -405,7 +416,11 @@ pub(super) fn deliver_adopted(
     host: (&gnome::InstallationLayout, u32),
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if source.installed.as_ref().is_none_or(|entry| entry.asset.is_some()) {
+    if source
+        .installed
+        .as_ref()
+        .is_none_or(|entry| entry.asset.is_some())
+    {
         return Err("Expected an adopted, unverified installation".into());
     }
     publish_verified(

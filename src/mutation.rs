@@ -282,11 +282,15 @@ fn report_install_failure(
         Ok((registry.snapshot()?, registry.pending_intent()?))
     })();
     let Ok((snapshot, intent)) = observed else {
-        eprintln!("Local outcome could not be established; inspect extstream doctor before retrying.");
+        eprintln!(
+            "Local outcome could not be established; inspect extstream doctor before retrying."
+        );
         return;
     };
     if intent.is_some() {
-        eprintln!("A transaction is recorded. Inspect extstream recover --dry-run; preserve all files.");
+        eprintln!(
+            "A transaction is recorded. Inspect extstream recover --dry-run; preserve all files."
+        );
         return;
     }
     let mut matching = snapshot
@@ -295,7 +299,9 @@ fn report_install_failure(
         .filter(|source| &source.repository.url == requested)
         .peekable();
     if matching.peek().is_none() {
-        eprintln!("No matching source is recorded. This does not establish the state of untracked files.");
+        eprintln!(
+            "No matching source is recorded. This does not establish the state of untracked files."
+        );
     }
     let mut pending = false;
     let mut uuid = None;
@@ -315,7 +321,10 @@ fn report_install_failure(
         );
         if let Some(record) = snapshot.pending_delivery(&source.uuid) {
             pending = true;
-            eprintln!("  Delivery {:?} recorded; not confirmed installed.", record.target.release_tag);
+            eprintln!(
+                "  Delivery {:?} recorded; not confirmed installed.",
+                record.target.release_tag
+            );
         }
     }
     if pending {
@@ -331,24 +340,34 @@ fn report_install_failure(
             | github::DiscoveryError::AssetTransport
             | github::DiscoveryError::Http(408 | 500..=599) => {
                 let preview = if dry_run { " --dry-run" } else { "" };
-                eprintln!("After the reported problem clears, retry: extstream install {requested}{preview}");
+                eprintln!(
+                    "After the reported problem clears, retry: extstream install {requested}{preview}"
+                );
                 return;
             }
             github::DiscoveryError::Http(403 | 404) => {
-                eprintln!("Verify that the repository and its stable releases are publicly accessible: {requested}/releases");
+                eprintln!(
+                    "Verify that the repository and its stable releases are publicly accessible: {requested}/releases"
+                );
                 return;
             }
             github::DiscoveryError::Package(_) => {
-                eprintln!("Review the compatible published ZIP and SHA-256 at {requested}/releases.");
+                eprintln!(
+                    "Review the compatible published ZIP and SHA-256 at {requested}/releases."
+                );
                 return;
             }
             _ => {}
         }
     }
-    if count == 1 && let Some(uuid) = uuid {
+    if count == 1
+        && let Some(uuid) = uuid
+    {
         eprintln!("Inspect extstream doctor {uuid} before retrying.");
     } else {
-        eprintln!("Review the reported problem; inspect extstream doctor if local files may be involved.");
+        eprintln!(
+            "Review the reported problem; inspect extstream doctor if local files may be involved."
+        );
     }
 }
 
@@ -525,20 +544,22 @@ fn install_requested(
             let identity = gnome::adoption_snapshot(uuid)?;
             println!("Already installed: {:?} ({uuid})", verified.package.name);
             println!("Local files are NOT verified to originate from this release.");
-            let downgrade = replacement_downgrade(
-                &identity.path,
-                uuid,
-                &verified,
-                &source.release_tag,
-            )?;
+            let downgrade =
+                replacement_downgrade(&identity.path, uuid, &verified, &source.release_tag)?;
             if dry_run {
-                println!("Dry run: existing files can be adopted or, if eligible, replaced by native delivery; no changes.");
+                println!(
+                    "Dry run: existing files can be adopted or, if eligible, replaced by native delivery; no changes."
+                );
                 return Ok(());
             }
             println!("  y: keep existing files and start tracking");
             if !downgrade {
-                println!("  r: start tracking and queue the verified release for the next GNOME login");
-                println!("     GNOME replaces the existing files without creating a rollback backup.");
+                println!(
+                    "  r: start tracking and queue the verified release for the next GNOME login"
+                );
+                println!(
+                    "     GNOME replaces the existing files without creating a rollback backup."
+                );
             }
             println!("  n or Enter: cancel");
             let replace = match prompt("Choose [y/r/N] ")?.to_ascii_lowercase().as_str() {
@@ -571,9 +592,15 @@ fn install_requested(
             if replace {
                 let mut adopted = source.clone();
                 adopted.installed = Some(identity);
-                println!("Update mode: notify; automatic delivery remains blocked until verified application.");
+                println!(
+                    "Update mode: notify; automatic delivery remains blocked until verified application."
+                );
                 return super::update::deliver_adopted(
-                    &registry, &adopted, (&verified, &bytes), (&layout, major), &mut checker,
+                    &registry,
+                    &adopted,
+                    (&verified, &bytes),
+                    (&layout, major),
+                    &mut checker,
                 );
             }
             println!(
@@ -615,7 +642,10 @@ fn install_requested(
     // Registration is now inside the same state lock and after the final
     // fresh pin check. No duplicate remote check or avoidable quota failure
     // after registration. A subsequent local failure may retain the pin.
-    println!("Installing {:?}, release {:?}...", verified.package.name, source.release_tag);
+    println!(
+        "Installing {:?}, release {:?}...",
+        verified.package.name, source.release_tag
+    );
     checker.require_requests(3)?;
     apply_verified(
         &registry,
@@ -665,9 +695,17 @@ pub(super) fn replacement_downgrade(
     tag: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let metadata = gnome::installed_metadata(path, uuid)?;
-    let local = metadata.version.as_ref().and_then(serde_json::Number::as_u64);
-    let candidate = verified.package.version.as_ref().and_then(serde_json::Number::as_u64);
-    let label = |value: Option<&str>| value.map(|value| value.chars().take(160).collect::<String>());
+    let local = metadata
+        .version
+        .as_ref()
+        .and_then(serde_json::Number::as_u64);
+    let candidate = verified
+        .package
+        .version
+        .as_ref()
+        .and_then(serde_json::Number::as_u64);
+    let label =
+        |value: Option<&str>| value.map(|value| value.chars().take(160).collect::<String>());
     println!(
         "Local metadata version: {:?} ({:?}); proposed release: {:?}, metadata version: {:?} ({:?}).",
         label(metadata.version_name.as_deref()),
@@ -680,7 +718,9 @@ pub(super) fn replacement_downgrade(
     if downgrade {
         println!("Replacement refused: the package declares an older numeric extension version.");
     } else {
-        println!("Local provenance is unknown; replacement may change or downgrade the installed code.");
+        println!(
+            "Local provenance is unknown; replacement may change or downgrade the installed code."
+        );
     }
     Ok(downgrade)
 }
