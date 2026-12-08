@@ -5,13 +5,12 @@ The caller must supply a fresh remote snapshot, current main SHA and the
 published release metadata. This module never pushes, tags or publishes.
 """
 import argparse
-import hashlib
 import json
 import re
 import tomllib
 from pathlib import Path
 
-from release import ARCHES, asset_name, formula, validate_published_release, version_number
+from release import published_index, version_number
 
 
 def version_tuple(version):
@@ -92,10 +91,8 @@ def plan_release(manifest, lock, tap, tags, releases, source, main, bump):
     if highest != current:
         raise ValueError("Current Cargo version is not the highest published release")
     release = records[current]
-    validate_published_release(version, release)
-    assets = {asset["name"]: asset["digest"][7:] for asset in release["assets"]}
-    expected = formula(version, {arch: assets[asset_name(version, arch)] for arch in ARCHES})
-    if tap != expected or assets["extstream.rb"] != hashlib.sha256(expected.encode()).hexdigest():
+    expected, _ = published_index(version, release)
+    if tap != expected:
         raise ValueError("Previous Homebrew delivery is incomplete or differs from published formula")
     candidate = next_version(version, bump)
     if f"v{candidate}" in tags or f"v{candidate}" in records:
