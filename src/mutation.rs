@@ -278,9 +278,13 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     let status = gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())?;
     match status {
         gnome::InstalledStatus::Matches => {
-            println!("Already managed: {uuid}. Use update to look for updates.");
-            if graphical && !dry_run {
-                super::setup::configure(super::setup::SetupMode::Install)?;
+            println!("Already managed: {uuid}. Review extstream update {uuid} --dry-run.");
+            if graphical
+                && !dry_run
+                && let Err(error) = super::setup::configure(super::setup::SetupMode::Install)
+            {
+                eprintln!("Update scheduling is not configured: {error}");
+                eprintln!("Run extstream setup to complete scheduling after resolving the issue.");
             }
             return Ok(());
         }

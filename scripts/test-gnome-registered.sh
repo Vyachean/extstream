@@ -658,6 +658,12 @@ UNIT
     grep -F 'XDG_CONFIG_HOME differ' "$HOME/native-config-mismatch.log"
     test ! -e "$mismatch_config/systemd"
     cmp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+    # The normal default root remains usable when the invoking variable is
+    # unset; the manager's explicit equivalent value is not a mismatch.
+    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+        env -u XDG_CONFIG_HOME "$HOME/extstream" install "$url" > "$HOME/native-config-default.log" 2>&1
+    grep -F "Already managed: $local_update" "$HOME/native-config-default.log"
+    grep -F 'timer enablement and start state unchanged' "$HOME/native-config-default.log"
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
     seed_legacy_setup
@@ -749,6 +755,15 @@ UNIT
         find "$installed" -type f -print0 | sort -z | xargs -0 sha256sum
     }
     historical_snapshot > "$HOME/native-history.sha256"
+    sha256sum "$registry" > "$HOME/native-repeat-install.sha256"
+    if live_extstream install "$url" --dry-run > "$HOME/native-repeat-install.log" 2>&1; then
+        echo "Unexpected replacement of an existing historical pin"
+        exit 1
+    fi
+    grep -F "extstream update $local_update --dry-run" "$HOME/native-repeat-install.log"
+    sha256sum -c "$HOME/native-repeat-install.sha256"
+    sha256sum -c "$HOME/native-history.sha256"
+    test ! -e "$queue"
     # Ask the sentinel to drive the actual rendered notification via
     # compositor pointer motion and button press/release in the persistent
     # notification center. A bounded wait fails if the button is unavailable.
@@ -1122,7 +1137,10 @@ PY
     "$HOME/extstream" remove "$local_update"
     printf 'n\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
-    printf 'y\n' | live_extstream install "$url"
+    printf 'y\n' | live_extstream install "$url" > "$HOME/native-adoption-guidance.log"
+    grep -F "extstream update $local_update --dry-run" "$HOME/native-adoption-guidance.log"
+    grep -F 'run extstream setup' "$HOME/native-adoption-guidance.log"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
     sha256sum "$registry" > "$HOME/native-adoption-mode.sha256"
     if live_extstream mode "$local_update" auto </dev/null > "$HOME/native-adoption-mode.log" 2>&1; then

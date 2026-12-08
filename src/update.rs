@@ -177,7 +177,7 @@ fn resume_prepared(
     layout.allocate_pending(&source.uuid)?;
     delivery::resume(&guard, &layout, record)?;
     println!(
-        "{}: {:?} delivered; GNOME update pending.",
+        "{}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.",
         source.uuid, record.target.release_tag
     );
     Ok(())

@@ -262,7 +262,7 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     let exe = command_path(&exe)?;
     let data = xdg("XDG_DATA_HOME", ".local/share")?;
     let config = xdg("XDG_CONFIG_HOME", ".config")?;
-    gnome::check_setup_config(&config)?;
+    gnome::check_setup_config(&config, false)?;
     let units = gnome::setup_directory(&config, Path::new("systemd/user"))?;
     let apps = gnome::setup_directory(&data, Path::new("applications"))?;
     let bus = gnome::setup_directory(&data, Path::new("dbus-1/services"))?;
@@ -314,6 +314,7 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     if matches!(mode, SetupMode::Migrate)
         && !changed
         && manager_current()
+        && gnome::check_setup_config(&config, true).is_ok()
         && gnome::notification_handler_available().is_ok()
     {
         return Ok(());
@@ -328,8 +329,9 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
         };
         install_file(path, content, previous)?;
     }
-    gnome::check_setup_config(&config)?;
+    gnome::check_setup_config(&config, false)?;
     systemctl(&["daemon-reload"])?;
+    gnome::check_setup_config(&config, true)?;
     gnome::reload_notification_registration()?;
     if mode.enable_timer(existing_timer) {
         systemctl(&["enable", "--now", TIMER])?;

@@ -612,7 +612,7 @@ fn effective_config(home: &Path, configured: Option<&str>) -> PathBuf {
 
 /// The manager's service environment alone is insufficient: UnitPath
 /// describes the actual search path established by the running manager.
-pub fn check_setup_config(config: &Path) -> Result<(), DiagnosticError> {
+pub fn check_setup_config(config: &Path, require_unit_path: bool) -> Result<(), DiagnosticError> {
     require_host_buses()?;
     let environment = manager_strings("Environment")?;
     let mut home = None;
@@ -635,9 +635,13 @@ pub fn check_setup_config(config: &Path) -> Result<(), DiagnosticError> {
     }
     let units = config.join("systemd/user");
     let search = manager_strings("UnitPath")?;
-    if !search
-        .iter()
-        .any(|path| same_config_path(Path::new(path), &units))
+    // The manager can omit empty or absent search directories until reload.
+    // Before writing, verify the effective environment and competing units;
+    // after reload, require the now populated directory to be visible.
+    if require_unit_path
+        && !search
+            .iter()
+            .any(|path| same_config_path(Path::new(path), &units))
     {
         return Err(DiagnosticError(
             "Systemd user manager does not search the selected configuration directory",
