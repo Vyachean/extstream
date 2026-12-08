@@ -432,7 +432,10 @@ pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
     let history = registry.background_snapshot()?;
     let now = super::unix_now()?;
     if let Some(deadline) = history.retry_deadline(now) {
-        println!("Checks deferred for about {} more minute(s).", (deadline - now).div_ceil(60));
+        println!(
+            "Checks deferred for about {} more minute(s).",
+            (deadline - now).div_ceil(60)
+        );
     }
     if let Some(problem) = history.shared_problem() {
         println!("Last unresolved shared problem: {problem}.");
@@ -449,8 +452,12 @@ pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
             Some((at, outcome)) if at <= now => {
                 let age = (now - at) / 60;
                 match outcome {
-                    Some(outcome) => println!("  Last recorded check: {age} minute(s) ago; {outcome}."),
-                    None => println!("  Last recorded check: {age} minute(s) ago; outcome unknown."),
+                    Some(outcome) => {
+                        println!("  Last recorded check: {age} minute(s) ago; {outcome}.")
+                    }
+                    None => {
+                        println!("  Last recorded check: {age} minute(s) ago; outcome unknown.")
+                    }
                 }
             }
             _ => println!("  Last recorded check: unknown for this baseline."),
@@ -459,7 +466,10 @@ pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
             println!("  Last unresolved source problem: {problem}.");
         }
         if let Some(record) = snapshot.pending_delivery(&source.uuid) {
-            println!("  Recorded delivery {:?}; inspect doctor to establish current state.", record.target.release_tag);
+            println!(
+                "  Recorded delivery {:?}; inspect doctor to establish current state.",
+                record.target.release_tag
+            );
         }
     }
     println!("Local observations only. No GitHub requests or configuration changes.");
@@ -472,9 +482,11 @@ fn recognized(file: &SetupFile) -> Result<bool, Box<dyn std::error::Error>> {
     match inspect(&file.path, file.content.as_bytes()) {
         Ok(present) => Ok(present),
         Err(error) => {
-            if file.previous.as_deref().is_some_and(|old| {
-                inspect(&file.path, old.as_bytes()).is_ok_and(|present| present)
-            }) {
+            if file
+                .previous
+                .as_deref()
+                .is_some_and(|old| inspect(&file.path, old.as_bytes()).is_ok_and(|present| present))
+            {
                 Ok(true)
             } else {
                 Err(error)
@@ -488,11 +500,22 @@ struct UnitObservation {
     idle: bool,
 }
 
-fn observe_unit(file: &SetupFile, unit: &str) -> Result<UnitObservation, Box<dyn std::error::Error>> {
+fn observe_unit(
+    file: &SetupFile,
+    unit: &str,
+) -> Result<UnitObservation, Box<dyn std::error::Error>> {
     let output = Command::new("/usr/bin/timeout")
-        .args(["--kill-after=1s", "5s", "/usr/bin/systemctl", "--user",
-            "show", "--property=LoadState", "--property=ActiveState",
-            "--property=FragmentPath", unit])
+        .args([
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/systemctl",
+            "--user",
+            "show",
+            "--property=LoadState",
+            "--property=ActiveState",
+            "--property=FragmentPath",
+            unit,
+        ])
         .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -513,18 +536,20 @@ fn observe_unit(file: &SetupFile, unit: &str) -> Result<UnitObservation, Box<dyn
     let idle = matches!(active, Some("inactive" | "failed"));
     let present = recognized(file)?;
     if present {
-        if !output.status.success() || load != Some("loaded")
-            || fragment != file.path.to_str()
-        {
+        if !output.status.success() || load != Some("loaded") || fragment != file.path.to_str() {
             return Err(format!("Cannot confirm ownership of loaded unit {unit}").into());
         }
     } else if load != Some("not-found") || fragment != Some("") || !idle {
-        return Err(format!("Unexpected remaining or active unit {unit}; inspect configuration").into());
+        return Err(
+            format!("Unexpected remaining or active unit {unit}; inspect configuration").into(),
+        );
     }
     Ok(UnitObservation { present, idle })
 }
 
-fn removal_preflight(integration: &Integration) -> Result<[SetupFile; 5], Box<dyn std::error::Error>> {
+fn removal_preflight(
+    integration: &Integration,
+) -> Result<[SetupFile; 5], Box<dyn std::error::Error>> {
     gnome::check_setup_config(&integration.config, false)?;
     let files = integration.files()?;
     for file in &files {
@@ -533,7 +558,10 @@ fn removal_preflight(integration: &Integration) -> Result<[SetupFile; 5], Box<dy
     Ok(files)
 }
 
-fn pause_owned_timer(integration: &Integration, files: &[SetupFile; 5]) -> Result<(), Box<dyn std::error::Error>> {
+fn pause_owned_timer(
+    integration: &Integration,
+    files: &[SetupFile; 5],
+) -> Result<(), Box<dyn std::error::Error>> {
     // A stale loaded fragment after a partial cleanup must not be mistaken
     // for a competing unit. Only reload after every managed file is checked.
     systemctl(&["daemon-reload"])?;
@@ -587,7 +615,9 @@ pub(super) fn pause(remove: bool) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::notification_handler_registered()? || gnome::notification_handler_active()? {
         return Err("Owned files removed, but notification registration remains; inspect the user D-Bus configuration.".into());
     }
-    println!("Extstream integration removed. Extension files, registry, permissions, pending deliveries and custom drop-ins preserved.");
+    println!(
+        "Extstream integration removed. Extension files, registry, permissions, pending deliveries and custom drop-ins preserved."
+    );
     Ok(())
 }
 

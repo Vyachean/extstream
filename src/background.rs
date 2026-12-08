@@ -693,7 +693,9 @@ impl BackgroundState {
 
     pub fn source_problem(&self, source: &Source) -> Result<Option<HealthProblem>, StateError> {
         let baseline = baseline_key(source)?;
-        Ok(self.checked.iter()
+        Ok(self
+            .checked
+            .iter()
             .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
             .and_then(|entry| entry.health.as_ref())
             .map(|episode| episode.problem))

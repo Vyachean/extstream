@@ -320,20 +320,28 @@ fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  Accepted release: {:?}", source.release_tag);
             }
             Some(_) => {
-                println!("  Recorded installed release differs from accepted release; inspect doctor.");
+                println!(
+                    "  Recorded installed release differs from accepted release; inspect doctor."
+                );
                 println!("  Accepted release: {:?}", source.release_tag);
             }
         }
         println!(
             "  Update mode: {}",
-            match (snapshot.automatic_updates(uuid), source.has_verified_baseline()) {
+            match (
+                snapshot.automatic_updates(uuid),
+                source.has_verified_baseline()
+            ) {
                 (true, true) => "auto",
                 (true, false) => "auto (blocked: installed baseline is unverified)",
                 (false, _) => "notify",
             }
         );
         if let Some(delivery) = snapshot.pending_delivery(uuid) {
-            println!("  Recorded delivery: {:?}; may be queued or already applied, not confirmed installed.", delivery.target.release_tag);
+            println!(
+                "  Recorded delivery: {:?}; may be queued or already applied, not confirmed installed.",
+                delivery.target.release_tag
+            );
         }
     }
     println!("Recorded state only; no live activation or remote freshness check.");

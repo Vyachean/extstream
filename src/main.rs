@@ -80,9 +80,7 @@ fn main() -> ExitCode {
     }
     match args.as_slice() {
         [arg] if arg == "list" => run(list_sources(false)),
-        [command, option] if command == "list" && option == "--details" => {
-            run(list_sources(true))
-        }
+        [command, option] if command == "list" && option == "--details" => run(list_sources(true)),
         [arg] if arg == "export" => run(export_sources()),
         [command, path] if command == "import" => run(import_sources(Path::new(path), None, None)),
         [command, path, major] if command == "import" => {

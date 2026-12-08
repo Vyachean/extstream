@@ -101,7 +101,9 @@ pub fn notification_handler_available() -> Result<(), DiagnosticError> {
     if notification_handler_registered()? {
         Ok(())
     } else {
-        Err(DiagnosticError("Update notification handler is not registered; run extstream setup"))
+        Err(DiagnosticError(
+            "Update notification handler is not registered; run extstream setup",
+        ))
     }
 }
 
@@ -124,10 +126,16 @@ pub fn notification_handler_registered() -> Result<bool, DiagnosticError> {
 pub fn notification_handler_active() -> Result<bool, DiagnosticError> {
     require_host_buses()?;
     let reply = bus_call(
-        "--user", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "NameHasOwner", &["s", UPDATE_APP],
+        "--user",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        &["s", UPDATE_APP],
     )?;
-    single_reply(&reply, "b")?.as_bool().ok_or_else(invalid_reply)
+    single_reply(&reply, "b")?
+        .as_bool()
+        .ok_or_else(invalid_reply)
 }
 
 pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
