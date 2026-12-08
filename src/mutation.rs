@@ -418,7 +418,15 @@ fn install_requested(
     if let [source] = matching.as_slice()
         && let Some(record) = registry.pending_delivery(&source.uuid)?
     {
-        return super::update::report_pending(&registry, &record, dry_run);
+        super::update::report_pending(&registry, &record, dry_run)?;
+        if !dry_run {
+            if gnome::shell_version().is_ok() {
+                super::setup::offer_updates();
+            } else {
+                println!("Scheduled updates not checked here; use the normal GNOME session.");
+            }
+        }
+        return Ok(());
     }
     let graphical = gnome::shell_version().is_ok();
     let major = if graphical {
