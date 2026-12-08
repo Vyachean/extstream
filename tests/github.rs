@@ -423,7 +423,9 @@ fn notification_history_tracks_exact_identity_not_rotating_batches() {
     state.acknowledge(&pending);
     assert!(state.observe(&sources, &batch).unwrap().is_empty());
 
-    let failed = check_batch(&sources, None, |_| Err(DiscoveryError::RateLimited { retry_at: None }));
+    let failed = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
     assert!(state.observe(&sources, &failed).unwrap().is_empty());
     assert!(state.observe(&sources, &batch).unwrap().is_empty());
 
@@ -507,7 +509,9 @@ fn scheduled_checks_use_daily_source_age_and_bounded_backoff() {
         state.due(&changed_sources, now, interval).unwrap(),
         vec![changed.clone()]
     );
-    let batch = check_batch(&[changed], None, |_| Err(DiscoveryError::RateLimited { retry_at: None }));
+    let batch = check_batch(&[changed], None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
     state
         .record_attempts(&changed_sources, &batch, now, Some(now + 4000))
         .unwrap();
@@ -627,7 +631,9 @@ fn background_health_distinguishes_blocked_failed_and_queued() {
     assert!(state.due(&sources, 100 + 86_399, 24).unwrap().is_empty());
     assert!(state.observe(&sources, &blocked).unwrap().is_empty());
 
-    let failed = check_batch(&sources, None, |_| Err(DiscoveryError::RateLimited { retry_at: None }));
+    let failed = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
     state
         .record_attempts(&sources, &failed, 90_000, None)
         .unwrap();

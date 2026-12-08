@@ -1353,3 +1353,24 @@ fn refused_tracking_changes_preserve_notification_history() {
     assert!(session.load().unwrap().action(action.token).is_none());
     assert!(registry.automatic_updates(&tracked.uuid).unwrap());
 }
+
+#[test]
+fn locked_registration_refuses_replacement_and_installed_claims() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let tracked = source("one@example.org");
+    let guard = registry.transaction().unwrap();
+    let mut invalid = tracked.clone();
+    invalid.installed = Some(InstalledIdentity {
+        path: temp.0.join(tracked.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    assert!(guard.register(invalid).is_err());
+    assert!(registry.list().unwrap().is_empty());
+    guard.register(tracked.clone()).unwrap();
+    let mut changed = tracked.clone();
+    changed.release_tag = "v2".into();
+    assert!(guard.register(changed).is_err());
+    assert_eq!(registry.list().unwrap(), vec![tracked]);
+}

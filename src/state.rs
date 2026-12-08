@@ -498,6 +498,10 @@ impl Registry {
 
     fn insert(&self, source: Source) -> Result<(), StateError> {
         let _lock = self.lock()?;
+        self.insert_locked(source)
+    }
+
+    fn insert_locked(&self, source: Source) -> Result<(), StateError> {
         self.require_no_intent()?;
         let mut data = self.load()?;
         if data.sources.iter().any(|item| item.uuid == source.uuid) {
@@ -1042,6 +1046,17 @@ pub struct RegistryTransaction<'a> {
 }
 
 impl RegistryTransaction<'_> {
+    /// Register a newly approved pin under the existing transaction lock.
+    /// The caller must have freshly verified the remote pin and local layout.
+    pub fn register(&self, source: Source) -> Result<(), StateError> {
+        if source.installed.is_some() || source.previous.is_some() {
+            return Err(StateError::Invalid(
+                "Registration cannot record installed files",
+            ));
+        }
+        self.registry.insert_locked(source)
+    }
+
     pub fn check_layout(
         &self,
         layout: &crate::gnome::InstallationLayout,

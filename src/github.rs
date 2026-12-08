@@ -24,7 +24,9 @@ pub enum DiscoveryError {
     Network(Box<ureq::Error>),
     AssetTransport,
     Http(u16),
-    RateLimited { retry_at: Option<u64> },
+    RateLimited {
+        retry_at: Option<u64>,
+    },
     InsufficientQuota {
         remaining: u32,
         required: u32,
@@ -458,8 +460,8 @@ impl Quota {
 
     fn observe(&mut self, headers: &ureq::http::HeaderMap, code: u16, now: u64) {
         self.expire(now);
-        if let Some(left) = number(headers, "x-ratelimit-remaining")
-            .and_then(|left| u32::try_from(left).ok())
+        if let Some(left) =
+            number(headers, "x-ratelimit-remaining").and_then(|left| u32::try_from(left).ok())
         {
             self.remaining = Some(left);
         }
@@ -498,9 +500,7 @@ impl Quota {
     }
 
     fn deadline(&self, reserve: u32, now: u64) -> Option<u64> {
-        let reset = if self.insufficient
-            || self.remaining.is_some_and(|left| left < reserve + 3)
-        {
+        let reset = if self.insufficient || self.remaining.is_some_and(|left| left < reserve + 3) {
             self.reset_at
         } else {
             None
@@ -592,11 +592,7 @@ impl Checker {
 
     fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         self.charge()?;
-        get_with_quota(
-            &self.agent,
-            url,
-            Some(&mut self.quota),
-        )
+        get_with_quota(&self.agent, url, Some(&mut self.quota))
     }
 }
 
@@ -721,12 +717,7 @@ impl Checker {
 
     fn download_asset(&mut self, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
         self.charge()?;
-        download_with_quota(
-            &self.agent,
-            url,
-            size,
-            Some(&mut self.quota),
-        )
+        download_with_quota(&self.agent, url, size, Some(&mut self.quota))
     }
 }
 
@@ -836,11 +827,7 @@ fn get_with_quota(
         .map_err(|error| DiscoveryError::Network(Box::new(error)))
 }
 
-fn observe_quota(
-    headers: &ureq::http::HeaderMap,
-    code: u16,
-    quota: Option<&mut Quota>,
-) {
+fn observe_quota(headers: &ureq::http::HeaderMap, code: u16, quota: Option<&mut Quota>) {
     if let Some(quota) = quota {
         quota.observe(headers, code, unix_now());
     }
@@ -1425,7 +1412,9 @@ mod tests {
         assert_eq!(quota.deadline(6, 2000), Some(6000));
         assert!(matches!(
             quota.require(1, 2000),
-            Err(DiscoveryError::RateLimited { retry_at: Some(6000) })
+            Err(DiscoveryError::RateLimited {
+                retry_at: Some(6000)
+            })
         ));
         assert!(quota.require(1, 6000).is_ok());
         quota.observe(&headers, 503, 6000);

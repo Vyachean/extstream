@@ -106,10 +106,19 @@ pub(super) fn install_source(
         (&source, &target),
         (&verified, &bytes),
         &layout,
-        major,
-        false,
+        ApplyContext {
+            major,
+            graphical: false,
+            register: false,
+        },
         &mut checker,
     )
+}
+
+struct ApplyContext {
+    major: u32,
+    graphical: bool,
+    register: bool,
 }
 
 /// Shared verified preparation and durable placement. The graphical path is
@@ -119,17 +128,30 @@ fn apply_verified(
     pins: (&Source, &Source),
     package: (&github::VerifiedRelease, &[u8]),
     layout: &gnome::InstallationLayout,
-    major: u32,
-    graphical: bool,
+    context: ApplyContext,
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ApplyContext {
+        major,
+        graphical,
+        register,
+    } = context;
     let (source, target) = pins;
     let (verified, bytes) = package;
     let uuid = &source.uuid;
     registry.check_mutation_layout(layout)?;
     let guard = registry.transaction()?;
     guard.check_layout(layout)?;
-    ensure_current(registry, &guard, source)?;
+    if register {
+        if source != target
+            || guard.pending()?.is_some()
+            || registry.list()?.iter().any(|current| &current.uuid == uuid)
+        {
+            return Err("Source or transaction changed; review installation again".into());
+        }
+    } else {
+        ensure_current(registry, &guard, source)?;
+    }
     layout.check_workspace(uuid)?;
     require_empty_staging(&layout.staging(uuid))?;
     checker.require_requests(if source == target { 3 } else { 6 })?;
@@ -141,6 +163,15 @@ fn apply_verified(
         authorize_fresh(uuid, layout, major)?;
     } else {
         authorize_layout(uuid, layout, major, false)?;
+    }
+    if register {
+        // The fresh post-consent pin and host checks above protect both
+        // registration and application while the same state lock is held.
+        guard.check_layout(layout)?;
+        guard.register(source.clone())?;
+        println!(
+            "Source registered. If installation fails, inspect doctor and retry the same pin."
+        );
     }
     layout.allocate(uuid)?;
     if graphical {
@@ -331,10 +362,27 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         )
         .into());
     }
-    let Some((proposed, verified, bytes)) =
-        super::tracking::discover_source(url, major, &mut checker)?
-    else {
-        return Ok(());
+    let (proposed, verified, bytes) = if let [source] = matching.as_slice()
+        && source.installed.is_none()
+    {
+        // Resume only the recorded pin, not a potentially changed latest
+        // release. The package and subsequent consent are freshly verified.
+        println!(
+            "Continue registered release {:?}; the latest release is not being selected.",
+            source.release_tag
+        );
+        checker.require_requests(5)?;
+        let (verified, bytes) = checker.download_pin(source, major)?;
+        println!("Verified archive: {:?} ({})", verified.package.name, source.uuid);
+        println!(
+            "Integrity checked; publisher authenticity and extension code safety are not established."
+        );
+        ((*source).clone(), verified, bytes)
+    } else {
+        let Some(discovered) = super::tracking::discover_source(url, major, &mut checker)? else {
+            return Ok(());
+        };
+        discovered
     };
     let current = registry
         .list()?
@@ -447,30 +495,20 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             return Ok(());
         }
     };
-    // Registration and locked application have distinct trust boundaries.
-    // Stop before registration if the known quota cannot cover both.
-    checker.require_requests(6)?;
-    checker.recheck_registered(source, verified.notes.as_deref())?;
+    // Registration is now inside the same state lock and after the final
+    // fresh pin check. No duplicate remote check or avoidable quota failure
+    // after registration. A subsequent local failure may retain the pin.
     checker.require_requests(3)?;
-    if graphical {
-        authorize_fresh(uuid, &layout, major)?;
-    } else {
-        authorize_layout(uuid, &layout, major, false)?;
-    }
-    registry.recheck_tracking_directory()?;
-    if current.is_none() {
-        registry.add(source.clone())?;
-        println!(
-            "Source registered. If installation fails, inspect doctor and retry the same pin."
-        );
-    }
     apply_verified(
         &registry,
         (source, source),
         (&verified, &bytes),
         &layout,
-        major,
-        graphical,
+        ApplyContext {
+            major,
+            graphical,
+            register: current.is_none(),
+        },
         &mut checker,
     )?;
     let installed = registry
