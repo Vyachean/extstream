@@ -248,7 +248,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
                 let mut retry = state.clone();
                 retry.defer_notification(&remaining, now);
                 session.save(&retry)?;
-                gnome::notify_update(&source.uuid, &candidate.tag, action.token)?;
+                gnome::notify_update(source, &candidate.tag, action.token)?;
                 state.acknowledge(std::slice::from_ref(&candidate));
                 remaining.retain(|item| item.uuid != candidate.uuid);
                 // Persist each acknowledgement without losing retry eligibility

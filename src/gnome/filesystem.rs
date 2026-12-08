@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::package::normalized_absolute;
 use crate::prepare::fingerprint_installed;
 use crate::source::ExtensionUuid;
-use crate::state::InstalledIdentity;
+use crate::state::{InstalledIdentity, Source};
 
 use super::{
     CatalogError, CatalogStatus, DiagnosticError, RunningExtension, catalog_status,
@@ -696,6 +696,9 @@ pub fn installed_status(
 #[derive(Debug, Deserialize)]
 pub struct InstalledMetadata {
     uuid: ExtensionUuid,
+    // Optional display data must not change legacy metadata validation.
+    #[serde(default)]
+    name: serde_json::Value,
     pub version: Option<serde_json::Number>,
     #[serde(rename = "version-name")]
     pub version_name: Option<String>,
@@ -745,9 +748,49 @@ pub fn installed_metadata(
     Ok(metadata)
 }
 
+/// Display only: never use the name to select or authorize a source.
+pub fn extension_name(source: &Source) -> Option<String> {
+    let installed = source.installed.as_ref()?;
+    let layout = ExtensionPaths::resolve(&source.uuid)
+        .ok()?
+        .installation_layout(&source.uuid)
+        .ok()?;
+    if layout.destination != installed.path {
+        return None;
+    }
+    let metadata = installed_metadata(&layout.destination, &source.uuid).ok()?;
+    safe_display_name(metadata.name.as_str()?)
+}
+
+fn safe_display_name(name: &str) -> Option<String> {
+    // A strict alphabet is also safe inside a GVariant single-quoted
+    // string and notification markup. Reject hostile or overlong names
+    // rather than silently creating potentially misleading lookalikes.
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 80
+        || !name.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+' | '(' | ')')
+        })
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_names_are_bounded_and_safe_for_notification_text() {
+        for name in ["", " ", "bad\nname", "bad\u{202e}name", "<b>name</b>", "bad'name", "bad\\name"] {
+            assert!(safe_display_name(name).is_none(), "{name:?}");
+        }
+        assert!(safe_display_name(&"a".repeat(81)).is_none());
+        assert_eq!(safe_display_name("  Поиск приложений  ").as_deref(), Some("Поиск приложений"));
+        assert_eq!(safe_display_name("App Search (2)").as_deref(), Some("App Search (2)"));
+    }
 
     #[test]
     fn adoption_entrypoint_must_be_nonempty_regular_file() {

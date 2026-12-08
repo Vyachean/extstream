@@ -3,7 +3,10 @@
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 
-use crate::source::{ExtensionUuid, Sha256Digest};
+use crate::source::Sha256Digest;
+use crate::state::Source;
+
+use super::filesystem::extension_name;
 
 use super::DiagnosticError;
 use super::bus::{bus_call, invalid_reply, require_host_buses, single_reply};
@@ -125,7 +128,7 @@ pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
 /// GNOME GTK notifications support app.* actions that activate a desktop
 /// application after this short-lived checking process has exited.
 pub fn notify_update(
-    uuid: &ExtensionUuid,
+    source: &Source,
     tag: &str,
     token: Sha256Digest,
 ) -> Result<(), DiagnosticError> {
@@ -138,8 +141,10 @@ pub fn notify_update(
     {
         return Err(DiagnosticError("Invalid notification version tag"));
     }
+    let uuid = &source.uuid;
+    let label = extension_name(source).map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
     let notification = format!(
-        "{{'title': <'Extension update available'>, 'body': <'{uuid}: {tag}. GNOME applies delivered files without a new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
+        "{{'title': <'Extension update available'>, 'body': <'{label}: {tag} available. GNOME applies queued files after normal logout and login. No new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
     );
     let output = Command::new("/usr/bin/timeout")
         .args([
