@@ -698,6 +698,33 @@ PY
     mv "$XDG_STATE_HOME/extstream" "$HOME/native-fresh-auto-state"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    # Hold the background lock across installation to fail only the
+    # post-install mode configuration. The verified installed pin must
+    # survive, and retry must not silently grant unattended permission.
+    live_extstream background-reset
+    exec 9>"$XDG_STATE_HOME/extstream/background.lock"
+    flock -n 9
+    if printf 'a\n' | live_extstream install "$url" > "$HOME/native-partial-mode.log" 2>&1; then
+        echo "Unexpected mode configuration under a busy background lock"
+        exit 1
+    fi
+    flock -u 9
+    exec 9>&-
+    grep -F 'Installation completed, but the requested update mode could not be confirmed' "$HOME/native-partial-mode.log"
+    grep -F "extstream mode $local_update auto" "$HOME/native-partial-mode.log"
+    grep -F 'Recorded update mode: notify.' "$HOME/native-partial-mode.log"
+    test -f "$installed/extension.js"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    "$HOME/extstream" list | grep -F 'Update mode: notify'
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-partial-mode.sha256"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-partial-retry.log"
+    grep -F "Already managed: $local_update" "$HOME/native-partial-retry.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-partial-retry.log"
+    sha256sum -c "$HOME/native-partial-mode.sha256"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    mv "$installed" "$HOME/native-partial-mode-preserved"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-partial-mode-state"
     echo "one-command graphical URL install and adoption passed"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
