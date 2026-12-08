@@ -246,6 +246,46 @@ pub(super) fn add_source(
     url: &OsStr,
     major: Option<&OsStr>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let requested: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
+    println!("Register source: {requested}");
+    let result = register_source(url, major);
+    if let Err(error) = &result {
+        eprintln!("Registration from {requested} did not complete.");
+        eprintln!("This command does not install or replace extension files.");
+        match Registry::open_default().and_then(|registry| registry.list()) {
+            Ok(sources) => {
+                let mut matching = sources
+                    .iter()
+                    .filter(|source| source.repository.url == requested)
+                    .peekable();
+                if matching.peek().is_none() {
+                    eprintln!("No matching source is recorded.");
+                }
+                for source in matching {
+                    eprintln!(
+                        "Recorded source: {} at {:?}.",
+                        source.uuid, source.release_tag
+                    );
+                }
+                if error
+                    .downcast_ref::<github::DiscoveryError>()
+                    .is_some_and(github::DiscoveryError::retryable)
+                {
+                    eprintln!("After the reported problem clears, inspect the recorded sources with extstream list before retrying registration.");
+                } else {
+                    eprintln!("Review the reported problem and extstream list before retrying.");
+                }
+            }
+            Err(_) => eprintln!("Local registration state unknown; inspect extstream doctor."),
+        }
+    }
+    result
+}
+
+fn register_source(
+    url: &OsStr,
+    major: Option<&OsStr>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let writer = Registry::open_default_write()?;
     let major = registration_major(major)?;
     let mut checker = github::Checker::new();
