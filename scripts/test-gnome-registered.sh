@@ -53,7 +53,8 @@ const request = home + '/native-ui-request';
 const permit = home + '/native-ui-go';
 const result = home + '/native-ui-result';
 const expectedTitle = 'Extension update available';
-const expectedBody = 'transcode-appsearch@vyachean.github.io: ';
+const candidateUuid = 'transcode-appsearch@vyachean.github.io';
+const candidateMetadata = home + '/.local/share/gnome-shell/extensions/' + candidateUuid + '/metadata.json';
 
 export default class Fixture extends Extension {
     enable() {
@@ -223,9 +224,21 @@ export default class Fixture extends Extension {
             }
             return;
         }
-        const notification = source?.notifications.find(n =>
-            n.id === 'transcode-appsearch@vyachean.github.io' &&
-            n.title === expectedTitle && n.body?.startsWith(expectedBody));
+        // The historical fixture is a pinned verified package. Require
+        // its human-readable name AND exact UUID in the notification;
+        // the old UUID-only matcher cannot recognize the new UX.
+        const candidate = source?.notifications.find(n =>
+            n.id === candidateUuid && n.title === expectedTitle);
+        let notification = null;
+        if (candidate) {
+            const [ok, bytes] = GLib.file_get_contents(candidateMetadata);
+            if (!ok)
+                throw new Error('Historical fixture metadata unavailable');
+            const name = JSON.parse(new TextDecoder().decode(bytes)).name.trim();
+            if (!candidate.body?.startsWith(name + ' (' + candidateUuid + '): '))
+                throw new Error('Candidate notification missing expected name and UUID');
+            notification = candidate;
+        }
         const dateMenu = Main.panel.statusArea.dateMenu;
         this._observe({
             source: !!source,
