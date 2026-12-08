@@ -1224,6 +1224,62 @@ mod tests {
     }
 
     #[test]
+    fn known_insufficient_quota_stops_complete_phases_before_dispatch() {
+        let source = Source {
+            uuid: "test@example.org".parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 1.try_into().unwrap(),
+                owner_id: 2.try_into().unwrap(),
+                url: "https://github.com/example/extension".parse().unwrap(),
+            },
+            asset_name: "extension.zip".into(),
+            release_tag: "v1".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 3.try_into().unwrap(),
+                asset_id: 4.try_into().unwrap(),
+                digest: Sha256Digest::from_bytes([0; 32]),
+            },
+            installed: None,
+            previous: None,
+        };
+        let mut checker = Checker::new();
+        checker.quota.remaining = Some(2);
+        assert!(matches!(
+            checker.discover(&source.repository.url),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        assert!(matches!(
+            checker.check(&source),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        assert!(matches!(
+            checker.recheck_pin(&source),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        assert!(matches!(
+            checker.missing_pin(&source),
+            Err(DiscoveryError::InsufficientQuota { required: 3, .. })
+        ));
+        checker.quota.remaining = Some(4);
+        assert!(matches!(
+            checker.download_pin(&source, 51),
+            Err(DiscoveryError::InsufficientQuota { required: 5, .. })
+        ));
+        assert!(matches!(
+            checker.download_release(&source.repository, source.accepted_asset, 51),
+            Err(DiscoveryError::InsufficientQuota { required: 5, .. })
+        ));
+        assert_eq!(checker.budget, CHECK_REQUEST_BUDGET);
+        checker.quota.remaining = None;
+        checker.budget = 2;
+        assert!(matches!(
+            checker.check(&source),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+        assert_eq!(checker.budget, 2);
+    }
+
+    #[test]
     fn delivery_budget_keeps_shared_quota_reserve() {
         let mut checker = Checker::background();
         checker.quota.remaining = Some(19);
