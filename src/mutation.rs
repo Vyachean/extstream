@@ -486,8 +486,12 @@ fn install_requested(
                 return Err("UUID is listed in the official GNOME catalog; use the official update mechanism".into());
             }
             println!("Already managed: {uuid}. Recorded verified release is current.");
-            if graphical && !dry_run {
-                super::setup::offer_updates();
+            if !dry_run {
+                if graphical {
+                    super::setup::offer_updates();
+                } else {
+                    println!("Scheduled updates not checked here; use the normal GNOME session.");
+                }
             }
             return Ok(());
         }
@@ -571,8 +575,12 @@ fn install_requested(
     match status {
         gnome::InstalledStatus::Matches => {
             println!("Already managed: {uuid}. Review extstream update {uuid} --dry-run.");
-            if graphical && !dry_run {
-                super::setup::offer_updates();
+            if !dry_run {
+                if graphical {
+                    super::setup::offer_updates();
+                } else {
+                    println!("Scheduled updates not checked here; use the normal GNOME session.");
+                }
             }
             return Ok(());
         }
