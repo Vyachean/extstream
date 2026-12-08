@@ -30,6 +30,9 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      source_ci: ${{ steps.resolve.outputs.source_ci }}
+      source_event: ${{ steps.resolve.outputs.source_event }}
     steps:
       - name: Require dispatch on main
         env:
@@ -45,6 +48,7 @@ jobs:
       - name: Validate planning rules
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Resolve next version without mutation
+        id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           BUMP: ${{ inputs.bump }}
@@ -58,6 +62,7 @@ jobs:
           ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE&branch=main&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0] | [.id,.event] | @tsv')
           read -r run_id event <<< "$ci_run"
           python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --run-id "$run_id" --event "$event"
+          printf 'source_ci=%s\nsource_event=%s\n' "$run_id" "$event" >> "$GITHUB_OUTPUT"
           git ls-remote --tags --refs origin 'refs/tags/v*' > "$RUNNER_TEMP/release-tags"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/release-pages.json"
           python3 scripts/release_plan.py --source "$SOURCE" --main "$main" --bump "$BUMP" \
@@ -116,9 +121,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE: ${{ github.sha }}
           BUMP: ${{ inputs.bump }}
+          SOURCE_CI: ${{ needs.plan.outputs.source_ci }}
+          SOURCE_EVENT: ${{ needs.plan.outputs.source_event }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python3 scripts/release_orchestrate.py --source "$SOURCE" --bump "$BUMP"
+          python3 scripts/release_orchestrate.py --source "$SOURCE" --bump "$BUMP" \
+            --source-ci "$SOURCE_CI" --source-event "$SOURCE_EVENT"
       - name: Report failure and recovery
         if: failure()
         run: |
