@@ -577,19 +577,45 @@ impl Checker {
         Ok((verified, bytes))
     }
 
-    /// Reserve the complete remaining delivery request budget before staging.
-    /// The per-request quota guard remains authoritative as responses arrive.
-    pub fn require_delivery_budget(&self) -> Result<(), DiscoveryError> {
-        // Old pin 3 + verified download 5 + old and target pin rechecks 6.
-        const REQUIRED: u32 = 14;
-        if self.budget < REQUIRED {
+    /// Check a known remaining request cost before expensive or durable
+    /// phases. The per-request guard remains authoritative as responses arrive.
+    pub fn require_requests(&self, required: u32) -> Result<(), DiscoveryError> {
+        if self.budget < required {
             return Err(DiscoveryError::BudgetExhausted);
         }
         if self
             .remaining
-            .is_some_and(|left| left < self.reserve + REQUIRED)
+            .is_some_and(|left| left < self.reserve.saturating_add(required))
         {
             return Err(DiscoveryError::RateLimited);
+        }
+        Ok(())
+    }
+
+    /// Old pin 3 + verified download 5 + old and target pin rechecks 6.
+    pub fn require_delivery_budget(&self) -> Result<(), DiscoveryError> {
+        self.require_requests(14)
+    }
+
+    /// Verify a selected asset and discover its UUID without registering it.
+    pub fn download_release(
+        &mut self,
+        repository: &RepositoryIdentity,
+        asset: AssetIdentity,
+        major: u32,
+    ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
+        self.require_requests(5)?;
+        retrieve_with_checker(self, repository, asset, None, major)
+    }
+
+    /// Recheck exactly the approved pin and displayed notes after consent.
+    pub fn recheck_registered(
+        &mut self,
+        source: &Source,
+        approved_notes: Option<&str>,
+    ) -> Result<(), DiscoveryError> {
+        if self.recheck_pin(source)?.as_deref() != approved_notes {
+            return Err(DiscoveryError::Invalid("Approved release notes changed"));
         }
         Ok(())
     }
@@ -829,7 +855,7 @@ pub fn download_release(
     asset: AssetIdentity,
     gnome_major: u32,
 ) -> Result<(VerifiedRelease, Vec<u8>), DiscoveryError> {
-    retrieve_release(repository, asset, None, gnome_major)
+    Checker::new().download_release(repository, asset, gnome_major)
 }
 
 pub struct VerifiedRelease {
@@ -853,10 +879,7 @@ pub fn recheck_registered(
     source: &Source,
     approved_notes: Option<&str>,
 ) -> Result<(), DiscoveryError> {
-    if recheck_registered_identity(source)?.as_deref() != approved_notes {
-        return Err(DiscoveryError::Invalid("Approved release notes changed"));
-    }
-    Ok(())
+    Checker::new().recheck_registered(source, approved_notes)
 }
 
 /// Revalidate an already approved journal pin before a not-applied recovery.
@@ -1070,6 +1093,29 @@ fn download_with_quota(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn install_preflight_checks_remaining_phase_cost_without_dispatch() {
+        let mut checker = Checker::new();
+        for remaining in 0..=14 {
+            checker.remaining = Some(remaining);
+            for required in [3, 5, 6, 14] {
+                assert_eq!(
+                    checker.require_requests(required).is_ok(),
+                    remaining >= required
+                );
+            }
+        }
+        assert_eq!(checker.budget, CHECK_REQUEST_BUDGET);
+        checker.remaining = None;
+        checker.budget = 4;
+        assert!(checker.require_requests(3).is_ok());
+        assert!(matches!(
+            checker.require_requests(5),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+        assert_eq!(checker.budget, 4);
+    }
 
     #[test]
     fn delivery_budget_keeps_shared_quota_reserve() {

@@ -154,9 +154,10 @@ type DiscoveredSource = (Source, github::VerifiedRelease, Vec<u8>);
 pub(super) fn discover_source(
     url: &OsStr,
     major: u32,
+    checker: &mut github::Checker,
 ) -> Result<Option<DiscoveredSource>, Box<dyn std::error::Error>> {
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
-    let (repository, release) = github::discover(&url)?;
+    let (repository, release) = checker.discover(&url)?;
     println!(
         "Source: {} (repository {}, owner {})",
         repository.url, repository.repository_id, repository.owner_id
@@ -194,7 +195,7 @@ pub(super) fn discover_source(
     let asset = selected
         .identity(release.id)
         .ok_or("Selected ZIP has no published SHA-256")?;
-    let (verified, bytes) = github::download_release(&repository, asset, major)?;
+    let (verified, bytes) = checker.download_release(&repository, asset, major)?;
     let info = &verified.package;
     require_catalog_absence(&info.uuid)?;
     println!("Verified release: {:?}", verified.release_tag);
@@ -224,7 +225,8 @@ pub(super) fn add_source(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let writer = Registry::open_default_write()?;
     let major = registration_major(major)?;
-    let Some((source, _, _)) = discover_source(url, major)? else {
+    let mut checker = github::Checker::new();
+    let Some((source, _, _)) = discover_source(url, major, &mut checker)? else {
         return Ok(());
     };
     if !prompt("Trust this source and register it for tracking? [y/N] ")?.eq_ignore_ascii_case("y")
@@ -232,7 +234,8 @@ pub(super) fn add_source(
         println!("Cancelled; no source registered.");
         return Ok(());
     }
-    github::recheck_registered_identity(&source)?;
+    checker.require_requests(3)?;
+    checker.recheck_pin(&source)?;
     require_catalog_absence(&source.uuid)?;
     writer.recheck_tracking_directory()?;
     writer.add(source)?;

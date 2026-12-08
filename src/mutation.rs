@@ -64,14 +64,16 @@ pub(super) fn install_source(
         return Err("Installed files conflict with requested operation; inspect doctor".into());
     }
     check_operation_ownership(&paths, &uuid, dry_run, false)?;
+    let mut checker = github::Checker::new();
     let target = if update {
-        github::recheck_registered_identity(&source)?;
-        let (repository, release) = github::discover(&source.repository.url)?;
+        checker.recheck_pin(&source)?;
+        let (repository, release) = checker.discover(&source.repository.url)?;
         github::update_target(&source, &repository, &release)?
     } else {
         source.clone()
     };
-    let (verified, bytes) = github::download_registered(&target, major)?;
+    checker.require_requests(5)?;
+    let (verified, bytes) = checker.download_pin(&target, major)?;
     println!("Source: {}", target.repository.url);
     println!("Accepted baseline: {:?}", source.release_tag);
     println!("Verified candidate: {:?}", verified.release_tag);
@@ -101,12 +103,12 @@ pub(super) fn install_source(
     }
     apply_verified(
         &registry,
-        &source,
-        &target,
+        (&source, &target),
         (&verified, &bytes),
         &layout,
         major,
         false,
+        &mut checker,
     )
 }
 
@@ -114,13 +116,14 @@ pub(super) fn install_source(
 /// deliberately restricted to an absent UUID, never a replacement.
 fn apply_verified(
     registry: &Registry,
-    source: &Source,
-    target: &Source,
+    pins: (&Source, &Source),
     package: (&github::VerifiedRelease, &[u8]),
     layout: &gnome::InstallationLayout,
     major: u32,
     graphical: bool,
+    checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (source, target) = pins;
     let (verified, bytes) = package;
     let uuid = &source.uuid;
     registry.check_mutation_layout(layout)?;
@@ -129,10 +132,11 @@ fn apply_verified(
     ensure_current(registry, &guard, source)?;
     layout.check_workspace(uuid)?;
     require_empty_staging(&layout.staging(uuid))?;
+    checker.require_requests(if source == target { 3 } else { 6 })?;
     if source != target {
-        github::recheck_registered_identity(source)?;
+        checker.recheck_pin(source)?;
     }
-    github::recheck_registered(target, verified.notes.as_deref())?;
+    checker.recheck_registered(target, verified.notes.as_deref())?;
     if graphical {
         authorize_fresh(uuid, layout, major)?;
     } else {
@@ -239,7 +243,10 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     if registry.pending_intent()?.is_some() {
         return Err("Pending transaction; inspect recover --dry-run".into());
     }
-    let Some((proposed, verified, bytes)) = super::tracking::discover_source(url, major)? else {
+    let mut checker = github::Checker::new();
+    let Some((proposed, verified, bytes)) =
+        super::tracking::discover_source(url, major, &mut checker)?
+    else {
         return Ok(());
     };
     let current = registry
@@ -301,7 +308,8 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
                 println!("Cancelled; no source or extension files changed.");
                 return Ok(());
             }
-            github::recheck_registered(source, verified.notes.as_deref())?;
+            checker.require_requests(3)?;
+            checker.recheck_registered(source, verified.notes.as_deref())?;
             if gnome::graphical_major()? != major || gnome::adoption_snapshot(uuid)? != identity {
                 return Err("GNOME session or installed snapshot changed; review again".into());
             }
@@ -352,7 +360,11 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             return Ok(());
         }
     };
-    github::recheck_registered(source, verified.notes.as_deref())?;
+    // Registration and locked application have distinct trust boundaries.
+    // Stop before registration if the known quota cannot cover both.
+    checker.require_requests(6)?;
+    checker.recheck_registered(source, verified.notes.as_deref())?;
+    checker.require_requests(3)?;
     if graphical {
         authorize_fresh(uuid, &layout, major)?;
     } else {
@@ -367,12 +379,12 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     }
     apply_verified(
         &registry,
-        source,
-        source,
+        (source, source),
         (&verified, &bytes),
         &layout,
         major,
         graphical,
+        &mut checker,
     )?;
     let installed = registry
         .list()?
