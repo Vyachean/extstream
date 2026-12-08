@@ -94,12 +94,14 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
                 match observation {
                     Ok(extstream::delivery::DeliveryStatus::Prepared) => {
                         println!(
-                            "Native delivery: prepared; run extstream update {uuid} to review and resume."
+                            "Native delivery: prepared; preview extstream update {uuid} --dry-run before approving resumption."
                         );
                         incomplete = true;
                     }
                     Ok(extstream::delivery::DeliveryStatus::Pending) => {
-                        println!("Native delivery: pending GNOME startup.");
+                        println!(
+                            "Native delivery: pending GNOME startup. Log out and back in normally to apply."
+                        );
                     }
                     Ok(extstream::delivery::DeliveryStatus::Applied) => {
                         println!(
@@ -199,7 +201,19 @@ pub(super) fn doctor(uuid: Option<&OsStr>) -> Result<(), Box<dyn std::error::Err
                     .find(|source| source.uuid == uuid)
                     .and_then(|source| source.installed.as_ref());
                 match gnome::installed_status(&paths.user, &uuid, recorded) {
-                    Ok(status) => println!("Installed identity: {status}"),
+                    Ok(status) => {
+                        println!("Installed identity: {status}");
+                        if matches!(
+                            status,
+                            gnome::InstalledStatus::Changed
+                                | gnome::InstalledStatus::MissingRecorded
+                                | gnome::InstalledStatus::PathMismatch
+                        ) {
+                            println!(
+                                "  Preserve local files and recorded state; resolve the discrepancy before updating."
+                            );
+                        }
+                    }
                     Err(error) => {
                         println!("Installed identity: unknown ({error})");
                         incomplete = true;

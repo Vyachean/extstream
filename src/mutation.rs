@@ -259,7 +259,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             let uuid = &existing.uuid;
             if existing.installed.is_some() {
                 return Err(format!(
-                    "{uuid} is already managed with another release. Review with extstream check {uuid}; use extstream update {uuid} --dry-run, then extstream update {uuid} if appropriate."
+                    "{uuid} is already managed with a different release or asset identity. Review with extstream check {uuid}; use extstream update {uuid} --dry-run, then extstream update {uuid} if appropriate."
                 )
                 .into());
             }

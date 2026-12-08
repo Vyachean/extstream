@@ -284,8 +284,8 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
         (units.join(SERVICE), service.as_bytes()),
         (units.join(TIMER), timer.as_bytes()),
     ];
-    // Migrate only the exact v1.0 example, using the stable executable
-    // already established above. Retain custom files and drop-ins.
+    // Recognize only exact frozen predecessor templates. Retain custom
+    // files and drop-ins; use the stable executable established above.
     let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
     let service_path = units.join(SERVICE);
     let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
@@ -373,6 +373,13 @@ mod tests {
         assert!(install_file(&file, new, Some(old)).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"custom user service");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let handler = root.join("handler.js");
+        install_file(&handler, PREVIOUS_HANDLER.as_bytes(), None).unwrap();
+        install_file(&handler, HANDLER.as_bytes(), Some(PREVIOUS_HANDLER.as_bytes())).unwrap();
+        assert_eq!(fs::read(&handler).unwrap(), HANDLER.as_bytes());
+        fs::write(&handler, b"custom handler").unwrap();
+        assert!(install_file(&handler, HANDLER.as_bytes(), Some(PREVIOUS_HANDLER.as_bytes())).is_err());
+        assert_eq!(fs::read(&handler).unwrap(), b"custom handler");
     }
 
     #[test]
