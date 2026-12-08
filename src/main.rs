@@ -461,6 +461,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quota_deadline_is_distinct_from_other_failures() {
+        let limited = github::DiscoveryError::RateLimited {
+            retry_at: Some(1234),
+        };
+        assert_eq!(limited.retry_deadline(), Some(1234));
+        let insufficient = github::DiscoveryError::InsufficientQuota {
+            remaining: 2,
+            required: 3,
+            retry_at: None,
+        };
+        assert_eq!(insufficient.retry_deadline(), None);
+        assert_eq!(
+            github::DiscoveryError::BudgetExhausted.retry_deadline(),
+            None
+        );
+        assert_eq!(github::DiscoveryError::Http(403).retry_deadline(), None);
+    }
+
+    #[test]
+    fn deadline_display_includes_timezone_or_explicit_fallback() {
+        let displayed = local_deadline(1_800_000_000);
+        if displayed.ends_with(" (local time)") {
+            let value = displayed.strip_suffix(" (local time)").unwrap();
+            assert_eq!(value.len(), 25);
+            assert!(matches!(value.as_bytes()[20], b'+' | b'-'));
+        } else {
+            assert_eq!(
+                displayed,
+                "Unix timestamp 1800000000 (local time unavailable)"
+            );
+        }
+    }
+
+    #[test]
     fn format_installed_identity_distinguishes_adopted_and_verified_trees() {
         let mut identity = extstream::state::InstalledIdentity {
             path: "/home/test/extension".into(),
