@@ -1,0 +1,105 @@
+"""Exercise recovery without GitHub writes or production release fixtures."""
+import unittest
+from unittest.mock import ANY, Mock, patch
+
+import release_orchestrate as release
+from test_release_orchestrate import (
+    SOURCE, MERGED, HEAD, FINAL, FORMULA_HEAD, VERSION_BRANCH, FORMULA_BRANCH,
+)
+from test_release_plan import MANIFEST, LOCK, TAP, TAGS, published, plan
+
+
+class RecoveryPlanTest(unittest.TestCase):
+    def test_original_version_is_never_incremented_twice(self):
+        candidate = dict(published(), tag_name="v1.1.1")
+        candidate["assets"] = [
+            dict(asset, name=asset["name"].replace("1.1.0", "1.1.1"))
+            for asset in candidate["assets"]
+        ]
+        tags = TAGS + f"{MERGED}\trefs/tags/v1.1.1\n"
+        approved = plan()
+        trees = {"Cargo.toml": MANIFEST, "Cargo.lock": LOCK, release.FORMULA: TAP}
+        with patch.object(release, "tree_text", side_effect=lambda sha, path: trees[path]), \
+             patch.object(release, "git"), patch.object(release, "remote_release_state") as snapshot:
+            snapshot.return_value = TAGS, [published()]
+            self.assertEqual(release.recovery_plan(SOURCE, "patch", approved), (approved, None))
+            snapshot.return_value = tags, [published(), candidate]
+            self.assertEqual(release.recovery_plan(SOURCE, "patch", approved), (approved, MERGED))
+            for invalid in (
+                (tags, [published()]),
+                (TAGS, [published(), candidate]),
+                (tags, [published(), dict(candidate, draft=True)]),
+                (tags, [published(), dict(candidate, prerelease=True)]),
+                (tags, [published(), dict(candidate, assets=candidate["assets"][:-1])]),
+                (tags, [published(), candidate, candidate]),
+                (tags + f"{FINAL}\trefs/tags/v1.2.0\n", [published(), candidate]),
+            ):
+                snapshot.return_value = invalid
+                with self.subTest(snapshot=invalid), self.assertRaises(ValueError):
+                    release.recovery_plan(SOURCE, "patch", approved)
+            snapshot.return_value = tags, [published(), candidate]
+            with self.assertRaises(ValueError):
+                release.recovery_plan(SOURCE, "patch", dict(approved, version="1.1.2"))
+
+
+class ResumeTest(unittest.TestCase):
+    def run_resume(self, published_sha, version_merged=True, formula_merged=False,
+                   stale=False, active=False, denied=False):
+        approved = plan()
+        version_pr = {"merged_at": "earlier"} if version_merged else None
+        formula_pr = {"merged_at": "earlier"} if formula_merged else None
+        expected = {release.FORMULA: "verified formula"}
+        mocks = dict(
+            check=Mock(), fetch_branch=Mock(), recovery_plan=Mock(return_value=(approved, published_sha)),
+            get_pr=Mock(side_effect=lambda branch: version_pr if branch == VERSION_BRANCH else formula_pr),
+            merged_revision=Mock(side_effect=lambda pr, branch, base, verify: MERGED if branch == VERSION_BRANCH else FINAL),
+            require_prior_pr_checks=Mock(),
+            recover_open_pr=Mock(side_effect=lambda branch, *args: HEAD if branch == VERSION_BRANCH else FORMULA_HEAD),
+            dispatch=Mock(return_value=101),
+            merge_checked=Mock(side_effect=ValueError("permission denied") if denied else
+                               lambda branch, *args: MERGED if branch == VERSION_BRANCH else FINAL),
+            require_main=Mock(side_effect=ValueError("stale main") if stale else None),
+            completed_runs=Mock(side_effect=ValueError("active native run") if active else None),
+            publish_candidate=Mock(), require_prior_publication=Mock(),
+            published_formula=Mock(return_value=expected),
+        )
+        with patch.multiple(release, **mocks):
+            if stale or active or denied or (published_sha not in (None, MERGED)) or (published_sha and not version_merged):
+                with self.assertRaises(ValueError):
+                    release.resume(SOURCE, "patch", approved, 99, "push")
+            else:
+                release.resume(SOURCE, "patch", approved, 99, "push")
+        return mocks
+
+    def test_resume_before_and_after_version_merge(self):
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                mocks = self.run_resume(None, version_merged=merged)
+                mocks["publish_candidate"].assert_called_once_with(MERGED, plan())
+                mocks["require_prior_publication"].assert_not_called()
+                mocks["recover_open_pr"].assert_any_call(FORMULA_BRANCH, MERGED, ANY, ANY)
+                self.assertEqual(mocks["dispatch"].call_args.args, ("ci.yml", "main", FINAL))
+
+    def test_published_release_is_not_published_again(self):
+        for merged in (False, True):
+            with self.subTest(formula_merged=merged):
+                mocks = self.run_resume(MERGED, formula_merged=merged)
+                mocks["publish_candidate"].assert_not_called()
+                mocks["require_prior_publication"].assert_called_once_with(MERGED)
+                if merged:
+                    mocks["recover_open_pr"].assert_not_called()
+                    mocks["merge_checked"].assert_not_called()
+                self.assertEqual(mocks["dispatch"].call_args.args, ("ci.yml", "main", FINAL))
+
+    def test_stop_on_foreign_tag_missing_merge_stale_main_active_run_or_denied_merge(self):
+        for kwargs in (
+            {"published_sha": FINAL},
+            {"published_sha": MERGED, "version_merged": False},
+            {"published_sha": None, "stale": True},
+            {"published_sha": None, "active": True},
+            {"published_sha": None, "version_merged": False, "denied": True},
+        ):
+            with self.subTest(kwargs=kwargs):
+                mocks = self.run_resume(**kwargs)
+                mocks["publish_candidate"].assert_not_called()
+                mocks["published_formula"].assert_not_called()
