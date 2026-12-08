@@ -78,6 +78,7 @@ class OrchestrateTest(unittest.TestCase):
         ])
         self.assertEqual(events[4][3], {
             "publish": True, "version": "1.1.1", "commit": MERGED, "ci_run": "101",
+            "previous_tag": "v1.1.0", "previous_commit": "f" * 40,
         })
         self.assertEqual(events[4][4], {"publication": True})
         self.assertEqual(events[6][4], {"published_formula": True})
