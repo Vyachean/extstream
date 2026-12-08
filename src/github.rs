@@ -1486,6 +1486,81 @@ mod tests {
     }
 
     #[test]
+    fn scripted_install_budget_stops_before_archive_or_preserves_final_recheck() {
+        let (source, release, bytes) = fixture_package();
+        for remaining in [0, 1, 2, 3, 7, 8, 13, 14] {
+            let mut steps = discovery_steps(&release);
+            steps[2]
+                .headers
+                .push(("x-ratelimit-remaining", remaining.to_string()));
+            if remaining >= 8 {
+                steps.extend(retrieval_steps(&release, &bytes));
+                steps.extend(pin_steps(&release));
+            }
+            let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+            let (repository, latest) = checker.discover(&source.repository.url).unwrap();
+            if remaining < 8 {
+                assert!(matches!(
+                    checker.require_requests(8),
+                    Err(DiscoveryError::InsufficientQuota {
+                        remaining: observed,
+                        required: 8,
+                        ..
+                    }) if observed == remaining
+                ));
+                assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 3);
+            } else {
+                checker.require_requests(8).unwrap();
+                let asset = latest.assets[0].identity(latest.id).unwrap();
+                let (verified, _) = checker.download_release(&repository, asset, 51).unwrap();
+                checker
+                    .recheck_registered(&source, verified.notes.as_deref())
+                    .unwrap();
+                assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 11);
+                assert_eq!(checker.quota.remaining, Some(remaining - 8));
+            }
+            assert!(queue.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn scripted_cdn_failure_does_not_set_api_quota_deadline() {
+        let (source, release, bytes) = fixture_package();
+        let mut steps = retrieval_steps(&release, &bytes);
+        steps.truncate(4);
+        steps[0]
+            .headers
+            .push(("x-ratelimit-remaining", "20".into()));
+        steps[3].code = 429;
+        steps[3].headers.push(("retry-after", "60".into()));
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        assert!(matches!(
+            checker.download_pin(&source, 51),
+            Err(DiscoveryError::Http(429))
+        ));
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 3);
+        assert_eq!(checker.quota.remaining, Some(18));
+        assert_eq!(checker.retry_at(), None);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scripted_latest_release_404_is_not_repository_or_pin_absence() {
+        let (source, _, _) = fixture_package();
+        let steps = vec![
+            api_step("", 200, fixture_repo()),
+            api_step("/releases/latest", 404, Vec::new()),
+        ];
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        assert!(matches!(
+            checker.discover(&source.repository.url),
+            Err(DiscoveryError::LatestReleaseUnavailable)
+        ));
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 2);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn install_preflight_checks_remaining_phase_cost_without_dispatch() {
         let mut checker = Checker::new();
         for remaining in 0..=14 {
