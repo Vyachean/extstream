@@ -253,6 +253,30 @@ fn update_one(
     )
 }
 
+/// Repeated URL installation is a guided operation, not an implicit
+/// manual update authorization. Keep the ordinary native delivery path and
+/// require an explicit decision even for a verified newer release.
+pub(super) fn guided_candidate(
+    registry: &Registry,
+    source: &Source,
+    target: Source,
+    major: u32,
+    dry_run: bool,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    deliver_candidate(
+        registry,
+        source,
+        target,
+        major,
+        Approval::Manual {
+            dry_run,
+            routine: false,
+        },
+        checker,
+    )
+}
+
 /// The scheduled path receives the exact latest candidate observed by the
 /// bounded Checker. It cannot restore an adopted or rolled-back baseline.
 pub(super) fn automatic_candidate(

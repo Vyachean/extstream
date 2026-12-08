@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use extstream::source::ExtensionUuid;
+use extstream::source::{ExtensionUuid, RepositoryUrl};
 use extstream::state::{Registry, RegistryTransaction, Source};
 use extstream::transaction::{self, Intent, Recovery};
 use extstream::{github, gnome};
@@ -229,21 +229,108 @@ fn authorize_fresh(
 /// One URL, one explicit approval. New local files can be placed safely
 /// during Wayland without forcing a logout; Shell owns later recognition.
 pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let requested: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
+    println!("Install from {requested}");
+    let registry = if dry_run {
+        Registry::open_default()?
+    } else {
+        Registry::open_default_write()?
+    };
+    let snapshot = registry.snapshot()?;
+    let matching: Vec<_> = snapshot
+        .sources()
+        .iter()
+        .filter(|source| source.repository.url == requested)
+        .collect();
+    for source in &matching {
+        println!(
+            "{}: {}; accepted release {:?}; update mode: {}. Remote status not yet checked.",
+            source.uuid,
+            if source.installed.is_some() {
+                "recorded installation"
+            } else {
+                "registered only"
+            },
+            source.release_tag,
+            if snapshot.automatic_updates(&source.uuid) {
+                "auto"
+            } else {
+                "notify"
+            }
+        );
+        if let Some(record) = snapshot.pending_delivery(&source.uuid) {
+            println!(
+                "  Recorded delivery: {:?}; installation not yet confirmed.",
+                record.target.release_tag
+            );
+        }
+    }
+    if registry.pending_intent()?.is_some() {
+        return Err("Pending transaction; inspect recover --dry-run".into());
+    }
+    // A URL may track more than one distinct extension. Never choose one
+    // of several recorded UUIDs implicitly.
+    if let [source] = matching.as_slice()
+        && let Some(record) = registry.pending_delivery(&source.uuid)?
+    {
+        return super::update::report_pending(&registry, &record, dry_run);
+    }
     let graphical = gnome::shell_version().is_ok();
     let major = if graphical {
         gnome::graphical_major()?
     } else {
         gnome::offline_major()?
     };
-    let registry = if dry_run {
-        Registry::open_default()?
-    } else {
-        Registry::open_default_write()?
-    };
-    if registry.pending_intent()?.is_some() {
-        return Err("Pending transaction; inspect recover --dry-run".into());
-    }
     let mut checker = github::Checker::new();
+    if let [source] = matching.as_slice()
+        && source.installed.is_some()
+    {
+        let uuid = &source.uuid;
+        let paths = gnome::ExtensionPaths::resolve(uuid)?;
+        let layout = paths.installation_layout(uuid)?;
+        layout.check_workspace(uuid)?;
+        if gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())?
+            != gnome::InstalledStatus::Matches
+        {
+            return Err("Installed files differ from the record; inspect extstream doctor".into());
+        }
+        // Discover metadata only. For an unchanged verified installation,
+        // the recorded fingerprint and exact release identity suffice to
+        // report status; a fresh archive is not needed for a no-op.
+        let (repository, release) = checker.discover(&requested)?;
+        let status = github::classify_check(source, &repository, &release);
+        if status == github::CheckStatus::Unchanged && source.has_verified_baseline() {
+            if gnome::catalog_status(uuid)? == gnome::CatalogStatus::Listed {
+                return Err("UUID is listed in the official GNOME catalog; use the official update mechanism".into());
+            }
+            println!("Already managed: {uuid}. Recorded verified release is current.");
+            if graphical
+                && !dry_run
+                && let Err(error) = super::setup::configure(super::setup::SetupMode::Install)
+            {
+                eprintln!("Update scheduling is not configured: {error}");
+                eprintln!("Run extstream setup to complete scheduling after resolving the issue.");
+            }
+            return Ok(());
+        }
+        if graphical {
+            let target = github::update_target(source, &repository, &release).map_err(|error| {
+                format!("{uuid}: {status}; {error}. Inspect extstream check {uuid}.")
+            })?;
+            return super::update::guided_candidate(
+                &registry,
+                source,
+                target,
+                major,
+                dry_run,
+                &mut checker,
+            );
+        }
+        return Err(format!(
+            "{uuid}: {status}; review extstream update {uuid} --dry-run in the supported GNOME session."
+        )
+        .into());
+    }
     let Some((proposed, verified, bytes)) =
         super::tracking::discover_source(url, major, &mut checker)?
     else {

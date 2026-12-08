@@ -439,6 +439,7 @@ struct Quota {
     remaining: Option<u32>,
     reset_at: Option<u64>,
     retry_at: Option<u64>,
+    retry_code: Option<u16>,
     insufficient: bool,
 }
 
@@ -451,6 +452,7 @@ impl Quota {
         }
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
+            self.retry_code = None;
         }
     }
 
@@ -464,16 +466,23 @@ impl Quota {
         if let Some(reset) = valid_deadline(number(headers, "x-ratelimit-reset"), now) {
             self.reset_at = Some(reset);
         }
-        if matches!(code, 403 | 429 | 500..=599) {
-            self.retry_at = self.retry_at.max(retry_after(headers, now));
+        if matches!(code, 403 | 429 | 500..=599)
+            && let Some(at) = retry_after(headers, now)
+            && self.retry_at.is_none_or(|old| at >= old)
+        {
+            self.retry_at = Some(at);
+            self.retry_code = Some(code);
         }
     }
 
     fn require(&mut self, required: u32, now: u64) -> Result<(), DiscoveryError> {
         self.expire(now);
         if self.retry_at.is_some() {
-            return Err(DiscoveryError::RateLimited {
-                retry_at: self.retry_at,
+            return Err(match self.retry_code {
+                Some(code @ 500..=599) => DiscoveryError::Http(code),
+                _ => DiscoveryError::RateLimited {
+                    retry_at: self.retry_at,
+                },
             });
         }
         if let Some(remaining) = self.remaining.filter(|left| *left < required) {
@@ -1419,10 +1428,17 @@ mod tests {
             Err(DiscoveryError::RateLimited { retry_at: Some(6000) })
         ));
         assert!(quota.require(1, 6000).is_ok());
+        quota.observe(&headers, 503, 6000);
+        assert!(matches!(
+            quota.require(1, 6000),
+            Err(DiscoveryError::Http(503))
+        ));
+        assert_eq!(quota.deadline(6, 6000), Some(10000));
+        assert!(quota.require(1, 10000).is_ok());
         for invalid in ["invalid", "0", "9999999999999999999"] {
             headers.insert("retry-after", invalid.parse().unwrap());
-            quota.observe(&headers, 429, 6000);
-            assert_eq!(quota.deadline(6, 6000), None);
+            quota.observe(&headers, 429, 10000);
+            assert_eq!(quota.deadline(6, 10000), None);
         }
     }
 

@@ -14,11 +14,10 @@
     }
     historical_snapshot > "$HOME/native-history.sha256"
     sha256sum "$registry" > "$HOME/native-repeat-install.sha256"
-    if live_extstream install "$url" --dry-run > "$HOME/native-repeat-install.log" 2>&1; then
-        echo "Unexpected replacement of an existing historical pin"
-        exit 1
-    fi
-    grep -F "extstream update $local_update --dry-run" "$HOME/native-repeat-install.log"
+    live_extstream install "$url" --dry-run > "$HOME/native-repeat-install.log" 2>&1
+    grep -F 'Dry run; no files or tracking state changed.' "$HOME/native-repeat-install.log"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-repeat-install-cancel.log"
+    grep -F 'Cancelled; no files or tracking state changed.' "$HOME/native-repeat-install-cancel.log"
     sha256sum -c "$HOME/native-repeat-install.sha256"
     sha256sum -c "$HOME/native-history.sha256"
     test ! -e "$queue"
