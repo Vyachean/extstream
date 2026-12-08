@@ -344,15 +344,40 @@ jobs:
             test "$(git ls-remote --refs origin "refs/tags/$PREVIOUS_TAG")" = "$(printf '%s\trefs/tags/%s' "$PREVIOUS_COMMIT" "$PREVIOUS_TAG")"
             release_flags+=(--generate-notes --notes-start-tag "$PREVIOUS_TAG" --fail-on-no-commits)
           fi
-          git tag "$tag" "$SOURCE_SHA"
-          git push origin "refs/tags/$tag"
+          # Refuse a release record even if its tag is absent, including drafts.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/prepublish-releases.json"
+          python3 -c 'import json,sys; sys.path.insert(0,"scripts"); from release import release_record; release_record(json.load(sys.stdin), sys.argv[1], required=False)' "$version" < "$RUNNER_TEMP/prepublish-releases.json"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
+          # Create a new ref through the atomic create-only API; no update or force.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$SOURCE_SHA" >/dev/null
           title="Extstream $version"
           if [[ "$version" == 0.* ]]; then
             release_flags+=(--prerelease)
             title="$title (preview)"
           fi
           gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft "${release_flags[@]}" --title "$title" --notes "Source commit: $SOURCE_SHA. Verify SHA256SUMS before manual installation. See https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/README.md and https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/docs/compatibility.md for tested host prerequisites and limitations. In supported GNOME Wayland sessions, verified updates use native pending delivery after manual or explicit per-source authorization. Legacy offline operations retain their session gates. GNOME owns ingestion; no new native rollback backup or automatic activation."
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/uploaded-releases.json"
+          python3 - "$version" "$RUNNER_TEMP/uploaded-releases.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from release import release_record, validate_uploaded_release
+          version, listing = sys.argv[1:]
+          record = release_record(json.loads(Path(listing).read_text()), version, required=True)
+          validate_uploaded_release(version, record, Path("dist"), draft=True)
+          PY
+          test "$(git ls-remote --refs origin "refs/tags/$tag")" = "$(printf '%s\trefs/tags/%s' "$SOURCE_SHA" "$tag")"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
           gh release edit "$tag" --draft=false
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/published-release.json"
+          python3 - "$version" "$RUNNER_TEMP/published-release.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from release import validate_uploaded_release
+          version, listing = sys.argv[1:]
+          validate_uploaded_release(version, json.loads(Path(listing).read_text()), Path("dist"), draft=False)
+          PY
 
   homebrew:
     needs: [plan, publish]
@@ -384,6 +409,7 @@ jobs:
           cmp "$RUNNER_TEMP/published.rb" dist/extstream.rb
           cmp "$RUNNER_TEMP/published-sums" dist/SHA256SUMS
           ruby -c dist/extstream.rb
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
           existing_pr=$(gh pr list --state all --base main --head "$branch" --json number,state --jq '.[0].state // ""')
           case "$existing_pr" in
             MERGED) echo "Formula PR already merged."; exit 0 ;;
@@ -402,7 +428,7 @@ jobs:
             cp dist/extstream.rb Formula/extstream.rb
             git add Formula/extstream.rb
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "release: Homebrew formula for v$VERSION"
-            git push origin "HEAD:refs/heads/$branch"
+            git push --force-with-lease="refs/heads/$branch:" origin "HEAD:refs/heads/$branch"
           fi
           if [[ -z "$existing_pr" ]]; then
             gh pr create --base main --head "$branch" --title "release: Homebrew formula for v$VERSION" --body "Generated from the exact published archives. Verify both asset hashes and run Homebrew installation/upgrade smoke tests before squash merge. Use the release-specific compatibility and safety documentation; Homebrew upgrades the Extstream binary, not extension files."
