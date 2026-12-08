@@ -740,6 +740,77 @@ PY
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     mv "$installed" "$HOME/native-partial-mode-preserved"
     mv "$XDG_STATE_HOME/extstream" "$HOME/native-partial-mode-state"
+    # A registered-only source is a durable partial outcome. Force a
+    # transport refusal on retry, then install the exact recorded pin
+    # without using latest or granting unattended permission.
+    printf 'y\n' | live_extstream add "$url" 51
+    sha256sum "$registry" > "$HOME/native-registered-only.sha256"
+    offline_install() {
+        env -u EXTSTREAM_GITHUB_TOKEN HTTPS_PROXY=http://127.0.0.1:1 \
+            https_proxy=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 \
+            all_proxy=http://127.0.0.1:1 NO_PROXY= no_proxy= "$HOME/extstream" install "$url" "$@"
+    }
+    if offline_install </dev/null > "$HOME/native-registered-offline.log" 2>&1; then
+        echo "Unexpected installation through a failing proxy"
+        exit 1
+    fi
+    grep -F 'Continue registered release' "$HOME/native-registered-offline.log"
+    grep -F 'registration only (local files not verified)' "$HOME/native-registered-offline.log"
+    grep -F "retry: extstream install $normalized_url" "$HOME/native-registered-offline.log"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$installed"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    cp "$registry" "$HOME/native-registered-only.json"
+    # A conflicting integration must not undo a successful installation
+    # or be overwritten by guided scheduling. No handler is executed.
+    custom_handler="$XDG_DATA_HOME/extstream-notifications/handler.js"
+    mkdir -p "$(dirname "$custom_handler")"
+    test ! -e "$custom_handler"
+    printf '// User-owned conflict fixture\n' > "$custom_handler"
+    sha256sum "$custom_handler" > "$HOME/native-install-custom-handler.sha256"
+    printf 'y\n' | live_extstream install "$url" > "$HOME/native-registered-retry.log" 2>&1
+    grep -F 'Continue registered release' "$HOME/native-registered-retry.log"
+    grep -F 'Installed files and registered source.' "$HOME/native-registered-retry.log"
+    grep -F 'Update mode: notify.' "$HOME/native-registered-retry.log"
+    grep -F 'Update scheduling could not be confirmed' "$HOME/native-registered-retry.log"
+    grep -F 'Inspect extstream status; use extstream setup' "$HOME/native-registered-retry.log"
+    if grep -F 'Periodic updates configured.' "$HOME/native-registered-retry.log"; then
+        echo "Unexpected scheduling success with a custom handler"
+        exit 1
+    fi
+    sha256sum -c "$HOME/native-install-custom-handler.sha256"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    test -f "$installed/extension.js"
+    python3 - "$HOME/native-registered-only.json" "$registry" <<'PY'
+import json, sys
+before, after = (json.load(open(p)) for p in sys.argv[1:])
+old, = before["sources"]
+new, = after["sources"]
+assert old.get("installed") is None
+assert new["installed"]["asset"] == old["accepted_asset"]
+assert {k: v for k, v in new.items() if k != "installed"} == {k: v for k, v in old.items() if k != "installed"}
+assert not after.get("automatic") and not after.get("deliveries")
+PY
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-registered-installed.sha256"
+    if offline_install </dev/null > "$HOME/native-managed-offline.log" 2>&1; then
+        echo "Unexpected successful remote freshness check through failing proxy"
+        exit 1
+    fi
+    grep -F 'recorded installation' "$HOME/native-managed-offline.log"
+    grep -F 'Remote status not yet checked.' "$HOME/native-managed-offline.log"
+    grep -F 'installation recorded (not a live verification)' "$HOME/native-managed-offline.log"
+    sha256sum -c "$HOME/native-registered-installed.sha256"
+    sha256sum -c "$HOME/native-install-custom-handler.sha256"
+    rm "$custom_handler"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-registered-healthy.log"
+    grep -F "Already managed: $local_update" "$HOME/native-registered-healthy.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-registered-healthy.log"
+    sha256sum -c "$HOME/native-registered-installed.sha256"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    mv "$installed" "$HOME/native-registered-retry-preserved"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-registered-retry-state"
+    echo "Registered-pin retry, offline local status and independent scheduling conflict passed"
     echo "one-command graphical URL install and adoption passed"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
