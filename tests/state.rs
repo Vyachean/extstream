@@ -762,21 +762,33 @@ fn informational_candidate_becomes_due_and_actionable_after_verified_install() {
     };
     let mut state = BackgroundState::default();
     let batch = check_batch(std::slice::from_ref(&tracked), None, check);
-    let pending = state.observe(std::slice::from_ref(&tracked), &batch).unwrap();
+    let pending = state
+        .observe(std::slice::from_ref(&tracked), &batch)
+        .unwrap();
     assert_eq!(pending.len(), 1);
     assert!(state.prepare_action(&tracked, &pending[0]).is_err());
     state.acknowledge(&pending);
-    state.record_attempts(std::slice::from_ref(&tracked), &batch, 100, None).unwrap();
+    state
+        .record_attempts(std::slice::from_ref(&tracked), &batch, 100, None)
+        .unwrap();
     let mut state: BackgroundState =
         serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-    assert!(state.due(std::slice::from_ref(&tracked), 101, DEFAULT_INTERVAL_HOURS).unwrap().is_empty());
+    assert!(
+        state
+            .due(std::slice::from_ref(&tracked), 101, DEFAULT_INTERVAL_HOURS)
+            .unwrap()
+            .is_empty()
+    );
     tracked.installed = Some(InstalledIdentity {
         path: "/home/local/extensions/one@example.org".into(),
         fingerprint: Sha256Digest::from_bytes([1; 32]),
         asset: Some(tracked.accepted_asset),
     });
     let sources = [tracked.clone()];
-    assert_eq!(state.due(&sources, 101, DEFAULT_INTERVAL_HOURS).unwrap(), sources);
+    assert_eq!(
+        state.due(&sources, 101, DEFAULT_INTERVAL_HOURS).unwrap(),
+        sources
+    );
     let batch = check_batch(&sources, None, check);
     let pending = state.observe(&sources, &batch).unwrap();
     assert_eq!(pending.len(), 1);
@@ -785,7 +797,12 @@ fn informational_candidate_becomes_due_and_actionable_after_verified_install() {
     state.acknowledge(&pending);
     state.record_attempts(&sources, &batch, 101, None).unwrap();
     assert!(state.observe(&sources, &batch).unwrap().is_empty());
-    assert!(state.due(&sources, 102, DEFAULT_INTERVAL_HOURS).unwrap().is_empty());
+    assert!(
+        state
+            .due(&sources, 102, DEFAULT_INTERVAL_HOURS)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

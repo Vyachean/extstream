@@ -302,7 +302,9 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
                 } else {
                     None
                 };
-                if !previous.is_some_and(|previous| inspect(path, previous).is_ok_and(|known| known)) {
+                if !previous
+                    .is_some_and(|previous| inspect(path, previous).is_ok_and(|known| known))
+                {
                     return Err(error);
                 }
                 changed = true;

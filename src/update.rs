@@ -75,9 +75,13 @@ pub(super) fn report_pending(
         }
         DeliveryStatus::Conflict => {
             let guidance = if delivery::can_abandon(&layout, record).unwrap_or(false) {
-                format!("Native delivery conflict; exact old tree preserved. In a local offline console, extstream recover-delivery {uuid} --abort can clear the unapplied record.")
+                format!(
+                    "Native delivery conflict; exact old tree preserved. In a local offline console, extstream recover-delivery {uuid} --abort can clear the unapplied record."
+                )
             } else {
-                format!("Native delivery conflict; preserve all installed, pending and staged files. Inspect extstream doctor {uuid}. Automatic recovery is not safe.")
+                format!(
+                    "Native delivery conflict; preserve all installed, pending and staged files. Inspect extstream doctor {uuid}. Automatic recovery is not safe."
+                )
             };
             return Err(guidance.into());
         }
