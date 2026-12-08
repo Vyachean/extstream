@@ -306,7 +306,7 @@ jobs:
             exit 1
           fi
           cat "$XDG_STATE_HOME/offline.log"
-          grep -F 'GitHub request failed (network or TLS error)' "$XDG_STATE_HOME/offline.log"
+          grep -Ex 'GitHub request failed \(network or HTTP transport error\)|GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub' "$XDG_STATE_HOME/offline.log"
           target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
           printf 'n\n' | target/debug/extstream import "$XDG_STATE_HOME/sources.json" 51
           target/debug/extstream export | cmp "$XDG_STATE_HOME/empty.json" -
