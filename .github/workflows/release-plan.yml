@@ -3,6 +3,16 @@ name: Release
 # Planning is read-only. Only explicit publication on main grants the
 # orchestration job the standard repository-scoped write permissions.
 on:
+  # Test changes to the orchestration itself on trusted main without
+  # publishing anything. Bot version/formula merges do not touch this file.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-plan.yml'
+      - 'scripts/release_gate.py'
+      - 'scripts/release_orchestrate.py'
+      - 'scripts/release_plan.py'
+      - 'scripts/release_bump.py'
   workflow_dispatch:
     inputs:
       bump:
@@ -29,13 +39,13 @@ concurrency:
 jobs:
   plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 40
     outputs:
       source_ci: ${{ steps.resolve.outputs.source_ci }}
       source_event: ${{ steps.resolve.outputs.source_event }}
       approved_plan: ${{ steps.resolve.outputs.approved_plan }}
     steps:
-      - name: Require dispatch on main
+      - name: Require trusted main revision
         env:
           SOURCE: ${{ github.sha }}
         run: |
@@ -52,7 +62,7 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          BUMP: ${{ inputs.bump }}
+          BUMP: ${{ inputs.bump || 'patch' }}
           SOURCE: ${{ github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE"
@@ -60,9 +70,17 @@ jobs:
           test "$main" = "$SOURCE"
           # A prior release bot merge may have suppressed push CI. Use only
           # an exact successful main push or explicit dispatch, never a PR.
-          ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE&branch=main&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0] | [.id,.event] | @tsv')
+          # CI creation and this push-triggered rehearsal can race. Wait
+          # briefly for the exact push run to appear, then for its full result.
+          ci_run=
+          for attempt in $(seq 1 20); do
+            ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE&branch=main&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0] | if . then [.id,.event] | @tsv else "" end')
+            [[ -n "$ci_run" ]] && break
+            sleep 3
+          done
           read -r run_id event <<< "$ci_run"
-          python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --run-id "$run_id" --event "$event"
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+          python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --run-id "$run_id" --event "$event" --wait
           printf 'source_ci=%s\nsource_event=%s\n' "$run_id" "$event" >> "$GITHUB_OUTPUT"
           git ls-remote --tags --refs origin 'refs/tags/v*' > "$RUNNER_TEMP/release-tags"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/release-pages.json"
@@ -106,7 +124,7 @@ jobs:
 
   rehearse-dispatch:
     needs: plan
-    if: "!inputs.publish && github.ref == 'refs/heads/main'"
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || !inputs.publish)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     permissions:
@@ -131,7 +149,7 @@ jobs:
 
   release:
     needs: plan
-    if: inputs.publish && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
