@@ -544,23 +544,21 @@ pub(super) fn update_sources(
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut failed = 0;
     let mut checker = github::Checker::manual_updates(sources.len());
-    for source in &sources {
+    for (index, source) in sources.iter().enumerate() {
         if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
-            eprintln!("{}: {error}", source.uuid);
-            eprintln!(
-                "Inspect extstream doctor {} before retrying; preserve pending or staged files.",
-                source.uuid
-            );
+            eprintln!("Update failed for {}: {error}", source.uuid);
+            report_update_outcome(&registry, source);
             failed += 1;
             if error
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
             {
                 eprintln!(
-                    "Remaining sources were not attempted; retry {} separately or retry the batch later.",
-                    source.uuid
+                    "Attempted: {}; failed: {failed}; not attempted: {}. Earlier successful operations are not rolled back.",
+                    index + 1,
+                    sources.len() - index - 1
                 );
-                return Err("Update stopped due to GitHub or network error; retry later".into());
+                return Err("Update stopped; inspect the reported cause before retrying".into());
             }
         }
     }
@@ -568,4 +566,32 @@ pub(super) fn update_sources(
         return Err("Some updates could not be delivered; inspect the reported errors".into());
     }
     Ok(())
+}
+
+// Re-observe durable records, without reconciling or claiming a package
+// is installed merely because a delivery was recorded.
+fn report_update_outcome(registry: &Registry, source: &Source) {
+    let uuid = &source.uuid;
+    if let (Ok(snapshot), Ok(intent)) = (registry.snapshot(), registry.pending_intent()) {
+        if intent.is_some() {
+            eprintln!("A transaction is recorded; inspect extstream recover --dry-run.");
+            return;
+        }
+        if let Some(record) = snapshot.pending_delivery(uuid) {
+            eprintln!(
+                "Recorded delivery: {:?}; not confirmed installed.",
+                record.target.release_tag
+            );
+        } else if let Some(current) = snapshot.sources().iter().find(|entry| &entry.uuid == uuid) {
+            eprintln!(
+                "Recorded accepted release: {:?}; no pending delivery recorded. Installed files have not been reverified.",
+                current.release_tag
+            );
+        } else {
+            eprintln!("Source is no longer recorded; local files have not been reverified.");
+        }
+    } else {
+        eprintln!("Local update outcome could not be established.");
+    }
+    eprintln!("Inspect extstream doctor {uuid} before retrying; preserve pending or staged files.");
 }
