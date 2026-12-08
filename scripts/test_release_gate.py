@@ -64,3 +64,17 @@ class ReleaseGateTest(unittest.TestCase):
                 row["steps"][0]["conclusion"] = "skipped"
         with self.assertRaises(ValueError):
             validate_jobs("release.yml", RUN, rows, published_formula=True)
+
+    def test_recovery_requires_all_native_jobs_and_successful_publish(self):
+        run = dict(RUN, conclusion="failure")
+        rows = jobs(NATIVE_JOBS | {"publish", "homebrew"})
+        next(job for job in rows if job["name"] == "homebrew")["conclusion"] = "failure"
+        validate_jobs("release.yml", run, rows, publication=True, recovery=True)
+        with self.assertRaises(ValueError):
+            validate_jobs("release.yml", run, rows, publication=True)
+        for name in NATIVE_JOBS | {"publish"}:
+            invalid = [dict(job, conclusion="skipped") if job["name"] == name else job for job in rows]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_jobs("release.yml", run, invalid, publication=True, recovery=True)
+        with self.assertRaises(ValueError):
+            validate_jobs("ci.yml", RUN, jobs(CI_JOBS), recovery=True)
