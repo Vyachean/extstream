@@ -270,7 +270,8 @@ impl BackgroundState {
         }
         if self.checked.iter().any(|entry| {
             entry.outcome.is_some_and(|outcome| {
-                entry.failed != matches!(outcome, CheckOutcome::Failed | CheckOutcome::SharedFailure)
+                entry.failed
+                    != matches!(outcome, CheckOutcome::Failed | CheckOutcome::SharedFailure)
             })
         }) {
             return Err(StateError::Invalid("Inconsistent background check outcome"));

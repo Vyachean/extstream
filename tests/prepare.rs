@@ -440,7 +440,9 @@ fn host_native_delivery_fingerprint() {
                 })
             });
             let notices = history.observe(&sources, &batch).unwrap();
-            let action = history.prepare_action(&verified_source, &notices[0]).unwrap();
+            let action = history
+                .prepare_action(&verified_source, &notices[0])
+                .unwrap();
             history.acknowledge(&notices);
             background.save(&history).unwrap();
             assert!(!delivery::can_abandon(&layout, &record).unwrap());
