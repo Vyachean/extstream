@@ -492,16 +492,16 @@ fn install_requested(
         );
         checker.require_requests(5)?;
         let (verified, bytes) = checker.download_pin(source, major)?;
-        println!(
-            "Verified archive: {:?} ({})",
-            verified.package.name, source.uuid
-        );
-        println!(
-            "Integrity checked; publisher authenticity and extension code safety are not established."
+        super::tracking::report_candidate(
+            &source.repository,
+            &verified,
+            &source.accepted_asset,
+            dry_run,
         );
         ((*source).clone(), verified, bytes)
     } else {
-        let Some(discovered) = super::tracking::discover_source(url, major, &mut checker)? else {
+        let Some(discovered) = super::tracking::discover_source(url, major, &mut checker, dry_run)?
+        else {
             return Ok(());
         };
         discovered
@@ -631,11 +631,12 @@ fn install_requested(
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
-    println!("Choose how to receive future verified compatible stable updates.");
-    println!("  y: install and notify (recommended); approve each future update");
-    println!("  a: install and auto; authorize future unattended delivery from this exact source");
+    println!("Choose how to install and receive future compatible stable updates.");
+    println!("  y: install; notify me about updates (recommended)");
+    println!("  a: install; allow automatic updates from this exact source without asking again");
     println!("  n or Enter: cancel without installing");
     println!("GNOME applies updates without a new Extstream rollback backup.");
+    println!("To inspect exact release IDs and checksum before approval, use install --dry-run.");
     let automatic = match prompt("Trust this source and install? [y/a/N] ")?
         .to_ascii_lowercase()
         .as_str()
