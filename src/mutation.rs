@@ -345,10 +345,20 @@ fn report_install_failure(
                 );
                 return;
             }
-            github::DiscoveryError::Http(403 | 404) => {
-                eprintln!(
-                    "Verify that the repository and its stable releases are publicly accessible: {requested}/releases"
-                );
+            github::DiscoveryError::Http(401) => {
+                eprintln!("Check the optional EXTSTREAM_GITHUB_TOKEN configuration.");
+                return;
+            }
+            github::DiscoveryError::Http(403) => {
+                eprintln!("Check repository access and GitHub restrictions before retrying.");
+                return;
+            }
+            github::DiscoveryError::Http(404) => {
+                eprintln!("Check whether the repository or requested resource is still public: {requested}");
+                return;
+            }
+            github::DiscoveryError::LatestReleaseUnavailable => {
+                eprintln!("Check whether the publisher provides a public stable release: {requested}/releases");
                 return;
             }
             github::DiscoveryError::Package(_) => {
