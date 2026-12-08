@@ -1230,6 +1230,210 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    // Intercept at the same middleware boundary as live_request_cost.
+    // No production URL overrides, real requests or test credentials.
+    struct ScriptedResponse {
+        url: String,
+        code: u16,
+        headers: Vec<(&'static str, String)>,
+        bytes: Vec<u8>,
+    }
+
+    type ResponseQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedResponse>>>;
+
+    struct ScriptedApi(ResponseQueue);
+
+    impl ureq::middleware::Middleware for ScriptedApi {
+        fn handle(
+            &self,
+            request: ureq::http::Request<ureq::SendBody<'_>>,
+            _next: ureq::middleware::MiddlewareNext<'_>,
+        ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let expected = self.0.lock().unwrap().pop_front().expect("unexpected dispatch");
+            assert_eq!(request.method(), ureq::http::Method::GET);
+            assert_eq!(request.uri().to_string(), expected.url);
+            if request.uri().host() != Some("api.github.com") {
+                assert!(!request.headers().contains_key("authorization"));
+            }
+            let mut response = ureq::http::Response::builder().status(expected.code);
+            for (name, value) in expected.headers {
+                response = response.header(name, value);
+            }
+            Ok(response.body(ureq::Body::builder().data(expected.bytes)).unwrap())
+        }
+    }
+
+    fn scripted_checker(mut checker: Checker, steps: Vec<ScriptedResponse>) -> (Checker, ResponseQueue) {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(steps.into()));
+        checker.agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .middleware(ScriptedApi(queue.clone()))
+            .build()
+            .new_agent();
+        (checker, queue)
+    }
+
+    fn api_step(path: &str, code: u16, bytes: Vec<u8>) -> ScriptedResponse {
+        ScriptedResponse {
+            url: format!("https://api.github.com/repos/example/repo{path}"),
+            code,
+            headers: Vec::new(),
+            bytes,
+        }
+    }
+
+    fn fixture_repo() -> Vec<u8> {
+        br#"{"id":1,"full_name":"example/repo","private":false,"owner":{"id":2,"login":"example"}}"#.to_vec()
+    }
+
+    fn fixture_package() -> (Source, Vec<u8>, Vec<u8>) {
+        use std::io::{Cursor, Write};
+        use sha2::{Digest, Sha256};
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("metadata.json", &br#"{"uuid":"test@example.org","name":"Test","description":"Test extension","shell-version":["51"]}"#[..]),
+            ("extension.js", &b"export default class {}"[..]),
+        ] {
+            writer.start_file(name, SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let digest = Sha256Digest::from_bytes(Sha256::digest(&bytes).into());
+        let source = Source {
+            uuid: "test@example.org".parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 1.try_into().unwrap(),
+                owner_id: 2.try_into().unwrap(),
+                url: "https://github.com/example/repo".parse().unwrap(),
+            },
+            release_tag: "v1".into(),
+            asset_name: "extension.zip".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 3.try_into().unwrap(),
+                asset_id: 4.try_into().unwrap(),
+                digest,
+            },
+            installed: None,
+            previous: None,
+        };
+        let release = serde_json::to_vec(&serde_json::json!({
+            "id": 3, "tag_name": "v1", "draft": false, "prerelease": false,
+            "body": "Reviewed notes",
+            "assets": [{"id": 4, "name": "extension.zip", "state": "uploaded",
+                "size": bytes.len(), "digest": digest.to_string()}]
+        })).unwrap();
+        (source, release, bytes)
+    }
+
+    fn discovery_steps(release: &[u8]) -> Vec<ScriptedResponse> {
+        vec![
+            api_step("", 200, fixture_repo()),
+            api_step("/releases/latest", 200, release.to_vec()),
+            api_step("", 200, fixture_repo()),
+        ]
+    }
+
+    fn pin_steps(release: &[u8]) -> Vec<ScriptedResponse> {
+        vec![
+            api_step("", 200, fixture_repo()),
+            api_step("/releases/3", 200, release.to_vec()),
+            api_step("", 200, fixture_repo()),
+        ]
+    }
+
+    fn retrieval_steps(release: &[u8], bytes: &[u8]) -> Vec<ScriptedResponse> {
+        let mut redirect = api_step("/releases/assets/4", 302, Vec::new());
+        redirect.headers.push(("location", "https://release-assets.githubusercontent.com/fixture".into()));
+        vec![
+            api_step("", 200, fixture_repo()),
+            api_step("/releases/3", 200, release.to_vec()),
+            redirect,
+            ScriptedResponse {
+                url: "https://release-assets.githubusercontent.com/fixture".into(),
+                code: 200,
+                // CDN headers must not contaminate the API quota.
+                headers: vec![("x-ratelimit-remaining", "0".into())],
+                bytes: bytes.to_vec(),
+            },
+            api_step("/releases/3", 200, release.to_vec()),
+            api_step("", 200, fixture_repo()),
+        ]
+    }
+
+    #[test]
+    fn deterministic_install_repeat_resume_and_batch_dispatch_counts() {
+        let (source, release, bytes) = fixture_package();
+        let mut steps = discovery_steps(&release);
+        steps.extend(retrieval_steps(&release, &bytes));
+        steps.extend(pin_steps(&release));
+        steps.extend(discovery_steps(&release));
+        steps.extend(retrieval_steps(&release, &bytes));
+        steps.extend(pin_steps(&release));
+        for _ in 0..4 {
+            steps.extend(discovery_steps(&release));
+        }
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        let (repository, latest) = checker.discover(&source.repository.url).unwrap();
+        let asset = latest.assets[0].identity(latest.id).unwrap();
+        let (verified, archive) = checker.download_release(&repository, asset, 51).unwrap();
+        assert_eq!(verified.package.uuid, source.uuid);
+        assert_eq!(archive, bytes);
+        checker.recheck_registered(&source, verified.notes.as_deref()).unwrap();
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 11);
+        assert_eq!(checker.check(&source).unwrap().status, CheckStatus::Unchanged);
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 14);
+        let (verified, _) = checker.download_pin(&source, 51).unwrap();
+        checker.recheck_registered(&source, verified.notes.as_deref()).unwrap();
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 22);
+        for _ in 0..4 {
+            assert_eq!(checker.check(&source).unwrap().status, CheckStatus::Unchanged);
+        }
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 34);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deterministic_failures_stop_dispatch_at_first_or_mid_operation() {
+        let (source, release, bytes) = fixture_package();
+        for code in [403, 429, 404] {
+            let (mut checker, queue) = scripted_checker(Checker::new(), vec![api_step("", code, Vec::new())]);
+            let error = checker.discover(&source.repository.url).unwrap_err();
+            if code == 429 {
+                assert!(matches!(error, DiscoveryError::RateLimited { retry_at: None }));
+            } else {
+                assert!(matches!(error, DiscoveryError::Http(actual) if actual == code));
+            }
+            assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 1);
+            assert!(queue.lock().unwrap().is_empty());
+        }
+        let mut first = api_step("", 200, fixture_repo());
+        first.headers.push(("x-ratelimit-remaining", "1".into()));
+        let (mut checker, queue) = scripted_checker(Checker::new(), vec![first]);
+        assert!(matches!(checker.discover(&source.repository.url), Err(DiscoveryError::InsufficientQuota { remaining: 1, required: 2, .. })));
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 1);
+        assert!(queue.lock().unwrap().is_empty());
+
+        let mut steps = discovery_steps(&release);
+        steps.extend(retrieval_steps(&release, &bytes));
+        let mut limited = api_step("", 403, Vec::new());
+        limited.headers.push(("x-ratelimit-remaining", "0".into()));
+        limited.headers.push(("retry-after", "60".into()));
+        steps.push(limited);
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        let (repository, latest) = checker.discover(&source.repository.url).unwrap();
+        let asset = latest.assets[0].identity(latest.id).unwrap();
+        let (verified, _) = checker.download_release(&repository, asset, 51).unwrap();
+        assert!(matches!(checker.recheck_registered(&source, verified.notes.as_deref()), Err(DiscoveryError::RateLimited { retry_at: Some(_) })));
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
+        assert!(matches!(checker.recheck_pin(&source), Err(DiscoveryError::RateLimited { .. })));
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn install_preflight_checks_remaining_phase_cost_without_dispatch() {
         let mut checker = Checker::new();
