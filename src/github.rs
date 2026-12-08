@@ -1239,7 +1239,8 @@ mod tests {
         bytes: Vec<u8>,
     }
 
-    type ResponseQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedResponse>>>;
+    type ResponseQueue =
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedResponse>>>;
 
     struct ScriptedApi(ResponseQueue);
 
@@ -1295,12 +1296,13 @@ mod tests {
     }
 
     fn fixture_repo() -> Vec<u8> {
-        br#"{"id":1,"full_name":"example/repo","private":false,"owner":{"id":2,"login":"example"}}"#.to_vec()
+        br#"{"id":1,"full_name":"example/repo","private":false,"owner":{"id":2,"login":"example"}}"#
+            .to_vec()
     }
 
     fn fixture_package() -> (Source, Vec<u8>, Vec<u8>) {
-        use std::io::{Cursor, Write};
         use sha2::{Digest, Sha256};
+        use std::io::{Cursor, Write};
         use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
