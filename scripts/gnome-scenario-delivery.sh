@@ -229,6 +229,24 @@ PY
         exit 1
     fi
     "$HOME/extstream" update "$local_update"
+    # Repeat URL installation while the verified update is already queued
+    # and the timer is paused. Offer scheduling without another delivery.
+    sha256sum "$registry" > "$HOME/native-pending-repeat.sha256"
+    find "$queue" -type f -print0 | sort -z | xargs -0 sha256sum >> "$HOME/native-pending-repeat.sha256"
+    live_extstream install "$url" --dry-run </dev/null > "$HOME/native-pending-preview.log" 2>&1
+    grep -F 'queued for GNOME' "$HOME/native-pending-preview.log"
+    if grep -F 'Enable or resume scheduled updates?' "$HOME/native-pending-preview.log"; then
+        echo "Unexpected scheduling prompt in pending install preview"
+        exit 1
+    fi
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-pending-repeat.log" 2>&1
+    grep -F 'queued for GNOME' "$HOME/native-pending-repeat.log"
+    grep -F 'Enable or resume scheduled updates?' "$HOME/native-pending-repeat.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-pending-repeat.log"
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    sha256sum -c "$HOME/native-pending-repeat.sha256"
+    sha256sum -c "$HOME/native-history.sha256"
     echo "Real GNOME Update pointer click delivered exact release; replay refused"
     mv "$queue" "$HOME/native-notify-delivered"
 
