@@ -187,25 +187,21 @@ def prepare_version(source, bump, version):
 def published_formula(version, source):
     # The release workflow validates archive integrity before publication.
     # Read the actual published formula, validate metadata and tag again.
-    from release import ARCHES, asset_name, formula, validate_published_release
-    import hashlib
+    from release import published_index
     tag = f"v{version}"
     refs = git("ls-remote", "--refs", "origin", f"refs/tags/{tag}").decode().splitlines()
     if refs != [f"{source}\trefs/tags/{tag}"]:
         raise ValueError("Published tag does not point to exact tested main")
     release = api(f"repos/{REPO}/releases/tags/{tag}")
-    validate_published_release(version, release)
     if release.get("prerelease") is not False:
         raise ValueError("Expected stable release")
-    assets = {asset["name"]: asset["digest"][7:] for asset in release["assets"]}
-    expected = formula(version, {arch: assets[asset_name(version, arch)] for arch in ARCHES})
-    if assets["extstream.rb"] != hashlib.sha256(expected.encode()).hexdigest():
-        raise ValueError("Published formula digest mismatch")
+    expected, checksums = published_index(version, release)
     with tempfile.TemporaryDirectory() as directory:
-        gh("release", "download", tag, "--repo", REPO, "--pattern", "extstream.rb", "--dir", directory)
-        actual = (Path(directory) / "extstream.rb").read_bytes()
-        if actual != expected.encode():
-            raise ValueError("Published formula bytes mismatch")
+        gh("release", "download", tag, "--repo", REPO, "--pattern", "extstream.rb",
+           "--pattern", "SHA256SUMS", "--dir", directory)
+        if ((Path(directory) / "extstream.rb").read_bytes() != expected.encode("ascii")
+                or (Path(directory) / "SHA256SUMS").read_bytes() != checksums.encode("ascii")):
+            raise ValueError("Published formula or checksum bytes mismatch")
     return {FORMULA: expected}
 
 
