@@ -361,10 +361,21 @@ fn deliver_candidate(
         return Err(error.into());
     }
     let (verified, bytes) = checker.download_pin(&target, major)?;
-    println!(
-        "{}: {:?} -> {:?}, SHA-256 {}",
-        source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
-    );
+    let guided = matches!(approval, Approval::Guided { .. });
+    if guided {
+        super::tracking::report_candidate(
+            &target.repository,
+            &verified,
+            &target.accepted_asset,
+            approval.dry_run(),
+        );
+        println!("Previously accepted release: {:?}", source.release_tag);
+    } else {
+        println!(
+            "{}: {:?} -> {:?}, SHA-256 {}",
+            source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
+        );
+    }
     if matches!(approval, Approval::Guided { .. })
         && !source.has_verified_baseline()
         && super::mutation::replacement_downgrade(
@@ -377,8 +388,10 @@ fn deliver_candidate(
         return Err("Choose a release that is not older than the installed extension".into());
     }
     if approval.manual() {
-        println!("Source: {}", target.repository.url);
-        println!("Asset: {:?}", verified.asset_name);
+        if !guided {
+            println!("Source: {}", target.repository.url);
+            println!("Asset: {:?}", verified.asset_name);
+        }
         super::mutation::print_release_notes(verified.notes.as_deref());
     }
     if approval.dry_run() {
