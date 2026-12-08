@@ -594,7 +594,9 @@ impl BackgroundState {
                 health,
             });
             if outcome == CheckOutcome::SharedFailure {
-                stopped = true;
+                // The ordinary timer already spaces fresh local budgets.
+                // Do not compound remote-failure backoff for a local stop.
+                stopped = !matches!(result, Err(DiscoveryError::BudgetExhausted));
                 break;
             }
         }
