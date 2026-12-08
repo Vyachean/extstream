@@ -169,7 +169,7 @@ def published_formula(version, source):
     return {FORMULA: expected}
 
 
-def orchestrate(source, bump):
+def orchestrate(source, bump, source_ci, source_event):
     if os.environ["GITHUB_REPOSITORY"] != REPO or os.environ["GITHUB_REF"] != "refs/heads/main":
         raise ValueError("Release requires trusted main dispatch")
     if git("rev-parse", "HEAD").decode().strip() != source:
@@ -180,7 +180,7 @@ def orchestrate(source, bump):
 
     # Explicit dispatches run even when bot-generated PR events require
     # approval. The merge API still independently enforces all protections.
-    dispatch("ci.yml", "main", source)
+    check(REPO, "ci.yml", source_ci, "main", source, source_event)
     require_main(source)
     if fresh_plan(source, bump) != plan:
         raise ValueError("Release plan changed during checks")
@@ -216,8 +216,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     parser.add_argument("--bump", required=True, choices=("patch", "minor", "major"))
+    parser.add_argument("--source-ci", required=True, type=int)
+    parser.add_argument("--source-event", required=True, choices=("push", "workflow_dispatch"))
     args = parser.parse_args()
-    orchestrate(args.source, args.bump)
+    orchestrate(args.source, args.bump, positive_id(args.source_ci), args.source_event)
 
 
 if __name__ == "__main__":
