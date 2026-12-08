@@ -181,6 +181,7 @@ fn resume_prepared(
 
 enum Approval {
     Manual { dry_run: bool, routine: bool },
+    Guided { dry_run: bool },
     Automatic,
     Notification,
 }
@@ -191,15 +192,15 @@ impl Approval {
     }
 
     fn requires_prompt(&self) -> bool {
-        matches!(self, Self::Manual { routine: false, .. })
+        matches!(self, Self::Manual { routine: false, .. } | Self::Guided { .. })
     }
 
     fn manual(&self) -> bool {
-        matches!(self, Self::Manual { .. })
+        matches!(self, Self::Manual { .. } | Self::Guided { .. })
     }
 
     fn dry_run(&self) -> bool {
-        matches!(self, Self::Manual { dry_run: true, .. })
+        matches!(self, Self::Manual { dry_run: true, .. } | Self::Guided { dry_run: true })
     }
 }
 
@@ -269,10 +270,7 @@ pub(super) fn guided_candidate(
         source,
         target,
         major,
-        Approval::Manual {
-            dry_run,
-            routine: false,
-        },
+        Approval::Guided { dry_run },
         checker,
     )
 }
@@ -422,6 +420,10 @@ fn deliver_candidate(
         "{}: {:?} verified and queued for GNOME; apply at the next supported Shell startup. Not yet recorded as installed.",
         source.uuid, record.target.release_tag
     );
+    drop(guard);
+    if matches!(approval, Approval::Guided { .. }) {
+        super::setup::offer_updates();
+    }
     Ok(())
 }
 

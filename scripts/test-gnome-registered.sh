@@ -596,7 +596,7 @@ PY
     printf '\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$installed"
-    printf 'y\n' | live_extstream install "$url"
+    printf 'y\ny\n' | live_extstream install "$url"
     test -f "$installed/extension.js"
     test -f "$installed/metadata.json"
     "$HOME/extstream" list | grep -F "$local_update"
@@ -629,9 +629,9 @@ PY
     "$HOME/extstream" remove "$local_update"
     printf 'n\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
-    printf 'y\n' | live_extstream install "$url" > "$HOME/native-adoption-guidance.log"
-    grep -F "extstream update $local_update --dry-run" "$HOME/native-adoption-guidance.log"
-    grep -F 'run extstream setup' "$HOME/native-adoption-guidance.log"
+    printf 'y\nn\n' | live_extstream install "$url" > "$HOME/native-adoption-guidance.log"
+    grep -F 'Automatic delivery is blocked' "$HOME/native-adoption-guidance.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-adoption-guidance.log"
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
     sha256sum "$registry" > "$HOME/native-adoption-mode.sha256"

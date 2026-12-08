@@ -243,9 +243,8 @@ pub(crate) fn registry_directory(path: &Path) -> Result<PathBuf, DiagnosticError
     Ok(directory)
 }
 
-/// Create a trusted user directory for application registration or user
-/// units. Resolve aliases only at the chosen XDG base, never below it.
-pub fn setup_directory(
+/// Resolve a trusted integration directory without creating it.
+pub fn setup_path(
     base: &Path,
     relative: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -272,6 +271,17 @@ pub fn setup_directory(
     if overlap(&target, &registry_directory(&state_base.join("extstream"))?) {
         return Err("Setup directory overlaps source registry".into());
     }
+    user_directory_if_present(&target)?;
+    Ok(target)
+}
+
+/// Create only trusted user integration directories; never follow a child
+/// alias or overlap the source registry, workspace or GNOME scan paths.
+pub fn setup_directory(
+    base: &Path,
+    relative: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let target = setup_path(base, relative)?;
     let mut missing = Vec::new();
     for path in target.ancestors() {
         match fs::symlink_metadata(path) {

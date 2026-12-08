@@ -80,10 +80,11 @@ UNIT
     systemctl --user daemon-reload
     # The normal default root remains usable when the invoking variable is
     # unset; the manager's explicit equivalent value is not a mismatch.
-    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+    printf 'n\n' | EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
         env -u XDG_CONFIG_HOME "$HOME/extstream" install "$url" > "$HOME/native-config-default.log" 2>&1
     grep -F "Already managed: $local_update" "$HOME/native-config-default.log"
-    grep -F 'timer enablement and start state unchanged' "$HOME/native-config-default.log"
+    grep -F 'Update timer: disabled; inactive.' "$HOME/native-config-default.log"
+    grep -F 'Scheduling unchanged' "$HOME/native-config-default.log"
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
     seed_legacy_setup

@@ -222,6 +222,182 @@ fn manager_current() -> bool {
     })
 }
 
+struct Integration {
+    config: PathBuf,
+    data: PathBuf,
+    executable: PathBuf,
+}
+
+struct SetupFile {
+    path: PathBuf,
+    content: String,
+    previous: Option<String>,
+}
+
+fn integration_paths() -> Result<Integration, Box<dyn std::error::Error>> {
+    Ok(Integration {
+        config: xdg("XDG_CONFIG_HOME", ".config")?,
+        data: xdg("XDG_DATA_HOME", ".local/share")?,
+        executable: executable()?,
+    })
+}
+
+impl Integration {
+    fn files(&self) -> Result<[SetupFile; 5], Box<dyn std::error::Error>> {
+        let exe = command_path(&self.executable)?;
+        let units = gnome::setup_path(&self.config, Path::new("systemd/user"))?;
+        let apps = gnome::setup_path(&self.data, Path::new("applications"))?;
+        let bus = gnome::setup_path(&self.data, Path::new("dbus-1/services"))?;
+        let helper =
+            gnome::setup_path(&self.data, Path::new("extstream-notifications"))?.join("handler.js");
+        let handler = command_path(&helper)?;
+        let service = format!(
+            "[Unit]\nDescription=Check and deliver Extstream updates\n\n[Service]\nType=oneshot\nExecStart={exe} background-check\nTimeoutStartSec=25min\nNoNewPrivileges=yes\nUMask=0077\n"
+        );
+        let desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=Extstream\nExec=/usr/bin/gjs {handler} {exe}\nDBusActivatable=true\nNoDisplay=true\nIcon=software-update-available\n"
+        );
+        let activation = format!("[D-BUS Service]\nName={APP}\nExec=/usr/bin/gjs {handler} {exe}\n");
+        let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
+        Ok([
+            SetupFile { path: helper, content: HANDLER.into(), previous: Some(PREVIOUS_HANDLER.into()) },
+            SetupFile { path: apps.join(format!("{APP}.desktop")), content: desktop, previous: None },
+            SetupFile { path: bus.join(format!("{APP}.service")), content: activation, previous: None },
+            SetupFile { path: units.join(SERVICE), content: service, previous: Some(old_service) },
+            SetupFile { path: units.join(TIMER), content: include_str!("../contrib/systemd/extstream-check.timer").into(), previous: None },
+        ])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scheduling {
+    Missing,
+    Incomplete,
+    Paused,
+    Running,
+}
+
+impl std::fmt::Display for Scheduling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "not configured (manual updates only)",
+            Self::Incomplete => "integration incomplete or outdated",
+            Self::Paused => "paused or not enabled persistently",
+            Self::Running => "configured; timer enabled and active, notification handler registered",
+        })
+    }
+}
+
+// A read-only observation of the manager, not a claim that a future check
+// or desktop notification has succeeded.
+fn timer_state(command: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let output = Command::new("/usr/bin/timeout")
+        .args(["--kill-after=1s", "5s", "/usr/bin/systemctl", "--user", command, TIMER])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    let state = std::str::from_utf8(&output.stdout)?.trim();
+    match (command, state, output.status.success()) {
+        ("is-enabled", "enabled" | "enabled-runtime", true)
+        | ("is-enabled", "disabled" | "masked" | "masked-runtime", false)
+        | ("is-active", "active", true)
+        | ("is-active", "inactive" | "failed", false) => Ok(state.to_owned()),
+        _ => Err("Cannot establish systemd timer state".into()),
+    }
+}
+
+pub(super) fn scheduling() -> Result<Scheduling, Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Scheduling status requires GNOME 51 Wayland".into());
+    }
+    let integration = integration_paths()?;
+    gnome::check_setup_config(&integration.config, false)?;
+    let files = integration.files()?;
+    let mut current = 0;
+    let mut previous = 0;
+    for file in &files {
+        match inspect(&file.path, file.content.as_bytes()) {
+            Ok(true) => current += 1,
+            Ok(false) => {}
+            Err(error) => {
+                if file.previous.as_deref().is_some_and(|old| {
+                    inspect(&file.path, old.as_bytes()).is_ok_and(|known| known)
+                }) {
+                    previous += 1;
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if current + previous == 0 {
+        return Ok(Scheduling::Missing);
+    }
+    if current != files.len()
+        || !manager_current()
+        || gnome::check_setup_config(&integration.config, true).is_err()
+        || gnome::notification_handler_available().is_err()
+    {
+        return Ok(Scheduling::Incomplete);
+    }
+    let enabled = timer_state("is-enabled")?;
+    let active = timer_state("is-active")?;
+    println!("Update timer: {enabled}; {active}.");
+    if enabled.starts_with("masked") {
+        return Err("Update timer is masked; inspect the user configuration".into());
+    }
+    Ok(if enabled == "enabled" && active == "active" {
+        Scheduling::Running
+    } else {
+        Scheduling::Paused
+    })
+}
+
+/// Offer explicit setup/resume only when necessary. An optional integration
+/// failure must not erase the preceding successful installation outcome.
+pub(super) fn offer_updates() {
+    if let Err(error) = offer_updates_inner() {
+        eprintln!("Update scheduling could not be confirmed: {error}");
+        eprintln!("Inspect extstream status; use extstream setup after resolving the issue.");
+    }
+}
+
+fn offer_updates_inner() -> Result<(), Box<dyn std::error::Error>> {
+    let status = scheduling()?;
+    println!("Scheduled updates: {status}.");
+    if status == Scheduling::Running {
+        return Ok(());
+    }
+    let question = match status {
+        Scheduling::Missing => "Enable scheduled update checks and notifications? [y/N] ",
+        Scheduling::Incomplete => "Repair integration and enable scheduled updates? [y/N] ",
+        Scheduling::Paused => "Enable or resume scheduled updates? [y/N] ",
+        Scheduling::Running => unreachable!(),
+    };
+    let approved = match super::prompt(question) {
+        Ok(answer) => answer.eq_ignore_ascii_case("y"),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error.into()),
+    };
+    if !approved {
+        println!("Scheduling unchanged; automatic checks are not confirmed enabled.");
+        return Ok(());
+    }
+    configure(SetupMode::Resume)?;
+    let observed = scheduling()?;
+    println!("Scheduled updates: {observed}.");
+    if observed != Scheduling::Running {
+        return Err("Scheduling not confirmed active and enabled".into());
+    }
+    Ok(())
+}
+
+pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
+    println!("Scheduled updates: {}.", scheduling()?);
+    Ok(())
+}
+
 /// Refresh an existing integration only, in a supported graphical session.
 /// Never create scheduling for users who have not configured it, and never
 /// make manual delivery depend on an unrelated custom setup.
@@ -263,53 +439,28 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
             return Err(format!("Required GNOME host executable missing: {path}").into());
         }
     }
-    let exe = executable()?;
-    let exe = command_path(&exe)?;
-    let data = xdg("XDG_DATA_HOME", ".local/share")?;
-    let config = xdg("XDG_CONFIG_HOME", ".config")?;
-    gnome::check_setup_config(&config, false)?;
-    let units = gnome::setup_directory(&config, Path::new("systemd/user"))?;
-    let apps = gnome::setup_directory(&data, Path::new("applications"))?;
-    let bus = gnome::setup_directory(&data, Path::new("dbus-1/services"))?;
-    let helper =
-        gnome::setup_directory(&data, Path::new("extstream-notifications"))?.join("handler.js");
-    let handler = command_path(&helper)?;
-    let service = format!(
-        "[Unit]\nDescription=Check and deliver Extstream updates\n\n[Service]\nType=oneshot\nExecStart={exe} background-check\nTimeoutStartSec=25min\nNoNewPrivileges=yes\nUMask=0077\n"
-    );
-    let timer = include_str!("../contrib/systemd/extstream-check.timer");
-    let desktop = format!(
-        "[Desktop Entry]\nType=Application\nName=Extstream\nExec=/usr/bin/gjs {handler} {exe}\nDBusActivatable=true\nNoDisplay=true\nIcon=software-update-available\n"
-    );
-    let activation = format!("[D-BUS Service]\nName={APP}\nExec=/usr/bin/gjs {handler} {exe}\n");
-    let files = [
-        (helper.clone(), HANDLER.as_bytes()),
-        (apps.join(format!("{APP}.desktop")), desktop.as_bytes()),
-        (bus.join(format!("{APP}.service")), activation.as_bytes()),
-        (units.join(SERVICE), service.as_bytes()),
-        (units.join(TIMER), timer.as_bytes()),
-    ];
-    // Recognize only exact frozen predecessor templates. Retain custom
-    // files and drop-ins; use the stable executable established above.
-    let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
-    let service_path = units.join(SERVICE);
-    let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
+    let integration = integration_paths()?;
+    gnome::check_setup_config(&integration.config, false)?;
+    for (base, relative) in [
+        (&integration.config, "systemd/user"),
+        (&integration.data, "applications"),
+        (&integration.data, "dbus-1/services"),
+        (&integration.data, "extstream-notifications"),
+    ] {
+        gnome::setup_directory(base, Path::new(relative))?;
+    }
+    let files = integration.files()?;
+    let config = &integration.config;
+    let existing_timer = inspect(&files[4].path, files[4].content.as_bytes())?;
     let mut changed = false;
-    for (path, content) in &files {
-        match inspect(path, content) {
+    for file in &files {
+        match inspect(&file.path, file.content.as_bytes()) {
             Ok(true) => {}
             Ok(false) => changed = true,
             Err(error) => {
-                let previous = if path == &service_path {
-                    Some(old_service.as_bytes())
-                } else if path == &helper {
-                    Some(PREVIOUS_HANDLER.as_bytes())
-                } else {
-                    None
-                };
-                if !previous
-                    .is_some_and(|previous| inspect(path, previous).is_ok_and(|known| known))
-                {
+                if !file.previous.as_deref().is_some_and(|previous| {
+                    inspect(&file.path, previous.as_bytes()).is_ok_and(|known| known)
+                }) {
                     return Err(error);
                 }
                 changed = true;
@@ -319,24 +470,21 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     if matches!(mode, SetupMode::Migrate)
         && !changed
         && manager_current()
-        && gnome::check_setup_config(&config, true).is_ok()
+        && gnome::check_setup_config(config, true).is_ok()
         && gnome::notification_handler_available().is_ok()
     {
         return Ok(());
     }
-    for (path, content) in &files {
-        let previous = if path == &service_path {
-            Some(old_service.as_bytes())
-        } else if path == &helper {
-            Some(PREVIOUS_HANDLER.as_bytes())
-        } else {
-            None
-        };
-        install_file(path, content, previous)?;
+    for file in &files {
+        install_file(
+            &file.path,
+            file.content.as_bytes(),
+            file.previous.as_deref().map(str::as_bytes),
+        )?;
     }
-    gnome::check_setup_config(&config, false)?;
+    gnome::check_setup_config(config, false)?;
     systemctl(&["daemon-reload"])?;
-    gnome::check_setup_config(&config, true)?;
+    gnome::check_setup_config(config, true)?;
     gnome::reload_notification_registration()?;
     if mode.enable_timer(existing_timer) {
         systemctl(&["enable", "--now", TIMER])?;

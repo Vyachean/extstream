@@ -335,12 +335,8 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
                 return Err("UUID is listed in the official GNOME catalog; use the official update mechanism".into());
             }
             println!("Already managed: {uuid}. Recorded verified release is current.");
-            if graphical
-                && !dry_run
-                && let Err(error) = super::setup::configure(super::setup::SetupMode::Install)
-            {
-                eprintln!("Update scheduling is not configured: {error}");
-                eprintln!("Run extstream setup to complete scheduling after resolving the issue.");
+            if graphical && !dry_run {
+                super::setup::offer_updates();
             }
             return Ok(());
         }
@@ -421,12 +417,8 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     match status {
         gnome::InstalledStatus::Matches => {
             println!("Already managed: {uuid}. Review extstream update {uuid} --dry-run.");
-            if graphical
-                && !dry_run
-                && let Err(error) = super::setup::configure(super::setup::SetupMode::Install)
-            {
-                eprintln!("Update scheduling is not configured: {error}");
-                eprintln!("Run extstream setup to complete scheduling after resolving the issue.");
+            if graphical && !dry_run {
+                super::setup::offer_updates();
             }
             return Ok(());
         }
@@ -457,12 +449,8 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             println!(
                 "Existing files adopted for tracking; no extension files or settings changed."
             );
-            println!(
-                "Next: extstream update {uuid} --dry-run, then extstream update {uuid} to review and approve a verified release."
-            );
-            println!(
-                "To enable periodic notifications, run extstream setup. Adoption alone does not enable scheduling or automatic delivery."
-            );
+            println!("Update mode: notify. Automatic delivery is blocked until the installed files have a verified release identity.");
+            super::setup::offer_updates();
             return Ok(());
         }
         gnome::InstalledStatus::Absent => {}
@@ -532,9 +520,10 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         "Update mode: {}.",
         if automatic { "auto" } else { "notify" }
     );
-    if graphical && let Err(error) = super::setup::configure(super::setup::SetupMode::Install) {
-        eprintln!("Extension delivered, but update scheduling is not configured: {error}");
-        eprintln!("Run extstream setup to complete scheduling.");
+    if graphical {
+        super::setup::offer_updates();
+    } else {
+        println!("Scheduled updates not configured here; use the normal GNOME session.");
     }
     Ok(())
 }
