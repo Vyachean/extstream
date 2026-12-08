@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use extstream::source::{ExtensionUuid, RepositoryUrl};
+use extstream::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl};
 use extstream::state::{MAX_PORTABLE_BYTES, PortableConfig, Registry, Source};
 use extstream::{github, gnome};
 
@@ -155,17 +155,17 @@ pub(super) fn discover_source(
     url: &OsStr,
     major: u32,
     checker: &mut github::Checker,
+    details: bool,
 ) -> Result<Option<DiscoveredSource>, Box<dyn std::error::Error>> {
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
     println!("Finding a stable release at {url}...");
     let (repository, release) = checker.discover(&url)?;
-    println!(
-        "Source: {} (repository {}, owner {})",
-        repository.url, repository.repository_id, repository.owner_id
-    );
-    println!("Stable release: {:?}", release.tag);
     if release.assets.is_empty() {
-        return Err("No supported ZIP assets".into());
+        return Err(format!(
+            "Release {:?} has no supported extension ZIP. The publisher must provide one at {}/releases.",
+            release.tag, repository.url
+        )
+        .into());
     }
     let selected = if release.assets.len() == 1 {
         &release.assets[0]
@@ -195,20 +195,14 @@ pub(super) fn discover_source(
     };
     let asset = selected
         .identity(release.id)
-        .ok_or("Selected ZIP has no published SHA-256")?;
+        .ok_or(
+            "The publisher has not supplied a SHA-256 for this ZIP; choose a release with a published checksum",
+        )?;
     println!("Downloading and verifying the selected ZIP...");
     let (verified, bytes) = checker.download_release(&repository, asset, major)?;
     let info = &verified.package;
     require_catalog_absence(&info.uuid)?;
-    println!("Verified release: {:?}", verified.release_tag);
-    println!("Verified archive: {:?} ({})", info.name, info.uuid);
-    println!(
-        "Asset: {:?}; SHA-256: {}",
-        verified.asset_name, asset.digest
-    );
-    println!(
-        "Integrity checked; publisher authenticity and extension code safety are not established."
-    );
+    report_candidate(&repository, &verified, &asset, details);
     let source = Source {
         uuid: info.uuid.clone(),
         repository,
@@ -221,6 +215,33 @@ pub(super) fn discover_source(
     Ok(Some((source, verified, bytes)))
 }
 
+/// Show exact identifiers and digest in a preview, not routine consent output.
+pub(super) fn report_candidate(
+    repository: &RepositoryIdentity,
+    verified: &github::VerifiedRelease,
+    asset: &AssetIdentity,
+    details: bool,
+) {
+    println!(
+        "Extension: {:?} ({})",
+        verified.package.name, verified.package.uuid
+    );
+    println!("Source: {}", repository.url);
+    println!("Release: {:?}", verified.release_tag);
+    println!("Package: {:?}", verified.asset_name);
+    if details {
+        println!(
+            "Repository ID: {}; owner ID: {}",
+            repository.repository_id, repository.owner_id
+        );
+        println!("Release ID: {}; asset ID: {}", asset.release_id, asset.asset_id);
+        println!("SHA-256: {}", asset.digest);
+    }
+    println!(
+        "Checksum and GNOME compatibility checked. This does not prove the publisher's identity or that the extension code is safe."
+    );
+}
+
 pub(super) fn add_source(
     url: &OsStr,
     major: Option<&OsStr>,
@@ -228,7 +249,7 @@ pub(super) fn add_source(
     let writer = Registry::open_default_write()?;
     let major = registration_major(major)?;
     let mut checker = github::Checker::new();
-    let Some((source, _, _)) = discover_source(url, major, &mut checker)? else {
+    let Some((source, _, _)) = discover_source(url, major, &mut checker, false)? else {
         return Ok(());
     };
     if !prompt("Trust this source and register it for tracking? [y/N] ")?.eq_ignore_ascii_case("y")
