@@ -24,6 +24,7 @@ pub enum DiscoveryError {
     Network(Box<ureq::Error>),
     AssetTransport,
     Http(u16),
+    LatestReleaseUnavailable,
     RateLimited {
         retry_at: Option<u64>,
     },
@@ -41,9 +42,20 @@ pub enum DiscoveryError {
 impl fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network(_) => f.write_str("GitHub request failed (network or TLS error)"),
+            Self::Network(error) => match error.as_ref() {
+                ureq::Error::Timeout(_) => f.write_str("GitHub request timed out"),
+                ureq::Error::HostNotFound => f.write_str("GitHub hostname could not be resolved (DNS)"),
+                ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
+                    f.write_str("GitHub TLS connection failed; check the network and certificate trust")
+                }
+                ureq::Error::ConnectionFailed => f.write_str("Could not connect to GitHub"),
+                _ => f.write_str("GitHub request failed (network or HTTP transport error)"),
+            },
             Self::AssetTransport => f.write_str("Asset download failed or exceeded its size limit"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
+            Self::LatestReleaseUnavailable => {
+                f.write_str("No accessible stable release found (GitHub latest-release endpoint returned 404)")
+            }
             Self::RateLimited { retry_at } => {
                 f.write_str("GitHub API rate limit reached")?;
                 write_retry(f, *retry_at)
@@ -62,6 +74,7 @@ impl fmt::Display for DiscoveryError {
             Self::BudgetExhausted => {
                 f.write_str("Local request budget exhausted; retry this operation separately")
             }
+            Self::Http(401) => f.write_str("GitHub rejected authentication; check the optional token"),
             Self::Http(403) => {
                 f.write_str("GitHub request forbidden (possibly a secondary rate limit)")
             }
@@ -557,7 +570,7 @@ impl Checker {
                 candidate_asset: None,
             });
         }
-        let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
+        let release = self.latest_release(&path)?;
         let after = parse_repository(&source.repository.url, &self.get(&path)?)?;
         let status = classify_check(source, &after, &release);
         let candidate_asset = if status == CheckStatus::NewerTag {
@@ -590,6 +603,11 @@ impl Checker {
         Ok(())
     }
 
+    fn latest_release(&mut self, repository_path: &str) -> Result<Release, DiscoveryError> {
+        let result = self.get(&format!("{repository_path}/releases/latest"));
+        parse_release(&result.map_err(latest_release_error)?)
+    }
+
     fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
         self.charge()?;
         get_with_quota(&self.agent, url, Some(&mut self.quota))
@@ -603,7 +621,7 @@ impl Checker {
     ) -> Result<(RepositoryIdentity, Release), DiscoveryError> {
         let path = repository_path(source);
         let repository = parse_repository(source, &self.get(&path)?)?;
-        let release = parse_release(&self.get(&format!("{path}/releases/latest"))?)?;
+        let release = self.latest_release(&path)?;
         self.check_repository(&path, &repository)?;
         Ok((repository, release))
     }
@@ -846,6 +864,15 @@ fn retry_after(headers: &ureq::http::HeaderMap, now: u64) -> Option<u64> {
         number(headers, "retry-after").and_then(|delay| now.checked_add(delay)),
         now,
     )
+}
+
+// The repository was resolved before requesting its latest release. A
+// 404 here does not prove that no release exists: access can change.
+fn latest_release_error(error: DiscoveryError) -> DiscoveryError {
+    match error {
+        DiscoveryError::Http(404) => DiscoveryError::LatestReleaseUnavailable,
+        other => other,
+    }
 }
 
 fn api_error(code: u16, headers: &ureq::http::HeaderMap) -> DiscoveryError {
@@ -1473,6 +1500,38 @@ mod tests {
             headers.insert("retry-after", invalid.parse().unwrap());
             quota.observe(&headers, 429, 10000);
             assert_eq!(quota.deadline(6, 10000), None);
+        }
+    }
+
+    #[test]
+    fn latest_release_absence_does_not_reclassify_other_failures() {
+        assert!(matches!(
+            latest_release_error(DiscoveryError::Http(404)),
+            DiscoveryError::LatestReleaseUnavailable
+        ));
+        assert!(matches!(
+            latest_release_error(DiscoveryError::Http(403)),
+            DiscoveryError::Http(403)
+        ));
+        assert!(matches!(
+            latest_release_error(DiscoveryError::RateLimited { retry_at: None }),
+            DiscoveryError::RateLimited { .. }
+        ));
+        assert!(!DiscoveryError::LatestReleaseUnavailable.stops_batch());
+        assert!(!DiscoveryError::LatestReleaseUnavailable.retryable());
+    }
+
+    #[test]
+    fn network_diagnostics_do_not_include_raw_error_details() {
+        for (error, expected) in [
+            (ureq::Error::HostNotFound, "DNS"),
+            (ureq::Error::Timeout(ureq::Timeout::Global), "timed out"),
+            (ureq::Error::Tls("secret diagnostic"), "TLS connection failed"),
+            (ureq::Error::ConnectionFailed, "Could not connect"),
+        ] {
+            let message = DiscoveryError::Network(Box::new(error)).to_string();
+            assert!(message.contains(expected));
+            assert!(!message.contains("secret diagnostic"));
         }
     }
 
