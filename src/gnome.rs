@@ -12,8 +12,8 @@ mod systemd;
 pub use catalog::{CatalogError, CatalogStatus, catalog_status};
 pub use filesystem::{
     ExtensionPaths, InstallationLayout, InstalledMetadata, InstalledStatus, Presence,
-    adoption_snapshot, check_ownership, extension_name, installed_metadata, installed_status, presence,
-    setup_directory, setup_path,
+    adoption_snapshot, check_ownership, extension_name, installed_metadata, installed_status,
+    presence, setup_directory, setup_path,
 };
 pub(crate) use filesystem::{check_state_directory, registry_directory};
 pub use notifications::{

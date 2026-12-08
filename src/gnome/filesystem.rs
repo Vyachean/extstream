@@ -769,9 +769,9 @@ fn safe_display_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty()
         || name.chars().count() > 80
-        || !name.chars().all(|c| {
-            c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+' | '(' | ')')
-        })
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+' | '(' | ')'))
     {
         return None;
     }
@@ -784,12 +784,26 @@ mod tests {
 
     #[test]
     fn display_names_are_bounded_and_safe_for_notification_text() {
-        for name in ["", " ", "bad\nname", "bad\u{202e}name", "<b>name</b>", "bad'name", "bad\\name"] {
+        for name in [
+            "",
+            " ",
+            "bad\nname",
+            "bad\u{202e}name",
+            "<b>name</b>",
+            "bad'name",
+            "bad\\name",
+        ] {
             assert!(safe_display_name(name).is_none(), "{name:?}");
         }
         assert!(safe_display_name(&"a".repeat(81)).is_none());
-        assert_eq!(safe_display_name("  Поиск приложений  ").as_deref(), Some("Поиск приложений"));
-        assert_eq!(safe_display_name("App Search (2)").as_deref(), Some("App Search (2)"));
+        assert_eq!(
+            safe_display_name("  Поиск приложений  ").as_deref(),
+            Some("Поиск приложений")
+        );
+        assert_eq!(
+            safe_display_name("App Search (2)").as_deref(),
+            Some("App Search (2)")
+        );
     }
 
     #[test]

@@ -700,38 +700,57 @@ fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
         assert!(state.health_warnings(&sources, time).unwrap().is_empty());
     }
     let batch = check_batch(&sources, Some(&a.uuid), quota);
-    state.record_attempts(&sources, &batch, 22_000, None).unwrap();
+    state
+        .record_attempts(&sources, &batch, 22_000, None)
+        .unwrap();
     let warnings = state.health_warnings(&sources, 22_000).unwrap();
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].uuid, None);
     assert_eq!(warnings[0].problem, HealthProblem::Quota);
-    let mut state: BackgroundState = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let mut state: BackgroundState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     assert_eq!(state.health_warnings(&sources, 22_000).unwrap(), warnings);
     state.acknowledge_health(&warnings);
     assert!(state.health_warnings(&sources, 23_000).unwrap().is_empty());
-    let blocked = check_batch(&sources, None, |_| Ok(CheckResult {
-        status: CheckStatus::AssetUnavailable,
-        latest_tag: None,
-        candidate_asset: None,
-    }));
-    state.record_attempts(&sources, &blocked, 30_000, None).unwrap();
+    let blocked = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::AssetUnavailable,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    });
+    state
+        .record_attempts(&sources, &blocked, 30_000, None)
+        .unwrap();
     assert_eq!(state.shared_problem(), None);
     assert!(state.health_warnings(&sources, 60_000).unwrap().is_empty());
-    state.record_attempts(&sources, &blocked, 120_000, None).unwrap();
+    state
+        .record_attempts(&sources, &blocked, 120_000, None)
+        .unwrap();
     let warnings = state.health_warnings(&sources, 120_000).unwrap();
     assert_eq!(warnings.len(), 2);
     assert!(warnings.iter().all(|warning| warning.uuid.is_some()));
     state.acknowledge_health(&warnings);
-    let recovered = check_batch(&sources, None, |_| Ok(CheckResult {
-        status: CheckStatus::Unchanged,
-        latest_tag: None,
-        candidate_asset: None,
-    }));
-    state.record_attempts(&sources, &recovered, 210_000, None).unwrap();
-    state.record_attempts(&sources, &blocked, 300_000, None).unwrap();
-    state.record_attempts(&sources, &blocked, 390_000, None).unwrap();
+    let recovered = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    });
+    state
+        .record_attempts(&sources, &recovered, 210_000, None)
+        .unwrap();
+    state
+        .record_attempts(&sources, &blocked, 300_000, None)
+        .unwrap();
+    state
+        .record_attempts(&sources, &blocked, 390_000, None)
+        .unwrap();
     assert_eq!(state.health_warnings(&sources, 390_000).unwrap().len(), 2);
     let budget = check_batch(&sources, None, |_| Err(DiscoveryError::BudgetExhausted));
-    state.record_attempts(&sources, &budget, 480_000, None).unwrap();
+    state
+        .record_attempts(&sources, &budget, 480_000, None)
+        .unwrap();
     assert_eq!(state.shared_problem(), None);
 }

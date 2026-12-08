@@ -98,7 +98,9 @@ impl HealthProblem {
     fn from_error(error: &DiscoveryError) -> Option<Self> {
         Some(match error {
             DiscoveryError::BudgetExhausted => return None,
-            DiscoveryError::RateLimited { .. } | DiscoveryError::InsufficientQuota { .. } => Self::Quota,
+            DiscoveryError::RateLimited { .. } | DiscoveryError::InsufficientQuota { .. } => {
+                Self::Quota
+            }
             DiscoveryError::Network(_) => Self::Network,
             DiscoveryError::Http(code) => Self::Http(*code),
             DiscoveryError::Package(_) => Self::Package,
@@ -142,7 +144,12 @@ impl HealthEpisode {
             old.attempts = (old.attempts + 1).min(3);
             return old;
         }
-        Self { problem, since: now, attempts: 1, acknowledged: false }
+        Self {
+            problem,
+            since: now,
+            attempts: 1,
+            acknowledged: false,
+        }
     }
 
     fn warning_due(&self, now: u64, shared: bool) -> bool {
@@ -343,8 +350,16 @@ impl BackgroundState {
             || self.actions.len() > MAX_NOTIFIED
             || self.checked.len() > MAX_NOTIFIED
             || self.failures > 5
-            || self.shared_health.as_ref().is_some_and(|episode| !episode.valid())
-            || self.checked.iter().any(|entry| entry.health.as_ref().is_some_and(|episode| !episode.valid()))
+            || self
+                .shared_health
+                .as_ref()
+                .is_some_and(|episode| !episode.valid())
+            || self.checked.iter().any(|entry| {
+                entry
+                    .health
+                    .as_ref()
+                    .is_some_and(|episode| !episode.valid())
+            })
             || self.retry_at < self.retry_from
             || self.retry_at - self.retry_from > MAX_REMOTE_DELAY
         {
@@ -542,7 +557,10 @@ impl BackgroundState {
                 .find(|source| &source.uuid == uuid)
                 .ok_or(StateError::Invalid("Background result has no source"))?;
             let baseline = baseline_key(source)?;
-            let previous = self.checked.iter().find(|entry| &entry.uuid == uuid && entry.baseline == baseline)
+            let previous = self
+                .checked
+                .iter()
+                .find(|entry| &entry.uuid == uuid && entry.baseline == baseline)
                 .and_then(|entry| entry.health.clone());
             let health = match result {
                 Err(error) if error.stops_batch() => {
@@ -553,7 +571,11 @@ impl BackgroundState {
                     .map(|problem| HealthEpisode::observe(previous, problem, now)),
                 Ok(result) if result.status.requires_review() => {
                     successful_observation = true;
-                    Some(HealthEpisode::observe(previous, HealthProblem::Review(result.status), now))
+                    Some(HealthEpisode::observe(
+                        previous,
+                        HealthProblem::Review(result.status),
+                        now,
+                    ))
                 }
                 Ok(_) => {
                     successful_observation = true;
@@ -575,7 +597,11 @@ impl BackgroundState {
             }
         }
         if let Some(problem) = shared {
-            self.shared_health = Some(HealthEpisode::observe(self.shared_health.take(), problem, now));
+            self.shared_health = Some(HealthEpisode::observe(
+                self.shared_health.take(),
+                problem,
+                now,
+            ));
         } else if successful_observation || sources.is_empty() {
             self.shared_health = None;
         }
@@ -592,25 +618,39 @@ impl BackgroundState {
     /// At most one aggregate desktop alert per attempted batch. A failed
     /// notification is not acknowledged; an unchanged episode stays quiet
     /// after acknowledgement, and a successful observation clears it.
-    pub fn health_warnings(&self, sources: &[Source], now: u64) -> Result<Vec<HealthWarning>, StateError> {
+    pub fn health_warnings(
+        &self,
+        sources: &[Source],
+        now: u64,
+    ) -> Result<Vec<HealthWarning>, StateError> {
         let mut warnings = Vec::new();
         if let Some(episode) = &self.shared_health
             && episode.warning_due(now, true)
             && !sources.is_empty()
         {
-            warnings.push(HealthWarning { uuid: None, problem: episode.problem, since: episode.since });
+            warnings.push(HealthWarning {
+                uuid: None,
+                problem: episode.problem,
+                since: episode.since,
+            });
         }
         for source in sources {
             if warnings.len() == MAX_BATCH_SOURCES {
                 break;
             }
             let baseline = baseline_key(source)?;
-            if let Some(episode) = self.checked.iter()
+            if let Some(episode) = self
+                .checked
+                .iter()
                 .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
                 .and_then(|entry| entry.health.as_ref())
                 .filter(|episode| episode.warning_due(now, false))
             {
-                warnings.push(HealthWarning { uuid: Some(source.uuid.clone()), problem: episode.problem, since: episode.since });
+                warnings.push(HealthWarning {
+                    uuid: Some(source.uuid.clone()),
+                    problem: episode.problem,
+                    since: episode.since,
+                });
             }
         }
         Ok(warnings)
@@ -619,7 +659,10 @@ impl BackgroundState {
     pub fn acknowledge_health(&mut self, warnings: &[HealthWarning]) {
         for warning in warnings {
             let episode = match &warning.uuid {
-                Some(uuid) => self.checked.iter_mut().find(|entry| &entry.uuid == uuid)
+                Some(uuid) => self
+                    .checked
+                    .iter_mut()
+                    .find(|entry| &entry.uuid == uuid)
                     .and_then(|entry| entry.health.as_mut()),
                 None => self.shared_health.as_mut(),
             };
@@ -632,9 +675,14 @@ impl BackgroundState {
         }
     }
 
-    pub fn last_check(&self, source: &Source) -> Result<Option<(u64, Option<CheckOutcome>)>, StateError> {
+    pub fn last_check(
+        &self,
+        source: &Source,
+    ) -> Result<Option<(u64, Option<CheckOutcome>)>, StateError> {
         let baseline = baseline_key(source)?;
-        Ok(self.checked.iter()
+        Ok(self
+            .checked
+            .iter()
             .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
             .map(|entry| (entry.at, entry.outcome)))
     }

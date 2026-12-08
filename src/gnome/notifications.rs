@@ -35,7 +35,10 @@ pub fn notify_health(warnings: &[crate::background::HealthWarning]) -> Result<()
     let mut message = String::new();
     for warning in warnings {
         match &warning.uuid {
-            Some(uuid) => message.push_str(&format!("{uuid}: {}. Inspect extstream doctor {uuid}.\n", warning.problem)),
+            Some(uuid) => message.push_str(&format!(
+                "{uuid}: {}. Inspect extstream doctor {uuid}.\n",
+                warning.problem
+            )),
             None => message.push_str(&format!("{}. Inspect extstream status.\n", warning.problem)),
         }
     }
@@ -158,7 +161,8 @@ pub fn notify_update(
         return Err(DiagnosticError("Invalid notification version tag"));
     }
     let uuid = &source.uuid;
-    let label = extension_name(source).map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
+    let label =
+        extension_name(source).map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
     let notification = format!(
         "{{'title': <'Extension update available'>, 'body': <'{label}: {tag} available. GNOME applies queued files after normal logout and login. No new rollback backup.'>, 'buttons': <[{{'label': <'Update'>, 'action': <'app.update'>, 'target': <'{token}'>}}]>}}"
     );
