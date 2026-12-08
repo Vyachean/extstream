@@ -266,9 +266,7 @@ pub(super) fn automatic_candidate(
     asset: AssetIdentity,
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !registry.automatic_updates(&source.uuid)?
-        || !source.has_verified_baseline()
-    {
+    if !registry.automatic_updates(&source.uuid)? || !source.has_verified_baseline() {
         return Err(
             "Automatic delivery requires a verified installed baseline and explicit permission"
                 .into(),

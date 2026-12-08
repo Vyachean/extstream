@@ -1216,7 +1216,6 @@ fn published_preview_schema_one_is_read_without_rewriting_or_adoption() {
     }
 }
 
-
 #[test]
 fn snapshot_keeps_source_mode_and_delivery_from_one_read() {
     let temp = Temp::new();
@@ -1310,7 +1309,10 @@ fn refused_tracking_changes_preserve_notification_history() {
         Err(StateError::Busy)
     ));
     drop(guard);
-    assert_eq!(fs::read(temp.0.join("extstream/background.json")).unwrap(), before);
+    assert_eq!(
+        fs::read(temp.0.join("extstream/background.json")).unwrap(),
+        before
+    );
     assert_eq!(session.load().unwrap().action(action.token), Some(&action));
     session.set_automatic_updates(&tracked, true).unwrap();
     assert!(session.load().unwrap().action(action.token).is_none());

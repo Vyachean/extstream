@@ -247,9 +247,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
                 .iter()
                 .find(|source| source.uuid == candidate.uuid)
                 .ok_or("Notification source disappeared")?;
-            if source.has_verified_baseline()
-                && !registry.automatic_updates(&source.uuid)?
-            {
+            if source.has_verified_baseline() && !registry.automatic_updates(&source.uuid)? {
                 // Persist the exact action before showing it. Preserve retry
                 // state until the native notification call succeeds.
                 let action = state.prepare_action(source, &candidate)?;
@@ -331,7 +329,13 @@ pub(super) fn notification_update(token: &OsStr) -> Result<(), Box<dyn std::erro
     let result = match checker.check(&source) {
         Ok(result) => result,
         Err(error) => {
-            reoffer_after_transient(&session, &mut state, &source.uuid, &error, checker.retry_at())?;
+            reoffer_after_transient(
+                &session,
+                &mut state,
+                &source.uuid,
+                &error,
+                checker.retry_at(),
+            )?;
             return Err(error.into());
         }
     };
@@ -340,8 +344,16 @@ pub(super) fn notification_update(token: &OsStr) -> Result<(), Box<dyn std::erro
         session.save(&state)?;
         return Err("Notification is stale; check for a new update".into());
     }
-    if let Err(error) = super::update::notification_candidate(&registry, &source, &result, &mut checker) {
-        reoffer_after_transient(&session, &mut state, &source.uuid, error.as_ref(), checker.retry_at())?;
+    if let Err(error) =
+        super::update::notification_candidate(&registry, &source, &result, &mut checker)
+    {
+        reoffer_after_transient(
+            &session,
+            &mut state,
+            &source.uuid,
+            error.as_ref(),
+            checker.retry_at(),
+        )?;
         return Err(error);
     }
     state.revoke_action(&source.uuid);

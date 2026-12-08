@@ -243,7 +243,10 @@ impl RegistrySnapshot {
     }
 
     pub fn pending_delivery(&self, uuid: &ExtensionUuid) -> Option<&PendingDelivery> {
-        self.0.deliveries.iter().find(|record| &record.before.uuid == uuid)
+        self.0
+            .deliveries
+            .iter()
+            .find(|record| &record.before.uuid == uuid)
     }
 }
 
@@ -990,16 +993,27 @@ impl BackgroundSession<'_> {
         Ok(())
     }
 
-    pub fn remove_source(&self, uuid: &ExtensionUuid, backup_moved: bool) -> Result<(), StateError> {
-        self.registry.remove_inner(uuid, backup_moved, || self.invalidate(uuid))
+    pub fn remove_source(
+        &self,
+        uuid: &ExtensionUuid,
+        backup_moved: bool,
+    ) -> Result<(), StateError> {
+        self.registry
+            .remove_inner(uuid, backup_moved, || self.invalidate(uuid))
     }
 
-    pub fn set_automatic_updates(&self, expected: &Source, enabled: bool) -> Result<(), StateError> {
-        self.registry.set_automatic_updates_inner(expected, enabled, || self.invalidate(&expected.uuid))
+    pub fn set_automatic_updates(
+        &self,
+        expected: &Source,
+        enabled: bool,
+    ) -> Result<(), StateError> {
+        self.registry
+            .set_automatic_updates_inner(expected, enabled, || self.invalidate(&expected.uuid))
     }
 
     pub fn retrust(&self, expected: &Source, target: &Source) -> Result<(), StateError> {
-        self.registry.retrust_inner(expected, target, || self.invalidate(&expected.uuid))
+        self.registry
+            .retrust_inner(expected, target, || self.invalidate(&expected.uuid))
     }
 
     pub fn load(&self) -> Result<crate::background::BackgroundState, StateError> {

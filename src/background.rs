@@ -26,9 +26,14 @@ impl Batch {
     /// observed candidate and record its separate delivery disposition.
     pub fn mark_queued(&mut self, uuid: ExtensionUuid) -> Result<(), StateError> {
         if !self.results.iter().any(|(key, result)| {
-            key == &uuid && result.as_ref().is_ok_and(|result| result.status == CheckStatus::NewerTag)
+            key == &uuid
+                && result
+                    .as_ref()
+                    .is_ok_and(|result| result.status == CheckStatus::NewerTag)
         }) {
-            return Err(StateError::Invalid("Queued update has no observed candidate"));
+            return Err(StateError::Invalid(
+                "Queued update has no observed candidate",
+            ));
         }
         self.queued.insert(uuid);
         Ok(())
@@ -450,9 +455,11 @@ impl BackgroundState {
     /// The last recorded outcome for this exact baseline, if known.
     pub fn last_outcome(&self, source: &Source) -> Result<Option<CheckOutcome>, StateError> {
         let baseline = baseline_key(source)?;
-        Ok(self.checked.iter().find(|entry| {
-            entry.uuid == source.uuid && entry.baseline == baseline
-        }).and_then(|entry| entry.outcome))
+        Ok(self
+            .checked
+            .iter()
+            .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
+            .and_then(|entry| entry.outcome))
     }
 
     /// A known transient pre-publication action failure consumes the old
@@ -463,9 +470,9 @@ impl BackgroundState {
         }
         if now >= self.retry_from && now < self.retry_at {
             if let Some(remote) = remote {
-                self.retry_at = self.retry_at.max(remote.min(
-                    self.retry_from.saturating_add(MAX_REMOTE_DELAY),
-                ));
+                self.retry_at = self
+                    .retry_at
+                    .max(remote.min(self.retry_from.saturating_add(MAX_REMOTE_DELAY)));
             }
         } else {
             self.defer(now, remote);
@@ -548,9 +555,7 @@ impl BackgroundState {
         source: &Source,
         notification: &Notification,
     ) -> Result<UpdateAction, StateError> {
-        if notification.uuid != source.uuid
-            || !source.has_verified_baseline()
-        {
+        if notification.uuid != source.uuid || !source.has_verified_baseline() {
             return Err(StateError::Invalid(
                 "Notification requires verified installed baseline",
             ));
