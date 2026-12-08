@@ -206,6 +206,183 @@ def published_formula(version, source):
     return {FORMULA: expected}
 
 
+def merged_revision(pr, branch, base, verify):
+    """Revalidate a prior squash merge against the original approved tree."""
+    if (
+        pr.get("state") != "closed" or not pr.get("merged_at")
+        or pr["base"]["ref"] != "main" or pr["head"]["ref"] != branch
+        or pr["base"]["repo"]["full_name"] != REPO
+        or pr["head"]["repo"]["full_name"] != REPO
+    ):
+        raise ValueError("Unexpected previous release PR state")
+    sha = pr.get("merge_commit_sha")
+    if not sha:
+        raise ValueError("Missing recorded squash merge")
+    verify(base, sha)
+    return sha
+
+
+def recover_open_pr(branch, base, verify, create):
+    """Accept an existing branch only if its exact tree is authorized."""
+    require_main(base)
+    pr = get_pr(branch)
+    refs = git("ls-remote", "--refs", "origin", f"refs/heads/{branch}")
+    if not refs:
+        if pr is not None:
+            raise ValueError("Existing release PR has no branch")
+        head = create()
+    else:
+        head = fetch_branch(branch)
+    verify(base, head)
+    if pr is None:
+        # Recheck before creating a PR after a prior interrupted push.
+        pr = get_pr(branch)
+        if pr is None:
+            require_main(base)
+            gh("pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
+               "--title", f"release: {branch.split('/')[-1]}",
+               "--body", f"Recovered verified release-only change from {base}.")
+            pr = get_pr(branch)
+    if pr is None:
+        raise ValueError("Missing recovered release PR")
+    validate_pr(pr, branch, base, head)
+    return head
+
+
+def create_formula_branch(branch, base, expected):
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "formula"
+        git("worktree", "add", "--detach", str(work), base)
+        try:
+            (work / FORMULA).write_text(expected[FORMULA], encoding="utf-8")
+            git("-C", str(work), "add", FORMULA)
+            git("-C", str(work), "-c", "user.name=github-actions[bot]",
+                "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                "-c", "commit.gpgsign=false", "commit", "-m", f"release: {branch.split('/')[-1]}")
+            head = git("-C", str(work), "rev-parse", "HEAD").decode().strip()
+            verify_tree(base, head, expected)
+            require_main(base)
+            git("-C", str(work), "push", "origin", f"HEAD:refs/heads/{branch}")
+            return head
+        finally:
+            git("worktree", "remove", "--force", str(work))
+
+
+def completed_runs(workflow, branch, sha):
+    pages = json.loads(gh("api", "--paginate", "--slurp",
+                          f"repos/{REPO}/actions/workflows/{workflow}/runs?head_sha={sha}&branch={branch}&event=workflow_dispatch&per_page=100"))
+    if not isinstance(pages, list):
+        raise ValueError("Unexpected workflow listing")
+    runs = [run for page in pages for run in page["workflow_runs"]]
+    if any(run.get("status") != "completed" for run in runs):
+        raise ValueError(f"A {workflow} workflow is still active; inspect it before recovery")
+    return runs
+
+
+def require_prior_publication(sha):
+    """A tag or release listing alone is insufficient acceptance evidence."""
+    from release_gate import validate_jobs, validate_run
+    root = f"repos/{REPO}/actions"
+    workflow_id = positive_id(api(f"{root}/workflows/release.yml")["id"])
+    proven = []
+    for item in completed_runs("release.yml", "main", sha):
+        run_id = positive_id(item.get("id"))
+        run = api(f"{root}/runs/{run_id}")
+        if run.get("id") != run_id or not validate_run(run, workflow_id, REPO, "main", sha, "workflow_dispatch"):
+            raise ValueError("Unexpected prior publication run")
+        attempt = run["run_attempt"]
+        result = api(f"{root}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+        jobs = result["jobs"]
+        if result["total_count"] != len(jobs):
+            raise ValueError("Incomplete prior native job listing")
+        if not any(job.get("name") == "publish" and job.get("conclusion") == "success" for job in jobs):
+            continue
+        validate_jobs("release.yml", run, jobs, publication=True, recovery=True)
+        latest = api(f"{root}/runs/{run_id}")
+        if latest.get("run_attempt") != attempt or latest.get("status") != "completed":
+            raise ValueError("Prior publication run changed")
+        proven.append(run_id)
+    if len(proven) != 1:
+        raise ValueError("No unique complete native publication evidence; inspect original run")
+    return proven[0]
+
+
+def require_prior_formula_checks(pr, branch):
+    sha = pr["head"]["sha"]
+    for workflow in ("ci.yml", "release.yml"):
+        successes = [item for item in completed_runs(workflow, branch, sha)
+                     if item.get("conclusion") == "success"]
+        if not successes:
+            raise ValueError(f"No successful prior formula {workflow}; inspect merged PR")
+        check(REPO, workflow, positive_id(successes[0]["id"]), branch, sha,
+              "workflow_dispatch", published_formula=workflow == "release.yml")
+
+
+def publish_candidate(merged, plan):
+    version = plan["version"]
+    require_main(merged)
+    ci_run = dispatch("ci.yml", "main", merged)
+    require_main(merged)
+    dispatch("release.yml", "main", merged,
+             {"publish": True, "version": version, "commit": merged, "ci_run": str(ci_run),
+              "previous_tag": f'v{plan["previous_version"]}', "previous_commit": plan["previous_commit"]},
+             publication=True)
+    print(f"Published v{version}; verifying Homebrew delivery", flush=True)
+
+
+def resume(source, bump, approved, source_ci, source_event):
+    check(REPO, "ci.yml", source_ci, "main", source, source_event)
+    fetch_branch("main")
+    plan, published_sha = recovery_plan(source, bump, approved)
+    version = plan["version"]
+    version_branch = f"release/version-v{version}"
+    formula_branch = f"release/homebrew-v{version}"
+    verify_version = lambda base, candidate: verify_candidate(base, candidate, bump)
+    pr = get_pr(version_branch)
+    if pr is not None and pr.get("merged_at"):
+        merged = merged_revision(pr, version_branch, source, verify_version)
+    else:
+        if published_sha is not None:
+            raise ValueError("Published candidate without verified version PR merge")
+        head = recover_open_pr(version_branch, source, verify_version,
+                               lambda: prepare_version(source, bump, version)[1])
+        dispatch("ci.yml", version_branch, head)
+        dispatch("release.yml", version_branch, head, {"publish": False})
+        merged = merge_checked(version_branch, source, head, verify_version)
+
+    if published_sha is None:
+        require_main(merged)
+        completed_runs("release.yml", "main", merged)
+        # A publisher could have finished since the original snapshot.
+        if recovery_plan(source, bump, approved)[1] is not None:
+            raise ValueError("Publication state changed; inspect and rerun original job")
+        publish_candidate(merged, plan)
+    elif published_sha != merged:
+        raise ValueError("Existing tag does not match approved version merge")
+    else:
+        require_prior_publication(merged)
+        print(f"Reusing verified published v{version}; no new tag or release", flush=True)
+
+    expected = published_formula(version, merged)
+    verify_formula = lambda base, candidate: verify_tree(base, candidate, expected)
+    pr = get_pr(formula_branch)
+    if pr is not None and pr.get("merged_at"):
+        final = merged_revision(pr, formula_branch, merged, verify_formula)
+        require_main(final)
+        require_prior_formula_checks(pr, formula_branch)
+    else:
+        head = recover_open_pr(formula_branch, merged, verify_formula,
+                               lambda: create_formula_branch(formula_branch, merged, expected))
+        dispatch("ci.yml", formula_branch, head)
+        dispatch("release.yml", formula_branch, head, {"publish": False}, published_formula=True)
+        if published_formula(version, merged) != expected:
+            raise ValueError("Published formula changed")
+        final = merge_checked(formula_branch, merged, head, verify_formula)
+    dispatch("ci.yml", "main", final)
+    require_main(final)
+    print(f"Release v{version} and Homebrew delivery complete: {final}", flush=True)
+
+
 def orchestrate(source, bump, source_ci, source_event):
     if os.environ["GITHUB_REPOSITORY"] != REPO or os.environ["GITHUB_REF"] != "refs/heads/main":
         raise ValueError("Release requires trusted main dispatch")
@@ -227,13 +404,7 @@ def orchestrate(source, bump, source_ci, source_event):
     merged = merge_checked(branch, source, head,
                            lambda base, candidate: verify_candidate(base, candidate, bump))
 
-    ci_run = dispatch("ci.yml", "main", merged)
-    require_main(merged)
-    dispatch("release.yml", "main", merged,
-             {"publish": True, "version": version, "commit": merged, "ci_run": str(ci_run),
-              "previous_tag": f'v{plan["previous_version"]}', "previous_commit": plan["previous_commit"]},
-             publication=True)
-    print(f"Published v{version}; verifying Homebrew delivery", flush=True)
+    publish_candidate(merged, plan)
 
     branch = f"release/homebrew-v{version}"
     require_main(merged)
@@ -256,8 +427,19 @@ def main():
     parser.add_argument("--bump", required=True, choices=("patch", "minor", "major"))
     parser.add_argument("--source-ci", required=True, type=int)
     parser.add_argument("--source-event", required=True, choices=("push", "workflow_dispatch"))
+    parser.add_argument("--approved-plan", required=True)
     args = parser.parse_args()
-    orchestrate(args.source, args.bump, positive_id(args.source_ci), args.source_event)
+    if os.environ["GITHUB_REPOSITORY"] != REPO or os.environ["GITHUB_REF"] != "refs/heads/main":
+        raise ValueError("Release requires trusted main dispatch")
+    if git("rev-parse", "HEAD").decode().strip() != args.source:
+        raise ValueError("Unexpected checked-out source")
+    approved = json.loads(args.approved_plan)
+    if positive_id(int(os.environ["GITHUB_RUN_ATTEMPT"])) > 1:
+        resume(args.source, args.bump, approved, positive_id(args.source_ci), args.source_event)
+    else:
+        if fresh_plan(args.source, args.bump) != approved:
+            raise ValueError("Approved plan changed")
+        orchestrate(args.source, args.bump, positive_id(args.source_ci), args.source_event)
 
 
 if __name__ == "__main__":
