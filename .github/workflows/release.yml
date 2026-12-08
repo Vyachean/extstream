@@ -18,6 +18,7 @@ on:
       - 'SECURITY.md'
       - '.github/workflows/release.yml'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/release-plan.yml'
   workflow_dispatch:
     inputs:
       publish:
