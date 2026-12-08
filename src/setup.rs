@@ -667,8 +667,11 @@ fn configure_approved(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>>
     configure_inner(mode)?;
     let observed = scheduling()?;
     println!("Scheduled updates: {observed}.");
-    if mode.enable_timer() && observed != Scheduling::Running {
-        return Err("Scheduling not confirmed active and enabled".into());
+    if mode.enable_timer() {
+        if observed != Scheduling::Running {
+            return Err("Scheduling not confirmed active and enabled".into());
+        }
+        println!("Periodic updates configured.");
     }
     Ok(())
 }
@@ -735,7 +738,6 @@ fn configure_inner(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
     gnome::reload_notification_registration()?;
     if mode.enable_timer() {
         systemctl(&["enable", "--now", TIMER])?;
-        println!("Periodic updates configured.");
     } else {
         println!(
             "Periodic update integration configured; timer enablement and start state unchanged."
