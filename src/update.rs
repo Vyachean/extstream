@@ -8,7 +8,7 @@ use extstream::{github, gnome, prepare};
 
 use super::{parse, prompt};
 
-fn authorize(
+pub(super) fn authorize(
     source: &Source,
     layout: &gnome::InstallationLayout,
     major: u32,
@@ -385,6 +385,50 @@ fn deliver_candidate(
         println!("Cancelled; no files or tracking state changed.");
         return Ok(());
     }
+    publish_verified(registry, source, target, (&verified, &bytes), major, approval, checker)
+}
+
+/// Already approved adopted baseline: reuse the downloaded verified archive.
+/// No automatic permission is granted until GNOME applies the verified files.
+pub(super) fn deliver_adopted(
+    registry: &Registry,
+    source: &Source,
+    package: (&github::VerifiedRelease, &[u8]),
+    major: u32,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if source.installed.as_ref().is_none_or(|entry| entry.asset.is_some()) {
+        return Err("Expected an adopted, unverified installation".into());
+    }
+    publish_verified(
+        registry,
+        source,
+        source.clone(),
+        package,
+        major,
+        Approval::Guided { dry_run: false },
+        checker,
+    )
+}
+
+fn publish_verified(
+    registry: &Registry,
+    source: &Source,
+    target: Source,
+    package: (&github::VerifiedRelease, &[u8]),
+    major: u32,
+    approval: Approval,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (verified, bytes) = package;
+    if verified.package.uuid != target.uuid
+        || verified.release_tag != target.release_tag
+        || verified.asset_name != target.asset_name
+    {
+        return Err("Verified archive does not match the approved source".into());
+    }
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.installation_layout(&source.uuid)?;
     let guard = registry.transaction()?;
     guard.check_layout(&layout)?;
     if guard.pending()?.is_some()
@@ -399,15 +443,16 @@ fn deliver_candidate(
     {
         return Err("Update mode changed; skipping delivery".into());
     }
-    checker.recheck_pin(source)?;
-    if checker.recheck_pin(&target)?.as_deref() != verified.notes.as_deref() {
-        return Err("Approved release notes changed".into());
+    checker.require_requests(if source == &target { 3 } else { 6 })?;
+    if source != &target {
+        checker.recheck_pin(source)?;
     }
+    checker.recheck_registered(&target, verified.notes.as_deref())?;
     authorize(source, &layout, major)?;
     layout.allocate(&source.uuid)?;
     let pending = layout.allocate_pending(&source.uuid)?;
     let prepared = prepare::prepare(
-        &bytes,
+        bytes,
         target.accepted_asset.digest,
         &source.uuid,
         major,

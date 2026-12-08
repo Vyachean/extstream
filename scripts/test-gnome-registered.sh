@@ -644,6 +644,26 @@ PY
     "$HOME/extstream" list | grep -F 'Update mode: notify'
     sha256sum -c "$HOME/native-url.sha256"
     "$HOME/extstream" remove "$local_update"
+    # Verify the replacement option separately, without executing the
+    # downloaded code or exposing it at a subsequent Shell startup.
+    printf 'r\nn\n' | live_extstream install "$url" > "$HOME/native-adoption-replace.log"
+    grep -F 'verified and queued for GNOME' "$HOME/native-adoption-replace.log"
+    sha256sum -c "$HOME/native-url.sha256"
+    python3 - "$registry" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+source, = state["sources"]
+delivery, = state["deliveries"]
+assert source["installed"].get("asset") is None
+assert delivery["before"] == source
+assert delivery["target"]["accepted_asset"] == source["accepted_asset"]
+assert not state.get("automatic")
+PY
+    # Move the entire disposable test registry and pending package aside.
+    # This is fixture teardown, not a production recovery operation.
+    test -d "$queue"
+    mv "$queue" "$HOME/native-adoption-replace-queue"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-adoption-replace-state"
     mv "$installed" "$HOME/native-url-preserved"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"

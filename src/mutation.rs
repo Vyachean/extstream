@@ -427,31 +427,65 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         }
         gnome::InstalledStatus::Unmanaged if graphical => {
             let identity = gnome::adoption_snapshot(uuid)?;
-            println!("Existing local extension: {:?}", identity.path);
+            println!("Already installed: {:?} ({uuid})", verified.package.name);
             println!("Local files are NOT verified to originate from this release.");
+            let metadata = gnome::installed_metadata(&identity.path, uuid)?;
+            let local_version = metadata.version.as_ref().and_then(serde_json::Number::as_u64);
+            let release_version = verified.package.version.as_ref().and_then(serde_json::Number::as_u64);
+            println!("Local metadata version: {:?} ({:?}); proposed release: {:?}, metadata version: {:?} ({:?}).",
+                metadata.version_name, metadata.version, source.release_tag,
+                verified.package.version_name, verified.package.version);
+            let downgrade = matches!((local_version, release_version), (Some(old), Some(new)) if new < old);
+            if downgrade {
+                println!("Replacement refused: the package declares an older numeric extension version.");
+            } else {
+                println!("Local provenance is unknown; replacement may change or downgrade the installed code.");
+            }
             if dry_run {
-                println!("Dry run: existing files can be explicitly adopted; no changes.");
+                println!("Dry run: existing files can be adopted or, if eligible, replaced by native delivery; no changes.");
                 return Ok(());
             }
-            if !prompt("Register and adopt these existing files? [y/N] ")?.eq_ignore_ascii_case("y")
-            {
-                println!("Cancelled; no source or extension files changed.");
-                return Ok(());
+            println!("  y: keep existing files and start tracking");
+            if !downgrade {
+                println!("  r: start tracking and queue the verified release for the next GNOME login");
+                println!("     GNOME replaces the existing files without creating a rollback backup.");
             }
-            checker.require_requests(3)?;
+            println!("  n or Enter: cancel");
+            let replace = match prompt("Choose [y/r/N] ")?.to_ascii_lowercase().as_str() {
+                "y" => false,
+                "r" if !downgrade => true,
+                _ => {
+                    println!("Cancelled; no source or extension files changed.");
+                    return Ok(());
+                }
+            };
+            if replace {
+                let mut adopted = source.clone();
+                adopted.installed = Some(identity.clone());
+                super::update::authorize(&adopted, &layout, major)?;
+            }
+            checker.require_requests(if replace { 6 } else { 3 })?;
             checker.recheck_registered(source, verified.notes.as_deref())?;
             if gnome::graphical_major()? != major || gnome::adoption_snapshot(uuid)? != identity {
                 return Err("GNOME session or installed snapshot changed; review again".into());
             }
             registry.recheck_tracking_directory()?;
             if current.is_some() {
-                registry.adopt(source, identity)?;
+                registry.adopt(source, identity.clone())?;
             } else {
-                registry.register_adopted(source.clone(), identity)?;
+                registry.register_adopted(source.clone(), identity.clone())?;
             }
             println!(
                 "Existing files adopted for tracking; no extension files or settings changed."
             );
+            if replace {
+                let mut adopted = source.clone();
+                adopted.installed = Some(identity);
+                println!("Update mode: notify; automatic delivery remains blocked until verified application.");
+                return super::update::deliver_adopted(
+                    &registry, &adopted, (&verified, &bytes), major, &mut checker,
+                );
+            }
             println!(
                 "Update mode: notify. Automatic delivery is blocked until the installed files have a verified release identity."
             );
