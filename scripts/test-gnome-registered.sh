@@ -591,8 +591,24 @@ PY
     ln -s "$HOME/extstream" "$action_bin/extstream"
     export PATH="$action_bin:$PATH"
     test ! -e "$installed"
-    live_extstream install "$url" --dry-run
-    printf 'n\n' | live_extstream install "$url"
+    live_extstream install "$url" --dry-run > "$HOME/native-install-preview.log"
+    grep -F 'Extension: ' "$HOME/native-install-preview.log"
+    grep -F "Source: $url" "$HOME/native-install-preview.log"
+    grep -F 'Repository ID: ' "$HOME/native-install-preview.log"
+    grep -F 'Release ID: ' "$HOME/native-install-preview.log"
+    grep -F 'SHA-256: ' "$HOME/native-install-preview.log"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-install-cancel.log"
+    grep -F 'Extension: ' "$HOME/native-install-cancel.log"
+    grep -F "Source: $url" "$HOME/native-install-cancel.log"
+    grep -F 'Release: ' "$HOME/native-install-cancel.log"
+    grep -F 'Package: ' "$HOME/native-install-cancel.log"
+    grep -F 'This does not prove the publisher' "$HOME/native-install-cancel.log"
+    grep -F 'notify me about updates (recommended)' "$HOME/native-install-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-install-cancel.log"
+    if grep -E '^(Repository ID:|Release ID:|SHA-256:)' "$HOME/native-install-cancel.log"; then
+        echo "Routine installation exposed technical candidate details"
+        exit 1
+    fi
     printf '\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$installed"
