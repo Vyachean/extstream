@@ -64,25 +64,30 @@ def tree_text(commit, path):
     return git("show", f"{commit}:{path}").decode("utf-8")
 
 
-def verify_candidate(source, candidate, bump):
+def verify_tree(source, candidate, expected):
     source, candidate = exact_commit(source), exact_commit(candidate)
     parents = git("rev-list", "--parents", "-n", "1", candidate).decode().split()
     if parents != [candidate, source]:
         raise ValueError("Candidate must be a single direct child of approved source")
     changed = git("diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", source, candidate).split(b"\0")
-    expected_changes = {b"M", *[p.encode() for p in FILES]}
-    if changed[-1] != b"" or len(changed) != 2 * len(FILES) + 1:
+    expected_changes = {b"M", *[p.encode() for p in expected]}
+    if changed[-1] != b"" or len(changed) != 2 * len(expected) + 1:
         raise ValueError("Unexpected candidate file set")
     if set(changed[:-1]) != expected_changes or any(status != b"M" for status in changed[:-1:2]):
         raise ValueError("Candidate may modify only the expected regular files")
-    expected = expected_bump(*(tree_text(source, path) for path in FILES), bump)
-    for path in FILES:
+    for path, content in expected.items():
         old_entry = git("ls-tree", source, "--", path).split()
         new_entry = git("ls-tree", candidate, "--", path).split()
         if old_entry[:2] != [b"100644", b"blob"] or new_entry[:2] != old_entry[:2]:
             raise ValueError("Unexpected file type or mode")
-        if tree_text(candidate, path) != expected[path]:
+        if tree_text(candidate, path) != content:
             raise ValueError(f"Unexpected content in {path}")
+
+
+def verify_candidate(source, candidate, bump):
+    source, candidate = exact_commit(source), exact_commit(candidate)
+    expected = expected_bump(*(tree_text(source, path) for path in FILES), bump)
+    verify_tree(source, candidate, expected)
     return project_version(expected["Cargo.toml"], expected["Cargo.lock"])
 
 
