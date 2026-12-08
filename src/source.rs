@@ -137,7 +137,7 @@ pub struct RepositoryIdentity {
     pub url: RepositoryUrl,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepositoryChange {
     Unchanged,
     Renamed,

@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 
 use extstream::source::{ExtensionUuid, Sha256Digest};
-use extstream::state::{Registry, Source};
+use extstream::state::{BackgroundSession, Registry, Source, StateError};
 use extstream::{background, github, gnome};
 
 use super::parse;
@@ -50,7 +50,7 @@ pub(super) fn check_sources(
                 checked += 1;
                 if result.status == github::CheckStatus::NewerTag {
                     candidates += 1;
-                } else if result.status != github::CheckStatus::Unchanged {
+                } else if result.status.requires_review() {
                     review += 1;
                 }
                 match result.latest_tag {
@@ -160,8 +160,9 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         return Ok(());
     }
     let mut checker = github::Checker::background();
-    let batch = background::check_batch(&due, state.cursor(), |source| {
-        let mut result = checker.check(source)?;
+    let mut queued = Vec::new();
+    let mut batch = background::check_batch(&due, state.cursor(), |source| {
+        let result = checker.check(source)?;
         if result.status == github::CheckStatus::NewerTag
             && registry.automatic_updates(&source.uuid).map_err(|_| {
                 github::DiscoveryError::Invalid("Cannot read automatic delivery permission")
@@ -188,24 +189,34 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
             // Delivery is complete; do not send a notification asking for
             // approval or mark the target as installed. The pending record
             // remains authoritative until GNOME ingestion is observed.
-            result.status = github::CheckStatus::Unchanged;
-            result.candidate_asset = None;
+            queued.push(source.uuid.clone());
         }
         Ok(result)
     });
+    for uuid in queued {
+        batch.mark_queued(uuid)?;
+    }
     let failures = batch
         .results
         .iter()
         .filter(|(_, result)| result.is_err())
         .count();
+    let review = batch
+        .results
+        .iter()
+        .filter(|(uuid, result)| batch.outcome(uuid, result).requires_review())
+        .count();
     for (uuid, result) in &batch.results {
         match result {
+            Ok(_) if batch.outcome(uuid, result) == background::CheckOutcome::Queued => {
+                println!("{uuid}: verified update queued for GNOME.");
+            }
             Ok(result) => println!("{uuid}: {}", result.status),
             Err(error) => eprintln!("{uuid}: {error}"),
         }
     }
     println!(
-        "Background check: {} attempted; {failures} failed; {} deferred.",
+        "Background check: {} attempted; {review} review or blocked; {failures} failed; {} deferred.",
         batch.results.len(),
         batch.skipped
     );
@@ -275,6 +286,27 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+// Only typed transient errors from the pre-publication phases qualify
+// for a re-offer. In particular, a durability or unknown I/O failure
+// cannot establish that publication did not occur.
+fn reoffer_after_transient(
+    session: &BackgroundSession<'_>,
+    state: &mut background::BackgroundState,
+    uuid: &ExtensionUuid,
+    error: &(dyn std::error::Error + 'static),
+    retry_at: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if error
+        .downcast_ref::<github::DiscoveryError>()
+        .is_some_and(github::DiscoveryError::retryable)
+        || matches!(error.downcast_ref::<StateError>(), Some(StateError::Busy))
+    {
+        state.retry_action(uuid, unix_now()?, retry_at);
+        session.save(state)?;
+    }
+    Ok(())
+}
+
 /// Called by the on-demand desktop action handler, never by a timer.
 pub(super) fn notification_update(token: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     let token: Sha256Digest = parse(token).ok_or("Invalid notification action")?;
@@ -296,13 +328,22 @@ pub(super) fn notification_update(token: &OsStr) -> Result<(), Box<dyn std::erro
         return Err("Notification is no longer applicable".into());
     }
     let mut checker = github::Checker::background();
-    let result = checker.check(&source)?;
+    let result = match checker.check(&source) {
+        Ok(result) => result,
+        Err(error) => {
+            reoffer_after_transient(&session, &mut state, &source.uuid, &error, checker.retry_at())?;
+            return Err(error.into());
+        }
+    };
     if !action.matches(&source, &result)? {
         state.revoke_action(&source.uuid);
         session.save(&state)?;
         return Err("Notification is stale; check for a new update".into());
     }
-    super::update::notification_candidate(&registry, &source, &result, &mut checker)?;
+    if let Err(error) = super::update::notification_candidate(&registry, &source, &result, &mut checker) {
+        reoffer_after_transient(&session, &mut state, &source.uuid, error.as_ref(), checker.retry_at())?;
+        return Err(error);
+    }
     state.revoke_action(&source.uuid);
     session.save(&state)?;
     Ok(())

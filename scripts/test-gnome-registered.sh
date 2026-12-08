@@ -845,6 +845,43 @@ print(data["actions"][0]["token"])
 PY
     }
     action_token="$(read_action_token)"
+    # A genuine registry-lock refusal after successful candidate discovery
+    # must invalidate this action and make a fresh offer due after backoff.
+    sha256sum "$registry" > "$HOME/native-action-busy.sha256"
+    exec 9>"$XDG_STATE_HOME/extstream/state.lock"
+    flock -n 9
+    if live_extstream notification-update "$action_token" > "$HOME/native-action-busy.log" 2>&1; then
+        echo "Unexpected notification delivery under a busy registry"
+        exit 1
+    fi
+    flock -u 9
+    exec 9>&-
+    grep -F 'Source registry is busy' "$HOME/native-action-busy.log"
+    sha256sum -c "$HOME/native-action-busy.sha256"
+    sha256sum -c "$HOME/native-history.sha256"
+    test ! -e "$queue"
+    python3 - "$background" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    state = json.load(f)
+assert not state.get("actions")
+assert not state["notified"]
+assert state["retry_at"] > state["retry_from"]
+# Advance only the disposable scheduler clock, not production deadlines.
+state["retry_from"] = state["retry_at"] = 0
+with open(sys.argv[1], "w") as f:
+    json.dump(state, f)
+PY
+    busy_token="$action_token"
+    live_extstream background-check
+    action_token="$(read_action_token)"
+    test "$action_token" != "$busy_token"
+    if live_extstream notification-update "$busy_token"; then
+        echo "Unexpected replay after a transient action failure"
+        exit 1
+    fi
+    test ! -e "$queue"
+    echo "Transient action failure re-offered a fresh exact candidate; old token refused"
     # Test-only scoped read credential for the actual installed GJS handler.
     # Do not put the credential into the compositor, manager environment,
     # notification target, service descriptor or diagnostic output.

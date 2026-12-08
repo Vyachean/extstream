@@ -594,3 +594,66 @@ fn interrupted_notification_remains_due_without_forgetting_other_sources() {
     assert!(restored.prune(&remaining));
     assert!(!restored.prune(&remaining));
 }
+
+
+#[test]
+fn background_health_distinguishes_blocked_failed_and_queued() {
+    use extstream::background::{BackgroundState, CheckOutcome, check_batch};
+    use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
+
+    let source = pinned_source();
+    let sources = [source.clone()];
+    let mut state = BackgroundState::default();
+    let blocked = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::AssetUnavailable,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    });
+    state.record_attempts(&sources, &blocked, 100, None).unwrap();
+    assert_eq!(
+        state.last_outcome(&source).unwrap(),
+        Some(CheckOutcome::Observed(CheckStatus::AssetUnavailable))
+    );
+    assert!(state.last_outcome(&source).unwrap().unwrap().requires_review());
+    assert!(state.due(&sources, 100 + 86_399, 24).unwrap().is_empty());
+    assert!(state.observe(&sources, &blocked).unwrap().is_empty());
+
+    let failed = check_batch(&sources, None, |_| Err(DiscoveryError::RateLimited));
+    state.record_attempts(&sources, &failed, 90_000, None).unwrap();
+    assert_eq!(state.last_outcome(&source).unwrap(), Some(CheckOutcome::SharedFailure));
+    assert!(state.due(&sources, 91_799, 24).unwrap().is_empty());
+    assert_eq!(state.due(&sources, 91_800, 24).unwrap(), sources);
+
+    let mut asset = source.accepted_asset;
+    asset.release_id = 99.try_into().unwrap();
+    asset.asset_id = 100.try_into().unwrap();
+    let mut queued = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v9".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    assert_eq!(state.observe(&sources, &queued).unwrap().len(), 1);
+    queued.mark_queued(source.uuid.clone()).unwrap();
+    assert!(state.observe(&sources, &queued).unwrap().is_empty());
+    state.record_attempts(&sources, &queued, 91_800, None).unwrap();
+    assert_eq!(state.last_outcome(&source).unwrap(), Some(CheckOutcome::Queued));
+    let unchanged = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::Unchanged,
+            latest_tag: None,
+            candidate_asset: None,
+        })
+    });
+    state.record_attempts(&sources, &unchanged, 200_000, None).unwrap();
+    assert_eq!(
+        state.last_outcome(&source).unwrap(),
+        Some(CheckOutcome::Observed(CheckStatus::Unchanged))
+    );
+    let serialized = serde_json::to_vec(&state).unwrap();
+    let restored: BackgroundState = serde_json::from_slice(&serialized).unwrap();
+    assert_eq!(restored, state);
+}

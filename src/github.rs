@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use ureq::http::{HeaderValue, Uri};
 
 use crate::package::{self, MAX_ARCHIVE_BYTES, PackageError, PackageInfo};
@@ -58,6 +58,18 @@ impl fmt::Display for DiscoveryError {
 }
 
 impl DiscoveryError {
+    /// Known transient failures before publication. Do not use this to
+    /// infer that an arbitrary I/O or transaction failure is safe to retry.
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Network(_)
+                | Self::RateLimited
+                | Self::BudgetExhausted
+                | Self::Http(403 | 408 | 429 | 500..=599)
+        )
+    }
+
     /// Shared stopping rule for interactive and scheduled check batches.
     pub fn stops_batch(&self) -> bool {
         matches!(
@@ -245,7 +257,7 @@ pub fn discover(source: &RepositoryUrl) -> Result<(RepositoryIdentity, Release),
 
 const CHECK_REQUEST_BUDGET: u32 = 60;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckStatus {
     Unchanged,
     NewerTag,
@@ -256,6 +268,12 @@ pub enum CheckStatus {
     AssetUnavailable,
     AssetAmbiguous,
     DigestUnavailable,
+}
+
+impl CheckStatus {
+    pub fn requires_review(self) -> bool {
+        !matches!(self, Self::Unchanged | Self::NewerTag)
+    }
 }
 
 impl fmt::Display for CheckStatus {
