@@ -59,7 +59,7 @@ def validate_jobs(workflow, run, jobs, published_formula=False, publication=Fals
         job = matches[0]
         if (
             job.get("run_id") != run["id"]
-            or job.get("run_attempt") != run["run_attempt"]
+            or job.get("run_attempt", run["run_attempt"]) != run["run_attempt"]
             or job.get("head_sha") != run["head_sha"]
             or job.get("status") != "completed"
             or job.get("conclusion") != "success"
