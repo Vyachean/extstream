@@ -193,7 +193,8 @@ def orchestrate(source, bump, source_ci, source_event):
     ci_run = dispatch("ci.yml", "main", merged)
     require_main(merged)
     dispatch("release.yml", "main", merged,
-             {"publish": True, "version": version, "commit": merged, "ci_run": str(ci_run)},
+             {"publish": True, "version": version, "commit": merged, "ci_run": str(ci_run),
+              "previous_tag": f'v{plan["previous_version"]}', "previous_commit": plan["previous_commit"]},
              publication=True)
     print(f"Published v{version}; verifying Homebrew delivery", flush=True)
 
