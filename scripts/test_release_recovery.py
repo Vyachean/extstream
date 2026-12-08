@@ -103,3 +103,49 @@ class ResumeTest(unittest.TestCase):
                 mocks = self.run_resume(**kwargs)
                 mocks["publish_candidate"].assert_not_called()
                 mocks["published_formula"].assert_not_called()
+
+
+class RecoveryIdentityTest(unittest.TestCase):
+    def pr(self, **changes):
+        return dict({
+            "number": 17, "state": "open", "draft": False,
+            "head": {"ref": VERSION_BRANCH, "sha": HEAD, "repo": {"full_name": release.REPO}},
+            "base": {"ref": "main", "sha": SOURCE, "repo": {"full_name": release.REPO}},
+        }, **changes)
+
+    def test_existing_branch_is_reused_without_writing(self):
+        create, verify = Mock(), Mock()
+        with patch.multiple(release, require_main=Mock(),
+                            get_pr=Mock(return_value=self.pr()),
+                            git=Mock(return_value=b"existing branch"),
+                            fetch_branch=Mock(return_value=HEAD),
+                            gh=Mock()):
+            self.assertEqual(release.recover_open_pr(VERSION_BRANCH, SOURCE, verify, create), HEAD)
+            release.gh.assert_not_called()
+        create.assert_not_called()
+        verify.assert_called_once_with(SOURCE, HEAD)
+
+    def test_modified_or_closed_branch_is_not_recreated(self):
+        for pr, verify in (
+            (self.pr(), Mock(side_effect=ValueError("unexpected tree"))),
+            (self.pr(state="closed"), Mock()),
+        ):
+            create = Mock()
+            with patch.multiple(release, require_main=Mock(), get_pr=Mock(return_value=pr),
+                                git=Mock(return_value=b"existing branch"),
+                                fetch_branch=Mock(return_value=HEAD), gh=Mock()):
+                with self.assertRaises(ValueError):
+                    release.recover_open_pr(VERSION_BRANCH, SOURCE, verify, create)
+                release.gh.assert_not_called()
+            create.assert_not_called()
+
+    def test_merged_pr_checks_exact_head_and_squash_tree(self):
+        pr = self.pr(state="closed", merged_at="earlier", merge_commit_sha=MERGED)
+        verify = Mock()
+        with patch.object(release, "git", return_value=(HEAD + "\n").encode()):
+            self.assertEqual(release.merged_revision(pr, VERSION_BRANCH, SOURCE, verify), MERGED)
+        self.assertEqual([call.args for call in verify.call_args_list],
+                         [(SOURCE, HEAD), (SOURCE, MERGED)])
+        with patch.object(release, "git", return_value=(FINAL + "\n").encode()):
+            with self.assertRaises(ValueError):
+                release.merged_revision(pr, VERSION_BRANCH, SOURCE, Mock())
