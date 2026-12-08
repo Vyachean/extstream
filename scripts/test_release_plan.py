@@ -15,7 +15,8 @@ TAGS = f"{PREVIOUS}\trefs/tags/v1.1.0\n"
 
 def published():
     hashes = {asset_name("1.1.0", arch): value for arch, value in HASHES.items()}
-    hashes["SHA256SUMS"] = "e" * 64
+    sums = "".join(f"{HASHES[arch]}  {asset_name('1.1.0', arch)}\n" for arch in ARCHES)
+    hashes["SHA256SUMS"] = hashlib.sha256(sums.encode("ascii")).hexdigest()
     hashes["extstream.rb"] = hashlib.sha256(TAP.encode()).hexdigest()
     return {
         "tag_name": "v1.1.0", "draft": False, "prerelease": False,
@@ -80,7 +81,9 @@ class ReleasePlanTest(unittest.TestCase):
     def test_refuses_incomplete_or_altered_formula(self):
         release = published()
         release["assets"][-1]["digest"] = "sha256:" + "0" * 64
-        for change in ({"tap": TAP + "# modified\n"}, {"releases": [release]}):
+        wrong_sums = published()
+        next(asset for asset in wrong_sums["assets"] if asset["name"] == "SHA256SUMS")["digest"] = "sha256:" + "0" * 64
+        for change in ({"tap": TAP + "# modified\n"}, {"releases": [release]}, {"releases": [wrong_sums]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 plan(**change)
 
