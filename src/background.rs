@@ -57,7 +57,7 @@ pub fn check_batch(
     batch
 }
 
-pub const DEFAULT_INTERVAL_HOURS: u64 = 7 * 24;
+pub const DEFAULT_INTERVAL_HOURS: u64 = 24;
 const RETRY_MIN: u64 = 30 * 60;
 const RETRY_MAX: u64 = 6 * 60 * 60;
 const MAX_REMOTE_DELAY: u64 = 7 * 24 * 60 * 60;
@@ -172,6 +172,7 @@ fn notification_key(
         &source.asset_name,
         &source.release_tag,
         source.accepted_asset,
+        source.has_verified_baseline(),
         tag,
         asset,
     ))?;
@@ -526,6 +527,7 @@ fn baseline_key(source: &Source) -> Result<Sha256Digest, StateError> {
         &source.asset_name,
         &source.release_tag,
         source.accepted_asset,
+        source.has_verified_baseline(),
     ))?;
     Ok(Sha256Digest::from_bytes(Sha256::digest(bytes).into()))
 }

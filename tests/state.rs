@@ -745,6 +745,67 @@ fn notification_action_is_bound_to_installed_source_and_candidate() {
 }
 
 #[test]
+fn informational_candidate_becomes_due_and_actionable_after_verified_install() {
+    use extstream::background::{BackgroundState, DEFAULT_INTERVAL_HOURS, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let mut tracked = source("one@example.org");
+    let check = |source: &Source| {
+        let mut asset = source.accepted_asset;
+        asset.release_id = 10.try_into().unwrap();
+        asset.asset_id = 11.try_into().unwrap();
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v2".into()),
+            candidate_asset: Some(asset),
+        })
+    };
+    let mut state = BackgroundState::default();
+    let batch = check_batch(std::slice::from_ref(&tracked), None, check);
+    let pending = state
+        .observe(std::slice::from_ref(&tracked), &batch)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(state.prepare_action(&tracked, &pending[0]).is_err());
+    state.acknowledge(&pending);
+    state
+        .record_attempts(std::slice::from_ref(&tracked), &batch, 100, None)
+        .unwrap();
+    let mut state: BackgroundState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(
+        state
+            .due(std::slice::from_ref(&tracked), 101, DEFAULT_INTERVAL_HOURS)
+            .unwrap()
+            .is_empty()
+    );
+    tracked.installed = Some(InstalledIdentity {
+        path: "/home/local/extensions/one@example.org".into(),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    let sources = [tracked.clone()];
+    assert_eq!(
+        state.due(&sources, 101, DEFAULT_INTERVAL_HOURS).unwrap(),
+        sources
+    );
+    let batch = check_batch(&sources, None, check);
+    let pending = state.observe(&sources, &batch).unwrap();
+    assert_eq!(pending.len(), 1);
+    let action = state.prepare_action(&tracked, &pending[0]).unwrap();
+    assert!(action.matches(&tracked, &check(&tracked).unwrap()).unwrap());
+    state.acknowledge(&pending);
+    state.record_attempts(&sources, &batch, 101, None).unwrap();
+    assert!(state.observe(&sources, &batch).unwrap().is_empty());
+    assert!(
+        state
+            .due(&sources, 102, DEFAULT_INTERVAL_HOURS)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn delivery_warning_is_deduplicated_and_retried_after_resolution() {
     use extstream::background::BackgroundState;
     use extstream::state::PendingDelivery;

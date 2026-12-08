@@ -171,7 +171,7 @@ export default class Fixture extends Extension {
             const [ok, bytes] = GLib.file_get_contents(request);
             GLib.unlink(request);
             const operation = new TextDecoder().decode(bytes).trim();
-            if (!ok || !['dismiss', 'update'].includes(operation))
+            if (!ok || !['dismiss', 'update', 'uncertain-result'].includes(operation))
                 throw new Error('Unexpected UI fixture request');
             this._operation = operation;
             this._started = GLib.get_monotonic_time();
@@ -212,6 +212,17 @@ export default class Fixture extends Extension {
         // The notification can be present even when banners are suppressed.
         const tray = Main.messageTray;
         const source = tray.getSources().find(s => s._appId === 'io.github.Vyachean.Extstream');
+        if (this._operation === 'uncertain-result') {
+            const notice = source?.notifications.find(n => n.id === 'delivery-result');
+            if (notice && GLib.file_test(permit, GLib.FileTest.EXISTS)) {
+                if (notice.title !== 'Extension update needs attention' ||
+                    !notice.body?.includes('already queued'))
+                    throw new Error('Misleading delivery result: ' + notice.title);
+                GLib.unlink(permit);
+                this._finish('Uncertain delivery notification correctly reported');
+            }
+            return;
+        }
         const notification = source?.notifications.find(n =>
             n.id === 'transcode-appsearch@vyachean.github.io' &&
             n.title === expectedTitle && n.body?.startsWith(expectedBody));
@@ -582,6 +593,7 @@ PY
     test ! -e "$installed"
     live_extstream install "$url" --dry-run
     printf 'n\n' | live_extstream install "$url"
+    printf '\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$installed"
     printf 'y\n' | live_extstream install "$url"
@@ -647,6 +659,42 @@ UNIT
 
     systemctl --user disable --now extstream-check.timer
     systemctl --user stop extstream-check.service
+    # Refuse mismatched configuration before writing or resuming a timer.
+    mismatch_config="$HOME/extstream-mismatched-config"
+    mkdir -m 0700 "$mismatch_config"
+    if XDG_CONFIG_HOME="$mismatch_config" live_extstream setup > "$HOME/native-config-mismatch.log" 2>&1; then
+        echo "Unexpected setup with a mismatched manager configuration"
+        exit 1
+    fi
+    grep -F 'XDG_CONFIG_HOME differ' "$HOME/native-config-mismatch.log"
+    test ! -e "$mismatch_config/systemd"
+    cmp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+    # A competing unit in the runtime search path must also refuse setup.
+    competing_units="$XDG_RUNTIME_DIR/systemd/user"
+    mkdir -p "$competing_units"
+    test ! -e "$competing_units/extstream-check.service"
+    printf '[Unit]\nDescription=Competing fixture\n[Service]\nExecStart=/usr/bin/false\n' > "$competing_units/extstream-check.service"
+    sha256sum "$competing_units/extstream-check.service" > "$HOME/native-competing-unit.sha256"
+    systemctl --user daemon-reload
+    if live_extstream setup > "$HOME/native-competing-unit.log" 2>&1; then
+        echo "Unexpected setup with a competing unit"
+        exit 1
+    fi
+    grep -F 'Competing systemd unit path' "$HOME/native-competing-unit.log"
+    sha256sum -c "$HOME/native-competing-unit.sha256"
+    cmp "$HOME/native-current-service" "$migration_units/extstream-check.service"
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    rm "$competing_units/extstream-check.service"
+    systemctl --user daemon-reload
+    # The normal default root remains usable when the invoking variable is
+    # unset; the manager's explicit equivalent value is not a mismatch.
+    EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
+        env -u XDG_CONFIG_HOME "$HOME/extstream" install "$url" > "$HOME/native-config-default.log" 2>&1
+    grep -F "Already managed: $local_update" "$HOME/native-config-default.log"
+    grep -F 'timer enablement and start state unchanged' "$HOME/native-config-default.log"
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
     seed_legacy_setup
     live_extstream update "$local_update" --dry-run </dev/null
     test ! -e "$service_descriptor"
@@ -736,6 +784,15 @@ UNIT
         find "$installed" -type f -print0 | sort -z | xargs -0 sha256sum
     }
     historical_snapshot > "$HOME/native-history.sha256"
+    sha256sum "$registry" > "$HOME/native-repeat-install.sha256"
+    if live_extstream install "$url" --dry-run > "$HOME/native-repeat-install.log" 2>&1; then
+        echo "Unexpected replacement of an existing historical pin"
+        exit 1
+    fi
+    grep -F "extstream update $local_update --dry-run" "$HOME/native-repeat-install.log"
+    sha256sum -c "$HOME/native-repeat-install.sha256"
+    sha256sum -c "$HOME/native-history.sha256"
+    test ! -e "$queue"
     # Ask the sentinel to drive the actual rendered notification via
     # compositor pointer motion and button press/release in the persistent
     # notification center. A bounded wait fails if the button is unavailable.
@@ -908,9 +965,57 @@ PY
     fi
     "$HOME/extstream" update "$local_update"
     echo "Real GNOME Update pointer click delivered exact release; replay refused"
-    rm "$HOME/native-ui-enabled" "$HOME/native-ui-result"
-    test ! -e "$HOME/native-ui-go"
     mv "$queue" "$HOME/native-notify-delivered"
+
+    # Model a nonzero child exit after successful durable delivery, without
+    # injecting faults into production code. The real handler must not claim
+    # the already queued update was not delivered.
+    cp "$HOME/native-historical-registry.json" "$registry"
+    live_extstream background-reset
+    live_extstream background-check
+    action_token="$(read_action_token)"
+    gdbus call --session --dest org.gtk.Notifications --object-path /org/gtk/Notifications \
+        --method org.gtk.Notifications.RemoveNotification "$app_id" delivery-result
+    cat > "$HOME/extstream-uncertain-ci" <<'SH'
+#!/bin/bash
+set -euo pipefail
+umask 077
+export EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")"
+"$HOME/extstream" "$@"
+echo 'Simulated failure after successful delivery' > "$HOME/native-uncertain-child"
+exit 1
+SH
+    chmod 0700 "$HOME/extstream-uncertain-ci"
+    ln -sfn "$HOME/extstream-uncertain-ci" "$action_bin/extstream"
+    arm_ui uncertain-result
+    gdbus call --session --timeout=10 --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
+        --method org.freedesktop.Application.ActivateAction update "[<'$action_token'>]" "{}"
+    await_ui 'Uncertain delivery notification correctly reported'
+    test -f "$HOME/native-uncertain-child"
+    diff -r "$HOME/native-notify-delivered" "$queue"
+    sha256sum -c "$HOME/native-history.sha256"
+    python3 - "$registry" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert len(state["deliveries"]) == 1
+assert state["sources"][0]["release_tag"] == "v0.1.0"
+PY
+    # Wait for the on-demand application to release its name before
+    # resetting the fixture, exactly as for the ordinary pointer test.
+    ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$app_id" |
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["data"] != [False])'; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    ln -sfn "$HOME/extstream" "$action_bin/extstream"
+    mv "$queue" "$HOME/native-uncertain-delivered"
+    rm "$HOME/extstream-uncertain-ci" "$HOME/native-ui-enabled" "$HOME/native-ui-result"
+    test ! -e "$HOME/native-ui-go"
 
     # Reset only the disposable registry to the same verified old baseline.
     # The timer, generated unit and production CLI now exercise auto mode.
@@ -1109,7 +1214,10 @@ PY
     "$HOME/extstream" remove "$local_update"
     printf 'n\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
-    printf 'y\n' | live_extstream install "$url"
+    printf 'y\n' | live_extstream install "$url" > "$HOME/native-adoption-guidance.log"
+    grep -F "extstream update $local_update --dry-run" "$HOME/native-adoption-guidance.log"
+    grep -F 'run extstream setup' "$HOME/native-adoption-guidance.log"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
     sha256sum "$registry" > "$HOME/native-adoption-mode.sha256"
     if live_extstream mode "$local_update" auto </dev/null > "$HOME/native-adoption-mode.log" 2>&1; then

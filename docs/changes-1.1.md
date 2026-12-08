@@ -7,6 +7,7 @@ Changes from v1.0.0; this document describes the candidate version, not publicat
 - Existing v1.0.0 scheduling integration migrates on ordinary update/check without restarting a paused timer or overwriting custom files.
 - Pending delivery reconciliation refuses unknown or partial trees, preserves legacy backup identities and reports deduplicated conflict warnings.
 - Narrow explicit source re-trust for unavailable historical pins, preserving local history and revoking unattended authorization.
+- Daily default source checks, clearer installation consent and delivery guidance, and notification eligibility-aware deduplication.
 - Shared bounded manual update request accounting and improved CI artifact/cache reuse. No additional runtime dependencies.
 
 ## Upgrade from 1.0.0

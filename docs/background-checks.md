@@ -1,6 +1,6 @@
 # Periodic updates and notifications
 
-This guide describes the native delivery development tree. Published 1.0.0 supports read-only periodic checks; use the documentation at that release tag for the older workflow.
+This guide targets Extstream 1.1.0. Published 1.0.0 supports read-only periodic checks; use the documentation at that release tag for the older workflow.
 
 ## Enable
 
@@ -13,7 +13,7 @@ extstream mode extension@example.org notify
 
 Use the UUID printed by `extstream list`. In `notify` mode, click **Update** on an actionable notification to approve that candidate. In `auto` mode, grant explicit per-source permission with `extstream mode UUID auto`. A verified installed baseline is required for unattended delivery or an actionable notification. Enabling auto is refused until the recorded installed asset matches the accepted release; adopted or rolled-back files need a manually verified update first. Older explicit auto permissions remain readable but are reported as blocked while that baseline is unverified, and can always be revoked with `mode UUID notify`. Sending or dismissing a notification alone does not update files. Neither mode activates extensions or changes their settings.
 
-Setup requires GNOME 51 Wayland, the normal systemd user manager and user bus, trusted non-overlapping XDG paths, and the host GJS, systemctl and D-Bus tools. Native delivery also requires GNOME installation policy to allow updates and an available GNOME Extensions or Extension Manager desktop entry. Use a stable executable path on PATH (not a versioned Homebrew Cellar path); generated command paths cannot contain spaces or escapes. The recorded absolute launcher also works when invoked by systemd with a different PATH, provided it resolves to the running executable. Setup preserves unknown files and drop-ins. An explicit setup enables or resumes the timer; repeated automatic setup preserves an existing pause.
+Setup requires GNOME 51 Wayland, the normal systemd user manager and user bus, trusted non-overlapping XDG paths, a matching manager configuration root and unit search path, and the host GJS, systemctl and D-Bus tools. Native delivery also requires GNOME installation policy to allow updates and an available GNOME Extensions or Extension Manager desktop entry. Use a stable executable path on PATH (not a versioned Homebrew Cellar path); generated command paths cannot contain spaces or escapes. The recorded absolute launcher also works when invoked by systemd with a different PATH, provided it resolves to the running executable. Setup preserves unknown files and drop-ins. An explicit setup enables or resumes the timer; repeated automatic setup preserves an existing pause.
 
 ## Upgrade existing integration
 
@@ -32,7 +32,7 @@ systemctl --user stop extstream-check.service
 
 Use `extstream setup` to resume. Pausing scheduling does not cancel a package already delivered to GNOME or revoke per-source authorization. To revoke automatic delivery, use `extstream mode UUID notify`. Manual `extstream update` remains independent of the timer. Do not start competing extension-file operations during delivery.
 
-The timer evaluates due sources after user-manager startup and at approximately 30-minute intervals plus jitter. A source is normally checked every seven days (168 hours), or after its accepted pin changes. The existing oneshot service has a 25-minute ceiling, and a run attempts up to ten sources within a 30-request API budget while trying to preserve six requests of observed shared quota. There is no resident daemon, wake-up from suspend or root requirement. The desired interval is not a guarantee for a large registry, an unavailable network or exhausted quota. To change the interval, use a systemd user-service drop-in with a stable absolute executable path:
+The timer evaluates due sources after user-manager startup and at approximately 30-minute intervals plus jitter. A source is normally checked every 24 hours, or after its accepted pin or verified-installation eligibility changes. Previously recorded notification/check keys may be refreshed once after upgrading; old actions cannot authorize a different candidate. The existing oneshot service has a 25-minute ceiling, and a run attempts up to ten sources within a 30-request API budget while trying to preserve six requests of observed shared quota. There is no resident daemon, wake-up from suspend or root requirement. The desired interval is not a guarantee for a large registry, an unavailable network or exhausted quota. To change the interval, use a systemd user-service drop-in with a stable absolute executable path:
 
 ```ini
 [Service]

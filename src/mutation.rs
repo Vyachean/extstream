@@ -252,7 +252,23 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             || source.release_tag != proposed.release_tag
             || source.accepted_asset != proposed.accepted_asset
     }) {
-        return Err("UUID already registered with a different pin; inspect list and check".into());
+        if let Some(existing) = &current
+            && existing.repository == proposed.repository
+            && existing.asset_name == proposed.asset_name
+        {
+            let uuid = &existing.uuid;
+            if existing.installed.is_some() {
+                return Err(format!(
+                    "{uuid} is already managed with a different release or asset identity. Review with extstream check {uuid}; use extstream update {uuid} --dry-run, then extstream update {uuid} if appropriate."
+                )
+                .into());
+            }
+            return Err(format!(
+                "{uuid} is registered but not installed. Review extstream install {uuid} --dry-run; UUID installation requires a local offline console."
+            )
+            .into());
+        }
+        return Err("UUID already registered with a different source or ZIP name; inspect extstream list. No source changed.".into());
     }
     let source = current.as_ref().unwrap_or(&proposed);
     let uuid = &source.uuid;
@@ -262,9 +278,13 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     let status = gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())?;
     match status {
         gnome::InstalledStatus::Matches => {
-            println!("Already managed: {uuid}. Use update to look for updates.");
-            if graphical && !dry_run {
-                super::setup::configure(super::setup::SetupMode::Install)?;
+            println!("Already managed: {uuid}. Review extstream update {uuid} --dry-run.");
+            if graphical
+                && !dry_run
+                && let Err(error) = super::setup::configure(super::setup::SetupMode::Install)
+            {
+                eprintln!("Update scheduling is not configured: {error}");
+                eprintln!("Run extstream setup to complete scheduling after resolving the issue.");
             }
             return Ok(());
         }
@@ -294,7 +314,12 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             println!(
                 "Existing files adopted for tracking; no extension files or settings changed."
             );
-            println!("Use extstream update to establish a verified installed release.");
+            println!(
+                "Next: extstream update {uuid} --dry-run, then extstream update {uuid} to review and approve a verified release."
+            );
+            println!(
+                "To enable periodic notifications, run extstream setup. Adoption alone does not enable scheduling or automatic delivery."
+            );
             return Ok(());
         }
         gnome::InstalledStatus::Absent => {}
@@ -312,8 +337,9 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         return Ok(());
     }
     println!("Choose how to receive future verified compatible stable updates.");
-    println!("  y: notify (default), approve each update from a desktop notification");
-    println!("  a: auto, authorize unattended delivery from this exact source");
+    println!("  y: install and notify (recommended); approve each future update");
+    println!("  a: install and auto; authorize future unattended delivery from this exact source");
+    println!("  n or Enter: cancel without installing");
     println!("GNOME applies updates without a new Extstream rollback backup.");
     let automatic = match prompt("Trust this source and install? [y/a/N] ")?
         .to_ascii_lowercase()

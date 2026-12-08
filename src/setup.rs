@@ -12,6 +12,8 @@ const APP: &str = gnome::UPDATE_APP;
 const SERVICE: &str = "extstream-check.service";
 const TIMER: &str = "extstream-check.timer";
 const HANDLER: &str = include_str!("notification-handler.js");
+// Exact pre-release predecessor; preserve custom handlers during migration.
+const PREVIOUS_HANDLER: &str = include_str!("setup-templates/native-handler-before-ux.js");
 // Immutable published v1.0.0 template, independent of future examples.
 const LEGACY_SERVICE_V1: &str = include_str!("setup-templates/v1.0.0.service");
 
@@ -260,6 +262,7 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     let exe = command_path(&exe)?;
     let data = xdg("XDG_DATA_HOME", ".local/share")?;
     let config = xdg("XDG_CONFIG_HOME", ".config")?;
+    gnome::check_setup_config(&config, false)?;
     let units = gnome::setup_directory(&config, Path::new("systemd/user"))?;
     let apps = gnome::setup_directory(&data, Path::new("applications"))?;
     let bus = gnome::setup_directory(&data, Path::new("dbus-1/services"))?;
@@ -281,8 +284,8 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
         (units.join(SERVICE), service.as_bytes()),
         (units.join(TIMER), timer.as_bytes()),
     ];
-    // Migrate only the exact v1.0 example, using the stable executable
-    // already established above. Retain custom files and drop-ins.
+    // Recognize only exact frozen predecessor templates. Retain custom
+    // files and drop-ins; use the stable executable established above.
     let old_service = LEGACY_SERVICE_V1.replace("/home/linuxbrew/.linuxbrew/bin/extstream", exe);
     let service_path = units.join(SERVICE);
     let existing_timer = inspect(&units.join(TIMER), timer.as_bytes())?;
@@ -292,7 +295,16 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
             Ok(true) => {}
             Ok(false) => changed = true,
             Err(error) => {
-                if path != &service_path || !inspect(path, old_service.as_bytes())? {
+                let previous = if path == &service_path {
+                    Some(old_service.as_bytes())
+                } else if path == &helper {
+                    Some(PREVIOUS_HANDLER.as_bytes())
+                } else {
+                    None
+                };
+                if !previous
+                    .is_some_and(|previous| inspect(path, previous).is_ok_and(|known| known))
+                {
                     return Err(error);
                 }
                 changed = true;
@@ -302,15 +314,24 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     if matches!(mode, SetupMode::Migrate)
         && !changed
         && manager_current()
+        && gnome::check_setup_config(&config, true).is_ok()
         && gnome::notification_handler_available().is_ok()
     {
         return Ok(());
     }
     for (path, content) in &files {
-        let previous = (path == &service_path).then_some(old_service.as_bytes());
+        let previous = if path == &service_path {
+            Some(old_service.as_bytes())
+        } else if path == &helper {
+            Some(PREVIOUS_HANDLER.as_bytes())
+        } else {
+            None
+        };
         install_file(path, content, previous)?;
     }
+    gnome::check_setup_config(&config, false)?;
     systemctl(&["daemon-reload"])?;
+    gnome::check_setup_config(&config, true)?;
     gnome::reload_notification_registration()?;
     if mode.enable_timer(existing_timer) {
         systemctl(&["enable", "--now", TIMER])?;
@@ -352,6 +373,25 @@ mod tests {
         assert!(install_file(&file, new, Some(old)).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"custom user service");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let handler = root.join("handler.js");
+        install_file(&handler, PREVIOUS_HANDLER.as_bytes(), None).unwrap();
+        install_file(
+            &handler,
+            HANDLER.as_bytes(),
+            Some(PREVIOUS_HANDLER.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&handler).unwrap(), HANDLER.as_bytes());
+        fs::write(&handler, b"custom handler").unwrap();
+        assert!(
+            install_file(
+                &handler,
+                HANDLER.as_bytes(),
+                Some(PREVIOUS_HANDLER.as_bytes())
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&handler).unwrap(), b"custom handler");
     }
 
     #[test]

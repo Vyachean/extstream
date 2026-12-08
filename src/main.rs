@@ -53,7 +53,7 @@ Usage:
   extstream --version
 
 Install by URL supports fresh installation in GNOME Wayland. Updates support GNOME 51 Wayland native delivery. Legacy UUID install/rollback/recover and recover-delivery require an offline host tty. Explicit graphical update authorizes ordinary newer verified releases; other manual delivery requires confirmation. Unattended updates require exact notification or explicit per-source automatic consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
-verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nOptional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
+verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nPeriodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 // Dispatch only; the chosen implementation independently authorizes
 // its host session. Failed Shell discovery is not offline authorization.

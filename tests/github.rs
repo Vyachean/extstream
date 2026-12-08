@@ -457,7 +457,7 @@ fn notification_history_tracks_exact_identity_not_rotating_batches() {
 }
 
 #[test]
-fn scheduled_checks_use_weekly_source_age_and_bounded_backoff() {
+fn scheduled_checks_use_daily_source_age_and_bounded_backoff() {
     use extstream::background::{BackgroundState, DEFAULT_INTERVAL_HOURS, check_batch};
     use extstream::github::{CheckResult, CheckStatus, DiscoveryError};
 
@@ -468,7 +468,7 @@ fn scheduled_checks_use_weekly_source_age_and_bounded_backoff() {
     let mut state = BackgroundState::default();
     let now = 100_000;
     let interval = DEFAULT_INTERVAL_HOURS;
-    assert_eq!(interval, 168);
+    assert_eq!(interval, 24);
     let check = |_: &extstream::state::Source| {
         Ok(CheckResult {
             status: CheckStatus::Unchanged,
@@ -481,20 +481,20 @@ fn scheduled_checks_use_weekly_source_age_and_bounded_backoff() {
     state.record_attempts(&sources, &batch, now, None).unwrap();
     assert!(
         state
-            .due(&sources, now + 604_799, interval)
+            .due(&sources, now + 86_399, interval)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        state.due(&sources, now + 604_800, interval).unwrap().len(),
+        state.due(&sources, now + 86_400, interval).unwrap().len(),
         2
     );
     assert_eq!(state.due(&sources, now + 3600, 1).unwrap().len(), 2);
     assert!(state.due(&sources, now, 0).is_err());
-    assert!(state.due(&sources, now + 604_800, 169).unwrap().is_empty());
+    assert!(state.due(&sources, now + 86_400, 169).unwrap().is_empty());
     assert!(
         state
-            .due(&sources, now + 604_800, u64::MAX)
+            .due(&sources, now + 86_400, u64::MAX)
             .unwrap()
             .is_empty()
     );

@@ -42,8 +42,8 @@ update.connect('activate', (_action, parameter) => {
             } catch (error) {
                 printerr('Extstream: notification update child failed: ' +
                     String(error.message).replaceAll(token, '[redacted]'));
-                result('Extension update not delivered',
-                    'The notification may be stale. Run extstream update to review.');
+                result('Extension update needs attention',
+                    'Delivery may be incomplete or already queued. Run extstream list, then extstream doctor with the extension UUID before retrying.');
             } finally {
                 app.release();
             }
