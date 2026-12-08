@@ -350,45 +350,7 @@ jobs:
           # a release blocker. All other failures remain fatal.
           if env -u EXTSTREAM_GITHUB_TOKEN target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp > "$RUNNER_TEMP/anonymous.out" 2> "$RUNNER_TEMP/anonymous.err"; then
             cat "$RUNNER_TEMP/anonymous.out"
-          elif grep -Eq '^GitHub API rate limit reached; retry (in about [0-9]+ minute\(s\) or later|later \(reset time unknown or elapsed\))$|^Insufficient GitHub API quota: [0-9]+ remaining, [0-9]+ required \(including any reserve\); retry (in about [0-9]+ minute\(s\) or later|later \(reset time unknown or elapsed\))
-            echo "::warning::Anonymous GitHub quota exhausted; authenticated discovery remains mandatory"
-          else
-            cat "$RUNNER_TEMP/anonymous.err" >&2
-            exit 1
-          fi
-      - name: Verify exact UUID catalog lookup
-        run: |
-          target/debug/extstream catalog-status appindicatorsupport@rgcjonas.gmail.com | grep -F ': listed in official GNOME catalog'
-          target/debug/extstream catalog-status transcode-appsearch@vyachean.github.io | grep -F ': not found in official GNOME catalog'
-
-  licenses:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Inventory resolved dependency licenses
-        run: |
-          cargo +stable metadata --locked --format-version 1 > "$RUNNER_TEMP/extstream-metadata.json"
-          python3 - "$RUNNER_TEMP/extstream-metadata.json" <<'PY'
-          import json
-          import sys
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              data = json.load(handle)
-          missing = []
-          for package in sorted(data["packages"], key=lambda item: (item["name"], item["version"])):
-              license_id = package.get("license")
-              license_file = package.get("license_file")
-              print(f'{package["name"]} {package["version"]}: {license_id or "(no SPDX expression)"}')
-              if not license_id:
-                  print(f'  license file: {license_file or "(none)"}')
-                  missing.append(package["name"])
-          if missing:
-              raise SystemExit("Manual license review required: " + ", ".join(missing))
-          PY
- "$RUNNER_TEMP/anonymous.err"; then
+          elif grep -Eq '^(GitHub API rate limit reached|Insufficient GitHub API quota: [0-9]+ remaining, [0-9]+ required \(including any reserve\)); retry (in about [0-9]+ minute\(s\) or later|later \(reset time unknown or elapsed\))$' "$RUNNER_TEMP/anonymous.err"; then
             echo "::warning::Anonymous GitHub quota exhausted; authenticated discovery remains mandatory"
           else
             cat "$RUNNER_TEMP/anonymous.err" >&2
