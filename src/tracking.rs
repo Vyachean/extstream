@@ -274,7 +274,9 @@ pub(super) fn add_source(
                     .downcast_ref::<github::DiscoveryError>()
                     .is_some_and(github::DiscoveryError::retryable)
                 {
-                    eprintln!("After the reported problem clears, inspect the recorded sources with extstream list before retrying registration.");
+                    eprintln!(
+                        "After the reported problem clears, inspect the recorded sources with extstream list before retrying registration."
+                    );
                 } else {
                     eprintln!("Review the reported problem and extstream list before retrying.");
                 }
@@ -285,10 +287,7 @@ pub(super) fn add_source(
     result
 }
 
-fn register_source(
-    url: &OsStr,
-    major: Option<&OsStr>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn register_source(url: &OsStr, major: Option<&OsStr>) -> Result<(), Box<dyn std::error::Error>> {
     let writer = Registry::open_default_write()?;
     let major = registration_major(major)?;
     let mut checker = github::Checker::new();
