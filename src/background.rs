@@ -470,10 +470,7 @@ impl BackgroundState {
         notification: &Notification,
     ) -> Result<UpdateAction, StateError> {
         if notification.uuid != source.uuid
-            || source
-                .installed
-                .as_ref()
-                .is_none_or(|installed| installed.asset != Some(source.accepted_asset))
+            || !source.has_verified_baseline()
         {
             return Err(StateError::Invalid(
                 "Notification requires verified installed baseline",

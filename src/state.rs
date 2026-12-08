@@ -229,6 +229,24 @@ impl Data {
     }
 }
 
+/// One validated read-only view of source identities, permissions and deliveries.
+/// Never reuse this observation as write authorization.
+pub struct RegistrySnapshot(Data);
+
+impl RegistrySnapshot {
+    pub fn sources(&self) -> &[Source] {
+        &self.0.sources
+    }
+
+    pub fn automatic_updates(&self, uuid: &ExtensionUuid) -> bool {
+        self.0.automatic.contains(uuid)
+    }
+
+    pub fn pending_delivery(&self, uuid: &ExtensionUuid) -> Option<&PendingDelivery> {
+        self.0.deliveries.iter().find(|record| &record.before.uuid == uuid)
+    }
+}
+
 /// Portable proposals are deliberately distinct from trusted local state.
 pub const MAX_PORTABLE_BYTES: u64 = MAX_BYTES;
 const PORTABLE_VERSION: u32 = 1;
@@ -438,11 +456,17 @@ impl Registry {
         Ok(())
     }
 
+    pub fn snapshot(&self) -> Result<RegistrySnapshot, StateError> {
+        let data = if self.check_directory()? {
+            self.load()?
+        } else {
+            Data::empty()
+        };
+        Ok(RegistrySnapshot(data))
+    }
+
     pub fn list(&self) -> Result<Vec<Source>, StateError> {
-        if !self.check_directory()? {
-            return Ok(Vec::new());
-        }
-        Ok(self.load()?.sources)
+        Ok(self.snapshot()?.0.sources)
     }
 
     /// Call only after the user explicitly approved the verified source.
@@ -549,6 +573,15 @@ impl Registry {
     /// The caller holds the background lock and verifies the remote evidence
     /// and local installation before invoking this registry operation.
     pub fn retrust(&self, expected: &Source, target: &Source) -> Result<(), StateError> {
+        self.retrust_inner(expected, target, || Ok(()))
+    }
+
+    fn retrust_inner(
+        &self,
+        expected: &Source,
+        target: &Source,
+        before_commit: impl FnOnce() -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
         if expected.installed.is_none()
             || target.uuid != expected.uuid
             || target.repository != expected.repository
@@ -583,21 +616,26 @@ impl Registry {
         }
         *source = target.clone();
         data.automatic.retain(|uuid| uuid != &expected.uuid);
-        self.save(&data)
+        self.save_after(&data, before_commit)
     }
 
     /// Forget tracking only. Never touch an extension's files or settings.
     pub fn remove(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
-        self.remove_inner(uuid, false)
+        self.remove_inner(uuid, false, || Ok(()))
     }
 
     /// Explicit acknowledgment that the user has moved the backup outside the
     /// managed workspace. Never moves/deletes backup or installed files.
     pub fn remove_after_backup_moved(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
-        self.remove_inner(uuid, true)
+        self.remove_inner(uuid, true, || Ok(()))
     }
 
-    fn remove_inner(&self, uuid: &ExtensionUuid, backup_moved: bool) -> Result<(), StateError> {
+    fn remove_inner(
+        &self,
+        uuid: &ExtensionUuid,
+        backup_moved: bool,
+        before_commit: impl FnOnce() -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
         if !self.check_directory()? {
             return Err(StateError::NotRegistered);
         }
@@ -650,13 +688,9 @@ impl Registry {
         } else if backup_moved {
             return Err(StateError::Invalid("No recorded backup to forget"));
         }
-        let previous = data.sources.len();
         data.sources.retain(|source| &source.uuid != uuid);
         data.automatic.retain(|entry| entry != uuid);
-        if previous == data.sources.len() {
-            return Err(StateError::NotRegistered);
-        }
-        self.save(&data)
+        self.save_after(&data, before_commit)
     }
 
     /// Local authorization only. A changed or removed source cannot inherit
@@ -672,6 +706,15 @@ impl Registry {
         &self,
         expected: &Source,
         enabled: bool,
+    ) -> Result<(), StateError> {
+        self.set_automatic_updates_inner(expected, enabled, || Ok(()))
+    }
+
+    fn set_automatic_updates_inner(
+        &self,
+        expected: &Source,
+        enabled: bool,
+        before_commit: impl FnOnce() -> Result<(), StateError>,
     ) -> Result<(), StateError> {
         let _lock = self.lock()?;
         self.require_no_intent()?;
@@ -691,9 +734,11 @@ impl Registry {
             if enabled {
                 data.automatic.push(expected.uuid.clone());
             }
-            self.save(&data)?;
+            self.save_after(&data, before_commit)
+        } else {
+            // An explicit mode selection also resets notification history.
+            before_commit()
         }
-        Ok(())
     }
 
     /// One bounded registry snapshot for periodic reconciliation.
@@ -860,6 +905,19 @@ impl Registry {
         self.write_private("state.json", &data.encode()?)
     }
 
+    // Validate the entire proposed registry before invalidating capabilities.
+    // The caller holds the state lock. A failure after the hook may still
+    // conservatively invalidate notifications; never resurrect an old token.
+    fn save_after(
+        &self,
+        data: &Data,
+        before_commit: impl FnOnce() -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
+        let bytes = data.encode()?;
+        before_commit()?;
+        self.write_private("state.json", &bytes)
+    }
+
     // The appropriate state or background lock serializes each file. Only known private temporary
     // files can be removed; the intent target must be absent before creation.
     fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), StateError> {
@@ -921,6 +979,29 @@ pub struct BackgroundSession<'a> {
 }
 
 impl BackgroundSession<'_> {
+    // The background lock precedes the registry lock. Deterministic registry
+    // refusals leave history alone; invalidation precedes the durable commit
+    // so a removed and re-added identical source cannot inherit an old token.
+    fn invalidate(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
+        let mut state = self.load()?;
+        if state.revoke_action(uuid) {
+            self.save(&state)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_source(&self, uuid: &ExtensionUuid, backup_moved: bool) -> Result<(), StateError> {
+        self.registry.remove_inner(uuid, backup_moved, || self.invalidate(uuid))
+    }
+
+    pub fn set_automatic_updates(&self, expected: &Source, enabled: bool) -> Result<(), StateError> {
+        self.registry.set_automatic_updates_inner(expected, enabled, || self.invalidate(&expected.uuid))
+    }
+
+    pub fn retrust(&self, expected: &Source, target: &Source) -> Result<(), StateError> {
+        self.registry.retrust_inner(expected, target, || self.invalidate(&expected.uuid))
+    }
+
     pub fn load(&self) -> Result<crate::background::BackgroundState, StateError> {
         let Some(bytes) = read_private(&self.registry.directory.join("background.json"))? else {
             return Ok(crate::background::BackgroundState::default());

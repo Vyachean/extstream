@@ -285,7 +285,8 @@ pub(super) fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error
 
 pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::open_default()?;
-    let sources = registry.list()?;
+    let snapshot = registry.snapshot()?;
+    let sources = snapshot.sources();
     if registry.pending_intent()?.is_some() {
         println!("Pending transaction; inspect recover --dry-run.");
     }
@@ -318,7 +319,7 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  Update mode: {}",
             match (
-                registry.automatic_updates(&source.uuid)?,
+                snapshot.automatic_updates(&source.uuid),
                 source.has_verified_baseline(),
             ) {
                 (true, true) => "auto",
@@ -326,7 +327,7 @@ pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
                 (false, _) => "notify",
             }
         );
-        if let Some(delivery) = registry.pending_delivery(&source.uuid)? {
+        if let Some(delivery) = snapshot.pending_delivery(&source.uuid) {
             println!(
                 "  Recorded native delivery: {:?}; may be queued or already applied. Inspect extstream doctor {}.",
                 delivery.target.release_tag, source.uuid
@@ -435,7 +436,6 @@ pub(super) fn retrust_source(
     }
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
-    let mut state = session.load()?;
     if gnome::graphical_major()? != major
         || registry.pending_intent()?.is_some()
         || registry.pending_delivery(&uuid)?.is_some()
@@ -448,10 +448,7 @@ pub(super) fn retrust_source(
     }
     verify_retrust_installation(&source)?;
     registry.recheck_tracking_directory()?;
-    if state.revoke_action(&uuid) {
-        session.save(&state)?;
-    }
-    registry.retrust(&source, &target)?;
+    session.retrust(&source, &target)?;
     println!("Source pin updated; extension files and backup unchanged. Update mode: notify.");
     Ok(())
 }
@@ -496,11 +493,7 @@ pub(super) fn automatic_updates(
     }
     registry.recheck_tracking_directory()?;
     let session = registry.background()?;
-    let mut state = session.load()?;
-    if state.revoke_action(&uuid) {
-        session.save(&state)?;
-    }
-    registry.set_automatic_updates(&source, enabled)?;
+    session.set_automatic_updates(&source, enabled)?;
     println!(
         "{uuid}: update mode {}.",
         if enabled { "auto" } else { "notify" }
@@ -515,15 +508,7 @@ pub(super) fn remove_source(
     let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
-    let mut state = session.load()?;
-    if state.revoke_action(&uuid) {
-        session.save(&state)?;
-    }
-    if backup_moved {
-        registry.remove_after_backup_moved(&uuid)?;
-    } else {
-        registry.remove(&uuid)?;
-    }
+    session.remove_source(&uuid, backup_moved)?;
     println!("Source removed; extension files and settings unchanged.");
     Ok(())
 }

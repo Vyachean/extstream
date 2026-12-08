@@ -236,10 +236,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
                 .iter()
                 .find(|source| source.uuid == candidate.uuid)
                 .ok_or("Notification source disappeared")?;
-            if source
-                .installed
-                .as_ref()
-                .is_some_and(|installed| installed.asset == Some(source.accepted_asset))
+            if source.has_verified_baseline()
                 && !registry.automatic_updates(&source.uuid)?
             {
                 // Persist the exact action before showing it. Preserve retry

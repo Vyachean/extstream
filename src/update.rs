@@ -235,10 +235,7 @@ fn update_one(
     authorize(source, &layout, major)?;
     let (repository, release) = checker.discover(&source.repository.url)?;
     let status = github::classify_check(source, &repository, &release);
-    let verified_baseline = source
-        .installed
-        .as_ref()
-        .is_some_and(|i| i.asset == Some(source.accepted_asset));
+    let verified_baseline = source.has_verified_baseline();
     if status == github::CheckStatus::Unchanged && verified_baseline {
         println!(
             "{}: up to date (recorded verified release {:?}).",
@@ -270,10 +267,7 @@ pub(super) fn automatic_candidate(
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !registry.automatic_updates(&source.uuid)?
-        || source
-            .installed
-            .as_ref()
-            .is_none_or(|entry| entry.asset != Some(source.accepted_asset))
+        || !source.has_verified_baseline()
     {
         return Err(
             "Automatic delivery requires a verified installed baseline and explicit permission"
@@ -301,10 +295,7 @@ pub(super) fn notification_candidate(
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if registry.automatic_updates(&source.uuid)?
-        || source
-            .installed
-            .as_ref()
-            .is_none_or(|entry| entry.asset != Some(source.accepted_asset))
+        || !source.has_verified_baseline()
         || result.status != github::CheckStatus::NewerTag
     {
         return Err("Notification candidate no longer eligible".into());
