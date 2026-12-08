@@ -44,18 +44,20 @@ impl fmt::Display for DiscoveryError {
         match self {
             Self::Network(error) => match error.as_ref() {
                 ureq::Error::Timeout(_) => f.write_str("GitHub request timed out"),
-                ureq::Error::HostNotFound => f.write_str("GitHub hostname could not be resolved (DNS)"),
-                ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
-                    f.write_str("GitHub TLS connection failed; check the network and certificate trust")
+                ureq::Error::HostNotFound => {
+                    f.write_str("GitHub hostname could not be resolved (DNS)")
                 }
+                ureq::Error::Tls(_) | ureq::Error::Rustls(_) => f.write_str(
+                    "GitHub TLS connection failed; check the network and certificate trust",
+                ),
                 ureq::Error::ConnectionFailed => f.write_str("Could not connect to GitHub"),
                 _ => f.write_str("GitHub request failed (network or HTTP transport error)"),
             },
             Self::AssetTransport => f.write_str("Asset download failed or exceeded its size limit"),
             Self::Http(404) => f.write_str("GitHub resource not found or not public"),
-            Self::LatestReleaseUnavailable => {
-                f.write_str("No accessible stable release found (GitHub latest-release endpoint returned 404)")
-            }
+            Self::LatestReleaseUnavailable => f.write_str(
+                "No accessible stable release found (GitHub latest-release endpoint returned 404)",
+            ),
             Self::RateLimited { retry_at } => {
                 f.write_str("GitHub API rate limit reached")?;
                 write_retry(f, *retry_at)
@@ -74,7 +76,9 @@ impl fmt::Display for DiscoveryError {
             Self::BudgetExhausted => {
                 f.write_str("Local request budget exhausted; retry this operation separately")
             }
-            Self::Http(401) => f.write_str("GitHub rejected authentication; check the optional token"),
+            Self::Http(401) => {
+                f.write_str("GitHub rejected authentication; check the optional token")
+            }
             Self::Http(403) => {
                 f.write_str("GitHub request forbidden (possibly a secondary rate limit)")
             }
@@ -1526,7 +1530,10 @@ mod tests {
         for (error, expected) in [
             (ureq::Error::HostNotFound, "DNS"),
             (ureq::Error::Timeout(ureq::Timeout::Global), "timed out"),
-            (ureq::Error::Tls("secret diagnostic"), "TLS connection failed"),
+            (
+                ureq::Error::Tls("secret diagnostic"),
+                "TLS connection failed",
+            ),
             (ureq::Error::ConnectionFailed, "Could not connect"),
         ] {
             let message = DiscoveryError::Network(Box::new(error)).to_string();
