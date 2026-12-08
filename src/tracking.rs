@@ -288,7 +288,64 @@ pub(super) fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-pub(super) fn list_sources() -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn list_sources(details: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !details {
+        return list_compact();
+    }
+    list_details()
+}
+
+fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::open_default()?;
+    let snapshot = registry.snapshot()?;
+    if registry.pending_intent()?.is_some() {
+        println!("Pending transaction; inspect recover --dry-run.");
+    }
+    if snapshot.sources().is_empty() {
+        println!("No registered sources.");
+        return Ok(());
+    }
+    for source in snapshot.sources() {
+        let uuid = &source.uuid;
+        let label = gnome::extension_name(source)
+            .map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
+        println!("{label}");
+        match &source.installed {
+            None => println!("  Registered only; no recorded installation."),
+            Some(_) if source.has_verified_baseline() => {
+                println!("  Recorded installed release: {:?}", source.release_tag);
+            }
+            Some(installed) if installed.asset.is_none() => {
+                println!("  Installed: adopted local files; release provenance unverified");
+                println!("  Accepted release: {:?}", source.release_tag);
+            }
+            Some(_) => {
+                println!("  Recorded installed release differs from accepted release; inspect doctor.");
+                println!("  Accepted release: {:?}", source.release_tag);
+            }
+        }
+        println!(
+            "  Update mode: {}",
+            match (snapshot.automatic_updates(uuid), source.has_verified_baseline()) {
+                (true, true) => "auto",
+                (true, false) => "auto (blocked: installed baseline is unverified)",
+                (false, _) => "notify",
+            }
+        );
+        if let Some(delivery) = snapshot.pending_delivery(uuid) {
+            println!("  Recorded delivery: {:?}; may be queued or already applied, not confirmed installed.", delivery.target.release_tag);
+        }
+    }
+    println!("Recorded state only; no live activation or remote freshness check.");
+    match super::setup::scheduling() {
+        Ok(status) => println!("Scheduled updates: {status}."),
+        Err(_) => println!("Scheduled updates: unknown; inspect extstream status."),
+    }
+    println!("For technical details: extstream list --details.");
+    Ok(())
+}
+
+fn list_details() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::open_default()?;
     let snapshot = registry.snapshot()?;
     let sources = snapshot.sources();

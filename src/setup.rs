@@ -422,8 +422,48 @@ fn offer_updates_inner() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
-    println!("Scheduled updates: {}.", scheduling()?);
-    Ok(())
+    let schedule = scheduling();
+    match &schedule {
+        Ok(status) => println!("Scheduled updates: {status}."),
+        Err(error) => println!("Scheduled updates: unknown ({error})."),
+    }
+    let registry = extstream::state::Registry::open_default()?;
+    let snapshot = registry.snapshot()?;
+    let history = registry.background_snapshot()?;
+    let now = super::unix_now()?;
+    if let Some(deadline) = history.retry_deadline(now) {
+        println!("Checks deferred for about {} more minute(s).", (deadline - now).div_ceil(60));
+    }
+    if let Some(problem) = history.shared_problem() {
+        println!("Last unresolved shared problem: {problem}.");
+    }
+    if registry.pending_intent()?.is_some() {
+        println!("Pending transaction; inspect recover --dry-run.");
+    }
+    if snapshot.sources().is_empty() {
+        println!("No registered sources.");
+    }
+    for source in snapshot.sources() {
+        println!("{}", source.uuid);
+        match history.last_check(source)? {
+            Some((at, outcome)) if at <= now => {
+                let age = (now - at) / 60;
+                match outcome {
+                    Some(outcome) => println!("  Last recorded check: {age} minute(s) ago; {outcome}."),
+                    None => println!("  Last recorded check: {age} minute(s) ago; outcome unknown."),
+                }
+            }
+            _ => println!("  Last recorded check: unknown for this baseline."),
+        }
+        if let Some(problem) = history.source_problem(source)? {
+            println!("  Last unresolved source problem: {problem}.");
+        }
+        if let Some(record) = snapshot.pending_delivery(&source.uuid) {
+            println!("  Recorded delivery {:?}; inspect doctor to establish current state.", record.target.release_tag);
+        }
+    }
+    println!("Local observations only. No GitHub requests or configuration changes.");
+    schedule.map(|_| ())
 }
 
 /// Refresh an existing integration only, in a supported graphical session.

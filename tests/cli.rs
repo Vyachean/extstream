@@ -152,6 +152,7 @@ fn portable_empty_import_and_malformed_file_do_not_write_registry() {
         &["--help"][..],
         &["--version"][..],
         &["list"][..],
+        &["list", "--details"][..],
         &["check"][..],
         &["check", "--from", "missing@example.org"][..],
     ] {

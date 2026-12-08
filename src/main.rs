@@ -40,7 +40,7 @@ Usage:
   extstream rollback <UUID> [--dry-run]
   extstream recover [--dry-run | --abort]
   extstream recover-delivery UUID --abort
-  extstream list
+  extstream list [--details]
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream check [UUID | --from UUID]
@@ -76,7 +76,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     match args.as_slice() {
-        [arg] if arg == "list" => run(list_sources()),
+        [arg] if arg == "list" => run(list_sources(false)),
+        [command, option] if command == "list" && option == "--details" => {
+            run(list_sources(true))
+        }
         [arg] if arg == "export" => run(export_sources()),
         [command, path] if command == "import" => run(import_sources(Path::new(path), None, None)),
         [command, path, major] if command == "import" => {

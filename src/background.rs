@@ -691,6 +691,14 @@ impl BackgroundState {
         (now >= self.retry_from && now < self.retry_at).then_some(self.retry_at)
     }
 
+    pub fn source_problem(&self, source: &Source) -> Result<Option<HealthProblem>, StateError> {
+        let baseline = baseline_key(source)?;
+        Ok(self.checked.iter()
+            .find(|entry| entry.uuid == source.uuid && entry.baseline == baseline)
+            .and_then(|entry| entry.health.as_ref())
+            .map(|episode| episode.problem))
+    }
+
     pub fn shared_problem(&self) -> Option<HealthProblem> {
         self.shared_health.as_ref().map(|episode| episode.problem)
     }
