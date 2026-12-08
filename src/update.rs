@@ -557,6 +557,9 @@ pub(super) fn update_sources(
     for (index, source) in sources.iter().enumerate() {
         if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
             eprintln!("Update failed for {}: {error}", source.uuid);
+            if let Some(cause) = error.downcast_ref::<github::DiscoveryError>() {
+                super::report_retry_deadline(cause);
+            }
             report_update_outcome(&registry, source);
             failed += 1;
             if error
