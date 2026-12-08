@@ -96,21 +96,58 @@ def merge_checked(branch, base, head, verify):
     return sha
 
 
-def fresh_plan(source, bump):
-    require_main(source)
+def remote_release_state():
     tags = git("ls-remote", "--tags", "--refs", "origin", "refs/tags/v*").decode()
     pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"))
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise ValueError("Unexpected release listing")
+    return tags, [release for page in pages for release in page]
+
+
+def plan_from_snapshot(source, bump, tags, releases):
     result = plan_release(
         tree_text(source, "Cargo.toml"), tree_text(source, "Cargo.lock"),
-        tree_text(source, FORMULA), tags, [release for page in pages for release in page],
-        source, remote_main(), bump,
+        tree_text(source, FORMULA), tags, releases, source, source, bump,
     )
     git("merge-base", "--is-ancestor", result["previous_commit"], source)
     if result["previous_commit"] == source:
         raise ValueError("No changes after published source")
     return result
+
+
+def fresh_plan(source, bump):
+    require_main(source)
+    result = plan_from_snapshot(source, bump, *remote_release_state())
+    require_main(source)
+    return result
+
+
+def recovery_plan(source, bump, approved):
+    from release import validate_published_release
+    from release_plan import next_version, parse_tags, project_version
+
+    original = project_version(tree_text(source, "Cargo.toml"), tree_text(source, "Cargo.lock"))
+    version = next_version(original, bump)
+    tag = f"v{version}"
+    tags, releases = remote_release_state()
+    refs = parse_tags(tags)
+    matching = [item for item in releases if item.get("tag_name") == tag]
+    if tag in refs or matching:
+        if tag not in refs or len(matching) != 1:
+            raise ValueError("Incomplete or ambiguous candidate publication; inspect original native run")
+        validate_published_release(version, matching[0])
+        if matching[0].get("prerelease") is not False:
+            raise ValueError("Expected stable candidate publication")
+    # Only this dispatch's complete candidate is excluded when reconstructing
+    # its historical baseline. Every unrelated newer tag/draft still blocks.
+    baseline = plan_from_snapshot(
+        source, bump,
+        "\n".join(line for line in tags.splitlines() if not line.endswith(f"\trefs/tags/{tag}")),
+        [item for item in releases if item.get("tag_name") != tag],
+    )
+    if baseline != approved:
+        raise ValueError("Original approved release plan changed")
+    return baseline, refs.get(tag)
 
 
 def prepare_version(source, bump, version):
