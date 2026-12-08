@@ -94,6 +94,14 @@ impl fmt::Display for DiscoveryError {
 }
 
 impl DiscoveryError {
+    /// Validated remote deadline, if supplied by quota accounting.
+    pub fn retry_deadline(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_at } | Self::InsufficientQuota { retry_at, .. } => *retry_at,
+            _ => None,
+        }
+    }
+
     /// Known transient failures before publication. Do not use this to
     /// infer that an arbitrary I/O or transaction failure is safe to retry.
     pub fn retryable(&self) -> bool {
@@ -129,8 +137,9 @@ fn unix_now() -> u64 {
 }
 
 fn write_retry(f: &mut fmt::Formatter<'_>, retry_at: Option<u64>) -> fmt::Result {
-    if let Some(at) = retry_at.filter(|at| *at > unix_now()) {
-        let minutes = at.saturating_sub(unix_now()).div_ceil(60).max(1);
+    let now = unix_now();
+    if let Some(at) = retry_at.filter(|at| *at > now) {
+        let minutes = (at - now).div_ceil(60);
         write!(f, "; retry in about {minutes} minute(s) or later")
     } else {
         f.write_str("; retry later (reset time unknown or elapsed)")
