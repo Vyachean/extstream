@@ -234,7 +234,10 @@ pub(super) fn report_candidate(
             "Repository ID: {}; owner ID: {}",
             repository.repository_id, repository.owner_id
         );
-        println!("Release ID: {}; asset ID: {}", asset.release_id, asset.asset_id);
+        println!(
+            "Release ID: {}; asset ID: {}",
+            asset.release_id, asset.asset_id
+        );
         println!("SHA-256: {}", asset.digest);
     }
     println!(
