@@ -103,6 +103,8 @@ impl HealthProblem {
             }
             DiscoveryError::Network(_) => Self::Network,
             DiscoveryError::Http(code) => Self::Http(*code),
+            // Preserve the existing serialized health category for a 404.
+            DiscoveryError::LatestReleaseUnavailable => Self::Http(404),
             DiscoveryError::Package(_) => Self::Package,
             DiscoveryError::AssetTransport => Self::AssetTransport,
             DiscoveryError::Json(_) => Self::InvalidResponse,
