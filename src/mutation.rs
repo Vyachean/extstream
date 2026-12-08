@@ -354,11 +354,15 @@ fn report_install_failure(
                 return;
             }
             github::DiscoveryError::Http(404) => {
-                eprintln!("Check whether the repository or requested resource is still public: {requested}");
+                eprintln!(
+                    "Check whether the repository or requested resource is still public: {requested}"
+                );
                 return;
             }
             github::DiscoveryError::LatestReleaseUnavailable => {
-                eprintln!("Check whether the publisher provides a public stable release: {requested}/releases");
+                eprintln!(
+                    "Check whether the publisher provides a public stable release: {requested}/releases"
+                );
                 return;
             }
             github::DiscoveryError::Package(_) => {
