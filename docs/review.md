@@ -1,4 +1,14 @@
-# Stage review: read-only discovery and package validation
+# Technical review evidence
+
+## Current review index
+
+- [Architecture and project scope](design.md), [security and trust model](../SECURITY.md), [CLI/state contract](cli-contract.md), [tested environments](compatibility.md).
+- Published 1.1.0: source commit [2936065](https://github.com/Vyachean/extstream/commit/2936065150eb31f51adfdefa1385fcf5a6695be8), [main CI 48001914751](https://github.com/Vyachean/extstream/actions/runs/48001914751), 127 ordinary tests and ten successful jobs. Release preparation and publication evidence is linked from the release and roadmap.
+- [Technical maintenance review](maintenance-review.md#technical-stabilization-after-110-68): current follow-up #68, with separate acceptance evidence after exact-head checks.
+- [Performance baseline](performance.md); comparative measurements tracked in #51.
+- Historical reviews below are preserved as chronological evidence, not current unresolved issue lists or current compatibility claims. Consult the exact-revision evidence before merging.
+
+## Stage review: read-only discovery and package validation
 
 Reviewed 2026-12-06, candidate commit [18037fc](https://github.com/Vyachean/extstream/commit/18037fcfef0aab2c7d840d51c38257bb8387e773). Source review, not an independent security audit. The preceding locked CI passed 19 tests, formatting, Clippy and build ([run](https://github.com/Vyachean/extstream/actions/runs/47625513854)).
 

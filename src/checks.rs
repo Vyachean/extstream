@@ -6,7 +6,7 @@ use extstream::source::ExtensionUuid;
 use extstream::state::{Registry, Source};
 use extstream::{background, github, gnome};
 
-use super::parse;
+use super::{parse, unix_now};
 
 fn order_check_sources(sources: &mut Vec<Source>, from: Option<&ExtensionUuid>) {
     if let Some(from) = from {
@@ -87,12 +87,6 @@ pub(super) fn check_sources(
         return Err("Check incomplete; inspect the reported errors".into());
     }
     Ok(())
-}
-
-fn unix_now() -> Result<u64, std::time::SystemTimeError> {
-    Ok(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs())
 }
 
 pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::error::Error>> {

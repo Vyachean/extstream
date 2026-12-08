@@ -6,7 +6,7 @@ use extstream::source::{ExtensionUuid, Sha256Digest};
 use extstream::state::{BackgroundSession, Registry, StateError};
 use extstream::{background, github};
 
-use super::parse;
+use super::{parse, unix_now};
 
 // Only typed transient errors from the pre-publication phases qualify
 // for a re-offer. In particular, a durability or unknown I/O failure

@@ -331,6 +331,12 @@ fn run(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
     }
 }
 
+fn unix_now() -> Result<u64, std::time::SystemTimeError> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
 fn prompt(message: &str) -> Result<String, io::Error> {
     print!("{message}");
     io::stdout().flush()?;
