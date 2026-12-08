@@ -33,6 +33,7 @@ jobs:
     outputs:
       source_ci: ${{ steps.resolve.outputs.source_ci }}
       source_event: ${{ steps.resolve.outputs.source_event }}
+      approved_plan: ${{ steps.resolve.outputs.approved_plan }}
     steps:
       - name: Require dispatch on main
         env:
@@ -67,6 +68,7 @@ jobs:
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/release-pages.json"
           python3 scripts/release_plan.py --source "$SOURCE" --main "$main" --bump "$BUMP" \
             --tags "$RUNNER_TEMP/release-tags" --release-pages "$RUNNER_TEMP/release-pages.json" > "$RUNNER_TEMP/release-plan.json"
+          printf 'approved_plan=%s\n' "$(cat "$RUNNER_TEMP/release-plan.json")" >> "$GITHUB_OUTPUT"
           previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["previous_commit"])' "$RUNNER_TEMP/release-plan.json")
           git merge-base --is-ancestor "$previous" "$SOURCE"
           test "$previous" != "$SOURCE"
@@ -102,6 +104,31 @@ jobs:
             echo 'Publication requires the explicit publish option and successful checks.'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  rehearse-dispatch:
+    needs: plan
+    if: "!inputs.publish && github.ref == 'refs/heads/main'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify explicit dispatch and native preparation without publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.sha }}
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --dispatch
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          python3 scripts/release_gate.py release.yml --branch main --sha "$SOURCE" --dispatch
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          echo 'Explicit full CI and build-only native dispatch succeeded; no release or PR was created.' >> "$GITHUB_STEP_SUMMARY"
+
   release:
     needs: plan
     if: inputs.publish && github.ref == 'refs/heads/main'
@@ -123,16 +150,18 @@ jobs:
           BUMP: ${{ inputs.bump }}
           SOURCE_CI: ${{ needs.plan.outputs.source_ci }}
           SOURCE_EVENT: ${{ needs.plan.outputs.source_event }}
+          APPROVED_PLAN: ${{ needs.plan.outputs.approved_plan }}
           PYTHONUNBUFFERED: "1"
         run: |
           python3 scripts/release_orchestrate.py --source "$SOURCE" --bump "$BUMP" \
-            --source-ci "$SOURCE_CI" --source-event "$SOURCE_EVENT"
+            --source-ci "$SOURCE_CI" --source-event "$SOURCE_EVENT" --approved-plan "$APPROVED_PLAN"
       - name: Report failure and recovery
         if: failure()
         run: |
           {
             echo '### Release incomplete'
-            echo 'Inspect the last successful step, remote version PR, tags/releases and Homebrew PR.'
+            echo 'Inspect the last successful step and any active native release run.'
+            echo 'After resolving the error, rerun failed jobs in this original Release run; do not start a new bump.'
             echo 'Do not bump again or overwrite tags/assets. Use the recovery instructions in docs/releasing.md.'
             echo 'If GitHub refuses creation or merging of a PR, preserve its protection and approval requirements.'
           } >> "$GITHUB_STEP_SUMMARY"
