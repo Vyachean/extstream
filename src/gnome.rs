@@ -17,8 +17,9 @@ pub use filesystem::{
 };
 pub(crate) use filesystem::{check_state_directory, registry_directory};
 pub use notifications::{
-    UPDATE_APP, notification_handler_available, notify_candidates, notify_delivery_conflicts,
-    notify_health, notify_update, reload_notification_registration,
+    UPDATE_APP, notification_handler_active, notification_handler_available,
+    notification_handler_registered, notify_candidates, notify_delivery_conflicts,
+    notify_health, notify_update, reload_notification_bus, reload_notification_registration,
 };
 pub use session::{
     RunningExtension, graphical_major, native_update_policy, offline_major,

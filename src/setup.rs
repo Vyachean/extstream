@@ -466,6 +466,131 @@ pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
     schedule.map(|_| ())
 }
 
+/// Recognize an exact current or frozen predecessor template, never a
+/// custom file, link or partial write. Absence is safe for interrupted cleanup.
+fn recognized(file: &SetupFile) -> Result<bool, Box<dyn std::error::Error>> {
+    match inspect(&file.path, file.content.as_bytes()) {
+        Ok(present) => Ok(present),
+        Err(error) => {
+            if file.previous.as_deref().is_some_and(|old| {
+                inspect(&file.path, old.as_bytes()).is_ok_and(|present| present)
+            }) {
+                Ok(true)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+struct UnitObservation {
+    present: bool,
+    idle: bool,
+}
+
+fn observe_unit(file: &SetupFile, unit: &str) -> Result<UnitObservation, Box<dyn std::error::Error>> {
+    let output = Command::new("/usr/bin/timeout")
+        .args(["--kill-after=1s", "5s", "/usr/bin/systemctl", "--user",
+            "show", "--property=LoadState", "--property=ActiveState",
+            "--property=FragmentPath", unit])
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    let text = std::str::from_utf8(&output.stdout)?;
+    let mut load = None;
+    let mut active = None;
+    let mut fragment = None;
+    for line in text.lines() {
+        let (key, value) = line.split_once('=').ok_or("Invalid systemd observation")?;
+        match key {
+            "LoadState" if load.is_none() => load = Some(value),
+            "ActiveState" if active.is_none() => active = Some(value),
+            "FragmentPath" if fragment.is_none() => fragment = Some(value),
+            _ => return Err("Unexpected systemd unit observation".into()),
+        }
+    }
+    let idle = matches!(active, Some("inactive" | "failed"));
+    let present = recognized(file)?;
+    if present {
+        if !output.status.success() || load != Some("loaded")
+            || fragment != file.path.to_str()
+        {
+            return Err(format!("Cannot confirm ownership of loaded unit {unit}").into());
+        }
+    } else if load != Some("not-found") || fragment != Some("") || !idle {
+        return Err(format!("Unexpected remaining or active unit {unit}; inspect configuration").into());
+    }
+    Ok(UnitObservation { present, idle })
+}
+
+fn removal_preflight(integration: &Integration) -> Result<[SetupFile; 5], Box<dyn std::error::Error>> {
+    gnome::check_setup_config(&integration.config, false)?;
+    let files = integration.files()?;
+    for file in &files {
+        recognized(file)?;
+    }
+    Ok(files)
+}
+
+fn pause_owned_timer(integration: &Integration, files: &[SetupFile; 5]) -> Result<(), Box<dyn std::error::Error>> {
+    // A stale loaded fragment after a partial cleanup must not be mistaken
+    // for a competing unit. Only reload after every managed file is checked.
+    systemctl(&["daemon-reload"])?;
+    gnome::check_setup_config(&integration.config, false)?;
+    observe_unit(&files[3], SERVICE)?;
+    let timer = observe_unit(&files[4], TIMER)?;
+    if timer.present {
+        systemctl(&["disable", "--now", TIMER])?;
+        if timer_state("is-enabled")? != "disabled" || timer_state("is-active")? != "inactive" {
+            return Err("Timer pause could not be confirmed; inspect extstream status".into());
+        }
+    }
+    println!("Scheduled checks paused; existing deliveries and permissions preserved.");
+    Ok(())
+}
+
+/// Pause only future timer work, never stop an in-flight service or revoke
+/// source permission. Unsetup additionally requires idle service/handler.
+pub(super) fn pause(remove: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Integration management requires GNOME 51 Wayland".into());
+    }
+    let integration = integration_paths()?;
+    removal_preflight(&integration)?;
+    let registry = extstream::state::Registry::open_default_write()?;
+    let _session = registry.background()?;
+    let files = removal_preflight(&integration)?;
+    pause_owned_timer(&integration, &files)?;
+    if !remove {
+        println!("Resume with extstream resume; any already running check may finish.");
+        return Ok(());
+    }
+    if !observe_unit(&files[3], SERVICE)?.idle || gnome::notification_handler_active()? {
+        return Err("Timer paused, but a service or notification handler is still active. Retry unsetup after it exits; no integration files removed.".into());
+    }
+    // The lock excludes production background checks, setup migration and
+    // notification-update children. Recheck every file immediately before
+    // deletion; retain directories, drop-ins, and all registry/package data.
+    let files = removal_preflight(&integration)?;
+    for index in [4, 3, 2, 1, 0] {
+        let file = &files[index];
+        if recognized(file)? {
+            fs::remove_file(&file.path)?;
+            File::open(file.path.parent().ok_or("Missing integration parent")?)?.sync_all()?;
+        }
+    }
+    systemctl(&["daemon-reload"])?;
+    gnome::reload_notification_bus()?;
+    observe_unit(&files[3], SERVICE)?;
+    observe_unit(&files[4], TIMER)?;
+    if gnome::notification_handler_registered()? || gnome::notification_handler_active()? {
+        return Err("Owned files removed, but notification registration remains; inspect the user D-Bus configuration.".into());
+    }
+    println!("Extstream integration removed. Extension files, registry, permissions, pending deliveries and custom drop-ins preserved.");
+    Ok(())
+}
+
 /// Refresh an existing integration only, in a supported graphical session.
 /// Never create scheduling for users who have not configured it, and never
 /// make manual delivery depend on an unrelated custom setup.
@@ -488,14 +613,25 @@ fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
     if !exists {
         return Ok(());
     }
-    configure(SetupMode::Migrate)
+    configure_inner(SetupMode::Migrate)
 }
 
 /// Explicitly approved setup enables or resumes the timer.
 /// Migration never enables or starts a timer.
 pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Update scheduling currently requires GNOME 51 Wayland".into());
+    }
+    let integration = integration_paths()?;
+    gnome::check_setup_config(&integration.config, false)?;
+    let registry = extstream::state::Registry::open_default_write()?;
+    let _session = registry.background()?;
+    configure_inner(mode)
+}
+
+fn configure_inner(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
     // Migration is best-effort outside a supported graphical session.
-    // Check the session once here, before any integration writes.
+    // Check the session before any integration writes.
     match gnome::graphical_major() {
         Ok(51) => {}
         _ if matches!(mode, SetupMode::Migrate) => return Ok(()),

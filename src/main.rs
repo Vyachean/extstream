@@ -47,6 +47,9 @@ Usage:
   extstream mode <UUID> <notify | auto>
   extstream setup
   extstream status
+  extstream pause
+  extstream resume
+  extstream unsetup
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
   extstream catalog-status <UUID>
@@ -110,7 +113,11 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
-        [arg] if arg == "setup" => run(setup::configure(setup::SetupMode::Resume)),
+        [arg] if arg == "setup" || arg == "resume" => {
+            run(setup::configure(setup::SetupMode::Resume))
+        }
+        [arg] if arg == "pause" => run(setup::pause(false)),
+        [arg] if arg == "unsetup" => run(setup::pause(true)),
         [arg] if arg == "status" => run(setup::status()),
         [command, token] if command == "notification-update" => {
             run(notification::notification_update(token))

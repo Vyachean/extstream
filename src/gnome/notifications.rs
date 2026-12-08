@@ -98,6 +98,14 @@ fn notify_summary(title: &str, message: &str) -> Result<(), DiagnosticError> {
 /// Confirm the user bus knows the on-demand handler. Newly created
 /// service directories may not have been watched when the bus started.
 pub fn notification_handler_available() -> Result<(), DiagnosticError> {
+    if notification_handler_registered()? {
+        Ok(())
+    } else {
+        Err(DiagnosticError("Update notification handler is not registered; run extstream setup"))
+    }
+}
+
+pub fn notification_handler_registered() -> Result<bool, DiagnosticError> {
     require_host_buses()?;
     let reply = bus_call(
         "--user",
@@ -110,15 +118,24 @@ pub fn notification_handler_available() -> Result<(), DiagnosticError> {
     let names = single_reply(&reply, "as")?
         .as_array()
         .ok_or_else(invalid_reply)?;
-    if !names.iter().any(|name| name.as_str() == Some(UPDATE_APP)) {
-        return Err(DiagnosticError(
-            "Update notification handler is not registered; run extstream setup",
-        ));
-    }
-    Ok(())
+    Ok(names.iter().any(|name| name.as_str() == Some(UPDATE_APP)))
+}
+
+pub fn notification_handler_active() -> Result<bool, DiagnosticError> {
+    require_host_buses()?;
+    let reply = bus_call(
+        "--user", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "NameHasOwner", &["s", UPDATE_APP],
+    )?;
+    single_reply(&reply, "b")?.as_bool().ok_or_else(invalid_reply)
 }
 
 pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
+    reload_notification_bus()?;
+    notification_handler_available()
+}
+
+pub fn reload_notification_bus() -> Result<(), DiagnosticError> {
     require_host_buses()?;
     let status = Command::new("/usr/bin/busctl")
         .args([
@@ -141,7 +158,7 @@ pub fn reload_notification_registration() -> Result<(), DiagnosticError> {
     if !status.success() {
         return Err(DiagnosticError("User D-Bus service reload failed"));
     }
-    notification_handler_available()
+    Ok(())
 }
 
 /// GNOME GTK notifications support app.* actions that activate a desktop

@@ -93,10 +93,12 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     if interval_hours == 0 {
         return Err("Background interval must be positive".into());
     }
-    super::setup::migrate_if_configured();
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
+    // Serialize migration with setup, pause and removal using the same
+    // lock as notification actions and periodic delivery.
+    super::setup::migrate_if_configured();
     let records = registry.pending_deliveries()?;
     let reconciliations = state.reconciliation_batch(&records);
     let reconciled = !reconciliations.is_empty();

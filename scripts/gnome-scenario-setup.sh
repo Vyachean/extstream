@@ -48,7 +48,22 @@ UNIT
     systemctl --user is-active extstream-check.timer
     echo "Legacy setup migration preserved enabled active timer and source permissions"
 
-    systemctl --user disable --now extstream-check.timer
+    live_extstream pause
+    test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+    test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+    systemctl --user stop extstream-check.service
+    live_extstream status | grep -F 'Scheduled updates: paused'
+    live_extstream unsetup
+    test ! -e "$migration_units/extstream-check.service"
+    test ! -e "$migration_units/extstream-check.timer"
+    test ! -e "$service_descriptor"
+    sha256sum -c "$HOME/native-migration-dropin.sha256"
+    sha256sum -c "$HOME/native-migration-registry.sha256"
+    live_extstream unsetup
+    live_extstream resume
+    check_migration_files
+    systemctl --user is-enabled extstream-check.timer
+    live_extstream pause
     systemctl --user stop extstream-check.service
     # Refuse mismatched configuration before writing or resuming a timer.
     mismatch_config="$HOME/extstream-mismatched-config"
