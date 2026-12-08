@@ -1102,12 +1102,22 @@ impl RegistryTransaction<'_> {
 
     // Only the delivery coordinator may abandon an exact unapplied record.
     // Revoke unattended permission so a failed package is not silently retried.
-    pub(crate) fn abandon_delivery(&self, delivery: &PendingDelivery) -> Result<(), StateError> {
+    pub(crate) fn abandon_delivery(
+        &self,
+        delivery: &PendingDelivery,
+        background: &BackgroundSession<'_>,
+    ) -> Result<(), StateError> {
+        if !std::ptr::eq(self.registry, background.registry) {
+            return Err(StateError::Invalid(
+                "Background lock belongs to a different registry",
+            ));
+        }
         self.verify_delivery(delivery)?;
         let mut data = self.registry.load()?;
         data.deliveries.retain(|record| record != delivery);
         data.automatic.retain(|uuid| uuid != &delivery.before.uuid);
-        self.registry.save(&data)
+        self.registry
+            .save_after(&data, || background.invalidate(&delivery.before.uuid))
     }
 
     pub(crate) fn finish_delivery(

@@ -31,7 +31,10 @@ fn parse_environment(entries: Vec<String>) -> Result<BTreeMap<String, String>, D
     let mut environment = BTreeMap::new();
     for entry in entries {
         let (key, value) = entry.split_once('=').ok_or_else(invalid_reply)?;
-        if environment.insert(key.to_owned(), value.to_owned()).is_some() {
+        if environment
+            .insert(key.to_owned(), value.to_owned())
+            .is_some()
+        {
             return Err(invalid_reply());
         }
     }
@@ -126,11 +129,9 @@ mod tests {
     #[test]
     fn manager_environment_refuses_malformed_and_duplicate_entries() {
         assert!(parse_environment(vec!["HOME".into()]).is_err());
-        assert!(
-            parse_environment(vec!["HOME=/first".into(), "HOME=/second".into()]).is_err()
-        );
-        let environment = parse_environment(vec!["HOME=/home/user".into(), "VAR=a=b".into()])
-            .unwrap();
+        assert!(parse_environment(vec!["HOME=/first".into(), "HOME=/second".into()]).is_err());
+        let environment =
+            parse_environment(vec!["HOME=/home/user".into(), "VAR=a=b".into()]).unwrap();
         assert_eq!(environment.get("VAR").map(String::as_str), Some("a=b"));
     }
 
@@ -138,7 +139,10 @@ mod tests {
     fn config_root_normalizes_unset_or_relative_values() {
         let home = Path::new("/home/user");
         assert_eq!(effective_config(home, None), home.join(".config"));
-        assert_eq!(effective_config(home, Some("relative")), home.join(".config"));
+        assert_eq!(
+            effective_config(home, Some("relative")),
+            home.join(".config")
+        );
         assert_eq!(
             effective_config(home, Some("/other/config")),
             PathBuf::from("/other/config")

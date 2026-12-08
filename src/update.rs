@@ -120,11 +120,7 @@ pub(super) fn abandon_delivery(uuid: &OsStr) -> Result<(), Box<dyn std::error::E
         return Err("Offline host or layout changed".into());
     }
     guard.check_layout(&layout)?;
-    let mut state = session.load()?;
-    if state.revoke_action(&uuid) {
-        session.save(&state)?;
-    }
-    delivery::abandon(&guard, &layout, &record)?;
+    delivery::abandon(&guard, &session, &layout, &record)?;
     println!("Delivery record cleared; files preserved. Inspect doctor before retrying.");
     Ok(())
 }

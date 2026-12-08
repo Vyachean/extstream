@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::gnome::{self, InstallationLayout, Presence};
 use crate::prepare::{fingerprint_delivery, sync_installed};
 use crate::source::{ExtensionUuid, Sha256Digest};
-use crate::state::{InstalledIdentity, PendingDelivery, RegistryTransaction};
+use crate::state::{BackgroundSession, InstalledIdentity, PendingDelivery, RegistryTransaction};
 use crate::transaction::{move_tree, observe_tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,8 +141,10 @@ pub fn can_abandon(
 }
 
 /// Clear only bookkeeping. Never remove a staged, installed or pending tree.
+/// The caller holds the background lock before acquiring the registry lock.
 pub fn abandon(
     guard: &RegistryTransaction<'_>,
+    background: &BackgroundSession<'_>,
     layout: &InstallationLayout,
     record: &PendingDelivery,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -164,7 +166,7 @@ pub fn abandon(
     if !can_abandon(layout, record)? {
         return Err("Delivery files changed during abandonment".into());
     }
-    guard.abandon_delivery(record)?;
+    guard.abandon_delivery(record, background)?;
     Ok(())
 }
 
