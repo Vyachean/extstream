@@ -346,7 +346,16 @@ fn deliver_candidate(
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
     let layout = paths.installation_layout(&source.uuid)?;
     authorize(source, &layout, major)?;
-    checker.require_delivery_budget()?;
+    // Preview does not publish. A same-pin replacement also needs only
+    // one final pin recheck, rather than two distinct identity checks.
+    let final_cost = if approval.dry_run() {
+        0
+    } else if source == &target {
+        3
+    } else {
+        6
+    };
+    checker.require_requests(8 + final_cost)?;
     if let Err(error) = checker.recheck_pin(source) {
         if matches!(
             error,
@@ -360,6 +369,7 @@ fn deliver_candidate(
         }
         return Err(error.into());
     }
+    checker.require_requests(5 + final_cost)?;
     let (verified, bytes) = checker.download_pin(&target, major)?;
     let guided = matches!(approval, Approval::Guided { .. });
     if guided {
