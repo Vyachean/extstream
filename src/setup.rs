@@ -412,13 +412,7 @@ fn offer_updates_inner() -> Result<(), Box<dyn std::error::Error>> {
         println!("Scheduling unchanged; automatic checks are not confirmed enabled.");
         return Ok(());
     }
-    configure(SetupMode::Resume)?;
-    let observed = scheduling()?;
-    println!("Scheduled updates: {observed}.");
-    if observed != Scheduling::Running {
-        return Err("Scheduling not confirmed active and enabled".into());
-    }
-    Ok(())
+    configure(SetupMode::Resume)
 }
 
 pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
@@ -649,6 +643,19 @@ fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
 /// Explicitly approved setup enables or resumes the timer.
 /// Migration never enables or starts a timer.
 pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
+    let result = configure_approved(mode);
+    if result.is_err() {
+        eprintln!("Update scheduling setup did not complete.");
+        match scheduling() {
+            Ok(status) => eprintln!("Observed scheduled updates: {status}."),
+            Err(_) => eprintln!("Scheduled update state could not be established."),
+        }
+        eprintln!("Inspect extstream status; resolve the reported issue before resuming.");
+    }
+    result
+}
+
+fn configure_approved(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::graphical_major()? != 51 {
         return Err("Update scheduling currently requires GNOME 51 Wayland".into());
     }
@@ -656,7 +663,13 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     gnome::check_setup_config(&integration.config, false)?;
     let registry = extstream::state::Registry::open_default_write()?;
     let _session = registry.background()?;
-    configure_inner(mode)
+    configure_inner(mode)?;
+    let observed = scheduling()?;
+    println!("Scheduled updates: {observed}.");
+    if mode.enable_timer() && observed != Scheduling::Running {
+        return Err("Scheduling not confirmed active and enabled".into());
+    }
+    Ok(())
 }
 
 fn configure_inner(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
