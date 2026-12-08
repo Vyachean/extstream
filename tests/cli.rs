@@ -364,3 +364,20 @@ fn abort_without_journal_preserves_orphan_staging() {
     assert!(!state.exists());
     assert_eq!(fs::read(marker).unwrap(), b"preserve");
 }
+
+#[test]
+fn url_install_error_reports_operation_and_preserves_unknown_local_state() {
+    let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args(["install", "https://github.com/Example/Repo", "--dry-run"])
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env("XDG_STATE_HOME", "/dev/null/extstream-test")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stdout.contains("Install from https://github.com/example/repo"));
+    assert!(stderr.contains("Installation from https://github.com/example/repo did not complete."));
+    assert!(stderr.contains("Local outcome could not be established"));
+    assert!(!stderr.contains("no files changed"));
+}

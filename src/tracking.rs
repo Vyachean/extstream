@@ -157,6 +157,7 @@ pub(super) fn discover_source(
     checker: &mut github::Checker,
 ) -> Result<Option<DiscoveredSource>, Box<dyn std::error::Error>> {
     let url: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
+    println!("Finding a stable release at {url}...");
     let (repository, release) = checker.discover(&url)?;
     println!(
         "Source: {} (repository {}, owner {})",
@@ -195,6 +196,7 @@ pub(super) fn discover_source(
     let asset = selected
         .identity(release.id)
         .ok_or("Selected ZIP has no published SHA-256")?;
+    println!("Downloading and verifying the selected ZIP...");
     let (verified, bytes) = checker.download_release(&repository, asset, major)?;
     let info = &verified.package;
     require_catalog_absence(&info.uuid)?;

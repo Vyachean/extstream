@@ -365,6 +365,14 @@ fn deliver_candidate(
         "{}: {:?} -> {:?}, SHA-256 {}",
         source.uuid, source.release_tag, target.release_tag, target.accepted_asset.digest
     );
+    if matches!(approval, Approval::Guided { .. })
+        && !source.has_verified_baseline()
+        && super::mutation::replacement_downgrade(
+            &layout.destination, &source.uuid, &verified, &target.release_tag,
+        )?
+    {
+        return Err("Choose a release that is not older than the installed extension".into());
+    }
     if approval.manual() {
         println!("Source: {}", target.repository.url);
         println!("Asset: {:?}", verified.asset_name);
@@ -385,7 +393,7 @@ fn deliver_candidate(
         println!("Cancelled; no files or tracking state changed.");
         return Ok(());
     }
-    publish_verified(registry, source, target, (&verified, &bytes), major, approval, checker)
+    publish_verified(registry, source, target, (&verified, &bytes), (&layout, major), approval, checker)
 }
 
 /// Already approved adopted baseline: reuse the downloaded verified archive.
@@ -394,7 +402,7 @@ pub(super) fn deliver_adopted(
     registry: &Registry,
     source: &Source,
     package: (&github::VerifiedRelease, &[u8]),
-    major: u32,
+    host: (&gnome::InstallationLayout, u32),
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if source.installed.as_ref().is_none_or(|entry| entry.asset.is_some()) {
@@ -405,7 +413,7 @@ pub(super) fn deliver_adopted(
         source,
         source.clone(),
         package,
-        major,
+        host,
         Approval::Guided { dry_run: false },
         checker,
     )
@@ -416,7 +424,7 @@ fn publish_verified(
     source: &Source,
     target: Source,
     package: (&github::VerifiedRelease, &[u8]),
-    major: u32,
+    host: (&gnome::InstallationLayout, u32),
     approval: Approval,
     checker: &mut github::Checker,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -427,10 +435,9 @@ fn publish_verified(
     {
         return Err("Verified archive does not match the approved source".into());
     }
-    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
-    let layout = paths.installation_layout(&source.uuid)?;
+    let (layout, major) = host;
     let guard = registry.transaction()?;
-    guard.check_layout(&layout)?;
+    guard.check_layout(layout)?;
     if guard.pending()?.is_some()
         || registry.pending_delivery(&source.uuid)?.is_some()
         || !registry.list()?.iter().any(|current| current == source)
@@ -448,7 +455,7 @@ fn publish_verified(
         checker.recheck_pin(source)?;
     }
     checker.recheck_registered(&target, verified.notes.as_deref())?;
-    authorize(source, &layout, major)?;
+    authorize(source, layout, major)?;
     layout.allocate(&source.uuid)?;
     let pending = layout.allocate_pending(&source.uuid)?;
     let prepared = prepare::prepare(
@@ -465,8 +472,8 @@ fn publish_verified(
         candidate: Sha256Digest::from_bytes(prepared.fingerprint),
         delivered: Sha256Digest::from_bytes(prepare::fingerprint_delivery(&prepared.candidate)?),
     };
-    authorize(source, &layout, major)?;
-    delivery::publish(&guard, &layout, &record)?;
+    authorize(source, layout, major)?;
+    delivery::publish(&guard, layout, &record)?;
     println!(
         "{}: {:?} verified and queued for GNOME; apply at the next supported Shell startup. Not yet recorded as installed.",
         source.uuid, record.target.release_tag

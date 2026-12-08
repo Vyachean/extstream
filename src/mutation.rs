@@ -262,6 +262,101 @@ fn authorize_fresh(
 pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     let requested: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
     println!("Install from {requested}");
+    let result = install_requested(url, &requested, dry_run);
+    if let Err(error) = &result {
+        eprintln!("Installation from {requested} did not complete.");
+        report_install_failure(&requested, dry_run, error.as_ref());
+    }
+    result
+}
+
+// Re-observe the registry after an error rather than assuming that all
+// previously completed steps were rolled back. Never reconcile here.
+fn report_install_failure(
+    requested: &RepositoryUrl,
+    dry_run: bool,
+    error: &(dyn std::error::Error + 'static),
+) {
+    let observed = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let registry = Registry::open_default()?;
+        Ok((registry.snapshot()?, registry.pending_intent()?))
+    })();
+    let Ok((snapshot, intent)) = observed else {
+        eprintln!("Local outcome could not be established; inspect extstream doctor before retrying.");
+        return;
+    };
+    if intent.is_some() {
+        eprintln!("A transaction is recorded. Inspect extstream recover --dry-run; preserve all files.");
+        return;
+    }
+    let mut matching = snapshot
+        .sources()
+        .iter()
+        .filter(|source| &source.repository.url == requested)
+        .peekable();
+    if matching.peek().is_none() {
+        eprintln!("No matching source is recorded. This does not establish the state of untracked files.");
+    }
+    let mut pending = false;
+    let mut uuid = None;
+    let mut count = 0;
+    for source in matching {
+        count += 1;
+        uuid = Some(&source.uuid);
+        eprintln!(
+            "{}: tracking recorded at {:?}; {}.",
+            source.uuid,
+            source.release_tag,
+            if source.installed.is_some() {
+                "installation recorded (not a live verification)"
+            } else {
+                "registration only (local files not verified)"
+            }
+        );
+        if let Some(record) = snapshot.pending_delivery(&source.uuid) {
+            pending = true;
+            eprintln!("  Delivery {:?} recorded; not confirmed installed.", record.target.release_tag);
+        }
+    }
+    if pending {
+        eprintln!("Inspect extstream doctor before attempting another delivery.");
+        return;
+    }
+    if let Some(cause) = error.downcast_ref::<github::DiscoveryError>() {
+        match cause {
+            github::DiscoveryError::RateLimited { .. }
+            | github::DiscoveryError::InsufficientQuota { .. }
+            | github::DiscoveryError::BudgetExhausted
+            | github::DiscoveryError::Network(_)
+            | github::DiscoveryError::AssetTransport
+            | github::DiscoveryError::Http(408 | 500..=599) => {
+                let preview = if dry_run { " --dry-run" } else { "" };
+                eprintln!("After the reported problem clears, retry: extstream install {requested}{preview}");
+                return;
+            }
+            github::DiscoveryError::Http(403 | 404) => {
+                eprintln!("Verify that the repository and its stable releases are publicly accessible: {requested}/releases");
+                return;
+            }
+            github::DiscoveryError::Package(_) => {
+                eprintln!("Review the compatible published ZIP and SHA-256 at {requested}/releases.");
+                return;
+            }
+            _ => {}
+        }
+    }
+    if count == 1 && let Some(uuid) = uuid {
+        eprintln!("Inspect extstream doctor {uuid} before retrying.");
+    } else {
+        eprintln!("Review the reported problem; inspect extstream doctor if local files may be involved.");
+    }
+}
+
+fn install_requested(
+    url: &OsStr,
+    requested: &RepositoryUrl,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let registry = if dry_run {
         Registry::open_default()?
     } else {
@@ -271,7 +366,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     let matching: Vec<_> = snapshot
         .sources()
         .iter()
-        .filter(|source| source.repository.url == requested)
+        .filter(|source| &source.repository.url == requested)
         .collect();
     for source in &matching {
         println!(
@@ -328,7 +423,8 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         // Discover metadata only. For an unchanged verified installation,
         // the recorded fingerprint and exact release identity suffice to
         // report status; a fresh archive is not needed for a no-op.
-        let (repository, release) = checker.discover(&requested)?;
+        println!("Checking the latest published release...");
+        let (repository, release) = checker.discover(requested)?;
         let status = github::classify_check(source, &repository, &release);
         if status == github::CheckStatus::Unchanged && source.has_verified_baseline() {
             if gnome::catalog_status(uuid)? == gnome::CatalogStatus::Listed {
@@ -429,18 +525,12 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
             let identity = gnome::adoption_snapshot(uuid)?;
             println!("Already installed: {:?} ({uuid})", verified.package.name);
             println!("Local files are NOT verified to originate from this release.");
-            let metadata = gnome::installed_metadata(&identity.path, uuid)?;
-            let local_version = metadata.version.as_ref().and_then(serde_json::Number::as_u64);
-            let release_version = verified.package.version.as_ref().and_then(serde_json::Number::as_u64);
-            println!("Local metadata version: {:?} ({:?}); proposed release: {:?}, metadata version: {:?} ({:?}).",
-                metadata.version_name, metadata.version, source.release_tag,
-                verified.package.version_name, verified.package.version);
-            let downgrade = matches!((local_version, release_version), (Some(old), Some(new)) if new < old);
-            if downgrade {
-                println!("Replacement refused: the package declares an older numeric extension version.");
-            } else {
-                println!("Local provenance is unknown; replacement may change or downgrade the installed code.");
-            }
+            let downgrade = replacement_downgrade(
+                &identity.path,
+                uuid,
+                &verified,
+                &source.release_tag,
+            )?;
             if dry_run {
                 println!("Dry run: existing files can be adopted or, if eligible, replaced by native delivery; no changes.");
                 return Ok(());
@@ -483,7 +573,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
                 adopted.installed = Some(identity);
                 println!("Update mode: notify; automatic delivery remains blocked until verified application.");
                 return super::update::deliver_adopted(
-                    &registry, &adopted, (&verified, &bytes), major, &mut checker,
+                    &registry, &adopted, (&verified, &bytes), (&layout, major), &mut checker,
                 );
             }
             println!(
@@ -525,6 +615,7 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
     // Registration is now inside the same state lock and after the final
     // fresh pin check. No duplicate remote check or avoidable quota failure
     // after registration. A subsequent local failure may retain the pin.
+    println!("Installing {:?}, release {:?}...", verified.package.name, source.release_tag);
     checker.require_requests(3)?;
     apply_verified(
         &registry,
@@ -565,6 +656,33 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
         println!("Scheduled updates not configured here; use the normal GNOME session.");
     }
     Ok(())
+}
+
+pub(super) fn replacement_downgrade(
+    path: &Path,
+    uuid: &ExtensionUuid,
+    verified: &github::VerifiedRelease,
+    tag: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let metadata = gnome::installed_metadata(path, uuid)?;
+    let local = metadata.version.as_ref().and_then(serde_json::Number::as_u64);
+    let candidate = verified.package.version.as_ref().and_then(serde_json::Number::as_u64);
+    let label = |value: Option<&str>| value.map(|value| value.chars().take(160).collect::<String>());
+    println!(
+        "Local metadata version: {:?} ({:?}); proposed release: {:?}, metadata version: {:?} ({:?}).",
+        label(metadata.version_name.as_deref()),
+        metadata.version,
+        tag,
+        label(verified.package.version_name.as_deref()),
+        verified.package.version
+    );
+    let downgrade = matches!((local, candidate), (Some(old), Some(new)) if new < old);
+    if downgrade {
+        println!("Replacement refused: the package declares an older numeric extension version.");
+    } else {
+        println!("Local provenance is unknown; replacement may change or downgrade the installed code.");
+    }
+    Ok(downgrade)
 }
 
 pub(super) fn print_release_notes(notes: Option<&str>) {
