@@ -225,6 +225,7 @@ fn main() -> ExitCode {
                 }
                 Err(error) => {
                     eprintln!("{error}");
+                    report_retry_deadline(&error);
                     ExitCode::FAILURE
                 }
             }
@@ -336,9 +337,48 @@ fn run(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
+            if let Some(cause) = error.downcast_ref::<github::DiscoveryError>() {
+                report_retry_deadline(cause);
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+/// Local time is presentation only. Keep the quota logic independent of
+/// the timezone and avoid a new dependency or unsafe libc conversion.
+fn report_retry_deadline(error: &github::DiscoveryError) {
+    if let Some(at) = error.retry_deadline()
+        && unix_now().is_ok_and(|now| at > now)
+    {
+        eprintln!("Earliest suggested retry: {}.", local_deadline(at));
+    }
+}
+
+fn local_deadline(at: u64) -> String {
+    let output = std::process::Command::new("/usr/bin/timeout")
+        .args(["--kill-after=1s", "2s", "/usr/bin/date"])
+        .arg(format!("--date=@{at}"))
+        .arg("+%Y-%m-%d %H:%M:%S %z")
+        .env("LC_ALL", "C")
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(output) = output
+        && output.status.success()
+        && let Ok(value) = std::str::from_utf8(&output.stdout)
+    {
+        let value = value.trim_end_matches('\n');
+        if value.len() == 25
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b':' | b'-' | b'+'))
+        {
+            return format!("{value} (local time)");
+        }
+    }
+    format!("Unix timestamp {at} (local time unavailable)")
 }
 
 fn unix_now() -> Result<u64, std::time::SystemTimeError> {
