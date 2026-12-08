@@ -72,7 +72,13 @@ pub(super) fn install_source(
     } else {
         source.clone()
     };
-    checker.require_requests(5)?;
+    checker.require_requests(if dry_run {
+        5
+    } else if source == target {
+        8
+    } else {
+        11
+    })?;
     let (verified, bytes) = checker.download_pin(&target, major)?;
     println!("Source: {}", target.repository.url);
     println!("Accepted baseline: {:?}", source.release_tag);
@@ -319,6 +325,14 @@ fn report_install_failure(
                 "registration only (local files not verified)"
             }
         );
+        eprintln!(
+            "  Recorded update mode: {}.",
+            if snapshot.automatic_updates(&source.uuid) {
+                "auto"
+            } else {
+                "notify"
+            }
+        );
         if let Some(record) = snapshot.pending_delivery(&source.uuid) {
             pending = true;
             eprintln!(
@@ -504,7 +518,7 @@ fn install_requested(
             "Continue registered release {:?}; the latest release is not being selected.",
             source.release_tag
         );
-        checker.require_requests(5)?;
+        checker.require_requests(if dry_run { 5 } else { 8 })?;
         let (verified, bytes) = checker.download_pin(source, major)?;
         super::tracking::report_candidate(
             &source.repository,
@@ -697,12 +711,23 @@ fn install_requested(
     {
         return Err("Installed source changed; review automatic permission".into());
     }
-    registry.recheck_tracking_directory()?;
     // Use the same background-before-registry ordering as explicit mode
     // changes; stale notification actions must not survive the new policy.
-    {
+    let mode_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        registry.recheck_tracking_directory()?;
         let session = registry.background()?;
         session.set_automatic_updates(&installed, automatic)?;
+        Ok(())
+    })();
+    if let Err(error) = mode_result {
+        eprintln!(
+            "Installation completed, but the requested update mode could not be confirmed: {error}"
+        );
+        eprintln!(
+            "Inspect extstream list before setting the desired mode with extstream mode {uuid} {}.",
+            if automatic { "auto" } else { "notify" }
+        );
+        return Err(error);
     }
     println!(
         "Update mode: {}.",
