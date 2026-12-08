@@ -196,7 +196,7 @@ pub(super) fn discover_source(
     let asset = selected
         .identity(release.id)
         .ok_or(
-            "The publisher has not supplied a SHA-256 for this ZIP; choose a release with a published checksum",
+            "GitHub release asset metadata lacks a SHA-256 for this ZIP; choose an asset with a GitHub-reported digest",
         )?;
     // Non-preview registration/installation will need a final pin check.
     // Do not download when the known quota cannot cover that minimum.
