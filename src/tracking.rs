@@ -198,6 +198,9 @@ pub(super) fn discover_source(
         .ok_or(
             "The publisher has not supplied a SHA-256 for this ZIP; choose a release with a published checksum",
         )?;
+    // Non-preview registration/installation will need a final pin check.
+    // Do not download when the known quota cannot cover that minimum.
+    checker.require_requests(if details { 5 } else { 8 })?;
     println!("Downloading and verifying the selected ZIP...");
     let (verified, bytes) = checker.download_release(&repository, asset, major)?;
     let info = &verified.package;
