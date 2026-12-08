@@ -757,6 +757,9 @@ fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
 
 #[test]
 fn local_budget_stop_leaves_sources_due_without_remote_backoff() {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::DiscoveryError;
+
     let source = pinned_source();
     let sources = [source];
     let batch = check_batch(&sources, None, |_| Err(DiscoveryError::BudgetExhausted));
