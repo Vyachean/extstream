@@ -83,15 +83,13 @@ def merge_checked(branch, base, head, verify):
     # No --admin, no bypass, no force push, no auto-merge setting needed.
     gh("pr", "merge", str(number), "--repo", REPO, "--squash", "--match-head-commit", head)
     merged = api(f"repos/{REPO}/pulls/{number}")
-    if merged.get("merged") is not True:
+    if merged.get("merged") is not True or merged.get("number") != number:
         raise ValueError("GitHub did not merge the exact release PR")
-    sha = merged["merge_commit_sha"]
+    if merged["head"]["sha"] != head:
+        raise ValueError("Merged release PR head changed")
+    sha = merged_revision(merged, branch, base, verify)
+    # A normal merge must be the current tip, not an earlier ancestor.
     require_main(sha)
-    if fetch_branch("main") != sha:
-        raise ValueError("Main changed during merge")
-    # The REST merge endpoint pins head but not base. Recheck actual
-    # resulting parent and full tree before any publication or next step.
-    verify(base, sha)
     print(f"Merged {branch}: {sha}", flush=True)
     return sha
 
@@ -214,15 +212,29 @@ def merged_revision(pr, branch, base, verify):
         or pr["head"]["repo"]["full_name"] != REPO
     ):
         raise ValueError("Unexpected previous release PR state")
-    sha = pr.get("merge_commit_sha")
-    if not sha:
-        raise ValueError("Missing recorded squash merge")
     number = positive_id(pr.get("number"))
     head = pr["head"]["sha"]
     git("fetch", "--no-tags", "origin", f"refs/pull/{number}/head")
     if git("rev-parse", "FETCH_HEAD").decode().strip() != head:
         raise ValueError("Previous release PR head changed")
     verify(base, head)
+
+    # GitHub may omit merge_commit_sha even for a closed, merged PR.
+    # Derive the only possible squash result from the approved base and
+    # current main's first-parent chain; never accept the PR head itself,
+    # an arbitrary caller-provided SHA, or a matching tree on another base.
+    main = fetch_branch("main")
+    git("merge-base", "--is-ancestor", base, main)
+    chain = git("rev-list", "--first-parent", "--reverse", f"{base}..{main}").decode().splitlines()
+    # During version recovery, main may already contain the formula merge.
+    # The caller verifies that second commit independently before proceeding.
+    limit = 2 if branch.startswith("release/version-v") else 1
+    if not 1 <= len(chain) <= limit:
+        raise ValueError("Unexpected main history after approved release base")
+    sha = chain[0]
+    recorded = pr.get("merge_commit_sha")
+    if recorded is not None and recorded != sha:
+        raise ValueError("Recorded squash merge does not match main history")
     verify(base, sha)
     return sha
 
