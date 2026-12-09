@@ -139,13 +139,86 @@ class RecoveryIdentityTest(unittest.TestCase):
                 release.gh.assert_not_called()
             create.assert_not_called()
 
+    def history_git(self, *args):
+        if args[0] == "fetch":
+            return b""
+        if args == ("rev-parse", "FETCH_HEAD"):
+            return (HEAD + "\n").encode()
+        if args[:2] == ("merge-base", "--is-ancestor"):
+            return b""
+        if args[:3] == ("rev-list", "--first-parent", "--reverse"):
+            return (MERGED + "\n").encode()
+        raise AssertionError(args)
+
     def test_merged_pr_checks_exact_head_and_squash_tree(self):
-        pr = self.pr(state="closed", merged_at="earlier", merge_commit_sha=MERGED)
-        verify = Mock()
-        with patch.object(release, "git", return_value=(HEAD + "\n").encode()):
-            self.assertEqual(release.merged_revision(pr, VERSION_BRANCH, SOURCE, verify), MERGED)
-        self.assertEqual([call.args for call in verify.call_args_list],
-                         [(SOURCE, HEAD), (SOURCE, MERGED)])
-        with patch.object(release, "git", return_value=(FINAL + "\n").encode()):
-            with self.assertRaises(ValueError):
+        for recorded in (MERGED, None):
+            pr = self.pr(state="closed", merged_at="earlier")
+            if recorded is not None:
+                pr["merge_commit_sha"] = recorded
+            verify = Mock()
+            with patch.multiple(release, git=Mock(side_effect=self.history_git),
+                                fetch_branch=Mock(return_value=MERGED)):
+                self.assertEqual(release.merged_revision(pr, VERSION_BRANCH, SOURCE, verify), MERGED)
+            self.assertEqual([call.args for call in verify.call_args_list],
+                             [(SOURCE, HEAD), (SOURCE, MERGED)])
+
+    def test_merged_pr_refuses_wrong_recorded_sha_and_unexpected_history(self):
+        pr = self.pr(state="closed", merged_at="earlier", merge_commit_sha=FINAL)
+        with patch.multiple(release, git=Mock(side_effect=self.history_git),
+                            fetch_branch=Mock(return_value=MERGED)):
+            with self.assertRaisesRegex(ValueError, "Recorded squash merge"):
                 release.merged_revision(pr, VERSION_BRANCH, SOURCE, Mock())
+        pr.pop("merge_commit_sha")
+        for chain in ("", f"{MERGED}\n{FINAL}\n{SOURCE}\n"):
+            def history(*args):
+                if args[0] == "rev-list":
+                    return chain.encode()
+                return self.history_git(*args)
+            with patch.multiple(release, git=Mock(side_effect=history),
+                                fetch_branch=Mock(return_value=FINAL)):
+                with self.assertRaisesRegex(ValueError, "Unexpected main history"):
+                    release.merged_revision(pr, VERSION_BRANCH, SOURCE, Mock())
+        with patch.multiple(release, git=Mock(return_value=(FINAL + "\n").encode()),
+                            fetch_branch=Mock(return_value=FINAL)):
+            with self.assertRaisesRegex(ValueError, "head changed"):
+                release.merged_revision(pr, VERSION_BRANCH, SOURCE, Mock())
+
+    def test_recovery_allows_only_one_later_formula_merge(self):
+        pr = self.pr(state="closed", merged_at="earlier")
+        def history(*args):
+            if args[0] == "rev-list":
+                return f"{MERGED}\n{FINAL}\n".encode()
+            return self.history_git(*args)
+        with patch.multiple(release, git=Mock(side_effect=history),
+                            fetch_branch=Mock(return_value=FINAL)):
+            verify = Mock()
+            self.assertEqual(release.merged_revision(pr, VERSION_BRANCH, SOURCE, verify), MERGED)
+            verify.assert_called_with(SOURCE, MERGED)
+            formula_pr = dict(pr, head=dict(pr["head"], ref=FORMULA_BRANCH))
+            with self.assertRaisesRegex(ValueError, "Unexpected main history"):
+                release.merged_revision(formula_pr, FORMULA_BRANCH, SOURCE, Mock())
+
+    def test_normal_merge_without_api_merge_sha(self):
+        pr = self.pr()
+        merged = dict(pr, state="closed", merged=True, merged_at="earlier")
+        verify = Mock()
+        with patch.multiple(release, git=Mock(side_effect=self.history_git),
+                            fetch_branch=Mock(side_effect=lambda branch: MERGED if branch == "main" else HEAD),
+                            require_main=Mock(), get_pr=Mock(return_value=pr),
+                            gh=Mock(), api=Mock(return_value=merged)):
+            self.assertEqual(release.merge_checked(VERSION_BRANCH, SOURCE, HEAD, verify), MERGED)
+            release.gh.assert_called_once_with("pr", "merge", "17", "--repo", release.REPO,
+                                               "--squash", "--match-head-commit", HEAD)
+            release.require_main.assert_called_with(MERGED)
+        verify.assert_called_with(SOURCE, MERGED)
+
+    def test_normal_merge_refuses_unconfirmed_or_wrong_pr(self):
+        pr = self.pr()
+        for changed in ({"merged": False}, {"number": 19}, {"head": dict(pr["head"], sha=FINAL)}):
+            merged = dict(pr, state="closed", merged=True, merged_at="earlier")
+            merged.update(changed)
+            with patch.multiple(release, fetch_branch=Mock(return_value=HEAD),
+                                require_main=Mock(), get_pr=Mock(return_value=pr),
+                                gh=Mock(), api=Mock(return_value=merged)):
+                with self.assertRaises(ValueError):
+                    release.merge_checked(VERSION_BRANCH, SOURCE, HEAD, Mock())
