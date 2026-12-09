@@ -23,7 +23,7 @@ Download the archive for your architecture and `SHA256SUMS` from the **same publ
 ```bash
 (
     set -euo pipefail
-    version=1.1.0
+    version=1.1.1
     case "$(uname -m)" in
         x86_64) arch=x86_64 ;;
         aarch64) arch=aarch64 ;;
@@ -55,7 +55,7 @@ extstream install https://github.com/Vyachean/gnome-extension-transcode-searchap
 
 Review the verified release, choose notifications (recommended) or explicitly authorize automatic delivery, and choose whether to enable periodic checks. Existing unmanaged files can be kept for tracking or explicitly replaced through GNOME's native update queue if eligible. Existing managed sources are checked before downloading another archive. Enter declines a confirmation. After installation, log out and back in normally if needed, then enable the extension through GNOME's normal extension tools. Extstream never activates extensions or changes their settings.
 
-**Version note:** the guided installation, status and lifecycle commands below describe the development branch after 1.1.0; they are not available in the published 1.1.0 binary until a new release is published. For that binary use the [v1.1.0 documentation](https://github.com/Vyachean/extstream/tree/v1.1.0).
+**Version note:** this documentation describes Extstream 1.1.1. Consult the Releases page for publication status; a source version alone does not establish availability.
 
 | Command | What it does |
 | --- | --- |
