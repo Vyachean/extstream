@@ -1,0 +1,185 @@
+name: Release
+
+# Planning is read-only. Only explicit publication on main grants the
+# orchestration job the standard repository-scoped write permissions.
+on:
+  # Test changes to the orchestration itself on trusted main without
+  # publishing anything. Bot version/formula merges do not touch this file.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-plan.yml'
+      - 'scripts/release_gate.py'
+      - 'scripts/release_orchestrate.py'
+      - 'scripts/release_plan.py'
+      - 'scripts/release_bump.py'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Next stable SemVer increment
+        type: choice
+        required: true
+        options:
+          - patch
+          - minor
+          - major
+      publish:
+        description: Explicitly authorize version bump, publication and Homebrew delivery
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-automation
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      source_ci: ${{ steps.resolve.outputs.source_ci }}
+      source_event: ${{ steps.resolve.outputs.source_event }}
+      approved_plan: ${{ steps.resolve.outputs.approved_plan }}
+    steps:
+      - name: Require trusted main revision
+        env:
+          SOURCE: ${{ github.sha }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate planning rules
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Resolve next version without mutation
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump || 'patch' }}
+          SOURCE: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          main=$(git ls-remote origin refs/heads/main | cut -f1)
+          test "$main" = "$SOURCE"
+          # A prior release bot merge may have suppressed push CI. Use only
+          # an exact successful main push or explicit dispatch, never a PR.
+          # CI creation and this push-triggered rehearsal can race. Wait
+          # briefly for the exact push run to appear, then for its full result.
+          ci_run=
+          for attempt in $(seq 1 20); do
+            ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SOURCE&branch=main&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0] | if . then [.id,.event] | @tsv else "" end')
+            [[ -n "$ci_run" ]] && break
+            sleep 3
+          done
+          read -r run_id event <<< "$ci_run"
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+          python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --run-id "$run_id" --event "$event" --wait
+          printf 'source_ci=%s\nsource_event=%s\n' "$run_id" "$event" >> "$GITHUB_OUTPUT"
+          git ls-remote --tags --refs origin 'refs/tags/v*' > "$RUNNER_TEMP/release-tags"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/release-pages.json"
+          python3 scripts/release_plan.py --source "$SOURCE" --main "$main" --bump "$BUMP" \
+            --tags "$RUNNER_TEMP/release-tags" --release-pages "$RUNNER_TEMP/release-pages.json" > "$RUNNER_TEMP/release-plan.json"
+          printf 'approved_plan=%s\n' "$(cat "$RUNNER_TEMP/release-plan.json")" >> "$GITHUB_OUTPUT"
+          previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["previous_commit"])' "$RUNNER_TEMP/release-plan.json")
+          git merge-base --is-ancestor "$previous" "$SOURCE"
+          test "$previous" != "$SOURCE"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          python3 scripts/release_bump.py --source "$SOURCE" --bump "$BUMP" \
+            --output "$RUNNER_TEMP/release-bump"
+          # Check the generated Cargo files in a disposable checkout; no
+          # branch, commit, PR, tag or release is created on GitHub.
+          work="$RUNNER_TEMP/release-candidate"
+          git worktree add --detach "$work" "$SOURCE"
+          cp "$RUNNER_TEMP/release-bump/"{Cargo.toml,Cargo.lock,README.md} "$work/"
+          (
+            cd "$work"
+            cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/release-metadata.json"
+            python3 - "$RUNNER_TEMP/release-plan.json" "$RUNNER_TEMP/release-metadata.json" <<'PY'
+          import json, sys
+          plan, metadata = (json.load(open(path)) for path in sys.argv[1:])
+          assert [package["version"] for package in metadata["packages"] if package["name"] == "extstream"] == [plan["version"]]
+          PY
+            git add Cargo.toml Cargo.lock README.md
+            git -c user.name='Release planner' -c user.email='release-planner@example.invalid' -c commit.gpgsign=false commit -m "release: candidate version"
+          )
+          candidate=$(git -C "$work" rev-parse HEAD)
+          python3 scripts/release_bump.py --source "$SOURCE" --bump "$BUMP" --candidate "$candidate"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          cat "$RUNNER_TEMP/release-plan.json"
+          {
+            echo '### Read-only release plan'
+            echo 'Generated and verified a disposable local candidate; no remote branch, tag, release or formula was modified.'
+            echo '~~~json'
+            cat "$RUNNER_TEMP/release-plan.json"
+            echo '~~~'
+            echo 'Publication requires the explicit publish option and successful checks.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rehearse-dispatch:
+    needs: plan
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || !inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify explicit dispatch and native preparation without publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.sha }}
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --dispatch
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          python3 scripts/release_gate.py release.yml --branch main --sha "$SOURCE" --dispatch
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
+          echo 'Explicit full CI and build-only native dispatch succeeded; no release or PR was created.' >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Run explicitly authorized release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.sha }}
+          BUMP: ${{ inputs.bump }}
+          SOURCE_CI: ${{ needs.plan.outputs.source_ci }}
+          SOURCE_EVENT: ${{ needs.plan.outputs.source_event }}
+          APPROVED_PLAN: ${{ needs.plan.outputs.approved_plan }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 scripts/release_orchestrate.py --source "$SOURCE" --bump "$BUMP" \
+            --source-ci "$SOURCE_CI" --source-event "$SOURCE_EVENT" --approved-plan "$APPROVED_PLAN"
+      - name: Report failure and recovery
+        if: failure()
+        run: |
+          {
+            echo '### Release incomplete'
+            echo 'Inspect the last successful step and any active native release run.'
+            echo 'After resolving the error, rerun failed jobs in this original Release run; do not start a new bump.'
+            echo 'Do not bump again or overwrite tags/assets. Use the recovery instructions in docs/releasing.md.'
+            echo 'If GitHub refuses creation or merging of a PR, preserve its protection and approval requirements.'
+          } >> "$GITHUB_STEP_SUMMARY"

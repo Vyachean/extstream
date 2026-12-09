@@ -38,6 +38,8 @@ jobs:
         run: |
           rustup update stable
           rustup component add --toolchain stable rustfmt clippy
+      - name: Test release planning and packaging rules
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
         if: success() || failure()

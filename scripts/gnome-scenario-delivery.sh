@@ -425,11 +425,12 @@ with open(path, "w") as f:
 PY
     cp "$registry" "$HOME/native-retrust-before.json"
     sha256sum "$registry" > "$HOME/native-retrust-before.sha256"
-    # The installation-scoped Actions token can return 403 for nonexistent
-    # release IDs in a different repository. Do not reinterpret that as 404.
-    # Check ordinary refusal with the scoped credential first. A forbidden
-    # response is not absence evidence; it must also fail closed. Reserve
-    # anonymous quota for the actual 404 re-trust review and approval.
+    # The scoped Actions token can legitimately return 403 instead of 404
+    # for a nonexistent historical release in another public repository.
+    # Exercise real authenticated refusal in both cases. The deterministic
+    # scripted HTTP tests in github.rs independently require the exact 404
+    # review/recheck path and prove that forbidden/quota/repository errors
+    # are not absence evidence. Never spend a shared anonymous IP quota.
     if live_extstream update "$local_update" </dev/null > "$HOME/native-retrust-old-update.log" 2>&1; then
         echo "Unexpected ordinary update with unavailable historical release"
         exit 1
@@ -437,18 +438,14 @@ PY
     cat "$HOME/native-retrust-old-update.log"
     grep -E 'GitHub resource not found or not public|GitHub request forbidden' "$HOME/native-retrust-old-update.log"
     sha256sum -c "$HOME/native-retrust-before.sha256"
-    # Exercise the public endpoint anonymously for the bounded scenario.
-    # A shared-IP quota error still fails the re-trust acceptance test.
-    public_extstream() {
-        env -u EXTSTREAM_GITHUB_TOKEN "$HOME/extstream" "$@"
-    }
-    public_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-preview.log"
+    if grep -Fq 'GitHub resource not found or not public' "$HOME/native-retrust-old-update.log"; then
+    live_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-preview.log"
     grep -F 'Historical pin unavailable: ReleaseUnavailable' "$HOME/native-retrust-preview.log"
     sha256sum -c "$HOME/native-retrust-before.sha256"
-    printf 'n\n' | public_extstream retrust "$local_update" > "$HOME/native-retrust-cancel.log"
+    printf 'n\n' | live_extstream retrust "$local_update" > "$HOME/native-retrust-cancel.log"
     grep -F 'Cancelled; source unchanged.' "$HOME/native-retrust-cancel.log"
     sha256sum -c "$HOME/native-retrust-before.sha256"
-    printf 'y\n' | public_extstream retrust "$local_update"
+    printf 'y\n' | live_extstream retrust "$local_update"
     python3 - "$HOME/native-retrust-before.json" "$registry" <<'PY'
 import json, sys
 before, after = (json.load(open(path)) for path in sys.argv[1:])
@@ -467,7 +464,20 @@ PY
     grep -F 'Cancelled; no files or tracking state changed.' "$HOME/native-retrust-update.log"
     sha256sum -c "$HOME/native-retrust-after.sha256"
     test ! -e "$queue"
-    echo "Real missing-release response: re-trust preview, refusal, cancellation and explicit pin-only approval passed"
+    echo "Authenticated missing-release response: re-trust preview, refusal, cancellation and explicit pin-only approval passed"
+    else
+        # A forbidden response is never sufficient evidence to re-trust.
+        if live_extstream retrust "$local_update" --dry-run > "$HOME/native-retrust-forbidden.log" 2>&1; then
+            echo "Unexpected re-trust after forbidden historical release lookup"
+            exit 1
+        fi
+        cat "$HOME/native-retrust-forbidden.log"
+        grep -F 'GitHub request forbidden' "$HOME/native-retrust-forbidden.log"
+        sha256sum -c "$HOME/native-retrust-before.sha256"
+        sha256sum -c "$HOME/native-history.sha256"
+        test ! -e "$queue"
+        echo "Authenticated forbidden historical lookup: re-trust refused; scripted tests cover verified 404 review and approval checks"
+    fi
     mv "$installed" "$HOME/native-historical-preserved"
     mv "$HOME/native-latest-saved" "$installed"
     cp "$HOME/native-original-registry.json" "$registry"

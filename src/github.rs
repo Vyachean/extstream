@@ -1560,6 +1560,134 @@ mod tests {
         assert!(queue.lock().unwrap().is_empty());
     }
 
+    // Missing-release re-trust used to depend on a shared anonymous GitHub
+    // IP quota in the GNOME VM. Exercise the precise production HTTP path
+    // with scripted responses, including the pre- and post-consent checks.
+    fn missing_release_steps() -> Vec<ScriptedResponse> {
+        vec![
+            api_step("", 200, fixture_repo()),
+            api_step("/releases/5", 404, Vec::new()),
+            api_step("", 200, fixture_repo()),
+        ]
+    }
+
+    #[test]
+    fn scripted_retrust_review_and_approval_recheck_exact_candidate() {
+        let (mut target, release, bytes) = fixture_package();
+        target.release_tag = "v2.0.0".into();
+        let mut release: serde_json::Value = serde_json::from_slice(&release).unwrap();
+        release["tag_name"] = serde_json::json!("v2.0.0");
+        let release = serde_json::to_vec(&release).unwrap();
+        let mut old = target.clone();
+        old.release_tag = "v1.0.0".into();
+        old.accepted_asset.release_id = 5.try_into().unwrap();
+        old.accepted_asset.asset_id = 6.try_into().unwrap();
+
+        // Preview/cancel terminates after the verified candidate review.
+        // Approval requires fresh old-pin, candidate and notes evidence.
+        for approve in [false, true] {
+            let mut steps = missing_release_steps();
+            steps.extend(discovery_steps(&release));
+            steps.extend(retrieval_steps(&release, &bytes));
+            if approve {
+                steps.extend(missing_release_steps());
+                steps.extend(discovery_steps(&release));
+                steps.extend(pin_steps(&release));
+            }
+            let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+            assert_eq!(
+                checker.missing_pin(&old).unwrap(),
+                MissingPin::ReleaseUnavailable
+            );
+            let result = checker.check(&old).unwrap();
+            assert_eq!(result.status, CheckStatus::NewerTag);
+            assert_eq!(
+                result.latest_tag.as_deref(),
+                Some(target.release_tag.as_str())
+            );
+            assert_eq!(result.candidate_asset, Some(target.accepted_asset));
+            let (verified, archive) = checker.download_pin(&target, 51).unwrap();
+            assert_eq!(archive, bytes);
+            assert_eq!(verified.package.uuid, old.uuid);
+            assert_eq!(verified.notes.as_deref(), Some("Reviewed notes"));
+            if approve {
+                assert_eq!(
+                    checker.missing_pin(&old).unwrap(),
+                    MissingPin::ReleaseUnavailable
+                );
+                let result = checker.check(&old).unwrap();
+                assert_eq!(result.status, CheckStatus::NewerTag);
+                assert_eq!(
+                    result.latest_tag.as_deref(),
+                    Some(target.release_tag.as_str())
+                );
+                assert_eq!(result.candidate_asset, Some(target.accepted_asset));
+                checker
+                    .recheck_registered(&target, verified.notes.as_deref())
+                    .unwrap();
+            }
+            assert!(queue.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn scripted_retrust_absence_is_not_forbidden_quota_or_repository_404() {
+        let (source, release, _) = fixture_package();
+        for code in [403, 429, 500] {
+            let steps = vec![
+                api_step("", 200, fixture_repo()),
+                api_step("/releases/3", code, Vec::new()),
+            ];
+            let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+            let error = checker.missing_pin(&source).unwrap_err();
+            if code == 429 {
+                assert!(matches!(error, DiscoveryError::RateLimited { .. }));
+            } else {
+                assert!(matches!(error, DiscoveryError::Http(actual) if actual == code));
+            }
+            assert!(queue.lock().unwrap().is_empty());
+        }
+        let mut limited = api_step("/releases/3", 403, Vec::new());
+        limited.headers.push(("x-ratelimit-remaining", "0".into()));
+        limited.headers.push(("retry-after", "60".into()));
+        let steps = vec![api_step("", 200, fixture_repo()), limited];
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        assert!(matches!(
+            checker.missing_pin(&source),
+            Err(DiscoveryError::RateLimited { .. })
+        ));
+        assert!(queue.lock().unwrap().is_empty());
+
+        for steps in [
+            vec![api_step("", 404, Vec::new())],
+            vec![
+                api_step("", 200, fixture_repo()),
+                api_step("/releases/3", 404, Vec::new()),
+                api_step("", 404, Vec::new()),
+            ],
+        ] {
+            let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+            assert!(matches!(
+                checker.missing_pin(&source),
+                Err(DiscoveryError::Http(404))
+            ));
+            assert!(queue.lock().unwrap().is_empty());
+        }
+
+        let steps = vec![
+            api_step("", 200, fixture_repo()),
+            api_step("/releases/3", 200, release),
+        ];
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        assert!(matches!(
+            checker.missing_pin(&source),
+            Err(DiscoveryError::Invalid(
+                "Historical asset still present or replaced; re-trust refused"
+            ))
+        ));
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn install_preflight_checks_remaining_phase_cost_without_dispatch() {
         let mut checker = Checker::new();

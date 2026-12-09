@@ -59,6 +59,38 @@ def validate_published_release(version, release):
             raise ValueError("Published release asset digest is missing or invalid")
 
 
+def validate_uploaded_release(version, release, directory, *, draft):
+    """Compare GitHub's uploaded asset metadata with the exact tested files.
+
+    This does not trust a successful upload command alone. Missing digests,
+    changed bytes/sizes, duplicate assets or an unexpected draft state fail.
+    """
+    if release.get("draft") is not draft:
+        raise ValueError("Unexpected release publication state")
+    validate_published_release(version, dict(release, draft=False))
+    if release.get("prerelease") is not (version.split(".")[0] == "0"):
+        raise ValueError("Unexpected prerelease status")
+    for asset in release["assets"]:
+        local = directory / asset["name"]
+        if local.stat().st_size != asset["size"] or asset["digest"] != f"sha256:{digest(local)}":
+            raise ValueError(f"Uploaded asset differs from tested file: {asset['name']}")
+
+
+def release_record(pages, version, *, required):
+    version_number(version)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise ValueError("Expected paginated release listing")
+    matches = [
+        release for page in pages for release in page
+        if release.get("tag_name") == f"v{version}"
+    ]
+    if len(matches) > 1 or (required and len(matches) != 1):
+        raise ValueError("Missing or ambiguous release record")
+    if not required and matches:
+        raise ValueError("Release record already exists; inspect partial publication")
+    return matches[0] if matches else None
+
+
 def digest(path):
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
@@ -102,6 +134,19 @@ class Extstream < Formula
   end
 end
 '''
+
+
+def published_index(version, release):
+    """Derive both published index files from the release archive digests."""
+    validate_published_release(version, release)
+    assets = {asset["name"]: asset["digest"][7:] for asset in release["assets"]}
+    hashes = {arch: assets[asset_name(version, arch)] for arch in ARCHES}
+    expected = formula(version, hashes)
+    checksums = "".join(f"{hashes[arch]}  {asset_name(version, arch)}\n" for arch in ARCHES)
+    for name, content in (("extstream.rb", expected), ("SHA256SUMS", checksums)):
+        if assets[name] != hashlib.sha256(content.encode("ascii")).hexdigest():
+            raise ValueError(f"Published {name} digest differs from archive metadata")
+    return expected, checksums
 
 
 # README uses ordinary inline Markdown links, not reference-style links.
