@@ -1,5 +1,7 @@
 # Maintenance review: integration, CLI and request budget (#49–51)
 
+**Current status:** this is a chronological implementation/review record, not the active backlog. PRs #69, #71 and #72 were merged after exact-head full CI and native preparation. Version 1.1.1 is published; see [current review index](review.md), [compatibility](compatibility.md) and [performance](performance.md). Statements about pending acceptance or future work below describe their original review stage. Residual verification is tracked in #51 and #67.
+
 ## Setup migration
 
 The published v1.0.0 has only service/timer templates; it has no shipped handler. PR #54 recognizes that exact old service and the unchanged timer, creates missing known descriptors, refuses custom files and never resumes a paused timer. Evidence includes CI 47872697877. Current templates are byte-checked and unchanged files avoid reload when registered. A future release changing the handler or descriptors must freeze the exact published predecessors, add them to the per-file allowlist and test interrupted/mixed-version upgrades before publishing; no speculative migration framework or acceptance of arbitrary older bytes. Existing systemctl stop/disable and documented removal suffice; do not add a second scheduling manager. Partial files and conflicts are not proof of a valid registration.
