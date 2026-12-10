@@ -701,7 +701,9 @@ fn install_requested(
     println!("Only install extensions from sources you trust; they run with your privileges.");
     println!("GNOME-managed updates create no new Extstream rollback backup.");
     println!("  y: install; notify me about updates (recommended)");
-    println!("  a: install; automatic compatible stable updates from this exact source, no further prompts");
+    println!(
+        "  a: install; automatic compatible stable updates from this exact source, no further prompts"
+    );
     println!("  n or Enter: cancel");
     println!("Details and checksum: install --dry-run.");
     let automatic = match prompt("Trust this source and install? [y/a/N] ")?
