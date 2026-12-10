@@ -201,7 +201,7 @@ pub(super) fn discover_source(
     // Non-preview registration/installation will need a final pin check.
     // Do not download when the known quota cannot cover that minimum.
     checker.require_requests(if details { 5 } else { 8 })?;
-    println!("Downloading and verifying the selected ZIP...");
+    println!("Downloading and verifying the package...");
     let (verified, bytes) = checker.download_release(&repository, asset, major)?;
     let info = &verified.package;
     require_catalog_absence(&info.uuid)?;
@@ -218,6 +218,13 @@ pub(super) fn discover_source(
     Ok(Some((source, verified, bytes)))
 }
 
+// Rust's string Debug escapes terminal controls and Unicode format characters.
+// Drop only its surrounding quotes; do not render upstream text as markup.
+pub(super) fn terminal_text(value: &str) -> String {
+    let escaped = format!("{value:?}");
+    escaped[1..escaped.len() - 1].to_owned()
+}
+
 /// Show exact identifiers and digest in a preview, not routine consent output.
 pub(super) fn report_candidate(
     repository: &RepositoryIdentity,
@@ -225,14 +232,12 @@ pub(super) fn report_candidate(
     asset: &AssetIdentity,
     details: bool,
 ) {
-    println!(
-        "Extension: {:?} ({})",
-        verified.package.name, verified.package.uuid
-    );
+    println!("Extension: {}", terminal_text(&verified.package.name));
+    println!("Release: {}", terminal_text(&verified.release_tag));
     println!("Source: {}", repository.url);
-    println!("Release: {:?}", verified.release_tag);
-    println!("Package: {:?}", verified.asset_name);
     if details {
+        println!("UUID: {}", verified.package.uuid);
+        println!("Package: {:?}", verified.asset_name);
         println!(
             "Repository ID: {}; owner ID: {}",
             repository.repository_id, repository.owner_id
@@ -244,7 +249,7 @@ pub(super) fn report_candidate(
         println!("SHA-256: {}", asset.digest);
     }
     println!(
-        "Checksum and GNOME compatibility checked. This does not prove the publisher's identity or that the extension code is safe."
+        "Checksum and GNOME compatibility checked. This does not prove the publisher's identity or code safety."
     );
 }
 

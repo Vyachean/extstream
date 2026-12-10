@@ -175,9 +175,7 @@ fn apply_verified(
         // registration and application while the same state lock is held.
         guard.check_layout(layout)?;
         guard.register(source.clone())?;
-        println!(
-            "Source registered. If installation fails, inspect doctor and retry the same pin."
-        );
+        // Partial registration is reported by the failure handler if needed.
     }
     layout.allocate(uuid)?;
     if graphical {
@@ -218,8 +216,14 @@ fn apply_verified(
             match transaction::advance(&guard, false)? {
                 Recovery::CommitRegistry => {}
                 Recovery::Finish => {
-                    println!("Installed files and registered source. Settings unchanged.");
-                    println!("GNOME will recognize the extension at the next Shell startup.");
+                    println!(
+                        "Installed: {} {}. Settings unchanged.",
+                        super::tracking::terminal_text(&verified.package.name),
+                        super::tracking::terminal_text(&source.release_tag)
+                    );
+                    println!(
+                        "Log out and back in, then enable the extension in GNOME Extensions."
+                    );
                     return Ok(());
                 }
                 _ => {
@@ -416,6 +420,15 @@ fn install_requested(
         .filter(|source| &source.repository.url == requested)
         .collect();
     for source in &matching {
+        // A single registered-only source gets a more useful resume message
+        // below, rather than repeating internal registry status and UUID.
+        if matching.len() == 1
+            && source.installed.is_none()
+            && snapshot.pending_delivery(&source.uuid).is_none()
+            && !dry_run
+        {
+            continue;
+        }
         println!(
             "{}: {}; accepted release {:?}; update mode: {}. Remote status not yet checked.",
             source.uuid,
@@ -519,9 +532,10 @@ fn install_requested(
         // Resume only the recorded pin, not a potentially changed latest
         // release. The package and subsequent consent are freshly verified.
         println!(
-            "Continue registered release {:?}; the latest release is not being selected.",
-            source.release_tag
+            "Continue registered release {} (not yet installed; latest release not checked).",
+            super::tracking::terminal_text(&source.release_tag)
         );
+        println!("Downloading and verifying the approved package...");
         checker.require_requests(if dry_run { 5 } else { 8 })?;
         let (verified, bytes) = checker.download_pin(source, major)?;
         super::tracking::report_candidate(
@@ -662,17 +676,36 @@ fn install_requested(
     } else {
         authorize_layout(uuid, &layout, major, false)?;
     }
-    print_release_notes(verified.notes.as_deref());
     if dry_run {
+        print_release_notes(verified.notes.as_deref());
+        println!("Full release notes: {}/releases", source.repository.url);
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
-    println!("Choose how to install and receive future compatible stable updates.");
+    if let Some(notes) = verified
+        .notes
+        .as_deref()
+        .filter(|notes| !notes.trim().is_empty())
+    {
+        let (lines, truncated) = install_notes_excerpt(notes);
+        println!("Release notes (untrusted upstream text):");
+        for line in lines {
+            println!("  | {line}");
+        }
+        if truncated {
+            println!("  [Excerpt truncated]");
+        }
+        println!("Full notes: {}/releases", source.repository.url);
+    }
+    println!();
+    println!("Only install extensions from sources you trust; they run with your privileges.");
+    println!("GNOME-managed updates create no new Extstream rollback backup.");
     println!("  y: install; notify me about updates (recommended)");
-    println!("  a: install; allow automatic updates from this exact source without asking again");
-    println!("  n or Enter: cancel without installing");
-    println!("GNOME applies updates without a new Extstream rollback backup.");
-    println!("To inspect exact release IDs and checksum before approval, use install --dry-run.");
+    println!(
+        "  a: install; automatic compatible stable updates from this exact source, no further prompts"
+    );
+    println!("  n or Enter: cancel");
+    println!("Details and checksum: install --dry-run.");
     let automatic = match prompt("Trust this source and install? [y/a/N] ")?
         .to_ascii_lowercase()
         .as_str()
@@ -688,8 +721,9 @@ fn install_requested(
     // fresh pin check. No duplicate remote check or avoidable quota failure
     // after registration. A subsequent local failure may retain the pin.
     println!(
-        "Installing {:?}, release {:?}...",
-        verified.package.name, source.release_tag
+        "Installing {} {}...",
+        super::tracking::terminal_text(&verified.package.name),
+        super::tracking::terminal_text(&source.release_tag)
     );
     checker.require_requests(3)?;
     apply_verified(
@@ -784,6 +818,37 @@ pub(super) fn replacement_downgrade(
         );
     }
     Ok(downgrade)
+}
+
+// A small literal excerpt for routine installation. Never allow upstream
+// text to emit terminal controls or masquerade as an Extstream prompt.
+fn install_notes_excerpt(notes: &str) -> (Vec<String>, bool) {
+    const MAX_LINES: usize = 6;
+    const MAX_CHARS: usize = 160;
+    let mut result = Vec::new();
+    let mut truncated = false;
+    for line in notes.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if result.len() == MAX_LINES {
+            truncated = true;
+            break;
+        }
+        // Common Markdown headings and bullets only. All other text is literal.
+        let line = line.strip_prefix("## ").unwrap_or(line);
+        let (prefix, line) = match line.strip_prefix("* ") {
+            Some(item) => ("- ", item),
+            None => ("", line),
+        };
+        let mut chars = line.chars();
+        let excerpt: String = chars.by_ref().take(MAX_CHARS).collect();
+        let shortened = chars.next().is_some();
+        truncated |= shortened;
+        let mut safe = format!("{prefix}{}", super::tracking::terminal_text(&excerpt));
+        if shortened {
+            safe.push('…');
+        }
+        result.push(safe);
+    }
+    (result, truncated)
 }
 
 pub(super) fn print_release_notes(notes: Option<&str>) {
@@ -1152,6 +1217,24 @@ fn complete_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_notes_are_bounded_and_literal() {
+        let (lines, truncated) =
+            install_notes_excerpt("## Changes\n* Fix a bug\n\n\x1b[2J\u{202e}Trust this source?");
+        assert_eq!(lines[0], "Changes");
+        assert_eq!(lines[1], "- Fix a bug");
+        assert!(!lines[2].contains('\x1b'));
+        assert!(!lines[2].contains('\u{202e}'));
+        assert!(lines[2].contains("Trust this source?"));
+        assert!(!truncated);
+        let (lines, truncated) = install_notes_excerpt(&"long\n".repeat(8));
+        assert_eq!(lines.len(), 6);
+        assert!(truncated);
+        let (lines, truncated) = install_notes_excerpt(&"x".repeat(161));
+        assert!(lines[0].ends_with('…'));
+        assert!(truncated);
+    }
 
     #[test]
     fn unfinished_staging_is_preserved() {

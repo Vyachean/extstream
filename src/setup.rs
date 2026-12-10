@@ -334,6 +334,10 @@ fn timer_state(command: &str) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 pub(super) fn scheduling() -> Result<Scheduling, Box<dyn std::error::Error>> {
+    scheduling_with_details(false)
+}
+
+fn scheduling_with_details(details: bool) -> Result<Scheduling, Box<dyn std::error::Error>> {
     if gnome::graphical_major()? != 51 {
         return Err("Scheduling status requires GNOME 51 Wayland".into());
     }
@@ -371,7 +375,9 @@ pub(super) fn scheduling() -> Result<Scheduling, Box<dyn std::error::Error>> {
     }
     let enabled = timer_state("is-enabled")?;
     let active = timer_state("is-active")?;
-    println!("Update timer: {enabled}; {active}.");
+    if details {
+        println!("Update timer: {enabled}; {active}.");
+    }
     if enabled.starts_with("masked") {
         return Err("Update timer is masked; inspect the user configuration".into());
     }
@@ -393,12 +399,15 @@ pub(super) fn offer_updates() {
 
 fn offer_updates_inner() -> Result<(), Box<dyn std::error::Error>> {
     let status = scheduling()?;
-    println!("Scheduled updates: {status}.");
     if status == Scheduling::Running {
+        println!("Scheduled updates: enabled (periodic checks and notifications configured).");
         return Ok(());
     }
+    if status != Scheduling::Missing {
+        println!("Scheduled updates: {status}.");
+    }
     let question = match status {
-        Scheduling::Missing => "Enable scheduled update checks and notifications? [y/N] ",
+        Scheduling::Missing => "Enable periodic update checks and notifications for tracked extensions? [y/N] ",
         Scheduling::Incomplete => "Repair integration and enable scheduled updates? [y/N] ",
         Scheduling::Paused => "Enable or resume scheduled updates? [y/N] ",
         Scheduling::Running => unreachable!(),
@@ -409,14 +418,19 @@ fn offer_updates_inner() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(error.into()),
     };
     if !approved {
-        println!("Scheduling unchanged; automatic checks are not confirmed enabled.");
+        if status == Scheduling::Missing {
+            println!("Scheduling unchanged; manual updates only.");
+        } else {
+            println!("Scheduling unchanged; automatic checks are not confirmed enabled.");
+        }
         return Ok(());
     }
-    configure(SetupMode::Resume)
+    println!("Configuring periodic updates...");
+    configure_reported(SetupMode::Resume, false)
 }
 
 pub(super) fn status() -> Result<(), Box<dyn std::error::Error>> {
-    let schedule = scheduling();
+    let schedule = scheduling_with_details(true);
     match &schedule {
         Ok(status) => println!("Scheduled updates: {status}."),
         Err(error) => println!("Scheduled updates: unknown ({error})."),
@@ -644,7 +658,11 @@ fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
 /// Explicitly approved setup enables or resumes the timer.
 /// Migration never enables or starts a timer.
 pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
-    let result = configure_approved(mode);
+    configure_reported(mode, true)
+}
+
+fn configure_reported(mode: SetupMode, details: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let result = configure_approved(mode, details);
     if result.is_err() {
         eprintln!("Update scheduling setup did not complete.");
         match scheduling() {
@@ -656,7 +674,7 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
     result
 }
 
-fn configure_approved(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
+fn configure_approved(mode: SetupMode, details: bool) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::graphical_major()? != 51 {
         return Err("Update scheduling currently requires GNOME 51 Wayland".into());
     }
@@ -665,13 +683,17 @@ fn configure_approved(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>>
     let registry = extstream::state::Registry::open_default_write()?;
     let _session = registry.background()?;
     configure_inner(mode)?;
-    let observed = scheduling()?;
-    println!("Scheduled updates: {observed}.");
-    if mode.enable_timer() {
-        if observed != Scheduling::Running {
-            return Err("Scheduling not confirmed active and enabled".into());
+    let observed = scheduling_with_details(details)?;
+    if mode.enable_timer() && observed != Scheduling::Running {
+        return Err("Scheduling not confirmed active and enabled".into());
+    }
+    if !details && observed == Scheduling::Running {
+        println!("Scheduled updates: enabled (periodic checks and notifications configured).");
+    } else {
+        println!("Scheduled updates: {observed}.");
+        if mode.enable_timer() {
+            println!("Periodic updates configured.");
         }
-        println!("Periodic updates configured.");
     }
     Ok(())
 }
@@ -737,7 +759,7 @@ fn configure_inner(mode: SetupMode) -> Result<(), Box<dyn std::error::Error>> {
     gnome::check_setup_config(config, true)?;
     gnome::reload_notification_registration()?;
     if mode.enable_timer() {
-        systemctl(&["enable", "--now", TIMER])?;
+        systemctl(&["--quiet", "enable", "--now", TIMER])?;
     } else {
         println!(
             "Periodic update integration configured; timer enablement and start state unchanged."
