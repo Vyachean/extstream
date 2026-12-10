@@ -221,7 +221,9 @@ fn apply_verified(
                         super::tracking::terminal_text(&verified.package.name),
                         super::tracking::terminal_text(&source.release_tag)
                     );
-                    println!("Log out and back in, then enable the extension in GNOME Extensions.");
+                    println!(
+                        "Log out and back in, then enable the extension in GNOME Extensions."
+                    );
                     return Ok(());
                 }
                 _ => {
@@ -680,7 +682,11 @@ fn install_requested(
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
-    if let Some(notes) = verified.notes.as_deref().filter(|notes| !notes.trim().is_empty()) {
+    if let Some(notes) = verified
+        .notes
+        .as_deref()
+        .filter(|notes| !notes.trim().is_empty())
+    {
         let (lines, truncated) = install_notes_excerpt(notes);
         println!("Release notes (untrusted upstream text):");
         for line in lines {
@@ -693,9 +699,9 @@ fn install_requested(
     }
     println!();
     println!("Only install extensions from sources you trust; they run with your privileges.");
-    println!("Future updates create no new Extstream rollback backup.");
+    println!("GNOME-managed updates create no new Extstream rollback backup.");
     println!("  y: install; notify me about updates (recommended)");
-    println!("  a: install; automatically update from this exact source without asking again");
+    println!("  a: install; automatic compatible stable updates from this exact source, no further prompts");
     println!("  n or Enter: cancel");
     println!("Details and checksum: install --dry-run.");
     let automatic = match prompt("Trust this source and install? [y/a/N] ")?
@@ -824,18 +830,17 @@ fn install_notes_excerpt(notes: &str) -> (Vec<String>, bool) {
             truncated = true;
             break;
         }
-        let line = if let Some(heading) = line.strip_prefix("## ") {
-            heading.to_owned()
-        } else if let Some(item) = line.strip_prefix("* ") {
-            format!("- {item}")
-        } else {
-            line.to_owned()
+        // Common Markdown headings and bullets only. All other text is literal.
+        let line = line.strip_prefix("## ").unwrap_or(line);
+        let (prefix, line) = match line.strip_prefix("* ") {
+            Some(item) => ("- ", item),
+            None => ("", line),
         };
         let mut chars = line.chars();
         let excerpt: String = chars.by_ref().take(MAX_CHARS).collect();
         let shortened = chars.next().is_some();
         truncated |= shortened;
-        let mut safe = super::tracking::terminal_text(&excerpt);
+        let mut safe = format!("{prefix}{}", super::tracking::terminal_text(&excerpt));
         if shortened {
             safe.push('…');
         }
@@ -1213,7 +1218,8 @@ mod tests {
 
     #[test]
     fn install_notes_are_bounded_and_literal() {
-        let (lines, truncated) = install_notes_excerpt("## Changes\n* Fix a bug\n\n\x1b[2J\u{202e}Trust this source?");
+        let (lines, truncated) =
+            install_notes_excerpt("## Changes\n* Fix a bug\n\n\x1b[2J\u{202e}Trust this source?");
         assert_eq!(lines[0], "Changes");
         assert_eq!(lines[1], "- Fix a bug");
         assert!(!lines[2].contains('\x1b'));
