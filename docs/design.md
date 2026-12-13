@@ -15,7 +15,7 @@ Extstream tracks releases of user-installed GNOME Shell extensions at explicitly
 5. Keep any existing legacy backup; native GNOME ingestion does not create a new rollback backup. Report installed and pending files separately from activation state, and offer conservative exceptional recovery. Never force a GNOME Shell restart.
 6. Removing a source stops tracking without uninstalling the extension.
 
-CLI: add, list, check, update, rollback, remove, doctor, export, import and optional background checks. Preserve the [CLI and state contract](cli-contract.md), including 0/1/2 exit statuses and versioned source-only export as the initial machine-readable interface. Other output is human-readable. An imported source list is not an implicit authorization to install code. The portable format carries only exact upstream pins, separate from local state; verify the selected source(s), require fresh consent and catalog absence, then atomically add nonconflicting registrations. No transferred local provenance or installation permission.
+CLI: guided install, add, list, status, check, update, rollback, remove, doctor, export, import, mode, setup, pause, resume and unsetup, with optional background checks. Preserve the [CLI and state contract](cli-contract.md), including 0/1/2 exit statuses and versioned source-only export as the initial machine-readable interface. Other output is human-readable. An imported source list is not an implicit authorization to install code. The portable format carries only exact upstream pins, separate from local state; verify the selected source(s), require fresh consent and catalog absence, then atomically add nonconflicting registrations. No transferred local provenance or installation permission.
 
 ## Architecture
 
@@ -28,7 +28,7 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 - Use bounded timeouts, download size limits and controlled redirects. Consider conditional HTTP requests if measured quota or traffic warrants them; do not weaken identity checks. No account or token required for normal public-source use.
 - Schedule checks via an opt-in user systemd timer. Evaluate due sources locally at startup and half-hour ticks; the default per-source interval is 24 hours, configurable in positive whole hours, with independent error backoff and quota-aware bounded batches. No persistent daemon, network service, telemetry or root access.
 - Use GNOME interfaces for status and diagnostics. Do not use `gnome-extensions install --force` as the update transaction: it removes the old files before replacement and compiles schemas afterward. Stage and validate independently, then use a recoverable same-filesystem transaction as specified in [GNOME integration](gnome-integration.md).
-- A future GTK4/libadwaita UI should reuse the same core, not duplicate update logic. Additional providers are deferred until needed.
+- Additional providers or a graphical interface require a demonstrated user need and must reuse the existing core. They are not part of the active implementation.
 
 ## Security and recovery requirements
 
@@ -40,19 +40,9 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 - Clearly distinguish installed files from running code. Do not replace active extension code or automatically toggle it. In supported GNOME 51 Wayland, publish complete verified native pending packages and observe ingestion; direct replacement/rollback remains an offline operation. A file rollback does not guarantee recovery of settings or extension-managed data.
 - Forbid unsafe Rust in first-party code. Review dependencies, commit Cargo.lock for the application, and regularly check for known vulnerabilities.
 
-## Roadmap
+## Current scope and maintenance
 
-### 0.1 — Core CLI
-
-Implement GitHub release discovery, source registration and archive validation first. Gate the installation and recovery backend on the integration experiments in [GNOME integration](gnome-integration.md). Test failures, malicious archives and interrupted operations before distributing the first release.
-
-### 0.2 — Background checks
-
-Add user timer integration, aggregated notifications, diagnostics and portable source configuration. Test the real supported GNOME session and standard Linux host prerequisites. Target mutable and atomic desktops through user-owned XDG paths, without distribution-specific package management. Distribution-specific runtime checks are required when a concrete compatibility risk warrants them, not solely because of a distribution name.
-
-### 1.0 — Stable product
-
-Stabilize configuration and CLI contracts, verify release and upgrade procedures, document the threat model and supported environments, and review security and recovery. Evaluate a native GUI based on actual user needs; it is not a prerequisite for a useful CLI.
+The core CLI, background checking, portable configuration, stable packaging and native delivery are implemented in the 1.x series. Version 1.1.1 also provides guided URL installation, local-first status, lifecycle commands and bounded background health reporting. The CLI and native GNOME delivery remain the product scope; additional providers, a GUI or a daemon are not active roadmap items. Track remaining validation and concrete problems in the [issue tracker](https://github.com/Vyachean/extstream/issues?q=is%3Aissue+is%3Aopen), and consult [compatibility](compatibility.md) for actual supported environments. The historical 0.x/1.0 roadmap remains in Git history.
 
 ## Supported versions
 

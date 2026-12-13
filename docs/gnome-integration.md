@@ -1,5 +1,7 @@
 # GNOME integration and release safety
 
+Runtime investigations and implementation observations below are chronological evidence. For the published 1.1.1 release and the remaining compatibility limits, use the [current compatibility matrix](compatibility.md) and [review index](review.md). Historical pending gates do not describe the current backlog.
+
 Status: source review completed on 2026-12-06. The v0.1.0 read-only CLI was installed through Homebrew on Bluefin x86-64, and both general and per-UUID diagnostics worked on GNOME 51.1. Development mutation and filesystem fault-injection fixtures have passed the registered GNOME lifecycle in CI; the published preview remains read-only. The following requirements are not blanket runtime guarantees.
 
 ## Upstream evidence
@@ -125,7 +127,7 @@ Actionable notifications now record a random local capability bound to the exact
 
 Successful fresh graphical URL installation now attempts to register the existing periodic user timer and a desktop application/D-Bus action endpoint. The small GJS handler runs only on demand, accepts a typed random token, launches the fixed Rust CLI command without a shell, holds its application while the bounded subprocess runs, reports success/failure and exits on idle. It has no update-selection or package logic. GJS is an existing GNOME runtime dependency, not a new Rust dependency. No root, new startup service, persistent daemon or Shell extension. Explicit `extstream setup` retries configuration/resumes scheduling; subsequent installations do not restart an existing stopped timer. Unknown existing files are preserved (including old hand-installed units), and unusual executable paths with spaces/escapes are currently refused rather than interpolated unsafely. The stable executable path must remain available; Homebrew Cellar paths are not accepted. A partial setup error does not undo a successful extension delivery. CI must verify registration, enabled timer, on-demand service exit and both actual delivery paths. Migration of older hand-installed units, robust recovery from partial setup, and real clickable notification delivery are still review items.
 
-### Review fixes (in progress)
+### Historical review fixes
 
 The reviewed serde_json vulnerability fix uses the official crates.io index checksum and unchanged normal dependency requirements for 1.0.157. Notification retry snapshots preserve every unsent candidate and acknowledged items, explicit mode/source changes clear due history even without an action, and pending reconciliation has a persisted rotating cursor. A manually requested update can resume a previously recorded exact prepared delivery after rechecking both remote pins, current session, compatibility and filesystem identity, with fresh explicit consent. Unknown trees remain untouched. doctor reports prepared/pending/applied/conflict. Setup now stages files before atomic publication, and recognizes the exact earlier shipped oneshot service template with the current stable executable path while preserving custom files and paused timers. An interrupted setup may leave a hidden temporary file, not a truncated final descriptor. Full CI and explicit failure-path tests remain required. No automatic recovery of unknown state or native ingestion failure is claimed.
 
