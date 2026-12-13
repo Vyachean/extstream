@@ -407,7 +407,9 @@ fn offer_updates_inner() -> Result<(), Box<dyn std::error::Error>> {
         println!("Scheduled updates: {status}.");
     }
     let question = match status {
-        Scheduling::Missing => "Enable periodic update checks and notifications for tracked extensions? [y/N] ",
+        Scheduling::Missing => {
+            "Enable periodic update checks and notifications for tracked extensions? [y/N] "
+        }
         Scheduling::Incomplete => "Repair integration and enable scheduled updates? [y/N] ",
         Scheduling::Paused => "Enable or resume scheduled updates? [y/N] ",
         Scheduling::Running => unreachable!(),

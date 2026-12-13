@@ -221,9 +221,7 @@ fn apply_verified(
                         super::tracking::terminal_text(&verified.package.name),
                         super::tracking::terminal_text(&source.release_tag)
                     );
-                    println!(
-                        "Log out and back in, then enable the extension in GNOME Extensions."
-                    );
+                    println!("Log out and back in, then enable the extension in GNOME Extensions.");
                     return Ok(());
                 }
                 _ => {
