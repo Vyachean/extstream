@@ -1462,27 +1462,32 @@ mod tests {
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 1);
         assert!(queue.lock().unwrap().is_empty());
 
-        let mut steps = discovery_steps(&release);
-        steps.extend(retrieval_steps(&release, &bytes));
-        let mut limited = api_step("", 403, Vec::new());
-        limited.headers.push(("x-ratelimit-remaining", "0".into()));
-        limited.headers.push(("retry-after", "60".into()));
-        steps.push(limited);
-        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
-        let (repository, latest) = checker.discover(&source.repository.url).unwrap();
-        let asset = latest.assets[0].identity(latest.id).unwrap();
-        let (verified, _) = checker.download_release(&repository, asset, 51).unwrap();
-        assert!(matches!(
-            checker.recheck_registered(&source, verified.notes.as_deref()),
-            Err(DiscoveryError::RateLimited { retry_at: Some(_) })
-        ));
-        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
-        assert!(matches!(
-            checker.recheck_pin(&source),
-            Err(DiscoveryError::RateLimited { .. })
-        ));
-        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
-        assert!(queue.lock().unwrap().is_empty());
+        for code in [403, 429] {
+            let mut steps = discovery_steps(&release);
+            steps.extend(retrieval_steps(&release, &bytes));
+            let mut limited = api_step("", code, Vec::new());
+            limited.headers.push(("x-ratelimit-remaining", "0".into()));
+            limited.headers.push(("retry-after", "60".into()));
+            steps.push(limited);
+            let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+            let (repository, latest) = checker.discover(&source.repository.url).unwrap();
+            let asset = latest.assets[0].identity(latest.id).unwrap();
+            let (verified, _) = checker.download_release(&repository, asset, 51).unwrap();
+            let retry_at = match checker
+                .recheck_registered(&source, verified.notes.as_deref())
+                .unwrap_err()
+            {
+                DiscoveryError::RateLimited { retry_at: Some(at) } => at,
+                other => panic!("expected retry deadline, got {other:?}"),
+            };
+            assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
+            assert!(matches!(
+                checker.recheck_pin(&source),
+                Err(DiscoveryError::RateLimited { retry_at: Some(at) }) if at == retry_at
+            ));
+            assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 9);
+            assert!(queue.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
