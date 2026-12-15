@@ -28,17 +28,30 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
 
 /// Aggregate persisted health warnings. Only fixed problem descriptions
 /// and validated UUIDs enter notification text; no remote messages or tokens.
-pub fn notify_health(warnings: &[crate::background::HealthWarning]) -> Result<(), DiagnosticError> {
+pub fn notify_health(
+    warnings: &[crate::background::HealthWarning],
+    sources: &[Source],
+) -> Result<(), DiagnosticError> {
     if warnings.is_empty() || warnings.len() > 10 {
         return Err(DiagnosticError("Invalid health warning count"));
     }
     let mut message = String::new();
     for warning in warnings {
         match &warning.uuid {
-            Some(uuid) => message.push_str(&format!(
-                "{uuid}: {}. Inspect extstream doctor {uuid}.\n",
-                warning.problem
-            )),
+            Some(uuid) => {
+                let name = sources
+                    .iter()
+                    .find(|source| &source.uuid == uuid)
+                    .and_then(extension_name);
+                let identity = name.map_or_else(
+                    || uuid.to_string(),
+                    |name| format!("{name} ({uuid})"),
+                );
+                message.push_str(&format!(
+                    "{identity}: {}. Inspect extstream doctor {uuid}.\n",
+                    warning.problem
+                ));
+            }
             None => message.push_str(&format!("{}. Inspect extstream status.\n", warning.problem)),
         }
     }
