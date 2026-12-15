@@ -1279,8 +1279,13 @@ mod tests {
                     "application/octet-stream"
                 );
             }
-            if request.uri().host() == Some("release-assets.githubusercontent.com") {
+            if request.uri().host() != Some("api.github.com") {
                 assert!(!request.headers().contains_key("authorization"));
+            }
+            if matches!(
+                request.uri().host(),
+                Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+            ) {
                 assert!(!request.headers().contains_key("accept"));
                 assert!(!request.headers().contains_key("x-github-api-version"));
             }
@@ -2244,37 +2249,43 @@ mod tests {
     #[test]
     fn synthetic_api_credential_is_not_forwarded_on_asset_redirect() {
         let api = "https://api.github.com/repos/credential-fixture/probe/releases/assets/4";
-        let cdn = "https://release-assets.githubusercontent.com/fixture";
-        let steps = vec![
-            ScriptedResponse {
-                url: api.into(),
-                code: 302,
-                headers: vec![("location", cdn.into())],
-                bytes: vec![],
-            },
-            ScriptedResponse {
-                url: cdn.into(),
-                code: 200,
-                headers: vec![],
-                bytes: b"zip".to_vec(),
-            },
-        ];
-        let queue = std::sync::Arc::new(std::sync::Mutex::new(steps.into()));
-        let agent = ureq::Agent::config_builder()
-            .https_only(true)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .middleware(ScriptedApi(queue.clone()))
-            .build()
-            .new_agent();
         let credential = api_authorization(api, Some("synthetic_ci_credential"))
             .unwrap()
             .unwrap();
-        assert_eq!(
-            download_with_authorization(&agent, api, 3, None, Some(credential)).unwrap(),
-            b"zip"
-        );
-        assert!(queue.lock().unwrap().is_empty());
+        for host in [
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+        ] {
+            let cdn = format!("https://{host}/fixture");
+            let steps = vec![
+                ScriptedResponse {
+                    url: api.into(),
+                    code: 302,
+                    headers: vec![("location", cdn.clone())],
+                    bytes: vec![],
+                },
+                ScriptedResponse {
+                    url: cdn,
+                    code: 200,
+                    headers: vec![],
+                    bytes: b"zip".to_vec(),
+                },
+            ];
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(steps.into()));
+            let agent = ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .middleware(ScriptedApi(queue.clone()))
+                .build()
+                .new_agent();
+            assert_eq!(
+                download_with_authorization(&agent, api, 3, None, Some(credential.clone()))
+                    .unwrap(),
+                b"zip"
+            );
+            assert!(queue.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
