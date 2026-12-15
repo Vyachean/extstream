@@ -186,11 +186,12 @@ d = json.loads(p.read_text())
 d["retry_at"] = d["retry_from"] = 0
 d["shared_health"] = {"problem": "Network", "since": 0, "attempts": 3, "acknowledged": False}
 assert len(d["checked"]) == 1
-d["checked"][0]["at"] = 0
-d["checked"][0]["failed"] = True
-d["checked"][0]["outcome"] = "SharedFailure"
-d["checked"][0]["health"] = {"problem": "Network", "since": 0, "attempts": 3, "acknowledged": False}
-fallback = json.loads(json.dumps(d["checked"][0]))
+sentinel = next(entry for entry in d["checked"] if entry["uuid"] == "extstream-test@example.org")
+sentinel["at"] = 0
+sentinel["failed"] = True
+sentinel["outcome"] = "SharedFailure"
+sentinel["health"] = {"problem": "Network", "since": 0, "attempts": 3, "acknowledged": False}
+fallback = json.loads(json.dumps(sentinel))
 fallback["uuid"] = "extstream-fallback@example.org"
 d["checked"].append(fallback)
 p.write_text(json.dumps(d))
@@ -271,7 +272,8 @@ python3 - "$health_state" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); d = json.loads(p.read_text())
 d["retry_at"] = d["retry_from"] = 0
-d["checked"][0]["at"] = 0
+sentinel = next(entry for entry in d["checked"] if entry["uuid"] == "extstream-test@example.org")
+sentinel["at"] = 0
 p.write_text(json.dumps(d))
 PY
 rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
@@ -280,8 +282,7 @@ if offline_health > "$health_root/deduplicated.log" 2>&1; then
     exit 1
 fi
 grep -Fx 'extstream-test@example.org: GitHub request failed (network or HTTP transport error)' "$health_root/deduplicated.log" ||
-    grep -Fx 'extstream-fallback@example.org: GitHub request failed (network or HTTP transport error)' "$health_root/deduplicated.log" ||
-    grep -E 'extstream-(test|fallback)@example\.org: (GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub)' "$health_root/deduplicated.log"
+    grep -Ex 'extstream-test@example.org: (GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub)' "$health_root/deduplicated.log"
 if grep -F 'Desktop notification acknowledged persistent update problems.' "$health_root/deduplicated.log"; then
     echo "Duplicate health notification was acknowledged"
     exit 1
@@ -313,7 +314,7 @@ def stable(path):
     return data
 before = json.loads(pathlib.Path(sys.argv[1]).read_text())
 after = json.loads(pathlib.Path(sys.argv[2]).read_text())
-assert after["cursor"] == "extstream-fallback@example.org", f"Unexpected post-retry cursor rotation: {after!r}"
+assert after["cursor"] == "extstream-test@example.org", f"Expected post-retry cursor to rotate back to sentinel: {after!r}"
 assert before["cursor"] == "extstream-test@example.org", f"Unexpected starting cursor: {before!r}"
 left, right = stable(sys.argv[1]), stable(sys.argv[2])
 assert left == right, f"Unexpected stable health state change: before={left!r}, after={right!r}"
