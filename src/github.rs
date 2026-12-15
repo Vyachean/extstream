@@ -1269,9 +1269,7 @@ mod tests {
                 .expect("unexpected dispatch");
             assert_eq!(request.method(), ureq::http::Method::GET);
             assert_eq!(request.uri().to_string(), expected.url);
-            if request.uri().path()
-                == "/repos/credential-fixture/probe/releases/assets/4"
-            {
+            if request.uri().path() == "/repos/credential-fixture/probe/releases/assets/4" {
                 assert_eq!(
                     request.headers().get("authorization").unwrap(),
                     "Bearer synthetic_ci_credential"
@@ -2245,8 +2243,7 @@ mod tests {
 
     #[test]
     fn synthetic_api_credential_is_not_forwarded_on_asset_redirect() {
-        let api =
-            "https://api.github.com/repos/credential-fixture/probe/releases/assets/4";
+        let api = "https://api.github.com/repos/credential-fixture/probe/releases/assets/4";
         let cdn = "https://release-assets.githubusercontent.com/fixture";
         let steps = vec![
             ScriptedResponse {
