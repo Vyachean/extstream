@@ -98,8 +98,9 @@ UNIT
     printf 'n\n' | EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" \
         env -u XDG_CONFIG_HOME "$HOME/extstream" install "$url" > "$HOME/native-config-default.log" 2>&1
     grep -F "Already managed: $local_update" "$HOME/native-config-default.log"
-    grep -F 'Update timer: disabled; inactive.' "$HOME/native-config-default.log"
-    grep -F 'Scheduling unchanged' "$HOME/native-config-default.log"
+    grep -F 'Scheduling unchanged; automatic checks are not confirmed enabled.' "$HOME/native-config-default.log"
+    env -u XDG_CONFIG_HOME "$HOME/extstream" status > "$HOME/native-config-default-status.log"
+    grep -F 'Update timer: disabled; inactive.' "$HOME/native-config-default-status.log"
     test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
     test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
     seed_legacy_setup

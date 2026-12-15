@@ -26,8 +26,9 @@ pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
     notify_summary("Extension release candidates", &message)
 }
 
-/// Aggregate persisted health warnings. Only fixed problem descriptions
-/// and validated UUIDs enter notification text; no remote messages or tokens.
+/// Aggregate persisted health warnings. Only fixed problem descriptions,
+/// validated display names and UUIDs enter notification text; no remote
+/// messages or tokens.
 pub fn notify_health(
     warnings: &[crate::background::HealthWarning],
     sources: &[Source],

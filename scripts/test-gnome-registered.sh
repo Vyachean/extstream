@@ -172,7 +172,7 @@ export default class Fixture extends Extension {
             const [ok, bytes] = GLib.file_get_contents(request);
             GLib.unlink(request);
             const operation = new TextDecoder().decode(bytes).trim();
-            if (!ok || !['dismiss', 'update', 'uncertain-result'].includes(operation))
+            if (!ok || !['dismiss', 'update', 'uncertain-result', 'health', 'health-count'].includes(operation))
                 throw new Error('Unexpected UI fixture request');
             this._operation = operation;
             this._started = GLib.get_monotonic_time();
@@ -213,6 +213,11 @@ export default class Fixture extends Extension {
         // The notification can be present even when banners are suppressed.
         const tray = Main.messageTray;
         const source = tray.getSources().find(s => s._appId === 'io.github.Vyachean.Extstream');
+        this._seenHealth ??= new Set();
+        for (const notice of source?.notifications ?? []) {
+            if (notice.title === 'Extstream updates need attention')
+                this._seenHealth.add(notice);
+        }
         if (this._operation === 'uncertain-result') {
             const notice = source?.notifications.find(n => n.id === 'delivery-result');
             if (notice && GLib.file_test(permit, GLib.FileTest.EXISTS)) {
@@ -222,6 +227,23 @@ export default class Fixture extends Extension {
                 GLib.unlink(permit);
                 this._finish('Uncertain delivery notification correctly reported');
             }
+            return;
+        }
+        if (this._operation === 'health') {
+            const notice = source?.notifications.find(n =>
+                n.title === 'Extstream updates need attention');
+            if (notice) {
+                GLib.file_set_contents(result, JSON.stringify({
+                    title: notice.title,
+                    body: notice.body ?? '',
+                }) + '\n');
+                this._operation = null;
+            }
+            return;
+        }
+        if (this._operation === 'health-count') {
+            GLib.file_set_contents(result, String(this._seenHealth.size) + '\n');
+            this._operation = null;
             return;
         }
         // The historical fixture is a pinned verified package. Require
@@ -616,18 +638,26 @@ PY
     grep -F 'Extension: ' "$HOME/native-install-cancel.log"
     grep -Fx "Source: $normalized_url" "$HOME/native-install-cancel.log"
     grep -F 'Release: ' "$HOME/native-install-cancel.log"
-    grep -F 'Package: ' "$HOME/native-install-cancel.log"
+    grep -F 'Package: ' "$HOME/native-install-preview.log"
+    grep -F 'UUID: ' "$HOME/native-install-preview.log"
     grep -F 'This does not prove the publisher' "$HOME/native-install-cancel.log"
     grep -F 'notify me about updates (recommended)' "$HOME/native-install-cancel.log"
     grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-install-cancel.log"
-    if grep -E '^(Repository ID:|Release ID:|SHA-256:)' "$HOME/native-install-cancel.log"; then
+    if grep -E '^(UUID:|Package:|Repository ID:|Release ID:|SHA-256:)' "$HOME/native-install-cancel.log"; then
         echo "Routine installation exposed technical candidate details"
         exit 1
     fi
     printf '\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$installed"
-    printf 'y\ny\n' | live_extstream install "$url"
+    printf 'y\ny\n' | live_extstream install "$url" > "$HOME/native-install-guided.log" 2>&1
+    grep -F 'Installed: ' "$HOME/native-install-guided.log"
+    grep -F 'Log out and back in' "$HOME/native-install-guided.log"
+    grep -F 'Scheduled updates: enabled (periodic checks and notifications configured).' "$HOME/native-install-guided.log"
+    if grep -E '^(Created symlink|Update timer:|Periodic updates configured\.)' "$HOME/native-install-guided.log"; then
+        echo "Guided install exposed redundant setup details"
+        exit 1
+    fi
     test -f "$installed/extension.js"
     test -f "$installed/metadata.json"
     "$HOME/extstream" list | grep -F "$local_update"
@@ -770,11 +800,13 @@ PY
     sha256sum "$custom_handler" > "$HOME/native-install-custom-handler.sha256"
     printf 'y\n' | live_extstream install "$url" > "$HOME/native-registered-retry.log" 2>&1
     grep -F 'Continue registered release' "$HOME/native-registered-retry.log"
-    grep -F 'Installed files and registered source.' "$HOME/native-registered-retry.log"
+    grep -F 'Installed: ' "$HOME/native-registered-retry.log"
+    grep -F 'latest release not checked' "$HOME/native-registered-retry.log"
+    grep -F 'Log out and back in' "$HOME/native-registered-retry.log"
     grep -F 'Update mode: notify.' "$HOME/native-registered-retry.log"
     grep -F 'Update scheduling could not be confirmed' "$HOME/native-registered-retry.log"
     grep -F 'Inspect extstream status; use extstream setup' "$HOME/native-registered-retry.log"
-    if grep -F 'Periodic updates configured.' "$HOME/native-registered-retry.log"; then
+    if grep -E 'Periodic updates configured\.|Scheduled updates: enabled' "$HOME/native-registered-retry.log"; then
         echo "Unexpected scheduling success with a custom handler"
         exit 1
     fi
@@ -810,6 +842,52 @@ PY
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     mv "$installed" "$HOME/native-registered-retry-preserved"
     mv "$XDG_STATE_HOME/extstream" "$HOME/native-registered-retry-state"
+    # Restore the exact original registered-only fixture, with no handler
+    # or timer. Exercise cancellation and separate first-time scheduling
+    # consent in the registered Wayland session, not the offline TTY test.
+    mkdir -m 0700 "$XDG_STATE_HOME/extstream"
+    cp "$HOME/native-registered-only.json" "$registry"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$installed"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-registered-cancel.log"
+    grep -F 'latest release not checked' "$HOME/native-registered-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-registered-cancel.log"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$installed"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    printf 'y\ny\n' | live_extstream install "$url" > "$HOME/native-registered-first-schedule.log" 2>&1
+    grep -F 'Continue registered release' "$HOME/native-registered-first-schedule.log"
+    grep -F 'latest release not checked' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Installed: ' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Update mode: notify.' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Enable periodic update checks and notifications for tracked extensions? [y/N]' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Scheduled updates: enabled (periodic checks and notifications configured).' "$HOME/native-registered-first-schedule.log"
+    if grep -F 'Checking the latest published release...' "$HOME/native-registered-first-schedule.log"; then
+        echo "Unexpected latest-release discovery during exact-pin retry"
+        exit 1
+    fi
+    test -f "$installed/extension.js"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    python3 - "$HOME/native-registered-only.json" "$registry" <<'PY'
+import json, sys
+before, after = (json.load(open(p)) for p in sys.argv[1:])
+old, = before["sources"]
+new, = after["sources"]
+assert old.get("installed") is None
+assert new["installed"]["asset"] == old["accepted_asset"]
+assert {k: v for k, v in new.items() if k != "installed"} == {k: v for k, v in old.items() if k != "installed"}
+assert not after.get("automatic") and not after.get("deliveries")
+PY
+    systemctl --user is-enabled extstream-check.timer
+    systemctl --user is-active extstream-check.timer
+    live_extstream pause
+    systemctl --user stop extstream-check.service
+    live_extstream unsetup
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    mv "$installed" "$HOME/native-registered-first-schedule-preserved"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-registered-first-schedule-state"
+    echo "Registered-pin retry and first-time scheduling passed"
     echo "Registered-pin retry, offline local status and independent scheduling conflict passed"
     echo "one-command graphical URL install and adoption passed"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -

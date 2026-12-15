@@ -125,6 +125,124 @@ for ((attempt=0; attempt<10; attempt++)); do
 done
 test "$(systemctl --user show extstream-check.service -p ActiveState --value)" = inactive
 test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+# Exercise the persistent health notification through the live Shell message
+# tray. The source identity is redirected only in this disposable registry to
+# the already-running, in-tree sentinel; no upstream extension code is used.
+health_root="$HOME/background-health"
+mkdir -m 0700 "$health_root"
+mkdir -p "$health_root/state/extstream"
+chmod 0700 "$health_root/state/extstream"
+cp "$source_registry" "$health_root/state/extstream/state.json"
+python3 - "$health_root/state/extstream/state.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+data = json.loads(p.read_text())
+assert len(data["sources"]) == 1
+source = data["sources"][0]
+source["uuid"] = "extstream-test@example.org"
+source["installed"]["path"] = str(pathlib.Path.home() / ".local/share/gnome-shell/extensions/extstream-test@example.org")
+fallback = json.loads(json.dumps(source))
+fallback["uuid"] = "extstream-fallback@example.org"
+fallback["installed"]["path"] = str(pathlib.Path.home() / ".local/share/gnome-shell/extensions/extstream-fallback@example.org")
+p.write_text(json.dumps(data))
+PY
+health_state="$health_root/state/extstream/background.json"
+offline_health() {
+    XDG_STATE_HOME="$health_root/state" env -u EXTSTREAM_GITHUB_TOKEN \
+        HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
+        ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
+        NO_PROXY= no_proxy= "$HOME/extstream" background-check
+}
+if offline_health > "$health_root/first-failure.log" 2>&1; then
+    echo "Unexpected health fixture network success"
+    exit 1
+fi
+# Make the persisted episode old and warning-eligible. The next failed
+# attempt preserves the shared network episode and adds a source-local one.
+python3 - "$health_state" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["retry_at"] = d["retry_from"] = 0
+d["shared_health"] = {"problem": "Network", "since": 0, "attempts": 3, "acknowledged": False}
+assert len(d["checked"]) == 1
+d["checked"][0]["at"] = 0
+d["checked"][0]["health"] = {"problem": "Network", "since": 0, "attempts": 3, "acknowledged": False}
+fallback = json.loads(json.dumps(d["checked"][0]))
+fallback["uuid"] = "extstream-fallback@example.org"
+d["checked"].append(fallback)
+p.write_text(json.dumps(d))
+PY
+python3 - "$health_root/state/extstream/state.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); data = json.loads(p.read_text())
+fallback = json.loads(json.dumps(data["sources"][0]))
+fallback["uuid"] = "extstream-fallback@example.org"
+fallback["installed"]["path"] = str(pathlib.Path.home() / ".local/share/gnome-shell/extensions/extstream-fallback@example.org")
+data["sources"].append(fallback)
+p.write_text(json.dumps(data))
+PY
+rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
+printf 'health\n' > "$HOME/native-ui-request"
+if offline_health > "$health_root/warning.log" 2>&1; then
+    echo "Unexpected health fixture network success"
+    exit 1
+fi
+ready=false
+for ((attempt=0; attempt<20; attempt++)); do
+    if test -s "$HOME/native-ui-result"; then ready=true; break; fi
+    sleep 1
+done
+test "$ready" = true
+python3 - "$HOME/native-ui-result" "$health_state" "$health_root/state/extstream/state.json" <<'PY'
+import json, pathlib, sys
+n = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert n["title"] == "Extstream updates need attention", n
+assert "CI sentinel (extstream-test@example.org): GitHub connection repeatedly failed." in n["body"], n
+assert "extstream-fallback@example.org: GitHub connection repeatedly failed." in n["body"], n
+assert n["body"].count("Inspect extstream") == 3, n
+assert "available" not in n["body"].lower() and "queued" not in n["body"].lower(), n
+s = json.loads(pathlib.Path(sys.argv[2]).read_text())
+assert s["shared_health"]["acknowledged"]
+assert all(entry["health"]["acknowledged"] for entry in s["checked"])
+r = json.loads(pathlib.Path(sys.argv[3]).read_text())
+assert not r.get("deliveries", []), r
+PY
+rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
+printf 'health-count\n' > "$HOME/native-ui-request"
+for ((attempt=0; attempt<10; attempt++)); do
+    test -s "$HOME/native-ui-result" && break
+    sleep 1
+done
+notification_count=$(cat "$HOME/native-ui-result")
+test "$notification_count" -ge 1
+# Both warning episodes are acknowledged together. A subsequent forced
+# retry must not create another health notification for the same episodes.
+python3 - "$health_state" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); d = json.loads(p.read_text())
+d["retry_at"] = d["retry_from"] = 0
+d["checked"][0]["at"] = 0
+p.write_text(json.dumps(d))
+PY
+rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
+if offline_health > "$health_root/deduplicated.log" 2>&1; then
+    echo "Unexpected health fixture network success"
+    exit 1
+fi
+rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
+printf 'health-count\n' > "$HOME/native-ui-request"
+for ((attempt=0; attempt<10; attempt++)); do
+    test -s "$HOME/native-ui-result" && break
+    sleep 1
+done
+test "$(cat "$HOME/native-ui-result")" = "$notification_count"
+python3 - "$health_state" <<'PY'
+import json, sys
+d=json.load(open(sys.argv[1]))
+assert d["shared_health"]["acknowledged"] and all(entry["health"]["acknowledged"] for entry in d["checked"])
+PY
+echo "Live GNOME health notification aggregated safe name/UUID and acknowledged duplicate episodes"
 # No fresh network work when not due, even with a failing proxy.
 cp "$state" "$root/notified.json"
 offline background-check | grep -F 'No background checks due or checks deferred; no network requests.'

@@ -741,6 +741,7 @@ fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
     state
         .record_attempts(&sources, &recovered, 210_000, None)
         .unwrap();
+    assert!(state.health_warnings(&sources, 210_000).unwrap().is_empty());
     state
         .record_attempts(&sources, &blocked, 300_000, None)
         .unwrap();
