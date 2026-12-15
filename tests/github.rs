@@ -742,6 +742,11 @@ fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
         .record_attempts(&sources, &recovered, 210_000, None)
         .unwrap();
     assert!(state.health_warnings(&sources, 210_000).unwrap().is_empty());
+    assert_eq!(
+        state.shared_problem(),
+        None,
+        "successful observation clears the shared network episode"
+    );
     state
         .record_attempts(&sources, &blocked, 300_000, None)
         .unwrap();

@@ -228,12 +228,15 @@ export default class Fixture extends Extension {
             return;
         }
         if (this._operation === 'health') {
-            const notice = sources.flatMap(s => s.notifications ?? []).find(n =>
+            const healthSource = sources.find(s =>
+                (s.notifications ?? []).some(n => n.title === 'Extstream updates need attention'));
+            const notice = healthSource?.notifications.find(n =>
                 n.title === 'Extstream updates need attention');
-            if (notice) {
+            if (notice && healthSource) {
                 GLib.file_set_contents(result, JSON.stringify({
                     title: notice.title,
                     body: notice.body ?? '',
+                    shell_source: healthSource.title ?? healthSource._appId ?? 'Shell notification source',
                 }) + '\n');
                 this._operation = null;
             }
