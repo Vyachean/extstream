@@ -836,6 +836,16 @@ fn get_with_quota(
     url: &str,
     quota: Option<&mut Quota>,
 ) -> Result<Vec<u8>, DiscoveryError> {
+    let authorization = configured_authorization(url)?;
+    get_with_authorization(agent, url, quota, authorization)
+}
+
+fn get_with_authorization(
+    agent: &ureq::Agent,
+    url: &str,
+    quota: Option<&mut Quota>,
+    authorization: Option<HeaderValue>,
+) -> Result<Vec<u8>, DiscoveryError> {
     let mut request = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -844,7 +854,7 @@ fn get_with_quota(
             "User-Agent",
             concat!("extstream/", env!("CARGO_PKG_VERSION")),
         );
-    if let Some(authorization) = configured_authorization(url)? {
+    if let Some(authorization) = authorization {
         request = request.header("Authorization", authorization);
     }
     let mut response = request
@@ -1258,6 +1268,12 @@ mod tests {
                 .expect("unexpected dispatch");
             assert_eq!(request.method(), ureq::http::Method::GET);
             assert_eq!(request.uri().to_string(), expected.url);
+            if request.uri().path() == "/repos/credential-fixture/probe" {
+                assert_eq!(
+                    request.headers().get("authorization").unwrap(),
+                    "Bearer synthetic_ci_credential"
+                );
+            }
             if request.uri().host() != Some("api.github.com") {
                 assert!(!request.headers().contains_key("authorization"));
             }
@@ -2216,6 +2232,43 @@ mod tests {
             assert!(api_authorization(url, Some(bad)).is_err());
         }
         assert!(api_authorization(url, Some(&"x".repeat(4097))).is_err());
+    }
+
+    #[test]
+    fn synthetic_api_credential_is_sent_only_to_api_request_boundary() {
+        let api = "https://api.github.com/repos/credential-fixture/probe";
+        let cdn = "https://release-assets.githubusercontent.com/fixture";
+        let steps = vec![
+            ScriptedResponse {
+                url: api.into(),
+                code: 200,
+                headers: vec![],
+                bytes: b"{}".to_vec(),
+            },
+            ScriptedResponse {
+                url: cdn.into(),
+                code: 200,
+                headers: vec![],
+                bytes: b"zip".to_vec(),
+            },
+        ];
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(steps.into()));
+        let agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .middleware(ScriptedApi(queue.clone()))
+            .build()
+            .new_agent();
+        let credential = api_authorization(api, Some("synthetic_ci_credential"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            get_with_authorization(&agent, api, None, Some(credential)).unwrap(),
+            b"{}"
+        );
+        assert_eq!(download(&agent, cdn, 3).unwrap(), b"zip");
+        assert!(queue.lock().unwrap().is_empty());
     }
 
     #[test]
