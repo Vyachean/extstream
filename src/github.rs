@@ -836,16 +836,6 @@ fn get_with_quota(
     url: &str,
     quota: Option<&mut Quota>,
 ) -> Result<Vec<u8>, DiscoveryError> {
-    let authorization = configured_authorization(url)?;
-    get_with_authorization(agent, url, quota, authorization)
-}
-
-fn get_with_authorization(
-    agent: &ureq::Agent,
-    url: &str,
-    quota: Option<&mut Quota>,
-    authorization: Option<HeaderValue>,
-) -> Result<Vec<u8>, DiscoveryError> {
     let mut request = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -854,7 +844,7 @@ fn get_with_authorization(
             "User-Agent",
             concat!("extstream/", env!("CARGO_PKG_VERSION")),
         );
-    if let Some(authorization) = authorization {
+    if let Some(authorization) = configured_authorization(url)? {
         request = request.header("Authorization", authorization);
     }
     let mut response = request
@@ -1183,6 +1173,17 @@ fn download_with_quota(
     if size == 0 || size > MAX_ARCHIVE_BYTES {
         return Err(DiscoveryError::Invalid("Invalid asset size"));
     }
+    let authorization = configured_authorization(url)?;
+    download_with_authorization(agent, url, size, quota, authorization)
+}
+
+fn download_with_authorization(
+    agent: &ureq::Agent,
+    url: &str,
+    size: u64,
+    quota: Option<&mut Quota>,
+    authorization: Option<HeaderValue>,
+) -> Result<Vec<u8>, DiscoveryError> {
     let mut request = agent
         .get(url)
         .header("Accept", "application/octet-stream")
@@ -1191,7 +1192,7 @@ fn download_with_quota(
             "User-Agent",
             concat!("extstream/", env!("CARGO_PKG_VERSION")),
         );
-    if let Some(authorization) = configured_authorization(url)? {
+    if let Some(authorization) = authorization {
         request = request.header("Authorization", authorization);
     }
     let mut response = request
@@ -1241,7 +1242,7 @@ mod tests {
     use std::time::Duration;
 
     // Intercept at the same middleware boundary as live_request_cost.
-    // No production URL overrides, real requests or test credentials.
+    // No production URL overrides or real requests; credentials are synthetic.
     struct ScriptedResponse {
         url: String,
         code: u16,
@@ -1268,14 +1269,22 @@ mod tests {
                 .expect("unexpected dispatch");
             assert_eq!(request.method(), ureq::http::Method::GET);
             assert_eq!(request.uri().to_string(), expected.url);
-            if request.uri().path() == "/repos/credential-fixture/probe" {
+            if request.uri().path()
+                == "/repos/credential-fixture/probe/releases/assets/4"
+            {
                 assert_eq!(
                     request.headers().get("authorization").unwrap(),
                     "Bearer synthetic_ci_credential"
                 );
+                assert_eq!(
+                    request.headers().get("accept").unwrap(),
+                    "application/octet-stream"
+                );
             }
-            if request.uri().host() != Some("api.github.com") {
+            if request.uri().host() == Some("release-assets.githubusercontent.com") {
                 assert!(!request.headers().contains_key("authorization"));
+                assert!(!request.headers().contains_key("accept"));
+                assert!(!request.headers().contains_key("x-github-api-version"));
             }
             let mut response = ureq::http::Response::builder().status(expected.code);
             for (name, value) in expected.headers {
@@ -2235,15 +2244,16 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_api_credential_is_sent_only_to_api_request_boundary() {
-        let api = "https://api.github.com/repos/credential-fixture/probe";
+    fn synthetic_api_credential_is_not_forwarded_on_asset_redirect() {
+        let api =
+            "https://api.github.com/repos/credential-fixture/probe/releases/assets/4";
         let cdn = "https://release-assets.githubusercontent.com/fixture";
         let steps = vec![
             ScriptedResponse {
                 url: api.into(),
-                code: 200,
-                headers: vec![],
-                bytes: b"{}".to_vec(),
+                code: 302,
+                headers: vec![("location", cdn.into())],
+                bytes: vec![],
             },
             ScriptedResponse {
                 url: cdn.into(),
@@ -2264,10 +2274,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            get_with_authorization(&agent, api, None, Some(credential)).unwrap(),
-            b"{}"
+            download_with_authorization(&agent, api, 3, None, Some(credential)).unwrap(),
+            b"zip"
         );
-        assert_eq!(download(&agent, cdn, 3).unwrap(), b"zip");
         assert!(queue.lock().unwrap().is_empty());
     }
 
