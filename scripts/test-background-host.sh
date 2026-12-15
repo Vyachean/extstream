@@ -171,6 +171,11 @@ offline_health() {
         ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
         NO_PROXY= no_proxy= "$HOME/extstream" background-check
 }
+publish_health_ui_request() {
+    rm -f "$HOME/native-ui-result"
+    printf '%s\n' "$1" > "$HOME/native-ui-request.tmp"
+    mv "$HOME/native-ui-request.tmp" "$HOME/native-ui-request"
+}
 if offline_health > "$health_root/first-failure.log" 2>&1; then
     echo "Unexpected health fixture network success"
     exit 1
@@ -216,8 +221,7 @@ assert {source["uuid"] for source in data["sources"]} == {
 assert all(source["repository"]["url"] == "https://github.com/vyachean/gnome-extension-transcode-searchapp"
            for source in data["sources"])
 PY
-rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
-printf 'health\n' > "$HOME/native-ui-request"
+publish_health_ui_request health
 if offline_health > "$health_root/warning.log" 2>&1; then
     echo "Unexpected health fixture network success"
     exit 1
@@ -258,8 +262,7 @@ assert not r.get("deliveries", []), f"Health checks unexpectedly changed deliver
 PY
 # Retain a baseline of the continuously observed health notification objects.
 # The sentinel polls every 100 ms, including while no request is active.
-rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
-printf 'health-count\n' > "$HOME/native-ui-request"
+publish_health_ui_request health-count
 for ((attempt=0; attempt<10; attempt++)); do
     test -s "$HOME/native-ui-result" && break
     sleep 1
@@ -287,8 +290,7 @@ if grep -F 'Desktop notification acknowledged persistent update problems.' "$hea
     echo "Duplicate health notification was acknowledged"
     exit 1
 fi
-rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
-printf 'health-count\n' > "$HOME/native-ui-request"
+publish_health_ui_request health-count
 for ((attempt=0; attempt<10; attempt++)); do
     test -s "$HOME/native-ui-result" && break
     sleep 1
