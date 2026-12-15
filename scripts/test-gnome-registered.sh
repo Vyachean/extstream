@@ -820,6 +820,52 @@ PY
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     mv "$installed" "$HOME/native-registered-retry-preserved"
     mv "$XDG_STATE_HOME/extstream" "$HOME/native-registered-retry-state"
+    # Restore the exact original registered-only fixture, with no handler
+    # or timer. Exercise cancellation and separate first-time scheduling
+    # consent in the registered Wayland session, not the offline TTY test.
+    mkdir -m 0700 "$XDG_STATE_HOME/extstream"
+    cp "$HOME/native-registered-only.json" "$registry"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$installed"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    printf 'n\n' | live_extstream install "$url" > "$HOME/native-registered-cancel.log"
+    grep -F 'latest release not checked' "$HOME/native-registered-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-registered-cancel.log"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$installed"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    printf 'y\ny\n' | live_extstream install "$url" > "$HOME/native-registered-first-schedule.log" 2>&1
+    grep -F 'Continue registered release' "$HOME/native-registered-first-schedule.log"
+    grep -F 'latest release not checked' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Installed: ' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Update mode: notify.' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Enable periodic update checks and notifications for tracked extensions? [y/N]' "$HOME/native-registered-first-schedule.log"
+    grep -F 'Scheduled updates: enabled (periodic checks and notifications configured).' "$HOME/native-registered-first-schedule.log"
+    if grep -F 'Checking the latest published release...' "$HOME/native-registered-first-schedule.log"; then
+        echo "Unexpected latest-release discovery during exact-pin retry"
+        exit 1
+    fi
+    test -f "$installed/extension.js"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    python3 - "$HOME/native-registered-only.json" "$registry" <<'PY'
+import json, sys
+before, after = (json.load(open(p)) for p in sys.argv[1:])
+old, = before["sources"]
+new, = after["sources"]
+assert old.get("installed") is None
+assert new["installed"]["asset"] == old["accepted_asset"]
+assert {k: v for k, v in new.items() if k != "installed"} == {k: v for k, v in old.items() if k != "installed"}
+assert not after.get("automatic") and not after.get("deliveries")
+PY
+    systemctl --user is-enabled extstream-check.timer
+    systemctl --user is-active extstream-check.timer
+    live_extstream pause
+    systemctl --user stop extstream-check.service
+    live_extstream unsetup
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    mv "$installed" "$HOME/native-registered-first-schedule-preserved"
+    mv "$XDG_STATE_HOME/extstream" "$HOME/native-registered-first-schedule-state"
+    echo "Registered-pin retry and first-time scheduling passed"
     echo "Registered-pin retry, offline local status and independent scheduling conflict passed"
     echo "one-command graphical URL install and adoption passed"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
