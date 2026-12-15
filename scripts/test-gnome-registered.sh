@@ -52,6 +52,7 @@ const marker = home + '/native-ui-enabled';
 const request = home + '/native-ui-request';
 const permit = home + '/native-ui-go';
 const result = home + '/native-ui-result';
+const ready = home + '/native-ui-ready';
 const expectedTitle = 'Extension update available';
 const candidateUuid = 'transcode-appsearch@vyachean.github.io';
 const candidateMetadata = home + '/.local/share/gnome-shell/extensions/' + candidateUuid + '/metadata.json';
@@ -167,12 +168,18 @@ export default class Fixture extends Extension {
 
     _step() {
         if (!this._operation) {
+            this._observeHealthNotifications();
+            // This file is a handshake from the running observer, not a
+            // Shell startup signal. Host tests wait for it before requesting
+            // health so an early request cannot be missed.
+            if (!GLib.file_test(ready, GLib.FileTest.EXISTS))
+                GLib.file_set_contents(ready, 'ready\n');
             if (!GLib.file_test(request, GLib.FileTest.EXISTS))
                 return;
             const [ok, bytes] = GLib.file_get_contents(request);
             GLib.unlink(request);
             const operation = new TextDecoder().decode(bytes).trim();
-            if (!ok || !['dismiss', 'update', 'uncertain-result'].includes(operation))
+            if (!ok || !['dismiss', 'update', 'uncertain-result', 'health', 'health-count'].includes(operation))
                 throw new Error('Unexpected UI fixture request');
             this._operation = operation;
             this._started = GLib.get_monotonic_time();
@@ -212,7 +219,9 @@ export default class Fixture extends Extension {
         // Use the persistent notification center, not the transient banner.
         // The notification can be present even when banners are suppressed.
         const tray = Main.messageTray;
-        const source = tray.getSources().find(s => s._appId === 'io.github.Vyachean.Extstream');
+        const sources = tray.getSources();
+        const source = sources.find(s => s._appId === 'io.github.Vyachean.Extstream');
+        this._observeHealthNotifications();
         if (this._operation === 'uncertain-result') {
             const notice = source?.notifications.find(n => n.id === 'delivery-result');
             if (notice && GLib.file_test(permit, GLib.FileTest.EXISTS)) {
@@ -221,6 +230,30 @@ export default class Fixture extends Extension {
                     throw new Error('Misleading delivery result: ' + notice.title);
                 GLib.unlink(permit);
                 this._finish('Uncertain delivery notification correctly reported');
+            }
+            return;
+        }
+        if (this._operation === 'health') {
+            const healthSource = sources.find(s =>
+                (s.notifications ?? []).some(n => n.title === 'Extstream updates need attention'));
+            const notice = healthSource?.notifications.find(n =>
+                n.title === 'Extstream updates need attention');
+            if (notice && healthSource) {
+                GLib.file_set_contents(result, JSON.stringify({
+                    title: notice.title,
+                    body: notice.body ?? '',
+                    shell_source: healthSource.title ?? healthSource._appId ?? 'Shell notification source',
+                }) + '\n');
+                this._operation = null;
+            }
+            return;
+        }
+        if (this._operation === 'health-count') {
+            this._healthCountUntil ??= GLib.get_monotonic_time() + 5_000_000;
+            if (GLib.get_monotonic_time() >= this._healthCountUntil) {
+                GLib.file_set_contents(result, String(this._seenHealth.size) + '\n');
+                this._healthCountUntil = null;
+                this._operation = null;
             }
             return;
         }
@@ -276,6 +309,16 @@ export default class Fixture extends Extension {
             ? message._header.closeButton
             : message._buttonBox?.get_children().find(actor => actor.label === 'Update');
         this._click(button, this._operation === 'dismiss' ? 'dismissed' : 'update', notification);
+    }
+
+    _observeHealthNotifications() {
+        this._seenHealth ??= new Set();
+        for (const source of Main.messageTray.getSources()) {
+            for (const notice of source.notifications ?? []) {
+                if (notice.title === 'Extstream updates need attention')
+                    this._seenHealth.add(notice);
+            }
+        }
     }
 }
 JS
@@ -357,6 +400,18 @@ SERVICE
         --method org.freedesktop.DBus.ReloadConfig
     busctl --user --activatable --no-legend list | grep -F "$app_id"
 fi
+# The delivery-before scenario deliberately disabled the pointer observer.
+# Restore it only for the after phase, after proving the existing in-tree
+# sentinel is enabled and clearing any stale protocol files.
+if [[ "$phase" == after ]]; then
+    test -f "$fixture/extension.js"
+    test -f "$fixture/metadata.json"
+    gsettings get org.gnome.shell enabled-extensions |
+        python3 -c 'import ast,sys; enabled=ast.literal_eval(sys.stdin.read()); assert sys.argv[1] in enabled' "$sentinel"
+    rm -f "$HOME/native-ui-request" "$HOME/native-ui-request.tmp" \
+        "$HOME/native-ui-go" "$HOME/native-ui-result" "$HOME/native-ui-ready"
+    touch "$HOME/native-ui-enabled"
+fi
 # A typical Shell umask differs from Extstream's private preparation umask.
 (umask 022; exec gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY") > "$HOME/registered-shell.log" 2>&1 &
 shell_pid=$!
@@ -400,6 +455,20 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 2
 done
 test "$ready" = true
+if [[ "$phase" == after ]]; then
+    observer_ready=false
+    for ((attempt=0; attempt<60; attempt++)); do
+        kill -0 "$shell_pid"
+        if test -s "$HOME/native-ui-ready" &&
+            busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+                python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1' 2>/dev/null; then
+            observer_ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$observer_ready" = true
+fi
 # Require the full production doctor observation on the normal user bus.
 ready=false
 for ((attempt=0; attempt<12; attempt++)); do
@@ -1019,6 +1088,9 @@ PY
     grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/adoption-doctor.txt"
     grep -F 'Shell state: active' "$HOME/adoption-doctor.txt"
     bash "$HOME/background-host-test"
+    rm -f "$HOME/native-ui-enabled" "$HOME/native-ui-request" \
+        "$HOME/native-ui-request.tmp" "$HOME/native-ui-go" \
+        "$HOME/native-ui-result" "$HOME/native-ui-ready"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/adopt-enabled-before.txt" -
     test -f "$HOME/retained-ci-backup/version.txt"
     "$HOME/extstream" remove "$local_update"

@@ -240,7 +240,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
             retry.defer_notification(&pending, now);
         }
         session.save(&retry)?;
-        match gnome::notify_health(&health) {
+        match gnome::notify_health(&health, &sources) {
             Ok(()) => {
                 state.acknowledge_health(&health);
                 println!("Desktop notification acknowledged persistent update problems.");
