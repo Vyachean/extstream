@@ -44,10 +44,8 @@ pub fn notify_health(
                     .iter()
                     .find(|source| &source.uuid == uuid)
                     .and_then(extension_name);
-                let identity = name.map_or_else(
-                    || uuid.to_string(),
-                    |name| format!("{name} ({uuid})"),
-                );
+                let identity =
+                    name.map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
                 message.push_str(&format!(
                     "{identity}: {}. Inspect extstream doctor {uuid}.\n",
                     warning.problem

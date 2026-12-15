@@ -167,6 +167,7 @@ export default class Fixture extends Extension {
 
     _step() {
         if (!this._operation) {
+            this._observeHealthNotifications();
             if (!GLib.file_test(request, GLib.FileTest.EXISTS))
                 return;
             const [ok, bytes] = GLib.file_get_contents(request);
@@ -212,12 +213,9 @@ export default class Fixture extends Extension {
         // Use the persistent notification center, not the transient banner.
         // The notification can be present even when banners are suppressed.
         const tray = Main.messageTray;
-        const source = tray.getSources().find(s => s._appId === 'io.github.Vyachean.Extstream');
-        this._seenHealth ??= new Set();
-        for (const notice of source?.notifications ?? []) {
-            if (notice.title === 'Extstream updates need attention')
-                this._seenHealth.add(notice);
-        }
+        const sources = tray.getSources();
+        const source = sources.find(s => s._appId === 'io.github.Vyachean.Extstream');
+        this._observeHealthNotifications();
         if (this._operation === 'uncertain-result') {
             const notice = source?.notifications.find(n => n.id === 'delivery-result');
             if (notice && GLib.file_test(permit, GLib.FileTest.EXISTS)) {
@@ -230,7 +228,7 @@ export default class Fixture extends Extension {
             return;
         }
         if (this._operation === 'health') {
-            const notice = source?.notifications.find(n =>
+            const notice = sources.flatMap(s => s.notifications ?? []).find(n =>
                 n.title === 'Extstream updates need attention');
             if (notice) {
                 GLib.file_set_contents(result, JSON.stringify({
@@ -242,8 +240,12 @@ export default class Fixture extends Extension {
             return;
         }
         if (this._operation === 'health-count') {
-            GLib.file_set_contents(result, String(this._seenHealth.size) + '\n');
-            this._operation = null;
+            this._healthCountUntil ??= GLib.get_monotonic_time() + 5_000_000;
+            if (GLib.get_monotonic_time() >= this._healthCountUntil) {
+                GLib.file_set_contents(result, String(this._seenHealth.size) + '\n');
+                this._healthCountUntil = null;
+                this._operation = null;
+            }
             return;
         }
         // The historical fixture is a pinned verified package. Require
@@ -298,6 +300,16 @@ export default class Fixture extends Extension {
             ? message._header.closeButton
             : message._buttonBox?.get_children().find(actor => actor.label === 'Update');
         this._click(button, this._operation === 'dismiss' ? 'dismissed' : 'update', notification);
+    }
+
+    _observeHealthNotifications() {
+        this._seenHealth ??= new Set();
+        for (const source of Main.messageTray.getSources()) {
+            for (const notice of source.notifications ?? []) {
+                if (notice.title === 'Extstream updates need attention')
+                    this._seenHealth.add(notice);
+            }
+        }
     }
 }
 JS
