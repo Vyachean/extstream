@@ -697,6 +697,86 @@ PY
     printf '\n' | live_extstream install "$url"
     "$HOME/extstream" list | grep -F 'No registered sources.'
     test ! -e "$installed"
+    # A private but non-writable workspace passes host preflight and fails
+    # only when preparation creates its staging child, after source trust is
+    # durably recorded. Restore permissions even if any assertion fails.
+    (
+        workspace="$XDG_DATA_HOME/extstream/$local_update"
+        registry="$XDG_STATE_HOME/extstream/state.json"
+        staging="$workspace/staging"
+        previous="$workspace/previous"
+        mkdir -p "$workspace"
+        restore_workspace_permissions() {
+            chmod 0700 "$workspace"
+        }
+        trap restore_workspace_permissions EXIT
+        test ! -e "$staging"
+        test ! -e "$previous"
+        test ! -e "$installed"
+        if test -e "$registry"; then
+            python3 - "$registry" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    state = json.load(f)
+assert not state.get("sources")
+assert not state.get("automatic")
+assert not state.get("deliveries")
+PY
+        fi
+        chmod 0500 "$workspace"
+        if printf 'y\ny\n' | live_extstream install "$url" > "$HOME/native-partial-registration.log" 2>&1; then
+            echo "Expected preparation refusal under the owner-only read/execute workspace"
+            exit 1
+        fi
+        grep -Ei 'permission denied.*os error 13|os error 13.*permission denied' "$HOME/native-partial-registration.log"
+        grep -F 'registration only (local files not verified)' "$HOME/native-partial-registration.log"
+        grep -F 'Inspect extstream doctor' "$HOME/native-partial-registration.log"
+        if grep -E 'Installed:|Enable periodic update checks|Automatic updates|Scheduled updates:' "$HOME/native-partial-registration.log"; then
+            echo "Failed preparation reported installation or scheduling authorization"
+            exit 1
+        fi
+        test -f "$registry"
+        test ! -e "$staging"
+        test ! -e "$previous"
+        test ! -e "$installed"
+        test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+        test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+        cp "$registry" "$HOME/native-partial-registration-state.json"
+        python3 - "$HOME/native-install-preview.log" "$registry" "$local_update" <<'PY'
+import json, re, sys
+preview, registry, expected_uuid = sys.argv[1:]
+lines = open(preview).read().splitlines()
+def field(pattern):
+    values = [m.groups() for line in lines if (m := re.fullmatch(pattern, line))]
+    assert len(values) == 1, (pattern, values)
+    return values[0]
+repo_id, owner_id = field(r"Repository ID: (\d+); owner ID: (\d+)")
+release_id, asset_id = field(r"Release ID: (\d+); asset ID: (\d+)")
+digest, = field(r"SHA-256: (sha256:[0-9a-f]{64})")
+asset_name, = field(r"Package: \"([^\"]+)\"")
+source, = json.load(open(registry))["sources"]
+assert source["uuid"] == expected_uuid
+assert source["repository"] == {
+    "repository_id": int(repo_id), "owner_id": int(owner_id),
+    "url": "https://github.com/vyachean/gnome-extension-transcode-searchapp",
+}
+assert source["release_tag"] == field(r"Release: (.*)")[0]
+assert source["asset_name"] == asset_name
+assert source["accepted_asset"] == {
+    "release_id": int(release_id), "asset_id": int(asset_id), "digest": digest
+}
+assert source.get("installed") is None
+state = json.load(open(registry))
+assert not state.get("automatic") and not state.get("deliveries")
+PY
+        sha256sum "$HOME/native-partial-registration-state.json" > "$HOME/native-partial-registration-state.sha256"
+        chmod 0700 "$workspace"
+    )
+    # Keep independent first-install coverage: after retaining and proving
+    # partial registration, reset only this disposable registry and run the
+    # original successful fresh-install sequence unchanged. Exact-pin retry
+    # is exercised later in this fixture.
+    rm -f "$XDG_STATE_HOME/extstream/state.json" "$XDG_STATE_HOME/extstream/intent.json"
     printf 'y\ny\n' | live_extstream install "$url" > "$HOME/native-install-guided.log" 2>&1
     grep -F 'Installed: ' "$HOME/native-install-guided.log"
     grep -F 'Log out and back in' "$HOME/native-install-guided.log"
