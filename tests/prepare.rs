@@ -1461,9 +1461,11 @@ fn host_tty_live_github() {
             .unwrap();
         child.stdin.take().unwrap().write_all(answer).unwrap();
         let output = child.wait_with_output().unwrap();
-        println!("{}", String::from_utf8_lossy(&output.stdout));
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        println!("{stdout}");
         eprintln!("{}", String::from_utf8_lossy(&output.stderr));
         assert!(output.status.success(), "{args:?}");
+        stdout
     };
     let registry = Registry::open_default().unwrap();
     assert!(registry.list().unwrap().is_empty());
@@ -1493,10 +1495,21 @@ fn host_tty_live_github() {
         .unwrap()
         .installation_layout(&uuid)
         .unwrap();
-    run(&["install", uuid.as_str()], b"n\n");
+    let preview = run(&["install", uuid.as_str()], b"n\n");
+    assert!(preview.contains("Continue registered release v0.1.0 (not yet installed; latest release not checked)."));
+    assert!(preview.contains("Cancelled; no source or extension files changed."));
     assert!(!layout.destination.exists());
     assert_eq!(registry.list().unwrap(), vec![historical.clone()]);
-    run(&["install", uuid.as_str()], b"y\n");
+    // The registered-only retry installs the exact old pin. The independent
+    // scheduling answer demonstrates that first-time scheduling is separate
+    // consent and does not imply a latest-release check.
+    let retry = run(&["install", uuid.as_str()], b"y\ny\n");
+    assert!(retry.contains("Continue registered release v0.1.0 (not yet installed; latest release not checked)."));
+    assert!(retry.contains("Installed: Transcode AppSearch v0.1.0."));
+    assert!(retry.contains("Update mode: notify."));
+    assert!(retry.contains("Enable periodic update checks and notifications for tracked extensions? [y/N]"));
+    assert!(retry.contains("Scheduled updates: enabled (periodic checks and notifications configured)."));
+    assert!(!retry.contains("Checking the latest published release..."));
     let installed = registry.list().unwrap().pop().unwrap();
     assert_eq!(installed.accepted_asset, historical.accepted_asset);
     let old = installed.installed.as_ref().unwrap();
