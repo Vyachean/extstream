@@ -233,7 +233,7 @@ fn update_one(
             .filter(|candidate| candidate.repository.url == source.repository.url)
             .count()
             > 1;
-        for line in registered_only_guidance(&source.uuid, &source.repository.url, shared_url) {
+        for line in registered_only_guidance(&source.uuid, shared_url) {
             println!("{line}");
         }
         return Ok(());
@@ -267,7 +267,6 @@ fn update_one(
 
 fn registered_only_guidance(
     uuid: &ExtensionUuid,
-    repository: &extstream::source::RepositoryUrl,
     shared_url: bool,
 ) -> Vec<String> {
     let mut lines = vec![format!(
@@ -275,24 +274,19 @@ fn registered_only_guidance(
     )];
     if !shared_url {
         lines.push(format!(
-            "Review the accepted pin with: extstream install {uuid} --dry-run"
+            "If local files already exist, extstream install {uuid} offers keep/adopt locally before remote checks."
         ));
         lines.push(
-            "This checks the exact registered pin without installing files or choosing the latest release."
+            "Adoption records an unverified local fingerprint; it does not grant automatic update permission."
                 .into(),
         );
-        lines.push(format!(
-            "After reviewing the preview, continue with: extstream install {uuid}"
-        ));
     } else {
         lines.push(
             "Multiple UUIDs share this repository URL; install UUID selects this exact registered pin without ambiguity."
                 .into(),
         );
     }
-    lines.push(format!(
-        "For existing files, use `extstream install {uuid}` in the supported GNOME session to choose keep/adopt or eligible verified replacement. Adoption requires confirmation and does not verify release provenance."
-    ));
+    lines.push(format!("For an absent UUID, install {uuid} verifies the accepted pin before installation."));
     lines
 }
 
@@ -621,8 +615,9 @@ pub(super) fn update_sources_from(
                     sources.len() - index - 1
                 );
                 eprintln!(
-                    "After the quota or service limit resets, continue with: extstream update --from {}",
-                    source.uuid
+                    "After the quota or service limit resets, continue with: extstream update --from {}{}",
+                    source.uuid,
+                    if dry_run { " --dry-run" } else { "" }
                 );
                 return Err("Update stopped; inspect the reported cause before retrying".into());
             }
@@ -667,19 +662,12 @@ mod guidance_tests {
     use super::*;
 
     #[test]
-    fn registered_only_retry_is_url_based_and_shared_urls_are_explicitly_ambiguous() {
+    fn registered_only_guidance_describes_local_adoption_and_shared_urls() {
         let uuid: ExtensionUuid = "sample@example.org".parse().unwrap();
-        let repository = "https://github.com/example/sample".parse().unwrap();
-        let unique = registered_only_guidance(&uuid, &repository, false).join("\n");
-        assert!(unique.contains("extstream install sample@example.org --dry-run"));
-        assert!(unique.contains(
-            "continue with: extstream install sample@example.org"
-        ));
-        assert!(unique.contains("checks the exact registered pin"));
-        assert!(unique.contains("supported GNOME session"));
-        let shared = registered_only_guidance(&uuid, &repository, true).join("\n");
+        let unique = registered_only_guidance(&uuid, false).join("\n");
+        assert!(unique.contains("before remote checks"));
+        assert!(unique.contains("does not grant automatic update permission"));
+        let shared = registered_only_guidance(&uuid, true).join("\n");
         assert!(shared.contains("install UUID selects this exact registered pin"));
-        assert!(!shared.contains("extstream install https://github.com/example/sample --dry-run"));
-        assert!(!shared.contains("checks the exact registered pin"));
     }
 }

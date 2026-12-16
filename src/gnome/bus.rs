@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::thread;
 
 use serde_json::Value;
 
@@ -45,6 +46,12 @@ pub(super) fn bus_call(
         .spawn()
         .map_err(|_| DiagnosticError("Cannot launch host busctl"))?;
     let mut bytes = Vec::new();
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_reader = thread::spawn(move || {
+        let mut error = Vec::new();
+        let result = stderr.take(MAX_BUS_ERROR + 1).read_to_end(&mut error);
+        (result, error)
+    });
     let result = child
         .stdout
         .take()
@@ -58,14 +65,13 @@ pub(super) fn bus_call(
             "Host D-Bus response unreadable or too large",
         ));
     }
-    let mut error = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let result = stderr.take(MAX_BUS_ERROR + 1).read_to_end(&mut error);
-        if result.is_err() || error.len() as u64 > MAX_BUS_ERROR {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(DiagnosticError("Host D-Bus call failed; diagnostic exceeded limit"));
-        }
+    let (result, error) = stderr_reader
+        .join()
+        .map_err(|_| DiagnosticError("Cannot read host bus diagnostic"))?;
+    if result.is_err() || error.len() as u64 > MAX_BUS_ERROR {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(DiagnosticError("Host D-Bus call failed; diagnostic exceeded limit"));
     }
     if !child
         .wait()
