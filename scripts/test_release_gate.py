@@ -204,7 +204,7 @@ class ReleaseGateTest(unittest.TestCase):
         result = type("Result", (), {"returncode": 1, "stderr": "gh: secret-value (HTTP 404)",
                                       "stdout": "secret-value"})()
         with patch.object(release_gate.subprocess, "run", return_value=result), \
-                patch.dict(os.environ, {"GITHUB_TOKEN": "secret-value"}):
+                patch.dict(os.environ, {"GH_TOKEN": "secret-value"}):
             with self.assertRaises(release_gate.ApiError) as caught:
                 release_gate.api("repos/example/actions/runs/12")
         self.assertEqual(caught.exception.status, 404)

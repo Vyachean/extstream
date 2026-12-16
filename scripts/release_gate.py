@@ -104,7 +104,8 @@ def api(path, payload=None, timeout=60):
     )
     if result.returncode:
         detail = result.stderr or f"gh exited {result.returncode}"
-        for secret in (os.environ.get("EXTSTREAM_GITHUB_TOKEN"), os.environ.get("GITHUB_TOKEN")):
+        for secret in (os.environ.get("EXTSTREAM_GITHUB_TOKEN"), os.environ.get("GITHUB_TOKEN"),
+                       os.environ.get("GH_TOKEN")):
             if secret:
                 detail = detail.replace(secret, "[REDACTED]")
         raise ApiError(path, detail)
