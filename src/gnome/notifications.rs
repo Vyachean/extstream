@@ -16,14 +16,38 @@ pub const UPDATE_APP: &str = "io.github.Vyachean.Extstream";
 /// Submit a single aggregate candidate notification to the already-running
 /// desktop notification service. No markup from upstream metadata, activation
 /// of a service, actions, or installed-file changes.
-pub fn notify_candidates(count: usize) -> Result<(), DiagnosticError> {
-    if count == 0 || count > 10 {
+pub fn notify_candidates(sources: &[&Source]) -> Result<(), DiagnosticError> {
+    let message = candidate_message(sources)?;
+    notify_summary("Extension release candidates", &message)
+}
+
+fn candidate_message(sources: &[&Source]) -> Result<String, DiagnosticError> {
+    if sources.is_empty() || sources.len() > 10 {
         return Err(DiagnosticError("Invalid notification candidate count"));
     }
-    let message = format!(
-        "{count} source(s) have new release candidates. Run extstream check to review. Packages not verified or installed."
-    );
-    notify_summary("Extension release candidates", &message)
+    let mut message = candidate_message_with_names(sources, true);
+    if message.len() > 4096 {
+        message = candidate_message_with_names(sources, false);
+    }
+    if message.len() > 4096 {
+        return Err(DiagnosticError("Candidate notification exceeds size limit"));
+    }
+    Ok(message)
+}
+
+fn candidate_message_with_names(sources: &[&Source], include_names: bool) -> String {
+    let mut message = String::from("Release candidates (not downloaded, verified or installed):\n");
+    for source in sources {
+        let uuid = &source.uuid;
+        let identity = if include_names {
+            extension_name(source).map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"))
+        } else {
+            uuid.to_string()
+        };
+        message.push_str(&format!("• {identity}\n"));
+    }
+    message.push_str("Run extstream check to review. No action or automatic permission was granted.");
+    message
 }
 
 /// Aggregate persisted health warnings. Only fixed problem descriptions,
@@ -231,4 +255,37 @@ pub fn notify_update(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_summary_lists_fallback_uuids_and_disclaims_package_state() {
+        let source: Source = serde_json::from_value(serde_json::json!({
+            "uuid": "sample@example.org",
+            "repository": {
+                "repository_id": 1,
+                "owner_id": 2,
+                "url": "https://github.com/example/sample"
+            },
+            "asset_name": "sample.zip",
+            "release_tag": "v2",
+            "accepted_asset": {
+                "release_id": 3,
+                "asset_id": 4,
+                "digest": format!("sha256:{}", "00".repeat(32))
+            }
+        }))
+        .unwrap();
+        let mut second = source.clone();
+        second.uuid = "another@example.org".parse().unwrap();
+        let message = candidate_message(&[&source, &second]).unwrap();
+        assert!(message.contains("sample@example.org"));
+        assert!(message.contains("another@example.org"));
+        assert!(message.contains("not downloaded, verified or installed"));
+        assert!(message.contains("No action or automatic permission was granted"));
+        assert!(candidate_message(&[]).is_err());
+    }
 }

@@ -750,12 +750,34 @@ pub fn installed_metadata(
 
 /// Display only: never use the name to select or authorize a source.
 pub fn extension_name(source: &Source) -> Option<String> {
+    let paths = ExtensionPaths::resolve(&source.uuid).ok()?;
+    extension_name_at(source, &paths)
+}
+
+fn extension_name_at(source: &Source, paths: &ExtensionPaths) -> Option<String> {
     let installed = source.installed.as_ref()?;
-    let layout = ExtensionPaths::resolve(&source.uuid)
-        .ok()?
-        .installation_layout(&source.uuid)
-        .ok()?;
+    // This is display-only. The bookkeeping layout validates the trusted
+    // ancestry without applying the write path's no-pending gate.
+    let layout = paths.bookkeeping_layout(&source.uuid).ok()?;
     if layout.destination != installed.path {
+        return None;
+    }
+    // An expected user pending package may coexist with the installed tree.
+    // Other UUID trees make the local identity ambiguous, so keep the UUID.
+    if paths
+        .system
+        .iter()
+        .chain(paths.pending.iter().skip(1))
+        .any(|path| !matches!(presence(path), Ok(Presence::Missing)))
+    {
+        return None;
+    }
+    if paths.pending.first().is_some_and(|pending| {
+        !matches!(presence(pending), Ok(Presence::Missing))
+            && checked_directory(pending, false)
+                .and_then(|resolved| user_directory_if_present(&resolved).map(|()| resolved))
+                .is_err()
+    }) {
         return None;
     }
     let metadata = installed_metadata(&layout.destination, &source.uuid).ok()?;

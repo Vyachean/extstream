@@ -227,10 +227,15 @@ fn update_one(
         return report_pending(registry, &record, dry_run);
     }
     if source.installed.is_none() {
-        println!(
-            "{}: registered only; no recorded installation. Review extstream install {} --dry-run or adopt existing files.",
-            source.uuid, source.uuid
-        );
+        let sources = registry.list()?;
+        let shared_url = sources
+            .iter()
+            .filter(|candidate| candidate.repository.url == source.repository.url)
+            .count()
+            > 1;
+        for line in registered_only_guidance(&source.uuid, &source.repository.url, shared_url) {
+            println!("{line}");
+        }
         return Ok(());
     }
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
@@ -258,6 +263,33 @@ fn update_one(
         },
         checker,
     )
+}
+
+fn registered_only_guidance(
+    uuid: &ExtensionUuid,
+    repository: &extstream::source::RepositoryUrl,
+    shared_url: bool,
+) -> Vec<String> {
+    let mut lines = vec![format!("{uuid}: registered only; no recorded installation.")];
+    if !shared_url {
+        lines.push(format!("Review the source with: extstream install {repository} --dry-run"));
+        lines.push(
+            "This checks the exact registered pin without installing files or choosing the latest release."
+                .into(),
+        );
+        lines.push(format!(
+            "After reviewing the preview, retry that same pin with: extstream install {repository}"
+        ));
+    } else {
+        lines.push(
+            "Multiple UUIDs share this repository URL. A URL install cannot select this UUID's registered pin; no exact-pin retry is offered through the URL. Inspect `extstream list --details`; UUID install is available only for offline recovery when its requirements are met."
+                .into(),
+        );
+    }
+    lines.push(format!(
+        "If recovering existing files, use `extstream install {uuid}` only in a normal local offline tty; adopting files requires `extstream adopt {uuid}` and local identity checks."
+    ));
+    lines
 }
 
 /// Repeated URL installation is a guided operation, not an implicit
@@ -607,4 +639,26 @@ fn report_update_outcome(registry: &Registry, source: &Source) {
         eprintln!("Local update outcome could not be established.");
     }
     eprintln!("Inspect extstream doctor {uuid} before retrying; preserve pending or staged files.");
+}
+
+#[cfg(test)]
+mod guidance_tests {
+    use super::*;
+
+    #[test]
+    fn registered_only_retry_is_url_based_and_shared_urls_are_explicitly_ambiguous() {
+        let uuid: ExtensionUuid = "sample@example.org".parse().unwrap();
+        let repository = "https://github.com/example/sample".parse().unwrap();
+        let unique = registered_only_guidance(&uuid, &repository, false).join("\n");
+        assert!(unique.contains("extstream install https://github.com/example/sample --dry-run"));
+        assert!(unique.contains(
+            "retry that same pin with: extstream install https://github.com/example/sample"
+        ));
+        assert!(unique.contains("checks the exact registered pin"));
+        assert!(unique.contains("normal local offline tty"));
+        let shared = registered_only_guidance(&uuid, &repository, true).join("\n");
+        assert!(shared.contains("cannot select this UUID's registered pin"));
+        assert!(!shared.contains("extstream install https://github.com/example/sample --dry-run"));
+        assert!(!shared.contains("checks the exact registered pin"));
+    }
 }

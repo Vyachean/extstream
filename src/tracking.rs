@@ -381,20 +381,20 @@ fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
         let label = gnome::extension_name(source)
             .map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"));
         println!("{label}");
+        println!("  Source: {}", source.repository.url);
+        println!("  Accepted release: {:?}", source.release_tag);
         match &source.installed {
-            None => println!("  Registered only; no recorded installation."),
+            None => println!("  Recorded as not installed; registration only."),
             Some(_) if source.has_verified_baseline() => {
-                println!("  Recorded installed release: {:?}", source.release_tag);
+                println!("  Installed: recorded at accepted release.");
             }
             Some(installed) if installed.asset.is_none() => {
                 println!("  Installed: adopted local files; release provenance unverified");
-                println!("  Accepted release: {:?}", source.release_tag);
             }
             Some(_) => {
                 println!(
                     "  Recorded installed release differs from accepted release; inspect doctor."
                 );
-                println!("  Accepted release: {:?}", source.release_tag);
             }
         }
         println!(
