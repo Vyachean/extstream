@@ -356,20 +356,36 @@ jobs:
             title="$title (preview)"
           fi
           gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/extstream.rb --verify-tag --draft "${release_flags[@]}" --title "$title" --notes "Source commit: $SOURCE_SHA. Verify SHA256SUMS before manual installation. See https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/README.md and https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_SHA/docs/compatibility.md for tested host prerequisites and limitations. In supported GNOME Wayland sessions, verified updates use native pending delivery after manual or explicit per-source authorization. Legacy offline operations retain their session gates. GNOME owns ingestion; no new native rollback backup or automatic activation."
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/uploaded-releases.json"
-          python3 - "$version" "$RUNNER_TEMP/uploaded-releases.json" <<'PY'
+          release_id=$(python3 - "$version" <<'PY'
+          import json, os, subprocess, sys
+          sys.path.insert(0, "scripts")
+          from release import created_release_record
+          version = sys.argv[1]
+          def fetch_pages():
+              result = subprocess.run(
+                  ["gh", "api", "--paginate", "--slurp",
+                   f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100"],
+                  check=True, capture_output=True, text=True, timeout=15,
+              )
+              return json.loads(result.stdout)
+          print(created_release_record(fetch_pages, version)["id"])
+          PY
+          )
+          [[ "$release_id" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/uploaded-release.json"
+          python3 - "$version" "$RUNNER_TEMP/uploaded-release.json" "$release_id" <<'PY'
           import json, sys
           from pathlib import Path
           sys.path.insert(0, "scripts")
-          from release import release_record, validate_uploaded_release
-          version, listing = sys.argv[1:]
-          record = release_record(json.loads(Path(listing).read_text()), version, required=True)
-          validate_uploaded_release(version, record, Path("dist"), draft=True)
+          from release import validate_uploaded_release
+          version, listing = sys.argv[1:3]
+          record = json.loads(Path(listing).read_text())
+          validate_uploaded_release(version, record, Path("dist"), draft=True,
+                                    expected_id=int(sys.argv[3]))
           PY
           test "$(git ls-remote --refs origin "refs/tags/$tag")" = "$(printf '%s\trefs/tags/%s' "$SOURCE_SHA" "$tag")"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
-          gh release edit "$tag" --draft=false
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/published-release.json"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false > "$RUNNER_TEMP/published-release.json"
           python3 - "$version" "$RUNNER_TEMP/published-release.json" <<'PY'
           import json, sys
           from pathlib import Path

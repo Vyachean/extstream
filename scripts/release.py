@@ -4,10 +4,15 @@ import argparse
 import hashlib
 import re
 import tarfile
+import time
 from pathlib import Path
 
 ARCHES = ("x86_64", "aarch64")
 REPOSITORY = "https://github.com/Vyachean/extstream"
+
+
+class MissingReleaseRecord(ValueError):
+    """A release is not visible yet in the paginated release listing."""
 
 
 def version_number(value):
@@ -59,7 +64,7 @@ def validate_published_release(version, release):
             raise ValueError("Published release asset digest is missing or invalid")
 
 
-def validate_uploaded_release(version, release, directory, *, draft):
+def validate_uploaded_release(version, release, directory, *, draft, expected_id=None):
     """Compare GitHub's uploaded asset metadata with the exact tested files.
 
     This does not trust a successful upload command alone. Missing digests,
@@ -67,6 +72,8 @@ def validate_uploaded_release(version, release, directory, *, draft):
     """
     if release.get("draft") is not draft:
         raise ValueError("Unexpected release publication state")
+    if expected_id is not None and release.get("id") != expected_id:
+        raise ValueError("Release ID differs from the created release")
     validate_published_release(version, dict(release, draft=False))
     if release.get("prerelease") is not (version.split(".")[0] == "0"):
         raise ValueError("Unexpected prerelease status")
@@ -84,11 +91,40 @@ def release_record(pages, version, *, required):
         release for page in pages for release in page
         if release.get("tag_name") == f"v{version}"
     ]
-    if len(matches) > 1 or (required and len(matches) != 1):
+    if len(matches) > 1:
         raise ValueError("Missing or ambiguous release record")
+    if required and not matches:
+        raise MissingReleaseRecord("Release record is not visible yet")
     if not required and matches:
         raise ValueError("Release record already exists; inspect partial publication")
     return matches[0] if matches else None
+
+
+def created_release_record(fetch_pages, version, *, timeout=60, interval=2,
+                           monotonic=time.monotonic, sleep=time.sleep):
+    """Wait briefly for a just-created release to appear in the listing.
+
+    Only an absent record is retryable. API errors, duplicate tags, malformed
+    listings, and invalid release identities fail immediately.
+    """
+    if timeout <= 0 or interval <= 0:
+        raise ValueError("Release visibility timeout and interval must be positive")
+    deadline = monotonic() + timeout
+    while True:
+        try:
+            record = release_record(fetch_pages(), version, required=True)
+        except MissingReleaseRecord:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise
+            sleep(min(interval, remaining))
+            continue
+        release_id = record.get("id")
+        if type(release_id) is not int or release_id <= 0:
+            raise ValueError("Created release has no valid numeric ID")
+        if record.get("tag_name") != f"v{version}":
+            raise ValueError("Created release has the wrong tag")
+        return record
 
 
 def digest(path):
