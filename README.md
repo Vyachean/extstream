@@ -57,6 +57,8 @@ Review the verified release, choose notifications (recommended) or explicitly au
 
 **Version note:** this documentation describes Extstream 1.1.2. Consult the Releases page for publication status; a source version alone does not establish availability.
 
+Downloadable assets and newer versions are listed on the [Releases page](https://github.com/Vyachean/extstream/releases).
+
 | Command | What it does |
 | --- | --- |
 | `extstream list` / `list --details` | Recorded extensions, accepted releases and update modes |

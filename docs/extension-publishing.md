@@ -2,7 +2,7 @@
 
 Extstream uses ordinary GNOME extension ZIP packages published in GitHub Releases. No Extstream-specific SDK, manifest, installer, service or source-code layout is required. This guide describes the current GitHub provider and package policy, not a new GNOME packaging standard.
 
-The published Extstream v0.1.0 preview supports discovery, validation, registration and update checks; installation, update and rollback are under development. GNOME 51 is the initial tested target. A successful archive check is not a runtime compatibility or security certification.
+Extstream 1.1.2 supports verified installation and updates from eligible GitHub Releases, with GNOME-owned pending delivery for graphical-session updates and a separate offline path for legacy file operations. The v0.1.0 preview was read-only; consult the [compatibility matrix](compatibility.md) for current release evidence and limits. GNOME 51 is the current tested target. A successful archive check is not a runtime compatibility or security certification.
 
 ## Repository and release requirements
 
