@@ -2,7 +2,7 @@
 
 ## Status
 
-Extstream v0.1.0 is a read-only preview; stable v1.0.0 implements the offline transaction coordinator. Version 1.1.0 added native pending delivery and explicitly authorized automatic updates; 1.1.1 and 1.1.2 include guided installation, lifecycle commands and the later accepted fixes. See the [compatibility matrix](docs/compatibility.md) for exact-revision evidence and limitations. Do not treat Extstream as independently audited.
+Extstream v0.1.0 is a read-only preview; stable v1.0.0 implements the offline transaction coordinator. Version 1.1.0 added native pending delivery and explicitly authorized automatic updates; the subsequent 1.1 series includes guided installation, lifecycle commands and accepted fixes. Consult [GitHub Releases](https://github.com/Vyachean/extstream/releases) for publication status. See the [compatibility matrix](docs/compatibility.md) for exact-revision evidence and limitations. Do not treat Extstream as independently audited.
 
 ## Reporting vulnerabilities
 
