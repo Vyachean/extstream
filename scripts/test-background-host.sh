@@ -49,9 +49,9 @@ source["accepted_asset"] = {
     "asset_id": 839934070,
     "digest": "sha256:ab8bbb50e2e256ee96773eb594c6c88f577b22cc08ea99ab2f3e882c5f89cf19",
 }
+source["installed"]["asset"] = None
 p.write_text(json.dumps(data))
 PY
-cp "$registry" "$root/historical.json"
 # Hash the actual running extension tree and settings before/after.
 snapshot() {
     find "$XDG_DATA_HOME/gnome-shell/extensions" -type f -print0 |
@@ -76,6 +76,22 @@ cp "$state" "$root/deferred.json"
 offline background-check | grep -F 'No background checks due or checks deferred; no network requests.'
 cmp "$state" "$root/deferred.json"
 "$HOME/extstream" background-reset
+# Keep the offline/backoff check above on its original single source. Add a
+# second disposable source only for the aggregate candidate notification.
+python3 - "$registry" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+data = json.loads(p.read_text())
+assert len(data["sources"]) == 1
+source = data["sources"][0]
+fallback = json.loads(json.dumps(source))
+fallback["uuid"] = "extstream-candidate-fallback@example.org"
+fallback["installed"] = None
+fallback["previous"] = None
+data["sources"].append(fallback)
+p.write_text(json.dumps(data))
+PY
+cp "$registry" "$root/historical.json"
 # Install the shipped examples for the disposable user. Only test-specific
 # executable, state, accelerated timer and scoped credential are overridden.
 for unit in extstream-check.service extstream-check.timer; do
@@ -115,6 +131,25 @@ RandomizedDelaySec=0
 AccuracySec=1s
 UNIT
 systemctl --user daemon-reload
+
+wait_service_quiescent() {
+    local attempt service_state timer_state jobs
+    for ((attempt=0; attempt<30; attempt++)); do
+        service_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
+        timer_state=$(systemctl --user show extstream-check.timer -p ActiveState --value)
+        jobs=$(systemctl --user list-jobs --no-legend | awk '$2 == "extstream-check.service" || $2 == "extstream-check.timer" { print }')
+        if test "$service_state" = inactive && test "$timer_state" = inactive && test -z "$jobs"; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "Background service and timer did not become explicitly inactive without queued jobs" >&2
+    systemctl --user show extstream-check.service -p ActiveState -p SubState -p Result -p Job >&2 || true
+    systemctl --user show extstream-check.timer -p ActiveState -p SubState -p Result -p Job >&2 || true
+    systemctl --user list-jobs >&2 || true
+    return 1
+}
+
 systemctl --user start extstream-check.timer
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
@@ -124,8 +159,8 @@ for ((attempt=0; attempt<60; attempt++)); do
 import json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)
-assert len(data["notified"]) == 1
-assert len(data["checked"]) == 1
+assert len(data["notified"]) == 2
+assert len(data["checked"]) == 2
 PY
     then
         ready=true
@@ -137,14 +172,59 @@ test "$ready" = true
 # A completed state file is not proof the service process has exited.
 # Wait for the oneshot to finish before touching test-only state or retrying.
 systemctl --user stop extstream-check.timer
-for ((attempt=0; attempt<10; attempt++)); do
-    if test "$(systemctl --user show extstream-check.service -p ActiveState --value)" = inactive; then
-        break
-    fi
+wait_service_quiescent
+test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+# Confirm the aggregate informational candidate notice in GNOME's persistent
+# tray, including a trusted installed display name and the UUID fallback.
+rm -f "$HOME/native-ui-result" "$HOME/native-ui-request"
+printf '%s\n' candidate-summary > "$HOME/native-ui-request.tmp"
+mv "$HOME/native-ui-request.tmp" "$HOME/native-ui-request"
+ready=false
+for ((attempt=0; attempt<20; attempt++)); do
+    if test -s "$HOME/native-ui-result"; then ready=true; break; fi
     sleep 1
 done
-test "$(systemctl --user show extstream-check.service -p ActiveState --value)" = inactive
+test "$ready" = true
+python3 - "$HOME/native-ui-result" "$XDG_DATA_HOME/gnome-shell/extensions/transcode-appsearch@vyachean.github.io/metadata.json" <<'PY'
+import json, pathlib, sys
+n = json.loads(pathlib.Path(sys.argv[1]).read_text())
+name = json.loads(pathlib.Path(sys.argv[2]).read_text())["name"].strip()
+assert n["title"] == "Extension release candidates", f"Unexpected candidate title: {n!r}"
+assert n["shell_source"], f"Candidate notice was not found in a Shell tray source: {n!r}"
+assert f"{name} (transcode-appsearch@vyachean.github.io)" in n["body"], f"Missing safe name and UUID: {n!r}"
+assert "extstream-candidate-fallback@example.org" in n["body"], f"Missing UUID fallback: {n!r}"
+assert n["body"].count("transcode-appsearch@vyachean.github.io") == 1
+assert n["body"].count("extstream-candidate-fallback@example.org") == 1
+assert "not downloaded, verified or installed" in n["body"]
+assert "No action or automatic permission was granted" in n["body"]
+assert n["acknowledged"] is True, f"Candidate notice was not acknowledged by GNOME: {n!r}"
+assert n["actions"] == [], f"Informational candidate notice has actions: {n!r}"
+PY
+python3 - "$state" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+expected = {"transcode-appsearch@vyachean.github.io", "extstream-candidate-fallback@example.org"}
+assert {entry["uuid"] for entry in data["notified"]} == expected, f"Candidate identities not recorded exactly: {data!r}"
+assert not data.get("actions"), f"Informational candidates created update actions: {data!r}"
+PY
+cp "$state" "$root/candidate-state-baseline.json"
+python3 - "$state" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); data = json.loads(p.read_text())
+for entry in data["checked"]:
+    entry["at"] = 0
+p.write_text(json.dumps(data))
+PY
+systemctl --user start extstream-check.service
+wait_service_quiescent
 test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+test "$(grep -cF 'Desktop notification service acknowledged the candidate summary.' "$root/service.log")" = 1
+python3 - "$root/candidate-state-baseline.json" "$state" <<'PY'
+import json, pathlib, sys
+before, after = (json.loads(pathlib.Path(path).read_text()) for path in sys.argv[1:])
+assert len(before["notified"]) == len(after["notified"]) == 2
+assert before["notified"] == after["notified"], f"Candidate acknowledgement history changed: {before!r} -> {after!r}"
+PY
 # Exercise the persistent health notification through the live Shell message
 # tray. The named health source uses the separate in-tree native-fresh fixture;
 # the sentinel remains only the notification observer. No upstream extension
@@ -344,9 +424,12 @@ data["checked"][0]["at"] = 0
 p.write_text(json.dumps(data))
 PY
 systemctl --user start extstream-check.service
+wait_service_quiescent
+test "$(systemctl --user show extstream-check.service -p Result --value)" = success
 test "$(grep -cF 'Desktop notification service acknowledged the candidate summary.' "$root/service.log")" = 1
 cmp "$registry" "$root/historical.json"
 "$HOME/extstream" remove transcode-appsearch@vyachean.github.io
+"$HOME/extstream" remove extstream-candidate-fallback@example.org
 "$HOME/extstream" background-check
 python3 - "$state" <<'PY'
 import json, sys

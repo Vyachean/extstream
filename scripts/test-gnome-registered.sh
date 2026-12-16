@@ -179,7 +179,7 @@ export default class Fixture extends Extension {
             const [ok, bytes] = GLib.file_get_contents(request);
             GLib.unlink(request);
             const operation = new TextDecoder().decode(bytes).trim();
-            if (!ok || !['dismiss', 'update', 'uncertain-result', 'health', 'health-count'].includes(operation))
+            if (!ok || !['dismiss', 'update', 'uncertain-result', 'health', 'health-count', 'candidate-summary'].includes(operation))
                 throw new Error('Unexpected UI fixture request');
             this._operation = operation;
             this._started = GLib.get_monotonic_time();
@@ -220,8 +220,25 @@ export default class Fixture extends Extension {
         // The notification can be present even when banners are suppressed.
         const tray = Main.messageTray;
         const sources = tray.getSources();
-        const source = sources.find(s => s._appId === 'io.github.Vyachean.Extstream');
         this._observeHealthNotifications();
+        if (this._operation === 'candidate-summary') {
+            const summarySource = sources.find(s =>
+                (s.notifications ?? []).some(n => n.title === 'Extension release candidates'));
+            const notice = summarySource?.notifications.find(
+                n => n.title === 'Extension release candidates');
+            if (notice && summarySource) {
+                GLib.file_set_contents(result, JSON.stringify({
+                    title: notice.title,
+                    body: notice.body ?? '',
+                    shell_source: summarySource.title ?? summarySource._appId ?? 'Shell notification source',
+                    acknowledged: notice.acknowledged,
+                    actions: notice.actions.map(action => action.label),
+                }) + '\n');
+                this._operation = null;
+            }
+            return;
+        }
+        const source = sources.find(s => s._appId === 'io.github.Vyachean.Extstream');
         if (this._operation === 'uncertain-result') {
             const notice = source?.notifications.find(n => n.id === 'delivery-result');
             if (notice && GLib.file_test(permit, GLib.FileTest.EXISTS)) {
@@ -902,6 +919,21 @@ PY
     # without using latest or granting unattended permission.
     printf 'y\n' | live_extstream add "$url" 51
     sha256sum "$registry" > "$HOME/native-registered-only.sha256"
+    preview_log="$HOME/registered-preview.log"
+    env -u EXTSTREAM_GITHUB_TOKEN \
+        HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
+        ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
+        NO_PROXY= no_proxy= \
+        "$HOME/extstream" update "$local_update" --dry-run > "$preview_log"
+    grep -F "Review the source with: extstream install $normalized_url --dry-run" "$preview_log"
+    grep -F 'This checks the exact registered pin without installing files or choosing the latest release.' "$preview_log"
+    grep -F "After reviewing the preview, retry that same pin with: extstream install $normalized_url" "$preview_log"
+    grep -F 'For offline installation of this UUID' "$preview_log"
+    grep -F "To adopt existing files, use \`extstream adopt $local_update\`" "$preview_log"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$installed"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    rm "$preview_log"
     offline_install() {
         env -u EXTSTREAM_GITHUB_TOKEN HTTPS_PROXY=http://127.0.0.1:1 \
             https_proxy=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 \
@@ -1008,7 +1040,29 @@ assert not after.get("automatic") and not after.get("deliveries")
 PY
     systemctl --user is-enabled extstream-check.timer
     systemctl --user is-active extstream-check.timer
+    # Keep the real enabled/active assertions above. Stop future timer
+    # activations at this boundary, then let any initial OnStartupSec check
+    # finish before pause takes the registry lock. The service has a
+    # 25-minute systemd timeout; fail clearly if it does not quiesce.
+    systemctl --user stop extstream-check.timer
+    service_quiet=false
+    for ((attempt=0; attempt<1500; attempt++)); do
+        if ! systemctl --user is-active --quiet extstream-check.service; then
+            service_quiet=true
+            break
+        fi
+        sleep 1
+    done
+    test "$service_quiet" = true
     live_extstream pause
+    if systemctl --user is-enabled --quiet extstream-check.timer; then
+        echo "Pause left the scheduled timer enabled"
+        exit 1
+    fi
+    if systemctl --user is-active --quiet extstream-check.timer; then
+        echo "Pause left the scheduled timer active"
+        exit 1
+    fi
     systemctl --user stop extstream-check.service
     live_extstream unsetup
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"

@@ -21,6 +21,93 @@ fn inspect_source_rejects_untrusted_origin() {
 }
 
 #[test]
+fn help_groups_common_workflows_and_retains_public_syntax() {
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let install = help.find("Install and manage extensions:").unwrap();
+    let updates = help.find("Check and update:").unwrap();
+    let diagnostics = help.find("Diagnostics and recovery:").unwrap();
+    let advanced = help
+        .find("Advanced verification and portable state:")
+        .unwrap();
+    assert!(install < updates && updates < diagnostics && diagnostics < advanced);
+    for syntax in [
+        "extstream install <GITHUB_URL>",
+        "extstream install <UUID>",
+        "extstream update [UUID] [--dry-run]",
+        "extstream recover [--dry-run | --abort]",
+        "resume/abort: offline local tty only",
+        "recover --dry-run is a read-only preview",
+        "other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation",
+        "extstream verify-release <GITHUB_URL>",
+        "extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]",
+        "normal local offline tty",
+        "Extstream never activates extensions",
+    ] {
+        assert!(help.contains(syntax), "missing {syntax:?}");
+    }
+}
+
+#[test]
+fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
+    use extstream::state::Registry;
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-list-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let source: extstream::state::Source = serde_json::from_value(serde_json::json!({
+        "uuid": "sample@example.org",
+        "repository": {
+            "repository_id": 1,
+            "owner_id": 2,
+            "url": "https://github.com/example/sample"
+        },
+        "asset_name": "sample.zip",
+        "release_tag": "v1.2",
+        "accepted_asset": {
+            "release_id": 3,
+            "asset_id": 4,
+            "digest": format!("sha256:{}", "00".repeat(32))
+        }
+    }))
+    .unwrap();
+    let state = root.join("state");
+    Registry::new(state.join("extstream"))
+        .unwrap()
+        .add(source)
+        .unwrap();
+    let registry_file = state.join("extstream/state.json");
+    let before = fs::read(&registry_file).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("list")
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_DATA_DIRS", root.join("system-data"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("https://github.com/example/sample"));
+    assert!(text.contains("Accepted release: \"v1.2\""));
+    assert!(text.contains("Recorded as not installed; registration only."));
+    assert_eq!(fs::read(registry_file).unwrap(), before);
+}
+
+#[test]
 fn verify_package_rejects_fifo_without_waiting_for_writer() {
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;

@@ -28,37 +28,45 @@ use tracking::{
 
 const USAGE: &str = "\
 Usage:
+
+Install and manage extensions:
+  extstream install <GITHUB_URL> [--dry-run]
+  extstream install <UUID> [--dry-run]       (offline local tty only)
+  extstream add <GITHUB_URL> [GNOME_MAJOR]   (register source only)
+  extstream adopt <UUID>
+  extstream remove <UUID> [--backup-moved]   (stop tracking; keep files)
+  extstream list [--details]
+  extstream mode <UUID> <notify | auto>
+  extstream retrust <UUID> [--dry-run]
+
+Check and update:
+  extstream update [UUID] [--dry-run]
+  extstream rollback <UUID> [--dry-run]      (offline local tty only)
+  extstream check [UUID | --from UUID]
+  extstream setup
+  extstream resume
+  extstream pause
+  extstream unsetup
+  extstream status
+  extstream background-check [--interval-hours HOURS]
+  extstream background-reset
+
+Diagnostics and recovery:
+  extstream doctor [UUID]
+  extstream catalog-status <UUID>
+  extstream recover [--dry-run | --abort]     (resume/abort: offline local tty only)
+  extstream recover-delivery UUID --abort     (offline local tty only)
+
+Advanced verification and portable state:
   extstream inspect-source <GITHUB_URL>
   extstream discover <GITHUB_URL>
   extstream verify-package <ZIP> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
   extstream verify-release <GITHUB_URL> <REPO_ID> <OWNER_ID> <RELEASE_ID> <ASSET_ID> <sha256:DIGEST> <UUID> <GNOME_MAJOR>
-  extstream add <GITHUB_URL> [GNOME_MAJOR]
-  extstream adopt <UUID>
-  extstream retrust <UUID> [--dry-run]
-  extstream install <GITHUB_URL | UUID> [--dry-run]
-  extstream update [UUID] [--dry-run]
-  extstream rollback <UUID> [--dry-run]
-  extstream recover [--dry-run | --abort]
-  extstream recover-delivery UUID --abort
-  extstream list [--details]
   extstream export
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
-  extstream check [UUID | --from UUID]
-  extstream mode <UUID> <notify | auto>
-  extstream setup
-  extstream status
-  extstream pause
-  extstream resume
-  extstream unsetup
-  extstream background-check [--interval-hours HOURS]
-  extstream background-reset
-  extstream catalog-status <UUID>
-  extstream doctor [UUID]
-  extstream remove <UUID> [--backup-moved]
   extstream --version
 
-Install by URL supports fresh installation in GNOME Wayland. Updates support GNOME 51 Wayland native delivery. Legacy UUID install/rollback/recover and recover-delivery require an offline host tty. Explicit graphical update authorizes ordinary newer verified releases; other manual delivery requires confirmation. Unattended updates require exact notification or explicit per-source automatic consent. No automatic activation.\nGitHub URLs must be HTTPS repository URLs.
-verify-package validates a local archive; verify-release downloads the exact selected asset into memory.\nPeriodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
+URL install is the normal graphical fresh-install path; it requires supported GNOME Wayland host and ownership checks. UUID install is offline installation and requires its additional consent and path checks. Use adopt UUID for existing files; adoption verifies their local identity and requires confirmation. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 // Dispatch only; the chosen implementation independently authorizes
 // its host session. Failed Shell discovery is not offline authorization.
