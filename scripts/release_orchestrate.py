@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from release_bump import FILES, expected_bump, git, tree_text, verify_candidate, verify_tree
-from release_gate import api, check, positive_id
+from release_gate import api, check, dispatch_pair as run_dispatch_pair, positive_id
 from release_plan import plan_release
 
 REPO = "Vyachean/extstream"
@@ -45,6 +45,14 @@ def dispatch(workflow, branch, sha, inputs=None, **kwargs):
     print(f"Dispatched {workflow}: {run_id}", flush=True)
     return check(REPO, workflow, run_id, branch, sha, "workflow_dispatch",
                  wait=True, new_dispatch=True, **kwargs)
+
+
+def dispatch_pair(branch, sha, published_formula=False):
+    native_options = {"published_formula": True} if published_formula else {}
+    return run_dispatch_pair(REPO, [
+        ("ci.yml", branch, sha, {}, {}),
+        ("release.yml", branch, sha, {"publish": False}, native_options),
+    ])
 
 
 def get_pr(branch):
@@ -368,8 +376,7 @@ def resume(source, bump, approved, source_ci, source_event):
             raise ValueError("Published candidate without verified version PR merge")
         head = recover_open_pr(version_branch, source, verify_version,
                                lambda: prepare_version(source, bump, version)[1])
-        dispatch("ci.yml", version_branch, head)
-        dispatch("release.yml", version_branch, head, {"publish": False})
+        dispatch_pair(version_branch, head)
         merged = merge_checked(version_branch, source, head, verify_version)
 
     if published_sha is None:
@@ -395,8 +402,7 @@ def resume(source, bump, approved, source_ci, source_event):
     else:
         head = recover_open_pr(formula_branch, merged, verify_formula,
                                lambda: create_formula_branch(formula_branch, merged, expected))
-        dispatch("ci.yml", formula_branch, head)
-        dispatch("release.yml", formula_branch, head, {"publish": False}, published_formula=True)
+        dispatch_pair(formula_branch, head, published_formula=True)
         if published_formula(version, merged) != expected:
             raise ValueError("Published formula changed")
         final = merge_checked(formula_branch, merged, head, verify_formula)
@@ -421,8 +427,7 @@ def orchestrate(source, bump, source_ci, source_event):
     if fresh_plan(source, bump) != plan:
         raise ValueError("Release plan changed during checks")
     branch, head = prepare_version(source, bump, version)
-    dispatch("ci.yml", branch, head)
-    dispatch("release.yml", branch, head, {"publish": False})
+    dispatch_pair(branch, head)
     merged = merge_checked(branch, source, head,
                            lambda base, candidate: verify_candidate(base, candidate, bump))
 
@@ -433,8 +438,7 @@ def orchestrate(source, bump, source_ci, source_event):
     expected = published_formula(version, merged)
     head = fetch_branch(branch)
     verify_tree(merged, head, expected)
-    dispatch("ci.yml", branch, head)
-    dispatch("release.yml", branch, head, {"publish": False}, published_formula=True)
+    dispatch_pair(branch, head, published_formula=True)
     if published_formula(version, merged) != expected:
         raise ValueError("Published formula changed")
     final = merge_checked(branch, merged, head,

@@ -52,6 +52,13 @@ class OrchestrateTest(unittest.TestCase):
             check=Mock(),
             prepare_version=Mock(return_value=(VERSION_BRANCH, HEAD)),
             dispatch=Mock(side_effect=dispatch),
+            dispatch_pair=Mock(side_effect=lambda branch, sha, published_formula=False: (
+                events.append(("ci.yml", branch, sha, {}, {})),
+                events.append(("release.yml", branch, sha, {"publish": False},
+                               {"published_formula": True} if published_formula else {})),
+                (_ for _ in ()).throw(ValueError("gate failed"))
+                if fail_dispatch and fail_dispatch[1] == branch else {"ci.yml": 101, "release.yml": 102}
+            )),
             merge_checked=Mock(side_effect=merge),
             published_formula=Mock(return_value={release.FORMULA: "formula"}),
             fetch_branch=Mock(return_value=FORMULA_HEAD),
@@ -67,7 +74,7 @@ class OrchestrateTest(unittest.TestCase):
                 release.orchestrate(SOURCE, "patch", 99, "push")
         return events
 
-    def test_one_dispatch_runs_ordered_gates(self):
+    def test_independent_pair_succeeds_before_mutation_and_publication(self):
         events = self.run_with_mocks()
         self.assertEqual([(e[0], e[1]) for e in events], [
             ("ci.yml", VERSION_BRANCH), ("release.yml", VERSION_BRANCH),

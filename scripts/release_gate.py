@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 CI_JOBS = frozenset({
     "rust", "msrv", "advisories", "licenses", "filesystems", "integration",
@@ -113,7 +114,7 @@ def api(path, payload=None, timeout=60):
 
 
 def check(repository, workflow, run_id, branch, sha, event, published_formula=False, publication=False,
-          wait=False, new_dispatch=False):
+          wait=False, new_dispatch=False, return_attempt=False):
     root = f"repos/{repository}/actions"
     workflow_id = positive_id(api(f"{root}/workflows/{workflow}")["id"])
     started = time.monotonic()
@@ -171,12 +172,70 @@ def check(repository, workflow, run_id, branch, sha, event, published_formula=Fa
     latest = api(f"{root}/runs/{run_id}")
     if latest.get("run_attempt") != attempt or latest.get("conclusion") != "success":
         raise ValueError("Workflow was rerun during validation")
-    return run_id
+    return (run_id, attempt) if return_attempt else run_id
+
+
+def dispatch_pair(repository, specs):
+    """Dispatch and validate each independent gate in its own worker.
+
+    Each spec is (workflow, branch, sha, inputs, check_options). Dispatches
+    and checks proceed independently, so a slow POST cannot delay the other
+    run's visibility window.
+    """
+    def dispatch_and_check(spec):
+        workflow, branch, sha, inputs, options = spec
+        result = api(f"repos/{repository}/actions/workflows/{workflow}/dispatches",
+                     {"ref": branch, "inputs": inputs})
+        run_id = positive_id(result.get("workflow_run_id"))
+        dispatched[workflow] = run_id
+        print(f"Dispatched {workflow} on {branch} at {sha}: run {run_id}", flush=True)
+        try:
+            attempt_identity = check(repository, workflow, run_id, branch, sha,
+                                     "workflow_dispatch", wait=True, new_dispatch=True,
+                                     return_attempt=True, **options)
+        except Exception as error:
+            raise ValueError(f"{workflow} run {run_id}: {error}") from error
+        print(f"Validated {workflow} run {run_id}", flush=True)
+        return attempt_identity
+
+    failures = []
+    dispatched = {}
+    results = {}
+    attempts = {}
+    if specs:
+        with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+            futures = {}
+            for spec in specs:
+                future = pool.submit(dispatch_and_check, spec)
+                futures[future] = spec
+            for future in as_completed(futures):
+                workflow, branch, sha, _, _ = futures[future]
+                try:
+                    run_id, attempt = future.result()
+                    results[workflow] = run_id
+                    attempts[workflow] = (run_id, attempt)
+                except Exception as error:
+                    failures.append(f"{workflow} on {branch} at {sha}: {error}")
+    # A sibling can finish after an earlier check's final GET. Recheck both
+    # attempt identities at the mutation boundary, after all workers complete.
+    for workflow, (run_id, attempt) in attempts.items():
+        try:
+            latest = api(f"repos/{repository}/actions/runs/{run_id}")
+            if latest.get("id") != run_id or latest.get("run_attempt") != attempt or \
+                    latest.get("status") != "completed" or latest.get("conclusion") != "success":
+                raise ValueError("Workflow attempt changed after validation")
+        except Exception as error:
+            failures.append(f"{workflow} run {run_id}: final attempt identity check failed: {error}")
+    if failures:
+        ids = ", ".join(f"{workflow}={dispatched[workflow]}" for workflow, *_ in specs
+                         if workflow in dispatched) or "none"
+        raise ValueError(f"Parallel release gates failed; dispatched run IDs: {ids}; " + "; ".join(failures))
+    return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("workflow", choices=tuple(WORKFLOWS))
+    parser.add_argument("workflow", nargs="?", choices=tuple(WORKFLOWS))
     parser.add_argument("--branch", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-id", type=int)
@@ -184,6 +243,7 @@ def main():
     parser.add_argument("--dispatch", action="store_true")
     parser.add_argument("--published-formula", action="store_true")
     parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--dispatch-pair", action="store_true")
     args = parser.parse_args()
     repository = os.environ["GITHUB_REPOSITORY"]
     if repository.lower() != "vyachean/extstream":
@@ -192,8 +252,24 @@ def main():
         raise ValueError("Expected exact revision SHA")
     if not re.fullmatch(r"main|release/(?:version|homebrew)-v[0-9]+\.[0-9]+\.[0-9]+", args.branch):
         raise ValueError("Unexpected release gate branch")
+    if args.dispatch_pair:
+        if args.workflow is not None or args.run_id is not None or args.event != "workflow_dispatch" or \
+                args.published_formula or args.dispatch or args.wait:
+            parser.error("Pair dispatch accepts only branch and SHA")
+        if args.branch != "main":
+            parser.error("Pair rehearsal is restricted to trusted main")
+        dispatch_pair(repository, [
+            ("ci.yml", args.branch, args.sha, {}, {}),
+            ("release.yml", args.branch, args.sha, {"publish": False}, {}),
+        ])
+        print("Both exact-head gates succeeded", flush=True)
+        return
+    if args.workflow is None:
+        parser.error("workflow is required unless --dispatch-pair is used")
     if args.published_formula and not args.branch.startswith("release/homebrew-v"):
         raise ValueError("Published formula gate requires a formula branch")
+    if args.workflow == "release.yml" and args.branch.startswith("release/homebrew-v") and not args.published_formula:
+        parser.error("Formula branch release checks require --published-formula")
     if args.dispatch:
         if args.run_id is not None or args.event != "workflow_dispatch":
             parser.error("Dispatch or check an existing run, not both")
