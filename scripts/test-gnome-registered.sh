@@ -1043,7 +1043,29 @@ assert not after.get("automatic") and not after.get("deliveries")
 PY
     systemctl --user is-enabled extstream-check.timer
     systemctl --user is-active extstream-check.timer
+    # Keep the real enabled/active assertions above. Stop future timer
+    # activations at this boundary, then let any initial OnStartupSec check
+    # finish before pause takes the registry lock. The service has a
+    # 25-minute systemd timeout; fail clearly if it does not quiesce.
+    systemctl --user stop extstream-check.timer
+    service_quiet=false
+    for ((attempt=0; attempt<1500; attempt++)); do
+        if ! systemctl --user is-active --quiet extstream-check.service; then
+            service_quiet=true
+            break
+        fi
+        sleep 1
+    done
+    test "$service_quiet" = true
     live_extstream pause
+    if systemctl --user is-enabled --quiet extstream-check.timer; then
+        echo "Pause left the scheduled timer enabled"
+        exit 1
+    fi
+    if systemctl --user is-active --quiet extstream-check.timer; then
+        echo "Pause left the scheduled timer active"
+        exit 1
+    fi
     systemctl --user stop extstream-check.service
     live_extstream unsetup
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
