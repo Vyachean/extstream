@@ -61,34 +61,13 @@ Homebrew 6 trusts the fully qualified formula on install; explicit scoped trust 
 
 References: [Homebrew taps](https://docs.brew.sh/Taps), [tap trust](https://docs.brew.sh/Tap-Trust), [formula cookbook](https://docs.brew.sh/Formula-Cookbook), [GitHub runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), [cargo-about](https://embarkstudios.github.io/cargo-about/cli/generate/index.html).
 
-### Manual recovery for the v1.1.3 draft
+### Historical recovery: v1.1.3 publication and formula delivery
 
-The v1.1.3 draft is an interrupted publication. Do not rerun release creation, create another tag, delete or replace the existing tag, upload assets again, or modify main. The manager-observed draft is release ID `484564257`, tag `v1.1.3`, `draft=true`, `prerelease=false`, with source `ac78f06234ee7b468c72246b0d824eeb136eab21`; main and the tag were reported at that same source. Its uploaded files were independently compared with retained release-preview artifact `16981704640` from native run `49766536606` on that source. Before any publication, repeat the checks below against that exact artifact and recheck the live release, main and tag.
+The v1.1.3 release was published by a maintainer after the automated release run left a draft. The draft was release ID `484564257`, tag `v1.1.3`, source `ac78f06234ee7b468c72246b0d824eeb136eab21`. The maintainer completed publication; the release was not published by uninterrupted automation. Its release-preview artifact was independently checked against the uploaded files: `extstream-1.1.3-linux-aarch64.tar.gz` (2,179,709 bytes, `bd07aecbc10cc0ab3f1ecdbe8fdc92d08c200913849abfe81792b3b82beae95e`), `extstream-1.1.3-linux-x86_64.tar.gz` (2,227,362 bytes, `7274bd32303506661fe17ce738061e79c2b2379fb50942c6befa81c1fb75a2a2`), `extstream.rb` (922 bytes, `249f8427c1fc18533f901469ca60a376dd8f130bd5348c603e08f4cbfe76ff4e`), and `SHA256SUMS` (205 bytes, `1a483a9b40b7b23c537813e3a16b5219c86d3b5e487da6965ee379a4333e0da7`).
 
-Download the named artifact from run `49766536606` into a clean directory, then verify its four files locally:
+Formula-only PR [#98](https://github.com/Vyachean/extstream/pull/98), head `5798a809ac65567c00d10a1ecbde0739d2a90c90`, then passed exact-head full CI [49782108363](https://github.com/Vyachean/extstream/actions/runs/49782108363) and native preparation [49782108210](https://github.com/Vyachean/extstream/actions/runs/49782108210), including published HTTPS formula installation and upgrade on both native architectures, and was merged. Its merge commit `47ae95fcba7e47dee3e94c946dd4e7c12b892c43` was verified to have the same tree as the formula PR head. The push-triggered CI on that main commit, [49788546062](https://github.com/Vyachean/extstream/actions/runs/49788546062), was still running when this record was updated; no result is claimed here. This recovery completed publication and formula delivery with maintainer intervention. It does not demonstrate uninterrupted single-dispatch automation.
 
-```bash
-mkdir -p /tmp/extstream-release-preview-16981704640
-gh run download 49766536606 --name release-preview --dir /tmp/extstream-release-preview-16981704640
-cd /tmp/extstream-release-preview-16981704640
-stat -c '%n %s' SHA256SUMS extstream-1.1.3-linux-aarch64.tar.gz \
-  extstream-1.1.3-linux-x86_64.tar.gz extstream.rb
-sha256sum SHA256SUMS extstream-1.1.3-linux-aarch64.tar.gz \
-  extstream-1.1.3-linux-x86_64.tar.gz extstream.rb
-```
-
-Expected metadata (bytes, then SHA-256):
-
-| File | Bytes | SHA-256 |
-| --- | ---: | --- |
-| `extstream-1.1.3-linux-aarch64.tar.gz` | 2179709 | `bd07aecbc10cc0ab3f1ecdbe8fdc92d08c200913849abfe81792b3b82beae95e` |
-| `extstream-1.1.3-linux-x86_64.tar.gz` | 2227362 | `7274bd32303506661fe17ce738061e79c2b2379fb50942c6befa81c1fb75a2a2` |
-| `extstream.rb` | 922 | `249f8427c1fc18533f901469ca60a376dd8f130bd5348c603e08f4cbfe76ff4e` |
-| `SHA256SUMS` | 205 | `1a483a9b40b7b23c537813e3a16b5219c86d3b5e487da6965ee379a4333e0da7` |
-
-Proceed only if all four local values equal this table and the independently read live release still has ID `484564257`, exact tag, source identity, complete asset names, byte counts and digests, `draft=true`, and `prerelease=false`; also verify current main and `refs/tags/v1.1.3` both still resolve to the exact source SHA. Stop for any mismatch or ambiguity. A maintainer must explicitly authorize publication and perform the one release-state change through the authenticated GitHub release API/UI. Do not repeat that write. Afterward, independently GET release ID `484564257` and verify the exact ID, tag, source association, all four asset names/byte counts/digests, `draft=false`, `prerelease=false`, and unchanged main and tag. A successful PATCH response alone is insufficient evidence. This procedure has not yet completed end-to-end recovery; do not describe the release as published until the readback succeeds.
-
-Only after that verified publication, use the existing formula recovery process: download the published formula, checksums and both archives; regenerate and compare the formula and checksums against those exact assets; propose only the formula change; and require full CI plus published-HTTPS installation and upgrade checks on both native architectures before normal squash merge. Recheck full CI on final main. Do not merge or alter main as part of draft recovery.
+For any future interrupted release, use the durable checks in [Recover an interrupted release](#recover-an-interrupted-release): verify exact release identity and assets, preserve existing tags and uploads, require explicit maintainer authorization for a publication state change, independently read back the result, and require exact-head CI/native checks for formula delivery. Do not repeat a release-state change or infer success from a write response alone.
 
 ## CI efficiency evidence
 
