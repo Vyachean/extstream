@@ -762,26 +762,47 @@ fn extension_name_at(source: &Source, paths: &ExtensionPaths) -> Option<String> 
     if layout.destination != installed.path {
         return None;
     }
-    // An expected user pending package may coexist with the installed tree.
-    // Other UUID trees make the local identity ambiguous, so keep the UUID.
-    if paths
+    let base = layout.workspace_parent.parent()?;
+    let user_pending = base
+        .join("gnome-shell/extension-updates")
+        .join(source.uuid.as_str());
+    let system_paths = paths
         .system
         .iter()
-        .chain(paths.pending.iter().skip(1))
+        .map(|path| resolved_scan_entry(path, &source.uuid))
+        .collect::<Option<Vec<_>>>()?;
+    let system_pending = paths
+        .pending
+        .iter()
+        .skip(1)
+        .map(|path| resolved_scan_entry(path, &source.uuid))
+        .collect::<Option<Vec<_>>>()?;
+    // An expected user pending package may coexist with the installed tree.
+    // Other UUID trees make the local identity ambiguous, so keep the UUID.
+    if system_paths
+        .iter()
+        .chain(&system_pending)
         .any(|path| !matches!(presence(path), Ok(Presence::Missing)))
     {
         return None;
     }
-    if paths.pending.first().is_some_and(|pending| {
-        !matches!(presence(pending), Ok(Presence::Missing))
-            && checked_directory(pending, false)
-                .and_then(|resolved| user_directory_if_present(&resolved).map(|()| resolved))
-                .is_err()
-    }) {
+    if !matches!(presence(&user_pending), Ok(Presence::Missing))
+        && checked_directory(&user_pending, false)
+            .and_then(|resolved| user_directory_if_present(&resolved).map(|()| resolved))
+            .is_err()
+    {
         return None;
     }
     let metadata = installed_metadata(&layout.destination, &source.uuid).ok()?;
     safe_display_name(metadata.name.as_str()?)
+}
+
+fn resolved_scan_entry(path: &Path, uuid: &ExtensionUuid) -> Option<PathBuf> {
+    if path.file_name() != Some(OsStr::new(uuid.as_str())) {
+        return None;
+    }
+    let parent = checked_directory(path.parent()?, true).ok()?;
+    Some(parent.join(uuid.as_str()))
 }
 
 fn safe_display_name(name: &str) -> Option<String> {
@@ -826,6 +847,111 @@ mod tests {
             safe_display_name("App Search (2)").as_deref(),
             Some("App Search (2)")
         );
+    }
+
+    #[test]
+    fn display_name_uses_trusted_pending_tree_and_falls_back_for_conflicts() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("test HOME"));
+        let root = fs::canonicalize(home)
+            .unwrap()
+            .join(format!("extstream-display-name-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let data = root.join("data");
+        let system = root.join("actual-system");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&system).unwrap();
+        let data_alias = root.join("data-alias");
+        let system_alias = root.join("system-alias");
+        std::os::unix::fs::symlink(&data, &data_alias).unwrap();
+        std::os::unix::fs::symlink(&system, &system_alias).unwrap();
+
+        let uuid: ExtensionUuid = "named@example.org".parse().unwrap();
+        let paths = ExtensionPaths::from_environment(
+            &uuid,
+            Some(data_alias.as_os_str()),
+            None,
+            Some(system_alias.as_os_str()),
+        )
+        .unwrap();
+        let installed_path = data
+            .join("gnome-shell/extensions")
+            .join(uuid.as_str());
+        fs::create_dir_all(&installed_path).unwrap();
+        fs::write(
+            installed_path.join("metadata.json"),
+            format!(r#"{{"uuid":"{uuid}","name":"Safe Name","shell-version":["51"]}}"#),
+        )
+        .unwrap();
+        let source: Source = serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "repository": {
+                "repository_id": 1,
+                "owner_id": 2,
+                "url": "https://github.com/example/extension"
+            },
+            "asset_name": "extension.zip",
+            "release_tag": "v1",
+            "accepted_asset": {
+                "release_id": 3,
+                "asset_id": 4,
+                "digest": format!("sha256:{}", "00".repeat(32))
+            },
+            "installed": {
+                "path": installed_path,
+                "fingerprint": format!("sha256:{}", "11".repeat(32)),
+                "asset": null
+            }
+        }))
+        .unwrap();
+        let pending = data
+            .join("gnome-shell/extension-updates")
+            .join(source.uuid.as_str());
+        fs::create_dir_all(&pending).unwrap();
+        assert_eq!(extension_name_at(&source, &paths).as_deref(), Some("Safe Name"));
+
+        fs::remove_dir(&pending).unwrap();
+        let metadata = installed_path.join("metadata.json");
+        fs::write(
+            &metadata,
+            format!(
+                r#"{{"uuid":"{}","name":"<b>Unsafe</b>","shell-version":["51"]}}"#,
+                source.uuid
+            ),
+        )
+        .unwrap();
+        assert_eq!(extension_name_at(&source, &paths), None);
+        fs::write(
+            &metadata,
+            format!(r#"{{"uuid":"{}","name":"Safe Name","shell-version":["51"]}}"#, source.uuid),
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(&installed_path, &pending).unwrap();
+        assert_eq!(extension_name_at(&source, &paths), None);
+        fs::remove_file(&pending).unwrap();
+
+        fs::remove_file(&metadata).unwrap();
+        std::os::unix::fs::symlink(root.join("missing-metadata"), &metadata).unwrap();
+        assert_eq!(extension_name_at(&source, &paths), None);
+        fs::remove_file(&metadata).unwrap();
+        fs::write(
+            &metadata,
+            format!(r#"{{"uuid":"{}","name":"Safe Name","shell-version":["51"]}}"#, source.uuid),
+        )
+        .unwrap();
+
+        let conflict = system
+            .join("gnome-shell/extensions")
+            .join(source.uuid.as_str());
+        fs::create_dir_all(&conflict).unwrap();
+        assert_eq!(extension_name_at(&source, &paths), None);
     }
 
     #[test]

@@ -31,13 +31,18 @@ fn help_groups_common_workflows_and_retains_public_syntax() {
     let install = help.find("Install and manage extensions:").unwrap();
     let updates = help.find("Check and update:").unwrap();
     let diagnostics = help.find("Diagnostics and recovery:").unwrap();
-    let advanced = help.find("Advanced verification and portable state:").unwrap();
+    let advanced = help
+        .find("Advanced verification and portable state:")
+        .unwrap();
     assert!(install < updates && updates < diagnostics && diagnostics < advanced);
     for syntax in [
         "extstream install <GITHUB_URL>",
         "extstream install <UUID>",
         "extstream update [UUID] [--dry-run]",
         "extstream recover [--dry-run | --abort]",
+        "resume/abort: offline local tty only",
+        "recover --dry-run is a read-only preview",
+        "other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation",
         "extstream verify-release <GITHUB_URL>",
         "extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]",
         "normal local offline tty",
@@ -81,7 +86,10 @@ fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
     }))
     .unwrap();
     let state = root.join("state");
-    Registry::new(state.join("extstream")).unwrap().add(source).unwrap();
+    Registry::new(state.join("extstream"))
+        .unwrap()
+        .add(source)
+        .unwrap();
     let registry_file = state.join("extstream/state.json");
     let before = fs::read(&registry_file).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
@@ -97,6 +105,76 @@ fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
     assert!(text.contains("Accepted release: \"v1.2\""));
     assert!(text.contains("Recorded as not installed; registration only."));
     assert_eq!(fs::read(registry_file).unwrap(), before);
+}
+
+#[test]
+fn registered_only_update_preview_shows_exact_pin_guidance_without_requests_or_writes() {
+    use extstream::state::Registry;
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-registered-preview-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let state = root.join("state");
+    let source: extstream::state::Source = serde_json::from_value(serde_json::json!({
+        "uuid": "sample@example.org",
+        "repository": {
+            "repository_id": 1,
+            "owner_id": 2,
+            "url": "https://github.com/example/sample"
+        },
+        "asset_name": "sample.zip",
+        "release_tag": "v1.2",
+        "accepted_asset": {
+            "release_id": 3,
+            "asset_id": 4,
+            "digest": format!("sha256:{}", "00".repeat(32))
+        }
+    }))
+    .unwrap();
+    let registry = Registry::new(state.join("extstream")).unwrap();
+    registry.add(source).unwrap();
+    let registry_file = state.join("extstream/state.json");
+    let before = fs::read(&registry_file).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args(["update", "sample@example.org", "--dry-run"])
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_DATA_DIRS", root.join("system-data"))
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("all_proxy", "http://127.0.0.1:1")
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(
+        "Review the source with: extstream install https://github.com/example/sample --dry-run"
+    ));
+    assert!(text.contains(
+        "This checks the exact registered pin without installing files or choosing the latest release."
+    ));
+    assert!(text.contains(
+        "After reviewing the preview, retry that same pin with: extstream install https://github.com/example/sample"
+    ));
+    assert!(text.contains("For offline installation of this UUID"));
+    assert!(text.contains("To adopt existing files, use `extstream adopt sample@example.org`"));
+    assert!(!text.contains("If recovering existing files"));
+    assert_eq!(fs::read(registry_file).unwrap(), before);
+    assert!(!root.join("data").exists());
 }
 
 #[test]

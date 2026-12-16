@@ -54,7 +54,7 @@ Check and update:
 Diagnostics and recovery:
   extstream doctor [UUID]
   extstream catalog-status <UUID>
-  extstream recover [--dry-run | --abort]     (offline local tty only)
+  extstream recover [--dry-run | --abort]     (resume/abort: offline local tty only)
   extstream recover-delivery UUID --abort     (offline local tty only)
 
 Advanced verification and portable state:
@@ -66,7 +66,7 @@ Advanced verification and portable state:
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream --version
 
-URL install is the normal graphical fresh-install path; it requires supported GNOME Wayland host and ownership checks. Updates use GNOME 51 Wayland native delivery. UUID install, rollback and recovery require a normal local offline tty and their additional consent and path checks. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
+URL install is the normal graphical fresh-install path; it requires supported GNOME Wayland host and ownership checks. UUID install is offline installation and requires its additional consent and path checks. Use adopt UUID for existing files; adoption verifies their local identity and requires confirmation. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 // Dispatch only; the chosen implementation independently authorizes
 // its host session. Failed Shell discovery is not offline authorization.

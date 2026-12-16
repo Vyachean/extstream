@@ -40,13 +40,15 @@ fn candidate_message_with_names(sources: &[&Source], include_names: bool) -> Str
     for source in sources {
         let uuid = &source.uuid;
         let identity = if include_names {
-            extension_name(source).map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"))
+            extension_name(source)
+                .map_or_else(|| uuid.to_string(), |name| format!("{name} ({uuid})"))
         } else {
             uuid.to_string()
         };
         message.push_str(&format!("• {identity}\n"));
     }
-    message.push_str("Run extstream check to review. No action or automatic permission was granted.");
+    message
+        .push_str("Run extstream check to review. No action or automatic permission was granted.");
     message
 }
 

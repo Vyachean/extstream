@@ -294,8 +294,13 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
             session.save(&retry)?;
             let informational_sources: Vec<_> = informational
                 .iter()
-                .filter_map(|candidate| sources.iter().find(|source| source.uuid == candidate.uuid))
-                .collect();
+                .map(|candidate| {
+                    sources
+                        .iter()
+                        .find(|source| source.uuid == candidate.uuid)
+                        .ok_or("Notification source disappeared")
+                })
+                .collect::<Result<_, _>>()?;
             gnome::notify_candidates(&informational_sources)?;
             println!("Desktop notification service acknowledged the candidate summary.");
             state.acknowledge(&informational);

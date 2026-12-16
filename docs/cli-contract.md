@@ -1,6 +1,6 @@
 # CLI and state contract (1.1)
 
-This document describes the development branch after 1.1.0; new guided installation and lifecycle commands are not a claim of publication. See the v1.1.0 tag for the published contract. The earlier v0.1.0 is read-only, and 1.0.0 does not provide the native-delivery commands. Check Releases and the installed binary version; source documentation alone does not establish publication.
+This contract describes the published 1.1.2 CLI. Guided installation and lifecycle commands were published in 1.1.1; 1.1.2 includes the same product capabilities. The earlier v0.1.0 is read-only, and 1.0.0 does not provide the native-delivery commands. Check the installed binary version when applying these instructions to an older installation.
 
 ## Commands and exit status
 

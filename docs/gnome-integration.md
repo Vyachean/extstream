@@ -1,8 +1,8 @@
 # GNOME integration and release safety
 
-Runtime investigations and implementation observations below are chronological evidence. For the published 1.1.1 release and the remaining compatibility limits, use the [current compatibility matrix](compatibility.md) and [review index](review.md). Historical pending gates do not describe the current backlog.
+Runtime investigations and implementation observations below are chronological evidence. For published 1.1.2 and the current compatibility limits, use the [compatibility matrix](compatibility.md) and [review index](review.md). Historical pending gates describe their original review stage, not the current backlog.
 
-Status: source review completed on 2026-12-06. The v0.1.0 read-only CLI was installed through Homebrew on Bluefin x86-64, and both general and per-UUID diagnostics worked on GNOME 51.1. Development mutation and filesystem fault-injection fixtures have passed the registered GNOME lifecycle in CI; the published preview remains read-only. The following requirements are not blanket runtime guarantees.
+Historical evidence: source review completed on 2026-12-06. The v0.1.0 read-only CLI was installed through Homebrew on Bluefin x86-64, and both general and per-UUID diagnostics worked on GNOME 51.1. Mutation and filesystem fault-injection fixtures subsequently passed the registered GNOME lifecycle in CI. The v0.1.0 preview remains read-only; this historical observation is not a statement about current releases. The following requirements are not blanket runtime guarantees.
 
 ## Upstream evidence
 

@@ -1,6 +1,6 @@
 # User guide
 
-Extstream 1.1 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage.
+Extstream 1.1.2 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage.
 
 ## 1. Install Extstream
 
@@ -13,7 +13,7 @@ extstream --version
 extstream doctor
 ```
 
-These guided-installation and lifecycle instructions describe the development branch after 1.1.0, not an already published release. For the published binary see [v1.1.0](https://github.com/Vyachean/extstream/tree/v1.1.0); check the installed version and release availability. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For manual installation, follow the [verified archive installation commands](../README.md#without-homebrew). They use a stable user-owned executable path and preserve the supplied notices. Do not run an unverified archive or upstream installer.
+Guided installation and lifecycle commands are included in published releases 1.1.1 and 1.1.2. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For manual installation, follow the [verified archive installation commands](../README.md#without-homebrew). They use a stable user-owned executable path and preserve the supplied notices. Do not run an unverified archive or upstream installer.
 
 ## 2. Install directly or register a source
 

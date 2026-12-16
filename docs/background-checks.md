@@ -1,6 +1,6 @@
 # Periodic updates and notifications
 
-This guide targets the development branch after Extstream 1.1.0. See [v1.1.0](https://github.com/Vyachean/extstream/tree/v1.1.0) for the published binary. Published 1.0.0 supports read-only periodic checks; use the documentation at that release tag for the older workflow.
+This guide describes the published Extstream 1.1.2 background-check and notification behavior. Version 1.0.0 supports read-only periodic checks; use the documentation at that release tag for the older workflow.
 
 ## Enable
 

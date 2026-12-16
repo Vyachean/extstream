@@ -270,9 +270,13 @@ fn registered_only_guidance(
     repository: &extstream::source::RepositoryUrl,
     shared_url: bool,
 ) -> Vec<String> {
-    let mut lines = vec![format!("{uuid}: registered only; no recorded installation.")];
+    let mut lines = vec![format!(
+        "{uuid}: registered only; no recorded installation."
+    )];
     if !shared_url {
-        lines.push(format!("Review the source with: extstream install {repository} --dry-run"));
+        lines.push(format!(
+            "Review the source with: extstream install {repository} --dry-run"
+        ));
         lines.push(
             "This checks the exact registered pin without installing files or choosing the latest release."
                 .into(),
@@ -282,12 +286,12 @@ fn registered_only_guidance(
         ));
     } else {
         lines.push(
-            "Multiple UUIDs share this repository URL. A URL install cannot select this UUID's registered pin; no exact-pin retry is offered through the URL. Inspect `extstream list --details`; UUID install is available only for offline recovery when its requirements are met."
+            "Multiple UUIDs share this repository URL. A URL install cannot select this UUID's registered pin; no exact-pin retry is offered through the URL. Inspect `extstream list --details`; UUID install is offline installation for an absent extension and does not adopt existing files."
                 .into(),
         );
     }
     lines.push(format!(
-        "If recovering existing files, use `extstream install {uuid}` only in a normal local offline tty; adopting files requires `extstream adopt {uuid}` and local identity checks."
+        "For offline installation of this UUID, use `extstream install {uuid}` only in a normal local offline tty. To adopt existing files, use `extstream adopt {uuid}`; local identity checks and confirmation are required."
     ));
     lines
 }
@@ -559,13 +563,13 @@ pub(super) fn update_sources(
     uuid: Option<&OsStr>,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let major = gnome::graphical_major()?;
     let registry = if dry_run {
         Registry::open_default()?
     } else {
         Registry::open_default_write()?
     };
-    let mut sources = registry.list()?;
+    let all_sources = registry.list()?;
+    let mut sources = all_sources.clone();
     if let Some(uuid) = uuid {
         let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
         sources.retain(|source| source.uuid == uuid);
@@ -577,6 +581,34 @@ pub(super) fn update_sources(
         println!("No registered sources.");
         return Ok(());
     }
+    // Registered-only guidance is display-only: it needs neither a GNOME
+    // session nor network access. This also makes the suggested URL preview
+    // useful from a normal desktop session with no running Shell.
+    let mut registered_only = true;
+    for source in &sources {
+        if source.installed.is_some() || registry.pending_delivery(&source.uuid)?.is_some() {
+            registered_only = false;
+            break;
+        }
+    }
+    if registered_only {
+        for source in &sources {
+            let shared_url = all_sources
+                .iter()
+                .filter(|candidate| candidate.repository.url == source.repository.url)
+                .count()
+                > 1;
+            for line in registered_only_guidance(
+                &source.uuid,
+                &source.repository.url,
+                shared_url,
+            ) {
+                println!("{line}");
+            }
+        }
+        return Ok(());
+    }
+    let major = gnome::graphical_major()?;
     if !dry_run {
         match registry.background() {
             Ok(session) => super::setup::migrate_if_configured(&session),
