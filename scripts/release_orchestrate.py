@@ -43,7 +43,8 @@ def dispatch(workflow, branch, sha, inputs=None, **kwargs):
                  {"ref": branch, "inputs": inputs or {}})
     run_id = positive_id(result.get("workflow_run_id"))
     print(f"Dispatched {workflow}: {run_id}", flush=True)
-    return check(REPO, workflow, run_id, branch, sha, "workflow_dispatch", wait=True, **kwargs)
+    return check(REPO, workflow, run_id, branch, sha, "workflow_dispatch",
+                 wait=True, new_dispatch=True, **kwargs)
 
 
 def get_pr(branch):

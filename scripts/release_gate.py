@@ -16,6 +16,20 @@ NATIVE_JOBS = frozenset({
     "Install and upgrade (x86_64)", "Install and upgrade (aarch64)",
 })
 WORKFLOWS = {"ci.yml": CI_JOBS, "release.yml": NATIVE_JOBS}
+INITIAL_VISIBILITY_SECONDS = 60
+INITIAL_VISIBILITY_POLL_SECONDS = 2
+
+
+class ApiError(RuntimeError):
+    """A GitHub CLI API failure with its HTTP status when available."""
+
+    def __init__(self, path, detail):
+        self.path = path
+        # gh's API error diagnostic ends with the status in parentheses. Do
+        # not treat arbitrary response text or transport output as an HTTP code.
+        match = re.fullmatch(r"gh: .+ \(HTTP ([1-5]\d{2})\)", detail.strip())
+        self.status = int(match.group(1)) if match else None
+        super().__init__(f"GitHub API request failed for {path}: {detail.strip()}")
 
 
 def positive_id(value):
@@ -80,23 +94,65 @@ def validate_jobs(workflow, run, jobs, published_formula=False, publication=Fals
                 raise ValueError(f"Published HTTPS formula test did not succeed: {name}")
 
 
-def api(path, payload=None):
+def api(path, payload=None, timeout=60):
     args = ["gh", "api", "-H", "X-GitHub-Api-Version: 2026-03-10", path]
     if payload is not None:
         args += ["--method", "POST", "--input", "-"]
     result = subprocess.run(
         args, input=json.dumps(payload) if payload is not None else None,
-        text=True, stdout=subprocess.PIPE, check=True, timeout=60,
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
     )
+    if result.returncode:
+        detail = result.stderr or f"gh exited {result.returncode}"
+        for secret in (os.environ.get("EXTSTREAM_GITHUB_TOKEN"), os.environ.get("GITHUB_TOKEN"),
+                       os.environ.get("GH_TOKEN")):
+            if secret:
+                detail = detail.replace(secret, "[REDACTED]")
+        raise ApiError(path, detail)
     return json.loads(result.stdout)
 
 
-def check(repository, workflow, run_id, branch, sha, event, published_formula=False, publication=False, wait=False):
+def check(repository, workflow, run_id, branch, sha, event, published_formula=False, publication=False,
+          wait=False, new_dispatch=False):
     root = f"repos/{repository}/actions"
     workflow_id = positive_id(api(f"{root}/workflows/{workflow}")["id"])
-    deadline = time.monotonic() + 1800
+    started = time.monotonic()
+    deadline = started + 1800
+    visibility_deadline = started + INITIAL_VISIBILITY_SECONDS if new_dispatch else started
+    observed = False
+    last_visibility_error = None
     while True:
-        run = api(f"{root}/runs/{run_id}")
+        retry = new_dispatch and not observed
+        if retry:
+            remaining = min(visibility_deadline, deadline) - time.monotonic()
+            if remaining <= 0:
+                raise ValueError(
+                    f"Dispatched run {run_id} remained unavailable for up to "
+                    f"{INITIAL_VISIBILITY_SECONDS}s; last error: {last_visibility_error}"
+                )
+            run_timeout = min(60, remaining)
+        else:
+            run_timeout = 60
+        try:
+            run = api(f"{root}/runs/{run_id}", timeout=run_timeout)
+        except ApiError as error:
+            if error.status != 404 or observed or not new_dispatch:
+                raise
+            now = time.monotonic()
+            last_visibility_error = error
+            if now >= visibility_deadline or now >= deadline:
+                raise ValueError(
+                    f"Dispatched run {run_id} remained unavailable for up to "
+                    f"{INITIAL_VISIBILITY_SECONDS}s; last error: {error}"
+                ) from error
+            time.sleep(min(INITIAL_VISIBILITY_POLL_SECONDS, visibility_deadline - now, deadline - now))
+            continue
+        if retry and time.monotonic() >= visibility_deadline:
+            raise ValueError(
+                f"Dispatched run {run_id} became visible outside the "
+                f"{INITIAL_VISIBILITY_SECONDS}s initial visibility window"
+            )
+        observed = True
         if run.get("id") != run_id:
             raise ValueError("Unexpected workflow run ID")
         if validate_run(run, workflow_id, repository, branch, sha, event):
@@ -148,10 +204,13 @@ def main():
                      {"ref": args.branch, "inputs": inputs})
         run_id = positive_id(result.get("workflow_run_id"))
         print(f"Dispatched {args.workflow}: {run_id}", flush=True)
+        new_dispatch = True
     else:
         run_id = positive_id(args.run_id)
+        new_dispatch = False
     check(repository, args.workflow, run_id, args.branch, args.sha, args.event,
-          published_formula=args.published_formula, wait=args.wait or args.dispatch)
+          published_formula=args.published_formula, wait=args.wait or args.dispatch,
+          new_dispatch=new_dispatch)
     print(run_id)
 
 

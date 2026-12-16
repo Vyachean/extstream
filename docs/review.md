@@ -1,6 +1,6 @@
 # Technical review evidence
 
-This index describes the maintained state after the 1.1.1 release and automation recovery fix. Historical source reviews, findings, dispositions and exact-revision evidence remain available in the [complete review archive at 79c00d2](https://github.com/Vyachean/extstream/blob/79c00d261e39a80fce4f9133cd467fcbcf6a5332/docs/review.md). That chronological archive is not a current backlog or a security audit.
+This index describes the maintained state after the 1.1.2 publication and formula recovery. Historical source reviews, findings, dispositions and exact-revision evidence remain available in the [complete review archive at 79c00d2](https://github.com/Vyachean/extstream/blob/79c00d261e39a80fce4f9133cd467fcbcf6a5332/docs/review.md). That chronological archive is not a current backlog or a security audit.
 
 ## Current review index
 
@@ -21,10 +21,10 @@ This index describes the maintained state after the 1.1.1 release and automation
 | Published formula | [PR #76](https://github.com/Vyachean/extstream/pull/76), [full CI](https://github.com/Vyachean/extstream/actions/runs/48397287414), [HTTPS install and upgrade on both architectures](https://github.com/Vyachean/extstream/actions/runs/48397287371) |
 | Release merge-SHA recovery fix | [PR #77](https://github.com/Vyachean/extstream/pull/77), [full CI](https://github.com/Vyachean/extstream/actions/runs/48478094160), [native preparation](https://github.com/Vyachean/extstream/actions/runs/48478094175), [main CI](https://github.com/Vyachean/extstream/actions/runs/48479745443), [non-publishing rehearsal](https://github.com/Vyachean/extstream/actions/runs/48479745481) |
 
-## Remaining limits
+## Accepted scope and remaining limits
 
-- [#51](https://github.com/Vyachean/extstream/issues/51): additional request/CLI failure and throughput evidence, not a claim that every source or shared anonymous quota is available.
-- [#67](https://github.com/Vyachean/extstream/issues/67): remaining real-desktop usability, persistent alert rendering and unusual lifecycle/failure acceptance.
-- [#70](https://github.com/Vyachean/extstream/issues/70): automatic end-to-end publication and formula integration on a future authorized release. The first 1.1.1 release required manual recovery; its repair and read-only rehearsal passed.
+- [#51](https://github.com/Vyachean/extstream/issues/51) is closed as completed. Its request and CLI failure evidence does not guarantee that every source or shared anonymous GitHub quota will always be available.
+- [#67](https://github.com/Vyachean/extstream/issues/67) is closed as completed. The accepted implementation is recorded in [PR #81](https://github.com/Vyachean/extstream/pull/81), with full CI [49633383584](https://github.com/Vyachean/extstream/actions/runs/49633383584) and native preparation [49633382657](https://github.com/Vyachean/extstream/actions/runs/49633382657). Acceptance evidence includes live GNOME Shell notification title/body, aggregate update names with UUID fallback, and deduplication. Persisted state recovery has deterministic unit-test evidence; separate live GNOME recovery and pixel assertions were not performed.
+- [#70](https://github.com/Vyachean/extstream/issues/70): uninterrupted one-dispatch publication and formula integration remain unverified. Version 1.1.2 published successfully, and its formula-only PR [#85](https://github.com/Vyachean/extstream/pull/85) passed exact-head CI and native preparation before automatic merge during recovery. The original run's interruption and complete recovery are documented in [releasing.md](releasing.md); recovery does not establish uninterrupted completion.
 
 Physical Bluefin mutation, ARM64 GNOME session behavior and actual power-loss durability are not certified. No independent security audit. Full review and exact-revision acceptance remain mandatory for subsequent changes.
