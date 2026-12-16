@@ -395,8 +395,7 @@ fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "  Recorded installation: none; source pin and provenance remain registered only."
                 );
-                if registry.pending_intent()?.is_none()
-                    && snapshot.pending_delivery(uuid).is_none()
+                if registry.pending_intent()?.is_none() && snapshot.pending_delivery(uuid).is_none()
                 {
                     match &observed {
                         Ok(gnome::InstalledStatus::Unmanaged) => println!(
@@ -410,7 +409,9 @@ fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     }
                 } else {
-                    println!("  Pending state exists; inspect extstream doctor {uuid} before any mutation.");
+                    println!(
+                        "  Pending state exists; inspect extstream doctor {uuid} before any mutation."
+                    );
                 }
             }
             Some(_) if source.has_verified_baseline() => {

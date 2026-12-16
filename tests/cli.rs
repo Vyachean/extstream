@@ -132,13 +132,103 @@ fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("https://github.com/example/sample"));
     assert!(text.contains("Accepted release: \"v1.2\""));
-    assert!(text.contains(
-        "Observed local files: unknown; inspect extstream doctor sample@example.org."
-    ));
+    assert!(
+        text.contains(
+            "Observed local files: unknown; inspect extstream doctor sample@example.org."
+        )
+    );
     assert!(text.contains(
         "Recorded installation: none; source pin and provenance remain registered only."
     ));
     assert_eq!(fs::read(registry_file).unwrap(), before);
+}
+
+#[test]
+fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-network-test-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let source: extstream::state::Source = serde_json::from_value(serde_json::json!({
+        "uuid": "listed@example.org",
+        "repository": {"repository_id": 1, "owner_id": 2, "url": "https://github.com/example/sample"},
+        "asset_name": "sample.zip",
+        "release_tag": "v1.2",
+        "accepted_asset": {"release_id": 3, "asset_id": 4, "digest": format!("sha256:{}", "00".repeat(32))}
+    }))
+    .unwrap();
+    extstream::state::Registry::new(root.join("state/extstream"))
+        .unwrap()
+        .add(source)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let (send, receive) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut request = [0; 2048];
+                    let size = stream.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..size]).into_owned();
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 502 Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    send.send(request).unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("proxy accept failed: {error}"),
+            }
+        }
+    });
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args(args)
+            .env("HTTPS_PROXY", &proxy)
+            .env("https_proxy", &proxy)
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_DATA_DIRS", root.join("system-data"))
+            .output()
+            .unwrap()
+    };
+
+    let list = run(&["list"]);
+    assert!(list.status.success(), "{list:?}");
+    assert!(receive.try_recv().is_err(), "list attempted proxy traffic");
+
+    let control = run(&["discover", "https://github.com/example/sample"]);
+    assert!(!control.status.success());
+    let connect = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(connect.starts_with("CONNECT api.github.com:443 "), "{connect:?}");
+    assert!(!connect.contains("GET /repos/"));
+    assert!(receive.try_recv().is_err(), "expected exactly one proxy attempt");
+    server.join().unwrap();
 }
 
 #[test]

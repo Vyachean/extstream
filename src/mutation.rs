@@ -571,7 +571,9 @@ fn install_requested(
                     if gnome::graphical_major()? != major
                         || gnome::adoption_snapshot(uuid)? != identity
                     {
-                        return Err("GNOME session or installed snapshot changed; review again".into());
+                        return Err(
+                            "GNOME session or installed snapshot changed; review again".into()
+                        );
                     }
                     if registry.pending_delivery(uuid)?.is_some()
                         || registry.pending_intent()?.is_some()
@@ -797,8 +799,7 @@ fn install_requested(
                 }
                 // Consent is followed by a fresh local/host check here; publish_verified
                 // repeats pin and authorization checks immediately before queueing.
-                if gnome::graphical_major()? != major
-                    || gnome::adoption_snapshot(uuid)? != identity
+                if gnome::graphical_major()? != major || gnome::adoption_snapshot(uuid)? != identity
                 {
                     return Err(
                         "GNOME session or installed snapshot changed after consent; review again"

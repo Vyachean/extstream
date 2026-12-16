@@ -564,6 +564,7 @@ pub(super) fn update_sources_from(
     from: Option<&OsStr>,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let single_uuid = uuid.is_some();
     // Reject malformed continuation input before opening or creating state.
     let from: Option<ExtensionUuid> = from
         .map(|value| parse(value).ok_or("Invalid update continuation UUID"))
@@ -597,54 +598,90 @@ pub(super) fn update_sources_from(
         }
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
-    let mut failed = 0;
     let mut checker = github::Checker::manual_updates(sources.len());
-    for (index, source) in sources.iter().enumerate() {
-        if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
+    let outcome = run_update_batch(
+        &sources,
+        |source| update_one(&registry, source, major, dry_run, &mut checker),
+        |source, error| {
             eprintln!("Update failed for {}: {error}", source.uuid);
             if let Some(cause) = error.downcast_ref::<github::DiscoveryError>() {
                 super::report_retry_deadline(cause);
             }
             report_update_outcome(&registry, source);
-            failed += 1;
-            if error
+        },
+        |error| {
+            error
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
-            {
-                eprintln!(
-                    "Attempted: {}; failed: {failed}; not attempted: {}. Earlier successful operations are not rolled back.",
-                    index + 1,
-                    sources.len() - index - 1
-                );
-                if failed > 1 {
-                    eprintln!(
-                        "Earlier failed sources need separate review; this continuation starts at the current failure."
-                    );
-                }
-                if uuid.is_none() {
-                    eprintln!(
-                        "After the quota or service limit resets, continue with: extstream update --from {}{}",
-                        source.uuid,
-                        if dry_run { " --dry-run" } else { "" }
-                    );
-                } else {
-                    eprintln!(
-                        "Retry only this source after the limit resets: extstream update {}{}",
-                        source.uuid,
-                        if dry_run { " --dry-run" } else { "" }
-                    );
-                }
-                return Err("Update stopped; inspect the reported cause before retrying".into());
-            }
+        },
+    );
+    if outcome.stopped {
+        eprintln!(
+            "Attempted: {}; failed: {}; not attempted: {}. Earlier successful operations are not rolled back.",
+            outcome.attempted,
+            outcome.failed,
+            sources.len() - outcome.attempted
+        );
+        if outcome.failed > 1 {
+            eprintln!(
+                "Earlier failed sources need separate review; this continuation starts at the current failure."
+            );
         }
+        let failed_uuid = outcome.stopped_uuid.expect("stopping failure has a UUID");
+        if single_uuid {
+            eprintln!(
+                "Retry only this source after the limit resets: extstream update {failed_uuid}{}",
+                if dry_run { " --dry-run" } else { "" }
+            );
+        } else {
+            eprintln!(
+                "After the quota or service limit resets, continue with: extstream update --from {failed_uuid}{}",
+                if dry_run { " --dry-run" } else { "" }
+            );
+        }
+        return Err("Update stopped; inspect the reported cause before retrying".into());
     }
-    if failed != 0 {
+    if outcome.failed != 0 {
         eprintln!(
             "Review each listed failed source separately; successful earlier deliveries remain recorded."
         );
         return Err("Some updates could not be delivered; inspect the reported errors".into());
     }
     Ok(())
+}
+
+struct UpdateBatchOutcome {
+    attempted: usize,
+    failed: usize,
+    stopped: bool,
+    stopped_uuid: Option<ExtensionUuid>,
+}
+
+fn run_update_batch<E>(
+    sources: &[Source],
+    mut update: impl FnMut(&Source) -> Result<(), E>,
+    mut failed: impl FnMut(&Source, &E),
+    stops_batch: impl Fn(&E) -> bool,
+) -> UpdateBatchOutcome {
+    let mut outcome = UpdateBatchOutcome {
+        attempted: 0,
+        failed: 0,
+        stopped: false,
+        stopped_uuid: None,
+    };
+    for source in sources {
+        outcome.attempted += 1;
+        if let Err(error) = update(source) {
+            outcome.failed += 1;
+            failed(source, &error);
+            if stops_batch(&error) {
+                outcome.stopped = true;
+                outcome.stopped_uuid = Some(source.uuid.clone());
+                break;
+            }
+        }
+    }
+    outcome
 }
 
 // Re-observe durable records, without reconciling or claiming a package
@@ -679,6 +716,17 @@ fn report_update_outcome(registry: &Registry, source: &Source) {
 mod guidance_tests {
     use super::*;
 
+    fn source(uuid: &str) -> Source {
+        serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "repository": {"repository_id": 1, "owner_id": 2, "url": "https://github.com/example/repo"},
+            "asset_name": "repo.zip",
+            "release_tag": "v1",
+            "accepted_asset": {"release_id": 3, "asset_id": 4, "digest": format!("sha256:{}", "00".repeat(32))}
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn registered_only_guidance_describes_local_adoption_and_shared_urls() {
         let uuid: ExtensionUuid = "sample@example.org".parse().unwrap();
@@ -687,5 +735,76 @@ mod guidance_tests {
         assert!(unique.contains("does not grant automatic update permission"));
         let shared = registered_only_guidance(&uuid, true).join("\n");
         assert!(shared.contains("install UUID selects this exact registered pin"));
+    }
+
+    #[test]
+    fn mixed_batch_stop_preserves_prior_result_and_exact_uuid_retry_skips_suffix() {
+        let sources = [
+            source("a@example.org"),
+            source("b@example.org"),
+            source("c@example.org"),
+        ];
+        let path = std::env::temp_dir().join(format!(
+            "extstream-mixed-batch-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut attempts = Vec::new();
+        let stopped = run_update_batch(
+            &sources,
+            |item| {
+                attempts.push(item.uuid.clone());
+                if item.uuid.as_str() == "a@example.org" {
+                    std::fs::write(&path, "a delivery recorded").unwrap();
+                    Ok(())
+                } else {
+                    Err(github::DiscoveryError::RateLimited { retry_at: Some(1234) })
+                }
+            },
+            |_, _| {},
+            |error| error.stops_batch(),
+        );
+        assert!(stopped.stopped);
+        assert_eq!(stopped.attempted, 2);
+        assert_eq!(stopped.failed, 1);
+        assert_eq!(
+            stopped.stopped_uuid.as_ref().unwrap().as_str(),
+            "b@example.org"
+        );
+        assert_eq!(
+            attempts
+                .iter()
+                .map(ExtensionUuid::as_str)
+                .collect::<Vec<_>>(),
+            ["a@example.org", "b@example.org"]
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a delivery recorded");
+
+        let selected = sources
+            .iter()
+            .filter(|item| item.uuid.as_str() == "b@example.org")
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut retries = Vec::new();
+        let retry = run_update_batch(
+            &selected,
+            |item| {
+                retries.push(item.uuid.clone());
+                Ok::<_, github::DiscoveryError>(())
+            },
+            |_, _| {},
+            github::DiscoveryError::stops_batch,
+        );
+        assert!(!retry.stopped);
+        assert_eq!(
+            retries
+                .iter()
+                .map(ExtensionUuid::as_str)
+                .collect::<Vec<_>>(),
+            ["b@example.org"]
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a delivery recorded");
+        std::fs::remove_file(path).unwrap();
     }
 }
