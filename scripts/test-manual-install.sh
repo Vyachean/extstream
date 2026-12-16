@@ -27,6 +27,15 @@ case "$name" in
  *) [[ ${DOWNLOAD_MODE:-ok} != missing ]] || exit 22; cp "$FIXTURE_DIR/$name" "$out";;
 esac
 MOCKCURL
+cat >"$root/bin/install" <<'MOCKINSTALL'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${FAIL_STAGING_COPY:-no} == yes && "${*: -1}" == */.extstream.* ]]; then
+  echo 'simulated staging copy failure' >&2
+  exit 1
+fi
+exec /usr/bin/install "$@"
+MOCKINSTALL
 cat >"$root/bin/uname" <<'MOCKUNAME'
 #!/usr/bin/env bash
 if [[ ${1:-} == -m ]]; then echo "${FAKE_ARCH:-$(/usr/bin/uname -m)}"; else exec /usr/bin/uname "$@"; fi
@@ -35,7 +44,7 @@ cat >"$root/bin/id" <<'MOCKID'
 #!/usr/bin/env bash
 if [[ ${1:-} == -u ]]; then echo "${FAKE_UID:-1000}"; else exec /usr/bin/id "$@"; fi
 MOCKID
-chmod +x "$root/bin/curl" "$root/bin/uname" "$root/bin/id"
+chmod +x "$root/bin/curl" "$root/bin/install" "$root/bin/uname" "$root/bin/id"
 python3 - "$root" <<'PYEXTRACT'
 import pathlib,re,sys
 text=pathlib.Path("README.md").read_text(); match=re.search(r"```bash\n(.*?)\n```",text,re.S)
@@ -48,7 +57,7 @@ run_installer(){
  local fixture="$root/fixtures/extstream-$version-linux-$arch.tar.gz"
  if [[ $bad == yes ]]; then cp "$fixture" "$root/fixtures/original.tar.gz"; printf corrupt >>"$fixture"; fi
  local status=0
- env HOME="${TEST_HOME:-$root/home}" PATH="$root/bin:/usr/bin:/bin" FIXTURE_DIR="$root/fixtures" CURL_MARKER="$root/curl-called" FAKE_UID=1000 FAKE_ARCH="$arch" FIXTURE_VERSION="$version" bash <(sed -e "s/^    version=.*/    version=$version/" -e "s/^    operation=.*/    operation=$operation/" -e 's/^    recovery_confirmed=.*/    recovery_confirmed=yes/' "$root/installer.sh") || status=$?
+ env HOME="${TEST_HOME:-$root/home}" PATH="$root/bin:/usr/bin:/bin" FIXTURE_DIR="$root/fixtures" CURL_MARKER="$root/curl-called" FAKE_UID=1000 FAKE_ARCH="$arch" FIXTURE_VERSION="$version" FAIL_STAGING_COPY="${FAIL_STAGING_COPY:-no}" bash <(sed -e "s/^    version=.*/    version=$version/" -e "s/^    operation=.*/    operation=$operation/" -e 's/^    recovery_confirmed=.*/    recovery_confirmed=yes/' "$root/installer.sh") || status=$?
  if [[ $bad == yes ]]; then mv "$root/fixtures/original.tar.gz" "$fixture"; fi
  return "$status"
 }
@@ -70,10 +79,19 @@ r=pathlib.Path(sys.argv[1])
 with tarfile.open(r/'fixtures/extstream-1.1.3-linux-aarch64.tar.gz') as t: (r/'home/.local/share/extstream-package/LICENSE').write_bytes(t.extractfile('LICENSE').read())
 PYNOTICE
 run_installer 1.1.3 install no aarch64; test -x "$dest"; test -f "$notices/README.md"
+# A failed first-install staging copy leaves notices recoverable and no partial executable.
+rm -f "$dest"; rm -rf "$notices"; mkdir -p "$notices"; printf 'keep unknown\n' >"$notices/unknown.txt"
+printf 'preserve state\n' >"$root/home/state.json"
+if FAIL_STAGING_COPY=yes run_installer 1.1.3 install no aarch64; then echo 'staging failure unexpectedly succeeded' >&2; exit 1; fi
+test ! -e "$dest"; grep -Fx 'keep unknown' "$notices/unknown.txt"; grep -F 'preserve state' "$root/home/state.json"
+run_installer 1.1.3 install no aarch64
+test "$($dest)" = 'extstream 1.1.3'; grep -Fx 'keep unknown' "$notices/unknown.txt"; test -f "$notices/README.md"
 rm -f "$root/curl-called"; expect_failure existing run_installer 1.1.3 install no aarch64; test ! -e "$root/curl-called"
 # Require explicit recovery acknowledgement before upgrade network access.
-sed 's/^    recovery_confirmed=.*/    recovery_confirmed=no/' "$root/installer.sh" >"$root/unconfirmed.sh"
-if env HOME="$root/home" PATH="$root/bin:/usr/bin:/bin" FIXTURE_DIR="$root/fixtures" CURL_MARKER="$root/curl-called" FAKE_UID=1000 bash "$root/unconfirmed.sh"; then exit 1; fi
+sed -e 's/^    operation=.*/    operation=upgrade/' -e 's/^    recovery_confirmed=.*/    recovery_confirmed=no/' "$root/installer.sh" >"$root/unconfirmed.sh"
+rm -f "$root/curl-called"
+if env HOME="$root/home" PATH="$root/bin:/usr/bin:/bin" FIXTURE_DIR="$root/fixtures" CURL_MARKER="$root/curl-called" FAKE_UID=1000 bash "$root/unconfirmed.sh" 2>"$root/unconfirmed.err"; then exit 1; fi
+grep -F 'Stop Extstream work and its timer/service, resolve pending recovery' "$root/unconfirmed.err"
 test ! -e "$root/curl-called"
 printf 'preserve state\n' >"$root/home/state.json"; printf 'unrelated staging file\n' >"$dest.new"
 run_installer 1.1.4 upgrade no aarch64; test "$("$dest")" = 'extstream 1.1.4'; grep -Fx 'unrelated staging file' "$dest.new"

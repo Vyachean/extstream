@@ -77,15 +77,11 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This proc
     install -d -m 0755 "$HOME/.local/bin" "$package_dir"
     install -m 0644 "$work/"{LICENSE,THIRD-PARTY-LICENSES.txt,BUILD-INFO.txt,README.md} \
         "$package_dir/"
-    if [ "$operation" = install ]; then
-        install -m 0755 "$work/extstream" "$dest"
-    else
-        staged=$(mktemp "$HOME/.local/bin/.extstream.XXXXXX")
-        trap 'rm -rf -- "$work"; if [ -n "${staged:-}" ]; then rm -f -- "$staged"; fi' EXIT
-        install -m 0755 "$work/extstream" "$staged"
-        mv -fT "$staged" "$dest"
-        staged=
-    fi
+    staged=$(mktemp "$HOME/.local/bin/.extstream.XXXXXX")
+    trap 'rm -rf -- "$work"; if [ -n "${staged:-}" ]; then rm -f -- "$staged"; fi' EXIT
+    install -m 0755 "$work/extstream" "$staged"
+    mv -fT "$staged" "$dest"
+    staged=
     "$dest" --version
 )
 ```
