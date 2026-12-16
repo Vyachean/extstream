@@ -381,33 +381,52 @@ fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
         println!("{label}");
         println!("  Source: {}", source.repository.url);
         println!("  Accepted release: {:?}", source.release_tag);
+        let observed = gnome::ExtensionPaths::resolve(uuid)
+            .and_then(|paths| paths.installation_layout(uuid))
+            .and_then(|layout| {
+                gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())
+            });
+        match &observed {
+            Ok(status) => println!("  Observed local files: {status}."),
+            Err(_) => println!("  Observed local files: unknown; inspect extstream doctor {uuid}."),
+        }
         match &source.installed {
             None => {
-                let local = gnome::ExtensionPaths::resolve(uuid)
-                    .and_then(|paths| paths.installation_layout(uuid))
-                    .and_then(|layout| gnome::installed_status(&layout.destination, uuid, None));
-                match local {
-                    Ok(gnome::InstalledStatus::Unmanaged) => println!(
-                        "  Installed locally, not yet managed; keep/adopt with: extstream install {uuid}"
-                    ),
-                    Ok(gnome::InstalledStatus::Absent) => {
-                        println!("  Not installed; install with: extstream install {uuid}")
+                println!(
+                    "  Recorded installation: none; source pin and provenance remain registered only."
+                );
+                if registry.pending_intent()?.is_none()
+                    && snapshot.pending_delivery(uuid).is_none()
+                {
+                    match &observed {
+                        Ok(gnome::InstalledStatus::Unmanaged) => println!(
+                            "  Local files are unmanaged; review with: extstream install {uuid}"
+                        ),
+                        Ok(gnome::InstalledStatus::Absent) => println!(
+                            "  No local files observed; install with: extstream install {uuid}"
+                        ),
+                        _ => println!(
+                            "  No install action suggested while local ownership is unresolved; inspect extstream doctor {uuid}."
+                        ),
                     }
-                    Ok(status) => {
-                        println!("  Local status: {status}; inspect extstream doctor {uuid}.")
-                    }
-                    Err(_) => println!("  Local status unknown; inspect extstream doctor {uuid}."),
+                } else {
+                    println!("  Pending state exists; inspect extstream doctor {uuid} before any mutation.");
                 }
             }
             Some(_) if source.has_verified_baseline() => {
-                println!("  Installed: recorded at accepted release.");
+                println!(
+                    "  Recorded installation: verified release identity at accepted pin; local provenance is recorded, subject to observed status above."
+                );
             }
             Some(installed) if installed.asset.is_none() => {
-                println!("  Installed: adopted local files; release provenance unverified");
+                println!(
+                    "  Recorded installation: adopted fingerprint {}; release provenance unverified.",
+                    installed.fingerprint
+                );
             }
             Some(_) => {
                 println!(
-                    "  Recorded installed release differs from accepted release; inspect doctor."
+                    "  Recorded installation: verified identity differs from accepted release; inspect doctor."
                 );
             }
         }

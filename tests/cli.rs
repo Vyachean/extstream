@@ -133,7 +133,10 @@ fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
     assert!(text.contains("https://github.com/example/sample"));
     assert!(text.contains("Accepted release: \"v1.2\""));
     assert!(text.contains(
-        "Local status unknown; inspect extstream doctor sample@example.org."
+        "Observed local files: unknown; inspect extstream doctor sample@example.org."
+    ));
+    assert!(text.contains(
+        "Recorded installation: none; source pin and provenance remain registered only."
     ));
     assert_eq!(fs::read(registry_file).unwrap(), before);
 }

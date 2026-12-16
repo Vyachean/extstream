@@ -586,6 +586,10 @@ fn install_requested(
                     println!(
                         "Existing files adopted; release provenance remains unverified. No files/settings changed; automatic updates remain disabled."
                     );
+                    println!(
+                        "Next: extstream update {uuid} --dry-run, then extstream update {uuid} to approve a verified release."
+                    );
+                    println!("Scheduling unchanged; no timer was enabled.");
                     return Ok(());
                 }
                 "r" => replace_after_verification = true,
@@ -769,6 +773,39 @@ fn install_requested(
                 return Err("GNOME session or installed snapshot changed; review again".into());
             }
             registry.recheck_tracking_directory()?;
+            if replace {
+                println!(
+                    "This queues a verified package for GNOME to ingest at a later Shell startup. GNOME ingestion is not transactional and creates no rollback backup; the local snapshot will be replaced, and Extstream cannot restore it after ingestion."
+                );
+                println!(
+                    "Target: {} {:?}; source: {}",
+                    uuid, verified.release_tag, source.repository.url
+                );
+                println!(
+                    "Current local snapshot: {}; its release provenance remains unverified.",
+                    identity.fingerprint
+                );
+                if !prompt(
+                    "Adopt this local snapshot and deliver the verified replacement? [y/N] ",
+                )?
+                .eq_ignore_ascii_case("y")
+                {
+                    println!(
+                        "Cancelled; registry, update queue, installed files and settings are unchanged."
+                    );
+                    return Ok(());
+                }
+                // Consent is followed by a fresh local/host check here; publish_verified
+                // repeats pin and authorization checks immediately before queueing.
+                if gnome::graphical_major()? != major
+                    || gnome::adoption_snapshot(uuid)? != identity
+                {
+                    return Err(
+                        "GNOME session or installed snapshot changed after consent; review again"
+                            .into(),
+                    );
+                }
+            }
             if current.is_some() {
                 registry.adopt(source, identity.clone())?;
             } else {

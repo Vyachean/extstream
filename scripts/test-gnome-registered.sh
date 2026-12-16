@@ -838,7 +838,7 @@ PY
     grep -F 'Automatic delivery is blocked' "$HOME/native-adoption-guidance.log"
     grep -F 'Scheduling unchanged' "$HOME/native-adoption-guidance.log"
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
-    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    "$HOME/extstream" list | grep -F 'Recorded installation: adopted fingerprint'
     sha256sum "$registry" > "$HOME/native-adoption-mode.sha256"
     if live_extstream mode "$local_update" auto </dev/null > "$HOME/native-adoption-mode.log" 2>&1; then
         echo "Unexpected automatic permission for an unverified baseline"
@@ -922,7 +922,7 @@ PY
     # These host path and status assertions run in the real GNOME fixture,
     # unlike the host-independent CLI fixture which must report unknown.
     test ! -e "$installed"
-    "$HOME/extstream" list | grep -F "Not installed; install with: extstream install $local_update"
+    "$HOME/extstream" list | grep -F "No local files observed; install with: extstream install $local_update"
     cp "$registry" "$HOME/native-guided-adoption-source.json"
     python3 - "$registry" <<'PY'
 import copy, json, sys
@@ -939,7 +939,7 @@ PY
     mkdir -m 0755 "$installed"
     printf '{"uuid":"%s","name":"Local adoption fixture","description":"CI only","shell-version":["51"],"version":1}\n' "$local_update" > "$installed/metadata.json"
     printf '// disposable local adoption fixture\n' > "$installed/extension.js"
-    "$HOME/extstream" list | grep -F "Installed locally, not yet managed; keep/adopt with: extstream install $local_update"
+    "$HOME/extstream" list | grep -F "Local files are unmanaged; review with: extstream install $local_update"
     # Hold the registry lock after install UUID has read its selected source,
     # change that pin, and verify the real CLI rechecks the selection before
     # prompting or reaching release discovery.
@@ -994,19 +994,65 @@ PY
     printf 'n\n' | "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption-cancel.log"
     grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-cancel.log"
     sha256sum -c "$HOME/native-guided-adoption-before.sha256"
+    # Capture state before the successful consent and compare both state and
+    # all shared-URL sibling registrations afterward.
+    sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before-success.sha256"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-adoption-enabled-before.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-adoption-disabled-before.txt"
+    cp "$registry" "$HOME/native-guided-adoption-before-success.json"
     printf 'y\n' | "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption.log"
     grep -F 'Existing files adopted; release provenance remains unverified.' "$HOME/native-guided-adoption.log"
     grep -F 'Scheduling unchanged; no timer was enabled.' "$HOME/native-guided-adoption.log"
     grep -F "Next: extstream update $local_update --dry-run" "$HOME/native-guided-adoption.log"
-    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
-    sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-files.sha256"
-    sha256sum -c "$HOME/native-guided-adoption-files.sha256"
+    "$HOME/extstream" list | grep -F 'Recorded installation: adopted fingerprint'
+    "$HOME/extstream" list | grep -F 'Observed local files: matches recorded local fingerprint.'
+    cp "$installed/extension.js" "$HOME/native-guided-adoption-extension.js"
+    printf '// changed after recorded adoption\n' >> "$installed/extension.js"
+    "$HOME/extstream" list | grep -F 'Observed local files: conflict: installed files changed.'
+    mv "$HOME/native-guided-adoption-extension.js" "$installed/extension.js"
+    mv "$installed" "$HOME/native-guided-adoption-managed-tree"
+    "$HOME/extstream" list | grep -F 'Observed local files: conflict: recorded installation missing.'
+    mv "$HOME/native-guided-adoption-managed-tree" "$installed"
+    sha256sum -c "$HOME/native-guided-adoption-before-success.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-enabled-before.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-disabled-before.txt" -
+    python3 - "$HOME/native-guided-adoption-before-success.json" "$registry" "$local_update" <<'PY'
+import json, sys
+before, after = (json.load(open(p)) for p in sys.argv[:2])
+uuid = sys.argv[3]
+old, new = (next(x for x in state["sources"] if x["uuid"] == uuid) for state in (before, after))
+assert new["installed"]["asset"] is None
+assert {k: v for k, v in new.items() if k != "installed"} == {k: v for k, v in old.items() if k != "installed"}
+assert len(after["sources"]) == len(before["sources"])
+for sibling in (x for x in before["sources"] if x["uuid"] != uuid):
+    assert sibling in after["sources"]
+assert before.get("automatic", []) == after.get("automatic", [])
+PY
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     cp "$HOME/native-guided-adoption-source.json" "$registry"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-replacement-cancel.sha256"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-replacement-cancel-enabled.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-replacement-cancel-disabled.txt"
+    printf 'r\nn\n' | live_extstream install "$local_update" > "$HOME/native-guided-replacement-cancel.log"
+    grep -F 'Adopt this local snapshot and deliver the verified replacement? [y/N]' "$HOME/native-guided-replacement-cancel.log"
+    grep -F 'Cancelled; registry, update queue, installed files and settings are unchanged.' "$HOME/native-guided-replacement-cancel.log"
+    sha256sum -c "$HOME/native-guided-replacement-cancel.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-replacement-cancel-enabled.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-replacement-cancel-disabled.txt" -
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    if printf 'r\n' | live_extstream install "$local_update" > "$HOME/native-guided-replacement-eof.log" 2>&1; then
+        echo "Unexpected replacement consent after EOF"
+        exit 1
+    fi
+    grep -F 'Adopt this local snapshot and deliver the verified replacement? [y/N]' "$HOME/native-guided-replacement-eof.log"
+    sha256sum -c "$HOME/native-guided-replacement-cancel.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-replacement-cancel-enabled.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-replacement-cancel-disabled.txt" -
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     # The registered UUID path offers replacement once, then requires a
     # separate informed confirmation after fresh pin/package verification.
     printf 'r\ny\n' | live_extstream install "$local_update" > "$HOME/native-guided-replacement.log"
-    grep -F 'Deliver this verified update? [y/N]' "$HOME/native-guided-replacement.log"
+    grep -F 'Adopt this local snapshot and deliver the verified replacement? [y/N]' "$HOME/native-guided-replacement.log"
     grep -F 'verified and queued for GNOME' "$HOME/native-guided-replacement.log"
     test -d "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     python3 - "$registry" <<'PY'
@@ -1241,7 +1287,7 @@ PY
     "$HOME/extstream" list > "$HOME/cancelled-adoption.txt"
     cmp "$HOME/before-adoption.txt" "$HOME/cancelled-adoption.txt"
     printf 'y\n' | live_extstream adopt "$local_update"
-    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    "$HOME/extstream" list | grep -F 'Recorded installation: adopted fingerprint'
     "$HOME/extstream" doctor "$local_update" > "$HOME/adoption-doctor.txt" 2>&1 || true
     cat "$HOME/adoption-doctor.txt"
     grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/adoption-doctor.txt"
