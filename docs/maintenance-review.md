@@ -1,6 +1,6 @@
 # Maintenance review: integration, CLI and request budget (#49–51)
 
-**Current status:** this is a chronological implementation/review record, not the active backlog. PRs #69, #71 and #72 were merged after exact-head full CI and native preparation. Versions 1.1.1 and 1.1.2 are published; see the [current review index](review.md), [compatibility](compatibility.md) and [performance](performance.md). Statements about pending acceptance or future work below describe their original review stage. Issues #51 and #67 are closed; consult the [current issue tracker](https://github.com/Vyachean/extstream/issues?q=is%3Aissue+is%3Aopen) for active work.
+**Current status:** this is a chronological implementation/review record, not the active backlog. PRs #69, #71 and #72 were merged after exact-head full CI and native preparation. For published versions, consult [GitHub Releases](https://github.com/Vyachean/extstream/releases); see the [current review index](review.md), [compatibility](compatibility.md) and [performance](performance.md). Statements about pending acceptance or future work below describe their original review stage. Issues #51 and #67 are closed; consult the [current issue tracker](https://github.com/Vyachean/extstream/issues?q=is%3Aissue+is%3Aopen) for active work.
 
 ## Setup migration
 
