@@ -880,9 +880,7 @@ mod tests {
             Some(system_alias.as_os_str()),
         )
         .unwrap();
-        let installed_path = data
-            .join("gnome-shell/extensions")
-            .join(uuid.as_str());
+        let installed_path = data.join("gnome-shell/extensions").join(uuid.as_str());
         fs::create_dir_all(&installed_path).unwrap();
         fs::write(
             installed_path.join("metadata.json"),
@@ -914,7 +912,10 @@ mod tests {
             .join("gnome-shell/extension-updates")
             .join(source.uuid.as_str());
         fs::create_dir_all(&pending).unwrap();
-        assert_eq!(extension_name_at(&source, &paths).as_deref(), Some("Safe Name"));
+        assert_eq!(
+            extension_name_at(&source, &paths).as_deref(),
+            Some("Safe Name")
+        );
 
         fs::remove_dir(&pending).unwrap();
         let metadata = installed_path.join("metadata.json");
@@ -929,7 +930,10 @@ mod tests {
         assert_eq!(extension_name_at(&source, &paths), None);
         fs::write(
             &metadata,
-            format!(r#"{{"uuid":"{}","name":"Safe Name","shell-version":["51"]}}"#, source.uuid),
+            format!(
+                r#"{{"uuid":"{}","name":"Safe Name","shell-version":["51"]}}"#,
+                source.uuid
+            ),
         )
         .unwrap();
 
@@ -943,7 +947,10 @@ mod tests {
         fs::remove_file(&metadata).unwrap();
         fs::write(
             &metadata,
-            format!(r#"{{"uuid":"{}","name":"Safe Name","shell-version":["51"]}}"#, source.uuid),
+            format!(
+                r#"{{"uuid":"{}","name":"Safe Name","shell-version":["51"]}}"#,
+                source.uuid
+            ),
         )
         .unwrap();
 

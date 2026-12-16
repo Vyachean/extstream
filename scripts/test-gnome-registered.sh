@@ -220,20 +220,23 @@ export default class Fixture extends Extension {
         // The notification can be present even when banners are suppressed.
         const tray = Main.messageTray;
         const sources = tray.getSources();
-        const source = sources.find(s => s._appId === 'io.github.Vyachean.Extstream');
         this._observeHealthNotifications();
         if (this._operation === 'candidate-summary') {
-            const notice = source?.notifications.find(n => n.title === 'Extension release candidates');
-            if (notice) {
+            const summarySource = sources.find(s =>
+                (s.notifications ?? []).some(n => n.title === 'Extension release candidates'));
+            const notice = summarySource?.notifications.find(
+                n => n.title === 'Extension release candidates');
+            if (notice && summarySource) {
                 GLib.file_set_contents(result, JSON.stringify({
                     title: notice.title,
                     body: notice.body ?? '',
-                    shell_source: source.title ?? source._appId ?? 'Shell notification source',
+                    shell_source: summarySource.title ?? summarySource._appId ?? 'Shell notification source',
                 }) + '\n');
                 this._operation = null;
             }
             return;
         }
+        const source = sources.find(s => s._appId === 'io.github.Vyachean.Extstream');
         if (this._operation === 'uncertain-result') {
             const notice = source?.notifications.find(n => n.id === 'delivery-result');
             if (notice && GLib.file_test(permit, GLib.FileTest.EXISTS)) {
@@ -812,29 +815,6 @@ PY
     systemctl --user is-active extstream-check.timer
 
     source "$HOME/gnome-scenario-setup.sh"
-    preview_state="$HOME/registered-preview-state"
-    mkdir -m 0700 "$preview_state" "$preview_state/extstream"
-    python3 - "$XDG_STATE_HOME/extstream/state.json" "$preview_state/extstream/state.json" <<'PY'
-import json, pathlib, sys
-source_data = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert len(source_data["sources"]) == 1
-source = source_data["sources"][0]
-source["installed"] = None
-source["previous"] = None
-pathlib.Path(sys.argv[2]).write_text(json.dumps({"version": 1, "sources": [source]}))
-PY
-    cp "$preview_state/extstream/state.json" "$preview_state/before.json"
-    preview_log="$HOME/registered-preview.log"
-    env -u EXTSTREAM_GITHUB_TOKEN XDG_STATE_HOME="$preview_state" \
-        HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
-        ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
-        NO_PROXY= no_proxy= \
-        "$HOME/extstream" update "$local_update" --dry-run > "$preview_log"
-    grep -F "Review the source with: extstream install https://github.com/vyachean/gnome-extension-transcode-searchapp --dry-run" "$preview_log"
-    grep -F 'This checks the exact registered pin without installing files or choosing the latest release.' "$preview_log"
-    grep -F 'After reviewing the preview, retry that same pin with: extstream install https://github.com/vyachean/gnome-extension-transcode-searchapp' "$preview_log"
-    cmp "$preview_state/before.json" "$preview_state/extstream/state.json"
-    rm -rf "$preview_state" "$preview_log"
     source "$HOME/gnome-scenario-delivery.sh"
     echo "Production update setup and on-demand action handler registration passed"
     "$HOME/extstream" mode "$local_update" auto <<< n
@@ -937,6 +917,21 @@ PY
     # without using latest or granting unattended permission.
     printf 'y\n' | live_extstream add "$url" 51
     sha256sum "$registry" > "$HOME/native-registered-only.sha256"
+    preview_log="$HOME/registered-preview.log"
+    env -u EXTSTREAM_GITHUB_TOKEN \
+        HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
+        ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
+        NO_PROXY= no_proxy= \
+        "$HOME/extstream" update "$local_update" --dry-run > "$preview_log"
+    grep -F "Review the source with: extstream install $normalized_url --dry-run" "$preview_log"
+    grep -F 'This checks the exact registered pin without installing files or choosing the latest release.' "$preview_log"
+    grep -F "After reviewing the preview, retry that same pin with: extstream install $normalized_url" "$preview_log"
+    grep -F 'For offline installation of this UUID' "$preview_log"
+    grep -F "To adopt existing files, use \`extstream adopt $local_update\`" "$preview_log"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$installed"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    rm "$preview_log"
     offline_install() {
         env -u EXTSTREAM_GITHUB_TOKEN HTTPS_PROXY=http://127.0.0.1:1 \
             https_proxy=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 \

@@ -581,33 +581,6 @@ pub(super) fn update_sources(
         println!("No registered sources.");
         return Ok(());
     }
-    // Registered-only guidance is display-only: it needs neither a GNOME
-    // session nor network access. This also makes the suggested URL preview
-    // useful from a normal desktop session with no running Shell.
-    let mut registered_only = true;
-    for source in &sources {
-        if source.installed.is_some() || registry.pending_delivery(&source.uuid)?.is_some() {
-            registered_only = false;
-            break;
-        }
-    }
-    if registered_only {
-        for source in &sources {
-            let shared_url = all_sources
-                .iter()
-                .filter(|candidate| candidate.repository.url == source.repository.url)
-                .count()
-                > 1;
-            for line in registered_only_guidance(
-                &source.uuid,
-                &source.repository.url,
-                shared_url,
-            ) {
-                println!("{line}");
-            }
-        }
-        return Ok(());
-    }
     let major = gnome::graphical_major()?;
     if !dry_run {
         match registry.background() {
