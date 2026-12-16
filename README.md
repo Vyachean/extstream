@@ -18,17 +18,45 @@ For a manual installation, use the archive and manifest from the same [published
 
 ### Without Homebrew
 
-Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This first-install procedure downloads one explicitly selected stable release over HTTPS, verifies it before extraction, and installs to `$HOME/.local/bin/extstream`. If you already installed Extstream, follow the [upgrade instructions](docs/user-guide.md#9-upgrade-or-remove-extstream-itself) instead; this procedure refuses to overwrite an executable.
+Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This procedure downloads one explicitly selected published stable release over HTTPS, verifies it before extraction, and installs to `$HOME/.local/bin/extstream`. The pinned `version` marker below can be ahead of publication: choose an already published version on the [Releases page](https://github.com/Vyachean/extstream/releases) and set `version` to that exact release. Set `operation=upgrade` to replace an existing manual installation in place.
 
 ```bash
 (
     set -euo pipefail
+    if [ "$(id -u)" -eq 0 ]; then echo 'Do not install Extstream as root' >&2; exit 1; fi
+    operation=install # change to upgrade only for an existing manual installation
+    recovery_confirmed=no # set yes after completing the upgrade preparation steps below
     version=1.1.3
     case "$(uname -m)" in
         x86_64) arch=x86_64 ;;
         aarch64) arch=aarch64 ;;
         *) echo 'Unsupported architecture' >&2; exit 1 ;;
     esac
+    dest="$HOME/.local/bin/extstream"
+    package_dir="$HOME/.local/share/extstream-package"
+    case "$operation" in
+        install)
+            if [ -e "$dest" ] || [ -L "$dest" ]; then echo "$dest exists; inspect it and use operation=upgrade" >&2; exit 1; fi
+            for notice in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do
+                if [ -e "$package_dir/$notice" ] || [ -L "$package_dir/$notice" ]; then echo "$package_dir/$notice exists; inspect it before proceeding" >&2; exit 1; fi
+            done
+            if command -v extstream >/dev/null 2>&1; then echo 'An extstream command is already on PATH; inspect it first' >&2; exit 1; fi
+            ;;
+        upgrade)
+            if [ ! -f "$dest" ] || [ -L "$dest" ]; then echo "Expected a regular executable at $dest" >&2; exit 1; fi
+            for notice in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do
+                if [ ! -f "$package_dir/$notice" ] || [ -L "$package_dir/$notice" ]; then echo "Expected a regular notice at $package_dir/$notice" >&2; exit 1; fi
+            done
+            ;;
+        *) echo 'operation must be install or upgrade' >&2; exit 1 ;;
+    esac
+    # Resolve all upgrade hazards before creating a temporary download or using the network.
+    if [ "$operation" = upgrade ]; then
+        if [ "$recovery_confirmed" != yes ]; then
+            echo 'Stop Extstream work and its timer/service, resolve pending recovery, save a private registry backup or source export, then set recovery_confirmed=yes.' >&2
+            exit 1
+        fi
+    fi
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     base="https://github.com/Vyachean/extstream/releases/download/v$version"
@@ -36,37 +64,23 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This firs
     curl --fail --location --proto '=https' --tlsv1.2 "$base/$archive" -o "$work/$archive"
     curl --fail --location --proto '=https' --tlsv1.2 "$base/SHA256SUMS" -o "$work/SHA256SUMS"
     cd "$work"
-    matches=$(awk -v name="$archive" 'NF == 2 && ($2 == name || $2 == "*" name) {n++; line=$0} END {if (n == 1) print line; else exit 1}' "$work/SHA256SUMS") || {
-        echo "Expected exactly one SHA256SUMS entry for $archive" >&2
-        exit 1
-    }
+    matches=$(awk -v name="$archive" 'NF == 2 && ($2 == name || $2 == "*" name) {n++; line=$0} END {if (n == 1) print line; else exit 1}' "$work/SHA256SUMS") || { echo "Expected exactly one SHA256SUMS entry for $archive" >&2; exit 1; }
     printf '%s\n' "$matches" | sha256sum --check --strict
-    dest="$HOME/.local/bin/extstream"
-    if [ -e "$dest" ] || [ -L "$dest" ]; then
-        echo "$dest already exists; use the upgrade instructions instead" >&2
-        exit 1
-    fi
-    package_dir="$HOME/.local/share/extstream-package"
-    for notice in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do
-        if [ -e "$package_dir/$notice" ] || [ -L "$package_dir/$notice" ]; then
-            echo "$package_dir/$notice already exists; inspect it and use the upgrade instructions" >&2
-            exit 1
-        fi
-    done
-    if command -v extstream >/dev/null 2>&1; then
-        echo "An extstream command is already on PATH; inspect it and use the upgrade instructions" >&2
-        exit 1
-    fi
     tar -xzf "$work/$archive" -C "$work" -- extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md
     install -d -m 0755 "$HOME/.local/bin" "$package_dir"
     install -m 0644 "$work/"{LICENSE,THIRD-PARTY-LICENSES.txt,BUILD-INFO.txt,README.md} \
         "$package_dir/"
-    install -m 0755 "$work/extstream" "$dest"
+    if [ "$operation" = install ]; then
+        install -m 0755 "$work/extstream" "$dest"
+    else
+        install -m 0755 "$work/extstream" "$dest.new"
+        mv -fT "$dest.new" "$dest"
+    fi
     "$dest" --version
 )
 ```
 
-The command prints the installed version. If it cannot find the executable afterward, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's login configuration and start a new login shell. Then run `extstream --version` and continue with [Quick start](#quick-start). Keep the same executable path when upgrading. The manifest verifies integrity against the publisher's release; it does not independently authenticate the publisher. This procedure does not enable scheduling. Do not run as root.
+The command prints the installed version. If it cannot find the executable afterward, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's login configuration and start a new login shell. Then run `extstream --version` and continue with [Quick start](#quick-start). For `operation=upgrade`, first stop other Extstream processes and any enabled timer/service, resolve pending recovery using the current executable, and save a private registry backup or source export. Set `recovery_confirmed=yes` only after completing those steps. The procedure verifies the archive before extraction, refreshes notices, and atomically replaces the executable at the same path; a checksum failure leaves the old executable, notices and state unchanged. The manifest verifies integrity against the publisher's release; it does not independently authenticate the publisher. The procedure does not enable scheduling. Do not run as root.
 
 For a browser-only or offline transfer, download `extstream-$version-linux-ARCH.tar.gz` and `SHA256SUMS` from the same exact [published release](https://github.com/Vyachean/extstream/releases) into a new private directory, where `ARCH` is `x86_64` or `aarch64` and the tag is `v` followed by the `version` shown above. In the procedure above, replace the two `curl` lines with `cp ./"$archive" "$work/$archive"` and `cp ./SHA256SUMS "$work/SHA256SUMS"`. Keep the exact-entry check and `sha256sum --check --strict`; do not extract until verification succeeds. This works without network access in the installation shell. The [user guide](docs/user-guide.md#9-upgrade-or-remove-extstream-itself) covers upgrades at the same path.
 
