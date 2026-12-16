@@ -61,6 +61,35 @@ Homebrew 6 trusts the fully qualified formula on install; explicit scoped trust 
 
 References: [Homebrew taps](https://docs.brew.sh/Taps), [tap trust](https://docs.brew.sh/Tap-Trust), [formula cookbook](https://docs.brew.sh/Formula-Cookbook), [GitHub runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), [cargo-about](https://embarkstudios.github.io/cargo-about/cli/generate/index.html).
 
+### Manual recovery for the v1.1.3 draft
+
+The v1.1.3 draft is an interrupted publication. Do not rerun release creation, create another tag, delete or replace the existing tag, upload assets again, or modify main. The manager-observed draft is release ID `484564257`, tag `v1.1.3`, `draft=true`, `prerelease=false`, with source `ac78f06234ee7b468c72246b0d824eeb136eab21`; main and the tag were reported at that same source. Its uploaded files were independently compared with retained release-preview artifact `16981704640` from native run `49766536606` on that source. Before any publication, repeat the checks below against that exact artifact and recheck the live release, main and tag.
+
+Download the named artifact from run `49766536606` into a clean directory, then verify its four files locally:
+
+```bash
+mkdir -p /tmp/extstream-release-preview-16981704640
+gh run download 49766536606 --name release-preview --dir /tmp/extstream-release-preview-16981704640
+cd /tmp/extstream-release-preview-16981704640
+stat -c '%n %s' SHA256SUMS extstream-1.1.3-linux-aarch64.tar.gz \
+  extstream-1.1.3-linux-x86_64.tar.gz extstream.rb
+sha256sum SHA256SUMS extstream-1.1.3-linux-aarch64.tar.gz \
+  extstream-1.1.3-linux-x86_64.tar.gz extstream.rb
+```
+
+Expected metadata (bytes, then SHA-256):
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `extstream-1.1.3-linux-aarch64.tar.gz` | 2179709 | `bd07aecbc10cc0ab3f1ecdbe8fdc92d08c200913849abfe81792b3b82beae95e` |
+| `extstream-1.1.3-linux-x86_64.tar.gz` | 2227362 | `7274bd32303506661fe17ce738061e79c2b2379fb50942c6befa81c1fb75a2a2` |
+| `extstream.rb` | 922 | `249f8427c1fc18533f901469ca60a376dd8f130bd5348c603e08f4cbfe76ff4e` |
+| `SHA256SUMS` | 205 | `1a483a9b40b7b23c537813e3a16b5219c86d3b5e487da6965ee379a4333e0da7` |
+
+Proceed only if all four local values equal this table and the independently read live release still has ID `484564257`, exact tag, source identity, complete asset names, byte counts and digests, `draft=true`, and `prerelease=false`; also verify current main and `refs/tags/v1.1.3` both still resolve to the exact source SHA. Stop for any mismatch or ambiguity. A maintainer must explicitly authorize publication and perform the one release-state change through the authenticated GitHub release API/UI. Do not repeat that write. Afterward, independently GET release ID `484564257` and verify the exact ID, tag, source association, all four asset names/byte counts/digests, `draft=false`, `prerelease=false`, and unchanged main and tag. A successful PATCH response alone is insufficient evidence. This procedure has not yet completed end-to-end recovery; do not describe the release as published until the readback succeeds.
+
+Only after that verified publication, use the existing formula recovery process: download the published formula, checksums and both archives; regenerate and compare the formula and checksums against those exact assets; propose only the formula change; and require full CI plus published-HTTPS installation and upgrade checks on both native architectures before normal squash merge. Recheck full CI on final main. Do not merge or alter main as part of draft recovery.
+
 ## CI efficiency evidence
 
 Before optimization, CI 47771179113 ran local integration in 23 seconds and GNOME 51 in 200 seconds, with repeated debug builds. On the first successful optimized PR head `8958260414bcb019d6237bd4c7fec57d8c8a6f0a` (CI 47772524495), integration took 8 seconds, GNOME 51 took 180 seconds, and the Rust job packaged both tested binaries in 3 seconds. These are job durations, not end-to-end workflow latency; the integration job now depends on Rust. Both native build jobs in 47772524527 missed their new tool caches; pinned cargo-about installation took 61 seconds on ARM64 and 116 seconds on x86-64, while actual notice generation took 4 and 9 seconds. The subsequent same-PR warm run 47775462567 hit both caches and skipped tool installation; native build job durations changed from 101 to 55 seconds (ARM64) and 194 to 71 seconds (x86-64). These are observed job durations, not a controlled benchmark. No cache savings on publication are claimed. CI workflow changes also trigger native preparation. Retain all checks for release-relevant docs, including the packaged README.

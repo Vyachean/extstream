@@ -111,14 +111,19 @@ def created_release_record(fetch_pages, version, *, timeout=60, interval=2,
         raise ValueError("Release visibility timeout and interval must be positive")
     deadline = monotonic() + timeout
     while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise MissingReleaseRecord("Release record did not become visible within the deadline")
         try:
-            record = release_record(fetch_pages(), version, required=True)
+            record = release_record(fetch_pages(timeout=remaining), version, required=True)
         except MissingReleaseRecord:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise
             sleep(min(interval, remaining))
             continue
+        if monotonic() >= deadline:
+            raise MissingReleaseRecord("Release record became visible outside the deadline")
         release_id = record.get("id")
         if type(release_id) is not int or release_id <= 0:
             raise ValueError("Created release has no valid numeric ID")

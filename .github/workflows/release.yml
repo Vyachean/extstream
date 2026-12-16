@@ -361,11 +361,11 @@ jobs:
           sys.path.insert(0, "scripts")
           from release import created_release_record
           version = sys.argv[1]
-          def fetch_pages():
+          def fetch_pages(*, timeout):
               result = subprocess.run(
                   ["gh", "api", "--paginate", "--slurp",
                    f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100"],
-                  check=True, capture_output=True, text=True, timeout=15,
+                  check=True, capture_output=True, text=True, timeout=min(15, timeout),
               )
               return json.loads(result.stdout)
           print(created_release_record(fetch_pages, version)["id"])
@@ -385,14 +385,19 @@ jobs:
           PY
           test "$(git ls-remote --refs origin "refs/tags/$tag")" = "$(printf '%s\trefs/tags/%s' "$SOURCE_SHA" "$tag")"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false > "$RUNNER_TEMP/published-release.json"
-          python3 - "$version" "$RUNNER_TEMP/published-release.json" <<'PY'
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false >/dev/null
+          test "$(git ls-remote --refs origin "refs/tags/$tag")" = "$(printf '%s\trefs/tags/%s' "$SOURCE_SHA" "$tag")"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_SHA"
+          # Independently read back the same numeric release ID; PATCH output alone is not evidence.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/published-release.json"
+          python3 - "$version" "$RUNNER_TEMP/published-release.json" "$release_id" <<'PY'
           import json, sys
           from pathlib import Path
           sys.path.insert(0, "scripts")
           from release import validate_uploaded_release
-          version, listing = sys.argv[1:]
-          validate_uploaded_release(version, json.loads(Path(listing).read_text()), Path("dist"), draft=False)
+          version, listing = sys.argv[1:3]
+          validate_uploaded_release(version, json.loads(Path(listing).read_text()), Path("dist"),
+                                    draft=False, expected_id=int(sys.argv[3]))
           PY
 
   homebrew:

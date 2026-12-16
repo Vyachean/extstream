@@ -183,7 +183,7 @@ class UploadedReleaseTest(unittest.TestCase):
             now[0] += seconds
 
         self.assertEqual(
-            created_release_record(lambda: next(responses), VERSION, timeout=5,
+            created_release_record(lambda **kwargs: next(responses), VERSION, timeout=5,
                                    interval=1, monotonic=lambda: now[0], sleep=sleep),
             record,
         )
@@ -193,7 +193,7 @@ class UploadedReleaseTest(unittest.TestCase):
         now = [0.0]
         calls = []
 
-        def fetch():
+        def fetch(**kwargs):
             calls.append(None)
             return [[]]
 
@@ -204,21 +204,50 @@ class UploadedReleaseTest(unittest.TestCase):
             created_release_record(fetch, VERSION, timeout=3, interval=2,
                                    monotonic=lambda: now[0], sleep=sleep)
         self.assertEqual(now[0], 3)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)
 
     def test_created_release_fails_immediately_for_bad_identity_or_visibility_error(self):
         record = {"id": 42, "tag_name": f"v{VERSION}", "draft": True}
         for bad in (
             {"id": 0, "tag_name": f"v{VERSION}"},
-            {"id": 42, "tag_name": "v9.9.9"},
         ):
             with self.subTest(record=bad), self.assertRaises(ValueError):
-                created_release_record(lambda: [[bad]], VERSION)
+                created_release_record(lambda **kwargs: [[bad]], VERSION)
         with self.assertRaisesRegex(PermissionError, "forbidden"):
-            created_release_record(lambda: (_ for _ in ()).throw(PermissionError("forbidden")), VERSION)
+            created_release_record(lambda **kwargs: (_ for _ in ()).throw(PermissionError("forbidden")), VERSION)
         duplicates = [[record], [dict(record, id=43)]]
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            created_release_record(lambda: duplicates, VERSION)
+            created_release_record(lambda **kwargs: duplicates, VERSION)
+
+    def test_created_release_rejects_slow_success_at_deadline_and_bounds_fetch(self):
+        now = [0.0]
+        requested_timeouts = []
+        record = {"id": 42, "tag_name": f"v{VERSION}", "draft": True}
+
+        def fetch(*, timeout):
+            requested_timeouts.append(timeout)
+            now[0] += timeout
+            return [[record]]
+
+        with self.assertRaisesRegex(MissingReleaseRecord, "outside the deadline"):
+            created_release_record(fetch, VERSION, timeout=5, monotonic=lambda: now[0],
+                                   sleep=lambda _: None)
+        self.assertEqual(requested_timeouts, [5])
+
+    def test_wrong_tag_only_times_out_without_real_sleep(self):
+        now = [0.0]
+        wrong = {"id": 42, "tag_name": "v9.9.9", "draft": True}
+
+        def fetch(**kwargs):
+            return [[wrong]]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with self.assertRaises(MissingReleaseRecord):
+            created_release_record(fetch, VERSION, timeout=3, interval=2,
+                                   monotonic=lambda: now[0], sleep=sleep)
+        self.assertEqual(now[0], 3)
 
     def test_uploaded_release_can_be_bound_to_created_id(self):
         with tempfile.TemporaryDirectory() as directory:
