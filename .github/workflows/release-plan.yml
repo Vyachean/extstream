@@ -141,9 +141,7 @@ jobs:
           SOURCE: ${{ github.sha }}
         run: |
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
-          python3 scripts/release_gate.py ci.yml --branch main --sha "$SOURCE" --dispatch
-          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
-          python3 scripts/release_gate.py release.yml --branch main --sha "$SOURCE" --dispatch
+          python3 scripts/release_gate.py --dispatch-pair --branch main --sha "$SOURCE"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE"
           echo 'Explicit full CI and build-only native dispatch succeeded; no release or PR was created.' >> "$GITHUB_STEP_SUMMARY"
 

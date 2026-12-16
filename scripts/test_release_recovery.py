@@ -56,6 +56,7 @@ class ResumeTest(unittest.TestCase):
             require_prior_pr_checks=Mock(),
             recover_open_pr=Mock(side_effect=lambda branch, *args: HEAD if branch == VERSION_BRANCH else FORMULA_HEAD),
             dispatch=Mock(return_value=101),
+            dispatch_pair=Mock(return_value={"ci.yml": 101, "release.yml": 102}),
             merge_checked=Mock(side_effect=ValueError("permission denied") if denied else
                                lambda branch, *args: MERGED if branch == VERSION_BRANCH else FINAL),
             require_main=Mock(side_effect=ValueError("stale main") if stale else None),
@@ -78,6 +79,9 @@ class ResumeTest(unittest.TestCase):
                 mocks["publish_candidate"].assert_called_once_with(MERGED, plan())
                 mocks["require_prior_publication"].assert_not_called()
                 mocks["recover_open_pr"].assert_any_call(FORMULA_BRANCH, MERGED, ANY, ANY)
+                expected_pairs = ([(VERSION_BRANCH, HEAD), (FORMULA_BRANCH, FORMULA_HEAD)]
+                                  if not merged else [(FORMULA_BRANCH, FORMULA_HEAD)])
+                self.assertEqual([call.args for call in mocks["dispatch_pair"].call_args_list], expected_pairs)
                 self.assertEqual(mocks["dispatch"].call_args.args, ("ci.yml", "main", FINAL))
 
     def test_published_release_is_not_published_again(self):
@@ -89,6 +93,11 @@ class ResumeTest(unittest.TestCase):
                 if merged:
                     mocks["recover_open_pr"].assert_not_called()
                     mocks["merge_checked"].assert_not_called()
+                if merged:
+                    mocks["dispatch_pair"].assert_not_called()
+                else:
+                    mocks["dispatch_pair"].assert_called_once_with(
+                        FORMULA_BRANCH, FORMULA_HEAD, published_formula=True)
                 self.assertEqual(mocks["dispatch"].call_args.args, ("ci.yml", "main", FINAL))
 
     def test_stop_on_foreign_tag_missing_merge_stale_main_active_run_or_denied_merge(self):
