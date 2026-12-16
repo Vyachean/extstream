@@ -49,8 +49,12 @@ class ReleaseGateTest(unittest.TestCase):
             self.assertEqual(release_gate.dispatch_pair(REPO, specs), {"ci.yml": 31, "release.yml": 32})
         dispatches = [(path, body) for path, body in calls if path.endswith("/dispatches")]
         self.assertEqual(len(dispatches), 2)
-        self.assertEqual(dispatches[0][1], {"ref": "main", "inputs": {}})
-        self.assertEqual(dispatches[1][1], {"ref": "main", "inputs": {"publish": False}})
+        self.assertCountEqual(dispatches, [
+            ("repos/Vyachean/extstream/actions/workflows/ci.yml/dispatches",
+             {"ref": "main", "inputs": {}}),
+            ("repos/Vyachean/extstream/actions/workflows/release.yml/dispatches",
+             {"ref": "main", "inputs": {"publish": False}}),
+        ])
 
     def test_first_check_starts_before_slow_second_dispatch_returns(self):
         first_check_started = threading.Event()
