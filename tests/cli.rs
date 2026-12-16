@@ -23,7 +23,7 @@ fn inspect_source_rejects_untrusted_origin() {
 #[test]
 fn help_groups_common_workflows_and_retains_public_syntax() {
     let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
-        .arg("--help")
+        .arg("--help-all")
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -39,6 +39,7 @@ fn help_groups_common_workflows_and_retains_public_syntax() {
         "extstream install <GITHUB_URL>",
         "extstream install <UUID>",
         "extstream update [UUID] [--dry-run]",
+        "extstream update --from UUID",
         "extstream recover [--dry-run | --abort]",
         "resume/abort: offline local tty only",
         "recover --dry-run is a read-only preview",
@@ -50,6 +51,37 @@ fn help_groups_common_workflows_and_retains_public_syntax() {
     ] {
         assert!(help.contains(syntax), "missing {syntax:?}");
     }
+}
+
+#[test]
+fn bare_and_short_help_show_everyday_workflows_and_find_full_help() {
+    for args in [&[][..], &["--help"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("Everyday workflows:"));
+        assert!(help.contains("extstream install <GITHUB_URL | UUID>"));
+        assert!(help.contains("extstream --help-all"));
+        assert!(!help.contains("verify-release"));
+    }
+}
+
+#[test]
+fn update_from_continuation_reaches_the_real_cli_dispatch() {
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let state = home.join(format!(".extstream-update-from-test-{}", std::process::id()));
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args(["update", "--from", "invalid"])
+        .env("XDG_STATE_HOME", state)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid update continuation UUID"));
 }
 
 #[test]
@@ -103,7 +135,22 @@ fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("https://github.com/example/sample"));
     assert!(text.contains("Accepted release: \"v1.2\""));
-    assert!(text.contains("Recorded as not installed; registration only."));
+    assert!(text.contains(
+        "Not installed; install with: extstream install sample@example.org"
+    ));
+    let unmanaged = root.join("data/gnome-shell/extensions/sample@example.org");
+    fs::create_dir_all(&unmanaged).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("list")
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_DATA_DIRS", root.join("system-data"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(
+        "Installed locally, not yet managed; keep/adopt with: extstream install sample@example.org"
+    ));
     assert_eq!(fs::read(registry_file).unwrap(), before);
 }
 

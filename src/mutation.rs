@@ -270,10 +270,33 @@ fn authorize_fresh(
 pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     let requested: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
     println!("Install from {requested}");
-    let result = install_requested(url, &requested, dry_run);
+    let result = install_requested(url, &requested, dry_run, None);
     if let Err(error) = &result {
         eprintln!("Installation from {requested} did not complete.");
         report_install_failure(&requested, dry_run, error.as_ref());
+    }
+    result
+}
+
+/// A UUID selects one registered source even when several extensions share a
+/// repository. In a graphical session this reuses the URL guided workflow;
+/// outside it the legacy offline UUID path remains available.
+pub(super) fn install_registered_uuid(
+    uuid: &OsStr,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: crate::source::ExtensionUuid = super::parse(uuid).ok_or("Invalid extension UUID")?;
+    let registry = Registry::open_default()?;
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered; use install with its upstream URL first")?;
+    let url = source.repository.url.to_string();
+    let result = install_requested(OsStr::new(&url), &source.repository.url, dry_run, Some(&uuid));
+    if let Err(error) = &result {
+        eprintln!("Installation for {uuid} did not complete.");
+        report_install_failure(&source.repository.url, dry_run, error.as_ref());
     }
     result
 }
@@ -405,6 +428,7 @@ fn install_requested(
     url: &OsStr,
     requested: &RepositoryUrl,
     dry_run: bool,
+    selected_uuid: Option<&crate::source::ExtensionUuid>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let registry = if dry_run {
         Registry::open_default()?
@@ -416,6 +440,7 @@ fn install_requested(
         .sources()
         .iter()
         .filter(|source| &source.repository.url == requested)
+        .filter(|source| selected_uuid.is_none_or(|uuid| &source.uuid == uuid))
         .collect();
     for source in &matching {
         // A single registered-only source gets a more useful resume message

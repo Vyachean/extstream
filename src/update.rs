@@ -275,23 +275,23 @@ fn registered_only_guidance(
     )];
     if !shared_url {
         lines.push(format!(
-            "Review the source with: extstream install {repository} --dry-run"
+            "Review the accepted pin with: extstream install {uuid} --dry-run"
         ));
         lines.push(
             "This checks the exact registered pin without installing files or choosing the latest release."
                 .into(),
         );
         lines.push(format!(
-            "After reviewing the preview, retry that same pin with: extstream install {repository}"
+            "After reviewing the preview, continue with: extstream install {uuid}"
         ));
     } else {
         lines.push(
-            "Multiple UUIDs share this repository URL. A URL install cannot select this UUID's registered pin; no exact-pin retry is offered through the URL. Inspect `extstream list --details`; UUID install is offline installation for an absent extension and does not adopt existing files."
+            "Multiple UUIDs share this repository URL; install UUID selects this exact registered pin without ambiguity."
                 .into(),
         );
     }
     lines.push(format!(
-        "For offline installation of this UUID, use `extstream install {uuid}` only in a normal local offline tty. To adopt existing files, use `extstream adopt {uuid}`; local identity checks and confirmation are required."
+        "For existing files, use `extstream install {uuid}` in the supported GNOME session to choose keep/adopt or eligible verified replacement. Adoption requires confirmation and does not verify release provenance."
     ));
     lines
 }
@@ -563,6 +563,14 @@ pub(super) fn update_sources(
     uuid: Option<&OsStr>,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    update_sources_from(uuid, None, dry_run)
+}
+
+pub(super) fn update_sources_from(
+    uuid: Option<&OsStr>,
+    from: Option<&OsStr>,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let registry = if dry_run {
         Registry::open_default()?
     } else {
@@ -570,6 +578,10 @@ pub(super) fn update_sources(
     };
     let all_sources = registry.list()?;
     let mut sources = all_sources.clone();
+    if let Some(from) = from {
+        let from: ExtensionUuid = parse(from).ok_or("Invalid update continuation UUID")?;
+        sources.retain(|source| source.uuid.as_str() >= from.as_str());
+    }
     if let Some(uuid) = uuid {
         let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
         sources.retain(|source| source.uuid == uuid);
@@ -578,7 +590,7 @@ pub(super) fn update_sources(
         }
     }
     if sources.is_empty() {
-        println!("No registered sources.");
+        println!("No registered sources in the selected update range.");
         return Ok(());
     }
     let major = gnome::graphical_major()?;
@@ -607,6 +619,10 @@ pub(super) fn update_sources(
                     "Attempted: {}; failed: {failed}; not attempted: {}. Earlier successful operations are not rolled back.",
                     index + 1,
                     sources.len() - index - 1
+                );
+                eprintln!(
+                    "After the quota or service limit resets, continue with: extstream update --from {}",
+                    source.uuid
                 );
                 return Err("Update stopped; inspect the reported cause before retrying".into());
             }
@@ -655,14 +671,14 @@ mod guidance_tests {
         let uuid: ExtensionUuid = "sample@example.org".parse().unwrap();
         let repository = "https://github.com/example/sample".parse().unwrap();
         let unique = registered_only_guidance(&uuid, &repository, false).join("\n");
-        assert!(unique.contains("extstream install https://github.com/example/sample --dry-run"));
+        assert!(unique.contains("extstream install sample@example.org --dry-run"));
         assert!(unique.contains(
-            "retry that same pin with: extstream install https://github.com/example/sample"
+            "continue with: extstream install sample@example.org"
         ));
         assert!(unique.contains("checks the exact registered pin"));
-        assert!(unique.contains("normal local offline tty"));
+        assert!(unique.contains("supported GNOME session"));
         let shared = registered_only_guidance(&uuid, &repository, true).join("\n");
-        assert!(shared.contains("cannot select this UUID's registered pin"));
+        assert!(shared.contains("install UUID selects this exact registered pin"));
         assert!(!shared.contains("extstream install https://github.com/example/sample --dry-run"));
         assert!(!shared.contains("checks the exact registered pin"));
     }

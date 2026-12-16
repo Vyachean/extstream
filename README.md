@@ -81,6 +81,6 @@ Extstream requires a compatible publisher-provided release ZIP and published SHA
 - [CLI reference](docs/cli-contract.md) · [Exceptional source re-trust](docs/source-retrust.md) · [1.1 changes](docs/changes-1.1.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
 - [For extension developers](docs/extension-publishing.md) · [Contributing](CONTRIBUTING.md).
 
-Run `extstream --help` for all commands.
+Run `extstream --help` for everyday workflows and `extstream --help-all` for diagnostics, recovery and verification commands.
 
 [MIT license](LICENSE). Independent project, not affiliated with GNOME or GitHub.

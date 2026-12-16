@@ -31,7 +31,7 @@ Usage:
 
 Install and manage extensions:
   extstream install <GITHUB_URL> [--dry-run]
-  extstream install <UUID> [--dry-run]       (offline local tty only)
+  extstream install <UUID> [--dry-run]       (registered UUID uses guided flow; otherwise offline)
   extstream add <GITHUB_URL> [GNOME_MAJOR]   (register source only)
   extstream adopt <UUID>
   extstream remove <UUID> [--backup-moved]   (stop tracking; keep files)
@@ -40,7 +40,8 @@ Install and manage extensions:
   extstream retrust <UUID> [--dry-run]
 
 Check and update:
-  extstream update [UUID] [--dry-run]
+  extstream update [UUID] [--dry-run]        (manual update)
+  extstream update --from UUID              (continue a stopped batch)
   extstream rollback <UUID> [--dry-run]      (offline local tty only)
   extstream check [UUID | --from UUID]
   extstream setup
@@ -66,10 +67,25 @@ Advanced verification and portable state:
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream --version
 
-URL install is the normal graphical fresh-install path; it requires supported GNOME Wayland host and ownership checks. UUID install is offline installation and requires its additional consent and path checks. Use adopt UUID for existing files; adoption verifies their local identity and requires confirmation. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
+URL install is the normal graphical install path; a registered UUID selects its exact source. Existing files require an explicit keep/adopt or eligible verified replacement choice. Adoption records only a local fingerprint and does not verify release provenance; it uses the GNOME catalog check but makes no GitHub request. UUID install outside GNOME retains the offline installation path. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 // Dispatch only; the chosen implementation independently authorizes
 // its host session. Failed Shell discovery is not offline authorization.
+const SHORT_HELP: &str = "\
+Extstream — update user-installed GNOME extensions from trusted releases.
+
+Everyday workflows:
+  extstream install <GITHUB_URL | UUID>   Install, resume or choose how to handle existing files
+  extstream list                          Show local installation and update status
+  extstream update [UUID]                 Check and deliver verified updates
+  extstream check [UUID]                  Check releases without downloading packages
+  extstream status                        Show scheduled-check health
+  extstream mode UUID <notify | auto>     Choose notification or explicitly enabled automatic updates
+  extstream pause | resume               Pause or resume scheduled checks
+  extstream remove UUID                   Stop tracking; keep extension files
+
+Use `extstream --help-all` for diagnostics, recovery, import/export and verification commands.";
+
 fn update_uuid(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     if extstream::gnome::shell_version().is_ok() {
         update::update_sources(Some(uuid), dry_run)
@@ -78,15 +94,36 @@ fn update_uuid(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Er
     }
 }
 
+fn install_uuid(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if extstream::gnome::shell_version().is_ok()
+        && extstream::state::Registry::open_default()?
+            .list()?
+            .iter()
+            .any(|source| source.uuid.as_str() == uuid.to_string_lossy().as_ref())
+    {
+        mutation::install_registered_uuid(uuid, dry_run)
+    } else {
+        install_source(uuid, false, dry_run)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if nix::unistd::geteuid().is_root()
-        && !matches!(args.as_slice(), [arg] if arg == "--help" || arg == "-h" || arg == "--version")
+        && !args.is_empty()
+        && !matches!(
+            args.as_slice(),
+            [arg] if arg == "--help" || arg == "--help-all" || arg == "-h" || arg == "--version"
+        )
     {
         eprintln!("Extstream must not run as root.");
         return ExitCode::FAILURE;
     }
     match args.as_slice() {
+        [] => {
+            println!("{SHORT_HELP}");
+            ExitCode::SUCCESS
+        }
         [arg] if arg == "list" => run(list_sources(false)),
         [command, option] if command == "list" && option == "--details" => run(list_sources(true)),
         [arg] if arg == "export" => run(export_sources()),
@@ -159,6 +196,14 @@ fn main() -> ExitCode {
             run(install_url(url, false))
         }
         [arg] if arg == "update" => run(update::update_sources(None, false)),
+        [command, option, uuid] if command == "update" && option == "--from" => {
+            run(update::update_sources_from(None, Some(uuid), false))
+        }
+        [command, option, uuid, dry]
+            if command == "update" && option == "--from" && dry == "--dry-run" =>
+        {
+            run(update::update_sources_from(None, Some(uuid), true))
+        }
         [command, option] if command == "update" && option == "--dry-run" => {
             run(update::update_sources(None, true))
         }
@@ -167,9 +212,9 @@ fn main() -> ExitCode {
         }
         [command, uuid] if command == "update" => run(update_uuid(uuid, false)),
         [command, uuid, option] if command == "install" && option == "--dry-run" => {
-            run(install_source(uuid, false, true))
+            run(install_uuid(uuid, true))
         }
-        [command, uuid] if command == "install" => run(install_source(uuid, false, false)),
+        [command, uuid] if command == "install" => run(install_uuid(uuid, false)),
         [command, uuid, option] if command == "rollback" && option == "--dry-run" => {
             run(rollback_source(uuid, true))
         }
@@ -191,6 +236,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [arg] if arg == "--help" || arg == "-h" => {
+            println!("{SHORT_HELP}");
+            ExitCode::SUCCESS
+        }
+        [arg] if arg == "--help-all" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }

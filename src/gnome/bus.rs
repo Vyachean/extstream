@@ -9,6 +9,7 @@ use serde_json::Value;
 use super::DiagnosticError;
 
 const MAX_BUS_REPLY: u64 = 2 * 1024 * 1024;
+const MAX_BUS_ERROR: u64 = 4096;
 
 pub(super) fn invalid_reply() -> DiagnosticError {
     DiagnosticError("Unexpected GNOME D-Bus response")
@@ -40,7 +41,7 @@ pub(super) fn bus_call(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| DiagnosticError("Cannot launch host busctl"))?;
     let mut bytes = Vec::new();
@@ -57,14 +58,34 @@ pub(super) fn bus_call(
             "Host D-Bus response unreadable or too large",
         ));
     }
+    let mut error = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let result = stderr.take(MAX_BUS_ERROR + 1).read_to_end(&mut error);
+        if result.is_err() || error.len() as u64 > MAX_BUS_ERROR {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DiagnosticError("Host D-Bus call failed; diagnostic exceeded limit"));
+        }
+    }
     if !child
         .wait()
         .map_err(|_| DiagnosticError("Cannot wait for busctl"))?
         .success()
     {
-        return Err(DiagnosticError(
-            "Requested D-Bus service unavailable or call failed",
-        ));
+        // Never print raw busctl stderr: it can contain paths or arbitrary
+        // service-provided text. Map only known protocol outcomes to labels.
+        let text = String::from_utf8_lossy(&error);
+        let reason = if text.contains("NoReply") || text.contains("Timed out") {
+            "timed out"
+        } else if text.contains("ServiceUnknown") || text.contains("NameHasNoOwner") {
+            "service unavailable"
+        } else if text.contains("AccessDenied") {
+            "access denied"
+        } else {
+            "call failed"
+        };
+        eprintln!("Host D-Bus phase {interface}.{method} at {destination}: {reason}.");
+        return Err(DiagnosticError("Host D-Bus request failed; see phase diagnostic"));
     }
     serde_json::from_slice(&bytes).map_err(|_| invalid_reply())
 }
