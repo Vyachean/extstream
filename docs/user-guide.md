@@ -1,6 +1,6 @@
 # User guide
 
-Extstream 1.1.3 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage.
+Extstream 1.1.3 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage. See [published releases](https://github.com/Vyachean/extstream/releases) and [compatibility evidence](compatibility.md) for version-specific availability and tested environments.
 
 ## 1. Install Extstream
 
@@ -13,9 +13,9 @@ extstream --version
 extstream doctor
 ```
 
-Guided installation and lifecycle commands are included in published releases 1.1.1 and 1.1.2. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For manual installation, follow the [verified archive installation commands](../README.md#without-homebrew). They use a stable user-owned executable path and preserve the supplied notices. Do not run an unverified archive or upstream installer.
+The 1.1 series includes guided installation, lifecycle commands and native pending delivery. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For manual installation, follow the [verified first-install procedure](../README.md#without-homebrew). It uses a stable user-owned executable path and preserves the supplied notices. Do not run an unverified archive or upstream installer.
 
-## 2. Install directly or register a source
+## 2. Install directly
 
 For a fresh extension in a normal GNOME Wayland session:
 
@@ -25,18 +25,54 @@ extstream install https://github.com/Vyachean/gnome-extension-transcode-searchap
 
 For a new extension, select notifications (`y`, recommended) or unattended delivery (`a`), then explicitly approve scheduling if offered. Enter or `n` declines. For an existing unmanaged extension associated with this registered UUID, Extstream first offers local keep/adopt without GitHub release requests; catalog and local host checks still apply. Adoption records the local fingerprint only and leaves provenance unverified and automatic delivery disabled. Choose `r` to verify the accepted release and continue to an informed confirmation before eligible replacement. Local provenance remains unverified until the verified release is applied and observed. A known lower numeric metadata version blocks guided replacement; unknown version order is not proof of an upgrade. Native queued delivery preserves the old tree until GNOME applies it and does not create a new rollback backup. A repeated URL install checks the recorded state first, reports pending deliveries without another download, offers a newer release with consent, or resumes a uniquely registered but uninstalled pin. `--dry-run` does not register, install, reconcile, or configure scheduling. When a candidate package is verified, the preview also displays exact repository, owner, release and asset IDs and SHA-256; ordinary guided installation displays the name, source, release, package and trust warning instead. After an error, follow the reported local outcome and recovery guidance. If installation succeeds but scheduling fails, fix the integration and use `extstream resume`. Declining scheduling does not undo installation. There is no automatic activation.
 
-To register a source without installing, run:
-
-```sh
-extstream add https://github.com/Vyachean/gnome-extension-transcode-searchapp
-extstream list
-```
-
-Extstream detects the GNOME major version; use `extstream add URL 51` if an explicit version is needed. Review the repository, selected ZIP, UUID, release and trust warning before answering the confirmation. To inspect the exact candidate identifiers and checksum first, use `extstream install URL --dry-run` in the supported GNOME session; this is optional and does not grant consent. After registration, `extstream list --details` shows the recorded pin. Registration records the accepted release baseline; it does not install an extension or adopt existing files. You can cancel at the confirmation prompt.
-
 The examples below use `transcode-appsearch@vyachean.github.io`; use the UUID actually shown by `extstream list`, not a guessed identifier. An extension distributed through the official GNOME catalog is not eligible, even if the same project also has GitHub releases. The source needs a stable release with a compatible ZIP asset and SHA-256 digest.
 
-## 3. Separate adoption or UUID-based installation
+## 3. Check and apply updates
+
+```sh
+extstream check
+extstream check transcode-appsearch@vyachean.github.io
+extstream update transcode-appsearch@vyachean.github.io --dry-run
+```
+
+The first command checks all registered sources; the second checks one. A newer tag is a candidate, not proof of compatibility. Checks compare against accepted upstream baselines rather than installed files. The preview validates the proposed operation without writing extension files.
+
+To deliver a compatible newer release from an already verified source in GNOME 51 Wayland, run:
+
+```sh
+extstream update transcode-appsearch@vyachean.github.io
+```
+
+Use `extstream update` without a UUID to update registered installations. Invoking either command explicitly authorizes ordinary newer verified releases when the installed asset matches the accepted baseline; no repeated confirmation is needed in either update mode. Adopted files or a rolled-back baseline that does not match the accepted asset, and resumption of interrupted delivery, still require confirmation. Preview with `--dry-run`; the manual command does not enable automatic delivery. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
+
+If a historical accepted release or asset is unavailable, ordinary updates remain blocked. See [exceptional source re-trust](source-retrust.md) for the narrow explicit pin-only recovery workflow. It never installs or authorizes unattended updates.
+
+## 4. Day-to-day update choices
+
+Choose a per-source mode with `extstream mode UUID notify` (review and click an actionable notification) or `extstream mode UUID auto` (explicitly authorize unattended delivery from a verified installed baseline). To leave scheduling off, decline setup and run `extstream update` when you want to check and deliver manually. `extstream status` shows observed scheduling and recent outcomes; `pause` and `resume` control scheduling. Delivery queues files for GNOME; it does not activate or enable the extension. At a normal login, GNOME may ingest queued files; use GNOME's extension tools to enable it if desired.
+
+For ongoing checks and notifications, see [background checks](background-checks.md).
+
+## Troubleshooting
+
+| Symptom | Safe next step |
+| --- | --- |
+| Network, quota or server error | Wait until the printed retry time/problem clears, then run the exact retry command printed by Extstream. For a multi-source check, use its `check --from UUID` continuation. |
+| “registered only” | Registration accepts a source pin but does not install it. For a unique repository URL, preview and retry the exact pin using the URL commands Extstream prints. If multiple UUIDs share the URL, Extstream does not offer an exact-pin URL retry; inspect `extstream list --details`. UUID install is only for an absent extension in the authorized offline console. |
+| “Already managed: UUID. Recorded verified release is current.” | This exact message means the recorded installation matches its current accepted verified release. Run `extstream check UUID` to review metadata; a newer tag is only a candidate. Other “already managed” or identity conflict errors are different conditions: stop and inspect `extstream doctor UUID`; do not treat them as an up-to-date result. |
+| Files already exist but Extstream does not track them | Adoption requires prior source registration. For an unregistered extension, use the normal guided `extstream install URL` flow, which can offer keep-files adoption after validating the URL; for UUID-based adoption, first register with `extstream add URL`, then inspect `doctor UUID` and adopt only if you intend to track those files. Adoption records local identity and does not prove release provenance. |
+| Update is pending | Do not submit another update. Let GNOME process it at a later ordinary Shell startup, then inspect `extstream list --details` or `doctor UUID`. |
+| Scheduling failed after installation | The extension installation remains recorded separately from scheduling. Resolve the reported integration issue, inspect `extstream status`, then run `extstream resume` if you want scheduled checks. |
+| Catalog, system or ownership conflict | Stop and use GNOME's official update mechanism for catalog extensions. For other conflicts, inspect `extstream doctor UUID`; do not move or delete conflicting files to force a retry. |
+| Unsupported host/session, ZIP or checksum | Do not retry in a different/unsupported session or bypass verification. Check the documented [compatibility](compatibility.md) and publisher's stable release assets. |
+
+The [CLI and state contract](cli-contract.md) has detailed diagnostic and recovery rules. It explains uncertain outcomes and when a retry is unsafe.
+
+## Advanced operations
+
+The following sections cover adoption, UUID-based installation, offline mutation, rollback, recovery and portable state. These are not part of the ordinary first-install/update sequence.
+
+## 5. Adopt or install by UUID
 
 First inspect the extension:
 
@@ -66,27 +102,7 @@ extstream install transcode-appsearch@vyachean.github.io
 
 Review the exact release and confirm in the local console. After logging into GNOME again, use the usual GNOME extension tools to enable the extension if desired.
 
-## 4. Check and apply updates
-
-```sh
-extstream check
-extstream check transcode-appsearch@vyachean.github.io
-extstream update transcode-appsearch@vyachean.github.io --dry-run
-```
-
-The first command checks all registered sources; the second checks one. A newer tag is a candidate, not proof of compatibility. Checks compare against accepted upstream baselines rather than installed files. The preview validates the proposed operation without writing extension files.
-
-To deliver a compatible newer release from an already verified source in GNOME 51 Wayland, run:
-
-```sh
-extstream update transcode-appsearch@vyachean.github.io
-```
-
-Use `extstream update` without a UUID to update registered installations. Invoking either command explicitly authorizes ordinary newer verified releases when the installed asset matches the accepted baseline; no repeated confirmation is needed in either update mode. Adopted files or a rolled-back baseline that does not match the accepted asset, and resumption of interrupted delivery, still require confirmation. Preview with `--dry-run`; the manual command does not enable automatic delivery. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
-
-If a historical accepted release or asset is unavailable, ordinary updates remain blocked. See [exceptional source re-trust](source-retrust.md) for the narrow explicit pin-only recovery workflow. It never installs or authorizes unattended updates.
-
-## 5. Exceptional offline file operations
+## 6. Exceptional offline file operations
 
 1. Preview the operation in GNOME. Close extension preferences and stop other programs that might change extension files.
 2. Log out of GNOME completely (locking the screen or disabling one extension is not enough).
@@ -96,7 +112,7 @@ If a historical accepted release or asset is unavailable, ordinary updates remai
 
 Extstream refuses unsafe or ambiguous sessions, paths and ownership; a successful preview does not authorize a future write. Read [host requirements and recovery](#offline-mutation-details) below if an operation is refused.
 
-## 6. Roll back or recover
+## 7. Roll back or recover
 
 To restore the recorded previous tree after a successful replacement:
 
@@ -116,7 +132,7 @@ From the authorized offline console, `extstream recover` explicitly resumes a re
 
 For interrupted native delivery, inspect `extstream doctor UUID`. A prepared package can be reviewed and resumed with `extstream update UUID`. If the package is no longer wanted or delivery failed before replacing the original tree, log out of GNOME and run `extstream recover-delivery UUID --abort` from the authorized local console. This clears only an exact unapplied record, revokes unattended delivery and invalidates its notification action. It requires the original installed fingerprint, an absent native pending entry, and an absent or exact staged candidate. Preserve any retained staging and move it intact outside scan and workspace directories before retrying. If GNOME has removed or partially changed the old tree, preserve the files and record for manual inspection; do not edit registry JSON. This is not a rollback of GNOME ingestion.
 
-## 7. Notifications, portable configuration and removal
+## 8. Notifications, portable configuration and removal
 
 Run `extstream status` to inspect local scheduling and recorded check outcomes; `extstream resume` (or `setup`) explicitly enables or resumes scheduling in GNOME 51 Wayland. Use `extstream mode UUID notify` or `extstream mode UUID auto` to select how a source is updated. Automatic delivery requires a verified installed baseline and explicit authorization; imported or legacy registrations are not automatically authorized. See the [background notifications guide](background-checks.md) for status, pause, resume and removal.
 
@@ -137,7 +153,7 @@ extstream remove transcode-appsearch@vyachean.github.io
 
 This does not uninstall the extension. If a previous tree is recorded, removal refuses until the backup is handled explicitly as described below.
 
-## 8. Upgrade or remove Extstream itself
+## 9. Upgrade or remove Extstream itself
 
 Before upgrading, stop other Extstream processes and any enabled timer/service, resolve pending recovery with the current version, and save a private registry backup or a source export as described in the [CLI and state contract](cli-contract.md). Do not downgrade to the read-only preview after creating mutation-capable state.
 
@@ -149,11 +165,13 @@ extstream list
 extstream doctor
 ```
 
-Re-enable your optional timer only if it was previously enabled. For a manual upgrade, repeat the verified archive installation at the same stable executable path after stopping work and resolving pending recovery. To remove Extstream itself, first run `extstream unsetup` using a binary that supports it; for older binaries follow the version-specific [background checks guide](background-checks.md). Resolve any reported conflicts or pending recovery before removing the executable. For Homebrew, use `brew uninstall vyachean/extstream/extstream`; for manual installation, remove the exact installed executable and supplied notices after checking their paths. The source registry, installed extensions, settings and retained backups are not automatically deleted.
+Re-enable your optional timer only if it was previously enabled. For a manual upgrade, use the [verified manual procedure](../README.md#without-homebrew) with `operation=upgrade` and `recovery_confirmed=yes` only after stopping work and resolving pending recovery. Choose an already published release; the README's pinned version marker may be ahead of publication. To remove Extstream itself, first run `extstream unsetup` using a binary that supports it; for older binaries follow the version-specific [background checks guide](background-checks.md). Resolve any reported conflicts or pending recovery before removing the executable. For Homebrew, use `brew uninstall vyachean/extstream/extstream`; for manual installation, remove the exact installed executable and supplied notices after checking their paths. The source registry, installed extensions, settings and retained backups are not automatically deleted.
 
 ## Command details and troubleshooting
 
 ### Tracking and verification details
+
+To register a source without installing or adopting files, run `extstream add URL` and review the repository, selected ZIP, UUID, release and trust warning before confirming. Extstream detects the GNOME major version; use `extstream add URL 51` when an explicit version is needed. `extstream list --details` shows the resulting pin. Registration is an advanced source-tracking operation and is not needed for ordinary guided URL installation.
 
 Omit the GNOME major to detect it from a running stable GNOME Shell; otherwise enter it interactively. Add discovers the latest stable release, asks for a ZIP selection if ambiguous, checks the archive and shows the actual UUID and digest before explicit confirmation. Registration also checks the official GNOME catalog by exact UUID and refuses listed UUIDs or uncertain responses. The local registry lives in `$XDG_STATE_HOME/extstream/state.json` (default `~/.local/state/extstream/state.json`). Registration records an accepted source and release baseline, not installed state. Remove only forgets the source. No GNOME files or settings are changed. Checks use exact asset names and pinned repository/owner IDs. The v0.1.0 preview does not install extensions. Version 1.0 supports explicit local adoption with `extstream adopt <UUID>` after registration. It records a local fingerprint, not proof of release provenance, and changes no extension files or settings. It refuses observed catalog, system and pending-update conflicts.
 
