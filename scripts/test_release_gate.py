@@ -32,6 +32,8 @@ class ReleaseGateTest(unittest.TestCase):
             calls.append((path, payload))
             if path.endswith("/dispatches"):
                 return {"workflow_run_id": 31 if "ci.yml" in path else 32}
+            if "/actions/runs/" in path:
+                return dict(RUN, id=int(path.rsplit("/", 1)[-1]))
             raise AssertionError(path)
         def check(repository, workflow, run_id, branch, sha, event, **kwargs):
             barrier.wait()
@@ -39,7 +41,8 @@ class ReleaseGateTest(unittest.TestCase):
             self.assertEqual(run_id, 31 if workflow == "ci.yml" else 32)
             self.assertTrue(kwargs["wait"] and kwargs["new_dispatch"])
             self.assertEqual(kwargs.get("published_formula", False), workflow == "release.yml")
-            return run_id
+            self.assertTrue(kwargs["return_attempt"])
+            return run_id, 1
         specs = [("ci.yml", "main", SHA, {}, {}),
                  ("release.yml", "main", SHA, {"publish": False}, {"published_formula": True})]
         with patch.object(release_gate, "api", side_effect=api), patch.object(release_gate, "check", side_effect=check):
@@ -49,16 +52,67 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertEqual(dispatches[0][1], {"ref": "main", "inputs": {}})
         self.assertEqual(dispatches[1][1], {"ref": "main", "inputs": {"publish": False}})
 
-    def test_pair_gate_failure_reports_both_run_ids_and_dispatch_failure_fails_closed(self):
-        ids = iter((41, 42))
+    def test_first_check_starts_before_slow_second_dispatch_returns(self):
+        first_check_started = threading.Event()
+        second_dispatch_returned = threading.Event()
+        ids = {"ci.yml": 61, "release.yml": 62}
+
         def api(path, payload=None, **kwargs):
             if path.endswith("/dispatches"):
-                return {"workflow_run_id": next(ids)}
+                workflow = "ci.yml" if "ci.yml" in path else "release.yml"
+                if workflow == "release.yml":
+                    self.assertTrue(first_check_started.wait(2), "first check did not start before second POST")
+                    second_dispatch_returned.set()
+                return {"workflow_run_id": ids[workflow]}
+            run_id = int(path.rsplit("/", 1)[-1])
+            return dict(RUN, id=run_id)
+
+        def check(repository, workflow, run_id, *args, **kwargs):
+            if workflow == "ci.yml":
+                first_check_started.set()
+                self.assertTrue(second_dispatch_returned.wait(2), "second dispatch did not finish")
+            return run_id, 1
+
+        with patch.object(release_gate, "api", side_effect=api), \
+                patch.object(release_gate, "check", side_effect=check):
+            self.assertEqual(release_gate.dispatch_pair(REPO, [
+                ("ci.yml", "main", SHA, {}, {}),
+                ("release.yml", "main", SHA, {"publish": False}, {}),
+            ]), ids)
+
+    def test_pair_rechecks_both_attempts_after_sibling_completion(self):
+        def api(path, payload=None, **kwargs):
+            if path.endswith("/dispatches"):
+                return {"workflow_run_id": 71 if "ci.yml" in path else 72}
+            run_id = int(path.rsplit("/", 1)[-1])
+            attempt = 2 if run_id == 72 else 1
+            return dict(RUN, id=run_id, run_attempt=attempt)
+
+        def check(repository, workflow, run_id, *args, **kwargs):
+            return run_id, 1
+
+        with patch.object(release_gate, "api", side_effect=api) as mocked_api, \
+                patch.object(release_gate, "check", side_effect=check):
+            with self.assertRaisesRegex(ValueError, "release.yml run 72: final attempt identity check failed"):
+                release_gate.dispatch_pair(REPO, [
+                    ("ci.yml", "main", SHA, {}, {}),
+                    ("release.yml", "main", SHA, {"publish": False}, {}),
+                ])
+        final_reads = [call for call in mocked_api.call_args_list
+                       if "/actions/runs/" in call.args[0]]
+        self.assertCountEqual([call.args[0].rsplit("/", 1)[-1] for call in final_reads], ["71", "72"])
+
+    def test_pair_gate_failure_reports_both_run_ids_and_dispatch_failure_fails_closed(self):
+        def api(path, payload=None, **kwargs):
+            if path.endswith("/dispatches"):
+                return {"workflow_run_id": 41 if "ci.yml" in path else 42}
+            if "/actions/runs/" in path:
+                return dict(RUN, id=int(path.rsplit("/", 1)[-1]))
             raise AssertionError(path)
         def failed_check(repository, workflow, run_id, *args, **kwargs):
             if workflow == "release.yml":
                 raise ValueError("jobs failed")
-            return run_id
+            return run_id, 1
         with patch.object(release_gate, "api", side_effect=api), patch.object(release_gate, "check", side_effect=failed_check):
             with self.assertRaisesRegex(ValueError, r"ci.yml=41, release.yml=42.*release.yml run 42"):
                 release_gate.dispatch_pair(REPO, [("ci.yml", "main", SHA, {}, {}),
@@ -68,7 +122,7 @@ class ReleaseGateTest(unittest.TestCase):
             if "ci.yml" in path:
                 return {"workflow_run_id": next(ids)}
             raise release_gate.ApiError(path, "gh: denied (HTTP 403)")
-        with patch.object(release_gate, "api", side_effect=partial), patch.object(release_gate, "check", return_value=51) as checked:
+        with patch.object(release_gate, "api", side_effect=partial), patch.object(release_gate, "check", return_value=(51, 1)) as checked:
             with self.assertRaisesRegex(ValueError, r"ci.yml=51.*release.yml on main"):
                 release_gate.dispatch_pair(REPO, [("ci.yml", "main", SHA, {}, {}),
                     ("release.yml", "main", SHA, {"publish": False}, {})])
@@ -229,6 +283,23 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertEqual(mock_api.call_args_list[0].args[0].split("/")[-1], "dispatches")
         self.assertEqual(mock_api.call_args_list[2].args[0], mock_api.call_args_list[3].args[0])
         sleep.assert_called_once_with(2)
+
+    def test_cli_rejects_pair_conflicts_and_unverified_formula_branch(self):
+        for flag in ("--dispatch", "--wait"):
+            with self.subTest(flag=flag), \
+                    patch.object(sys, "argv", ["release_gate.py", "--branch", "main", "--sha", SHA,
+                                                  "--dispatch-pair", flag]), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
+                    self.assertRaises(SystemExit) as caught:
+                release_gate.main()
+            self.assertEqual(caught.exception.code, 2)
+
+        with patch.object(sys, "argv", ["release_gate.py", "release.yml", "--branch",
+                                          "release/homebrew-v1.1.3", "--sha", SHA, "--run-id", "29"]), \
+                patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
+                self.assertRaises(SystemExit) as caught:
+            release_gate.main()
+        self.assertEqual(caught.exception.code, 2)
 
     def test_api_error_preserves_status_and_diagnostic(self):
         result = type("Result", (), {"returncode": 1, "stderr": "gh: Not Found (HTTP 404)",

@@ -114,7 +114,7 @@ def api(path, payload=None, timeout=60):
 
 
 def check(repository, workflow, run_id, branch, sha, event, published_formula=False, publication=False,
-          wait=False, new_dispatch=False):
+          wait=False, new_dispatch=False, return_attempt=False):
     root = f"repos/{repository}/actions"
     workflow_id = positive_id(api(f"{root}/workflows/{workflow}")["id"])
     started = time.monotonic()
@@ -172,44 +172,63 @@ def check(repository, workflow, run_id, branch, sha, event, published_formula=Fa
     latest = api(f"{root}/runs/{run_id}")
     if latest.get("run_attempt") != attempt or latest.get("conclusion") != "success":
         raise ValueError("Workflow was rerun during validation")
-    return run_id
+    return (run_id, attempt) if return_attempt else run_id
 
 
 def dispatch_pair(repository, specs):
-    """Dispatch each independent gate once, then validate both concurrently.
+    """Dispatch and validate each independent gate in its own worker.
 
     Each spec is (workflow, branch, sha, inputs, check_options). Dispatches
-    finish before waiting starts, so queue and visibility delays overlap.
+    and checks proceed independently, so a slow POST cannot delay the other
+    run's visibility window.
     """
-    dispatched = []
-    failures = []
-    for workflow, branch, sha, inputs, options in specs:
+    def dispatch_and_check(spec):
+        workflow, branch, sha, inputs, options = spec
+        result = api(f"repos/{repository}/actions/workflows/{workflow}/dispatches",
+                     {"ref": branch, "inputs": inputs})
+        run_id = positive_id(result.get("workflow_run_id"))
+        dispatched[workflow] = run_id
+        print(f"Dispatched {workflow} on {branch} at {sha}: run {run_id}", flush=True)
         try:
-            result = api(f"repos/{repository}/actions/workflows/{workflow}/dispatches",
-                         {"ref": branch, "inputs": inputs})
-            run_id = positive_id(result.get("workflow_run_id"))
-            print(f"Dispatched {workflow} on {branch} at {sha}: run {run_id}", flush=True)
-            dispatched.append((workflow, branch, sha, run_id, options))
-        except Exception as error:  # retain the other independent dispatch attempt
-            failures.append(f"{workflow} on {branch} at {sha}: {error}")
+            attempt_identity = check(repository, workflow, run_id, branch, sha,
+                                     "workflow_dispatch", wait=True, new_dispatch=True,
+                                     return_attempt=True, **options)
+        except Exception as error:
+            raise ValueError(f"{workflow} run {run_id}: {error}") from error
+        print(f"Validated {workflow} run {run_id}", flush=True)
+        return attempt_identity
+
+    failures = []
+    dispatched = {}
     results = {}
-    if dispatched:
-        with ThreadPoolExecutor(max_workers=len(dispatched)) as pool:
-            futures = {
-                pool.submit(check, repository, workflow, run_id, branch, sha,
-                            "workflow_dispatch", wait=True, new_dispatch=True, **options):
-                    (workflow, branch, sha, run_id)
-                for workflow, branch, sha, run_id, options in dispatched
-            }
+    attempts = {}
+    if specs:
+        with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+            futures = {}
+            for spec in specs:
+                future = pool.submit(dispatch_and_check, spec)
+                futures[future] = spec
             for future in as_completed(futures):
-                identity = futures[future]
+                workflow, branch, sha, _, _ = futures[future]
                 try:
-                    results[identity[0]] = future.result()
-                    print(f"Validated {identity[0]} run {identity[3]}", flush=True)
+                    run_id, attempt = future.result()
+                    results[workflow] = run_id
+                    attempts[workflow] = (run_id, attempt)
                 except Exception as error:
-                    failures.append(f"{identity[0]} run {identity[3]} ({identity[1]} {identity[2]}): {error}")
+                    failures.append(f"{workflow} on {branch} at {sha}: {error}")
+    # A sibling can finish after an earlier check's final GET. Recheck both
+    # attempt identities at the mutation boundary, after all workers complete.
+    for workflow, (run_id, attempt) in attempts.items():
+        try:
+            latest = api(f"repos/{repository}/actions/runs/{run_id}")
+            if latest.get("id") != run_id or latest.get("run_attempt") != attempt or \
+                    latest.get("status") != "completed" or latest.get("conclusion") != "success":
+                raise ValueError("Workflow attempt changed after validation")
+        except Exception as error:
+            failures.append(f"{workflow} run {run_id}: final attempt identity check failed: {error}")
     if failures:
-        ids = ", ".join(f"{workflow}={run_id}" for workflow, _, _, run_id, _ in dispatched) or "none"
+        ids = ", ".join(f"{workflow}={dispatched[workflow]}" for workflow, *_ in specs
+                         if workflow in dispatched) or "none"
         raise ValueError(f"Parallel release gates failed; dispatched run IDs: {ids}; " + "; ".join(failures))
     return results
 
@@ -234,8 +253,11 @@ def main():
     if not re.fullmatch(r"main|release/(?:version|homebrew)-v[0-9]+\.[0-9]+\.[0-9]+", args.branch):
         raise ValueError("Unexpected release gate branch")
     if args.dispatch_pair:
-        if args.workflow is not None or args.run_id is not None or args.event != "workflow_dispatch" or args.published_formula:
+        if args.workflow is not None or args.run_id is not None or args.event != "workflow_dispatch" or \
+                args.published_formula or args.dispatch or args.wait:
             parser.error("Pair dispatch accepts only branch and SHA")
+        if args.branch != "main":
+            parser.error("Pair rehearsal is restricted to trusted main")
         dispatch_pair(repository, [
             ("ci.yml", args.branch, args.sha, {}, {}),
             ("release.yml", args.branch, args.sha, {"publish": False}, {}),
@@ -246,6 +268,8 @@ def main():
         parser.error("workflow is required unless --dispatch-pair is used")
     if args.published_formula and not args.branch.startswith("release/homebrew-v"):
         raise ValueError("Published formula gate requires a formula branch")
+    if args.workflow == "release.yml" and args.branch.startswith("release/homebrew-v") and not args.published_formula:
+        parser.error("Formula branch release checks require --published-formula")
     if args.dispatch:
         if args.run_id is not None or args.event != "workflow_dispatch":
             parser.error("Dispatch or check an existing run, not both")
