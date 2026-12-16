@@ -231,6 +231,8 @@ export default class Fixture extends Extension {
                     title: notice.title,
                     body: notice.body ?? '',
                     shell_source: summarySource.title ?? summarySource._appId ?? 'Shell notification source',
+                    acknowledged: notice.acknowledged,
+                    actions: notice.actions.map(action => action.label),
                 }) + '\n');
                 this._operation = null;
             }
