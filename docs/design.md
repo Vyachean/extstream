@@ -9,7 +9,7 @@ Extstream tracks releases of user-installed GNOME Shell extensions at explicitly
 ## User experience
 
 1. Add an upstream repository URL. Display its identity and let the user explicitly accept the source and select a release asset if discovery is ambiguous.
-2. Install a compatible release or adopt an existing user extension after confirming its UUID and source. Never silently take ownership of another updater's extension.
+2. Install a compatible release or adopt an existing user extension after confirming its UUID and source. For an already registered UUID with trusted local files, offer keep/adopt before GitHub release discovery; replacement still requires fresh verification and explicit informed confirmation. Never silently take ownership of another updater's extension.
 3. Check periodically without a resident daemon. Aggregate available updates into a desktop notification; avoid repeated notifications for unchanged results.
 4. Show installed and candidate versions, release notes, compatibility and verification status. Download and validate before delivery. Explicit manual invocation authorizes routine newer releases from verified installed baselines, while adopted/rolled-back baselines and recovery require confirmation. Unattended delivery requires separate per-source consent.
 5. Keep any existing legacy backup; native GNOME ingestion does not create a new rollback backup. Report installed and pending files separately from activation state, and offer conservative exceptional recovery. Never force a GNOME Shell restart.

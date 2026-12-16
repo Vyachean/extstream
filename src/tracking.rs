@@ -352,7 +352,8 @@ pub(super) fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error
     println!(
         "Next: extstream update {uuid} --dry-run, then extstream update {uuid} to approve a verified release."
     );
-    println!("Run extstream setup to enable periodic notifications if desired.");
+    println!("Scheduling unchanged; no timer was enabled.");
+    println!("To enable periodic checks and notifications later, run extstream setup.");
     Ok(())
 }
 
@@ -389,15 +390,13 @@ fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(gnome::InstalledStatus::Unmanaged) => println!(
                         "  Installed locally, not yet managed; keep/adopt with: extstream install {uuid}"
                     ),
-                    Ok(gnome::InstalledStatus::Absent) => println!(
-                        "  Not installed; install with: extstream install {uuid}"
-                    ),
-                    Ok(status) => println!(
-                        "  Local status: {status}; inspect extstream doctor {uuid}."
-                    ),
-                    Err(_) => println!(
-                        "  Local status unknown; inspect extstream doctor {uuid}."
-                    ),
+                    Ok(gnome::InstalledStatus::Absent) => {
+                        println!("  Not installed; install with: extstream install {uuid}")
+                    }
+                    Ok(status) => {
+                        println!("  Local status: {status}; inspect extstream doctor {uuid}.")
+                    }
+                    Err(_) => println!("  Local status unknown; inspect extstream doctor {uuid}."),
                 }
             }
             Some(_) if source.has_verified_baseline() => {

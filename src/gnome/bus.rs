@@ -71,7 +71,9 @@ pub(super) fn bus_call(
     if result.is_err() || error.len() as u64 > MAX_BUS_ERROR {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(DiagnosticError("Host D-Bus call failed; diagnostic exceeded limit"));
+        return Err(DiagnosticError(
+            "Host D-Bus call failed; diagnostic exceeded limit",
+        ));
     }
     if !child
         .wait()
@@ -91,7 +93,9 @@ pub(super) fn bus_call(
             "call failed"
         };
         eprintln!("Host D-Bus phase {interface}.{method} at {destination}: {reason}.");
-        return Err(DiagnosticError("Host D-Bus request failed; see phase diagnostic"));
+        return Err(DiagnosticError(
+            "Host D-Bus request failed; see phase diagnostic",
+        ));
     }
     serde_json::from_slice(&bytes).map_err(|_| invalid_reply())
 }

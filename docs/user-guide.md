@@ -1,6 +1,6 @@
 # User guide
 
-Extstream 1.1.2 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage.
+Extstream 1.1.3 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage.
 
 ## 1. Install Extstream
 
@@ -23,7 +23,7 @@ For a fresh extension in a normal GNOME Wayland session:
 extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
 ```
 
-For a new extension, select notifications (`y`, recommended) or unattended delivery (`a`), then explicitly approve scheduling if offered. Enter or `n` declines. For an existing unmanaged extension, choose `y` to keep the files or `r` to queue the verified release when replacement is eligible. Local provenance remains unverified until the verified release is applied and observed; unattended permission is not granted at adoption. A known lower numeric metadata version blocks guided replacement; unknown version order is not proof of an upgrade. Native queued delivery preserves the old tree until GNOME applies it and does not create a new rollback backup. A repeated URL install checks the recorded state first, reports pending deliveries without another download, offers a newer release with consent, or resumes a uniquely registered but uninstalled pin. `--dry-run` does not register, install, reconcile, or configure scheduling. When a candidate package is verified, the preview also displays exact repository, owner, release and asset IDs and SHA-256; ordinary guided installation displays the name, source, release, package and trust warning instead. After an error, follow the reported local outcome and recovery guidance. If installation succeeds but scheduling fails, fix the integration and use `extstream resume`. Declining scheduling does not undo installation. There is no automatic activation.
+For a new extension, select notifications (`y`, recommended) or unattended delivery (`a`), then explicitly approve scheduling if offered. Enter or `n` declines. For an existing unmanaged extension associated with this registered UUID, Extstream first offers local keep/adopt without GitHub release requests; catalog and local host checks still apply. Adoption records the local fingerprint only and leaves provenance unverified and automatic delivery disabled. Choose `r` to verify the accepted release and continue to an informed confirmation before eligible replacement. Local provenance remains unverified until the verified release is applied and observed. A known lower numeric metadata version blocks guided replacement; unknown version order is not proof of an upgrade. Native queued delivery preserves the old tree until GNOME applies it and does not create a new rollback backup. A repeated URL install checks the recorded state first, reports pending deliveries without another download, offers a newer release with consent, or resumes a uniquely registered but uninstalled pin. `--dry-run` does not register, install, reconcile, or configure scheduling. When a candidate package is verified, the preview also displays exact repository, owner, release and asset IDs and SHA-256; ordinary guided installation displays the name, source, release, package and trust warning instead. After an error, follow the reported local outcome and recovery guidance. If installation succeeds but scheduling fails, fix the integration and use `extstream resume`. Declining scheduling does not undo installation. There is no automatic activation.
 
 To register a source without installing, run:
 
@@ -58,7 +58,7 @@ Adoption changes the registry only. It does not prove that the local files came 
 extstream install transcode-appsearch@vyachean.github.io --dry-run
 ```
 
-Do not use install to overwrite existing files. If the preview is acceptable, follow the offline procedure below and run:
+In GNOME, UUID installation uses the guided flow. If existing files are present, it offers local keep/adopt before GitHub release discovery; replacement requires fresh remote verification and explicit confirmation. Outside GNOME, the legacy UUID installation path remains subject to the offline procedure below. If the preview is acceptable, run:
 
 ```sh
 extstream install transcode-appsearch@vyachean.github.io

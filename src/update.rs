@@ -265,10 +265,7 @@ fn update_one(
     )
 }
 
-fn registered_only_guidance(
-    uuid: &ExtensionUuid,
-    shared_url: bool,
-) -> Vec<String> {
+fn registered_only_guidance(uuid: &ExtensionUuid, shared_url: bool) -> Vec<String> {
     let mut lines = vec![format!(
         "{uuid}: registered only; no recorded installation."
     )];
@@ -286,7 +283,9 @@ fn registered_only_guidance(
                 .into(),
         );
     }
-    lines.push(format!("For an absent UUID, install {uuid} verifies the accepted pin before installation."));
+    lines.push(format!(
+        "For an absent UUID, install {uuid} verifies the accepted pin before installation."
+    ));
     lines
 }
 
@@ -565,6 +564,10 @@ pub(super) fn update_sources_from(
     from: Option<&OsStr>,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Reject malformed continuation input before opening or creating state.
+    let from: Option<ExtensionUuid> = from
+        .map(|value| parse(value).ok_or("Invalid update continuation UUID"))
+        .transpose()?;
     let registry = if dry_run {
         Registry::open_default()?
     } else {
@@ -573,7 +576,6 @@ pub(super) fn update_sources_from(
     let all_sources = registry.list()?;
     let mut sources = all_sources.clone();
     if let Some(from) = from {
-        let from: ExtensionUuid = parse(from).ok_or("Invalid update continuation UUID")?;
         sources.retain(|source| source.uuid.as_str() >= from.as_str());
     }
     if let Some(uuid) = uuid {
@@ -614,16 +616,32 @@ pub(super) fn update_sources_from(
                     index + 1,
                     sources.len() - index - 1
                 );
-                eprintln!(
-                    "After the quota or service limit resets, continue with: extstream update --from {}{}",
-                    source.uuid,
-                    if dry_run { " --dry-run" } else { "" }
-                );
+                if failed > 1 {
+                    eprintln!(
+                        "Earlier failed sources need separate review; this continuation starts at the current failure."
+                    );
+                }
+                if uuid.is_none() {
+                    eprintln!(
+                        "After the quota or service limit resets, continue with: extstream update --from {}{}",
+                        source.uuid,
+                        if dry_run { " --dry-run" } else { "" }
+                    );
+                } else {
+                    eprintln!(
+                        "Retry only this source after the limit resets: extstream update {}{}",
+                        source.uuid,
+                        if dry_run { " --dry-run" } else { "" }
+                    );
+                }
                 return Err("Update stopped; inspect the reported cause before retrying".into());
             }
         }
     }
     if failed != 0 {
+        eprintln!(
+            "Review each listed failed source separately; successful earlier deliveries remain recorded."
+        );
         return Err("Some updates could not be delivered; inspect the reported errors".into());
     }
     Ok(())

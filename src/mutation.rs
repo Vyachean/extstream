@@ -285,7 +285,8 @@ pub(super) fn install_registered_uuid(
     uuid: &OsStr,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let uuid: extstream::source::ExtensionUuid = super::parse(uuid).ok_or("Invalid extension UUID")?;
+    let uuid: extstream::source::ExtensionUuid =
+        super::parse(uuid).ok_or("Invalid extension UUID")?;
     let registry = Registry::open_default()?;
     let source = registry
         .list()?
@@ -302,7 +303,12 @@ pub(super) fn install_registered_uuid(
     );
     if let Err(error) = &result {
         eprintln!("Installation for {uuid} did not complete.");
-        report_install_failure(&source.repository.url, Some(&source), dry_run, error.as_ref());
+        report_install_failure(
+            &source.repository.url,
+            Some(&source),
+            dry_run,
+            error.as_ref(),
+        );
     }
     result
 }
@@ -400,9 +406,7 @@ fn report_install_failure(
                     |source| format!("extstream install {}", source.uuid),
                 );
                 let preview = if dry_run { " --dry-run" } else { "" };
-                eprintln!(
-                    "After the reported problem clears, retry: {command}{preview}"
-                );
+                eprintln!("After the reported problem clears, retry: {command}{preview}");
                 return;
             }
             github::DiscoveryError::Http(401) => {
@@ -534,6 +538,7 @@ fn install_requested(
         gnome::offline_major()?
     };
     let mut checker = github::Checker::new();
+    let mut replace_after_verification = false;
     if let [source] = matching.as_slice()
         && source.installed.is_none()
         && graphical
@@ -547,7 +552,9 @@ fn install_requested(
         {
             let identity = gnome::adoption_snapshot(uuid)?;
             if dry_run {
-                println!("Existing files can be adopted locally; provenance will remain unverified.");
+                println!(
+                    "Existing files can be adopted locally; provenance will remain unverified."
+                );
                 println!("Dry run only; no GitHub request or local change.");
                 return Ok(());
             }
@@ -564,15 +571,14 @@ fn install_requested(
                     if gnome::graphical_major()? != major
                         || gnome::adoption_snapshot(uuid)? != identity
                     {
-                        return Err(
-                            "GNOME session or installed snapshot changed; review again".into(),
-                        );
+                        return Err("GNOME session or installed snapshot changed; review again".into());
                     }
                     if registry.pending_delivery(uuid)?.is_some()
                         || registry.pending_intent()?.is_some()
                     {
                         return Err(
-                            "Pending transaction or delivery; inspect doctor before adoption".into(),
+                            "Pending transaction or delivery; inspect doctor before adoption"
+                                .into(),
                         );
                     }
                     registry.recheck_tracking_directory()?;
@@ -582,7 +588,7 @@ fn install_requested(
                     );
                     return Ok(());
                 }
-                "r" => {}
+                "r" => replace_after_verification = true,
                 _ => {
                     println!("Cancelled; no source or extension files changed.");
                     return Ok(());
@@ -724,22 +730,32 @@ fn install_requested(
                 );
                 return Ok(());
             }
-            println!("  y: keep existing files and start tracking");
-            if !downgrade {
-                println!(
-                    "  r: start tracking and queue the verified release for the next GNOME login"
-                );
-                println!(
-                    "     GNOME replaces the existing files without creating a rollback backup."
-                );
-            }
-            println!("  n or Enter: cancel");
-            let replace = match prompt("Choose [y/r/N] ")?.to_ascii_lowercase().as_str() {
-                "y" => false,
-                "r" if !downgrade => true,
-                _ => {
-                    println!("Cancelled; no source or extension files changed.");
-                    return Ok(());
+            let replace = if replace_after_verification {
+                if downgrade {
+                    return Err(
+                        "Replacement is no longer eligible; review the current release and local files again"
+                            .into(),
+                    );
+                }
+                true
+            } else {
+                println!("  y: keep existing files and start tracking");
+                if !downgrade {
+                    println!(
+                        "  r: start tracking and queue the verified release for the next GNOME login"
+                    );
+                    println!(
+                        "     GNOME replaces the existing files without creating a rollback backup."
+                    );
+                }
+                println!("  n or Enter: cancel");
+                match prompt("Choose [y/r/N] ")?.to_ascii_lowercase().as_str() {
+                    "y" => false,
+                    "r" if !downgrade => true,
+                    _ => {
+                        println!("Cancelled; no source or extension files changed.");
+                        return Ok(());
+                    }
                 }
             };
             if replace {

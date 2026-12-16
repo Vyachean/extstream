@@ -851,7 +851,7 @@ PY
     "$HOME/extstream" remove "$local_update"
     # Verify the replacement option separately, without executing the
     # downloaded code or exposing it at a subsequent Shell startup.
-    printf 'r\nn\n' | live_extstream install "$url" > "$HOME/native-adoption-replace.log"
+    printf 'r\ny\n' | live_extstream install "$url" > "$HOME/native-adoption-replace.log"
     grep -F 'verified and queued for GNOME' "$HOME/native-adoption-replace.log"
     sha256sum -c "$HOME/native-url.sha256"
     python3 - "$registry" <<'PY'
@@ -918,6 +918,111 @@ PY
     # transport refusal on retry, then install the exact recorded pin
     # without using latest or granting unattended permission.
     printf 'y\n' | live_extstream add "$url" 51
+    # Exercise the registered UUID's actual guided path against a local tree.
+    # These host path and status assertions run in the real GNOME fixture,
+    # unlike the host-independent CLI fixture which must report unknown.
+    test ! -e "$installed"
+    "$HOME/extstream" list | grep -F "Not installed; install with: extstream install $local_update"
+    cp "$registry" "$HOME/native-guided-adoption-source.json"
+    python3 - "$registry" <<'PY'
+import copy, json, sys
+path = sys.argv[1]
+with open(path) as stream:
+    state = json.load(stream)
+source = copy.deepcopy(next(item for item in state["sources"] if item["uuid"] == "transcode-appsearch@vyachean.github.io"))
+source["uuid"] = "shared-url-sibling@example.org"
+source["installed"] = None
+state["sources"].append(source)
+with open(path, "w") as stream:
+    json.dump(state, stream)
+PY
+    mkdir -m 0755 "$installed"
+    printf '{"uuid":"%s","name":"Local adoption fixture","description":"CI only","shell-version":["51"],"version":1}\n' "$local_update" > "$installed/metadata.json"
+    printf '// disposable local adoption fixture\n' > "$installed/extension.js"
+    "$HOME/extstream" list | grep -F "Installed locally, not yet managed; keep/adopt with: extstream install $local_update"
+    # Hold the registry lock after install UUID has read its selected source,
+    # change that pin, and verify the real CLI rechecks the selection before
+    # prompting or reaching release discovery.
+    cp "$registry" "$HOME/native-guided-adoption-shared.json"
+    sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-pin-change-files.sha256"
+    exec 9>"$XDG_STATE_HOME/extstream/state.lock"
+    flock -n 9
+    "$HOME/extstream" install "$local_update" </dev/null > "$HOME/native-guided-adoption-pin-change.log" 2>&1 9>&- &
+    pin_change_pid=$!
+    pin_lock_seen=no
+    for _ in {1..100}; do
+        for fd in "/proc/$pin_change_pid"/fd/*; do
+            if [[ "$(readlink "$fd" 2>/dev/null || true)" == "$XDG_STATE_HOME/extstream/state.lock" ]]; then
+                pin_lock_seen=yes
+                break 2
+            fi
+        done
+        sleep 0.1
+    done
+    test "$pin_lock_seen" = yes
+    python3 - "$registry" "$local_update" <<'PY'
+import json, sys
+path, uuid = sys.argv[1:]
+with open(path) as stream:
+    state = json.load(stream)
+source = next(item for item in state["sources"] if item["uuid"] == uuid)
+source["release_tag"] = "changed-while-install-waited-for-lock"
+with open(path, "w") as stream:
+    json.dump(state, stream)
+PY
+    flock -u 9
+    exec 9>&-
+    if wait "$pin_change_pid"; then
+        echo "Unexpected install after the selected source pin changed"
+        exit 1
+    fi
+    grep -F 'Selected UUID source or accepted pin changed' "$HOME/native-guided-adoption-pin-change.log"
+    sha256sum -c "$HOME/native-guided-adoption-pin-change-files.sha256"
+    cp "$HOME/native-guided-adoption-shared.json" "$registry"
+    local_queue="$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    mkdir -p "$local_queue"
+    printf 'pending conflict fixture\n' > "$local_queue/marker"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-conflict.sha256"
+    if "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption-conflict.log" 2>&1; then
+        echo "Unexpected adoption with a pending GNOME tree"
+        exit 1
+    fi
+    grep -F 'System extension or official pending update exists' "$HOME/native-guided-adoption-conflict.log"
+    sha256sum -c "$HOME/native-guided-adoption-conflict.sha256"
+    rm -rf -- "$local_queue"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before.sha256"
+    printf 'n\n' | "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-cancel.log"
+    sha256sum -c "$HOME/native-guided-adoption-before.sha256"
+    printf 'y\n' | "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption.log"
+    grep -F 'Existing files adopted; release provenance remains unverified.' "$HOME/native-guided-adoption.log"
+    grep -F 'Scheduling unchanged; no timer was enabled.' "$HOME/native-guided-adoption.log"
+    grep -F "Next: extstream update $local_update --dry-run" "$HOME/native-guided-adoption.log"
+    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-files.sha256"
+    sha256sum -c "$HOME/native-guided-adoption-files.sha256"
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    cp "$HOME/native-guided-adoption-source.json" "$registry"
+    # The registered UUID path offers replacement once, then requires a
+    # separate informed confirmation after fresh pin/package verification.
+    printf 'r\ny\n' | live_extstream install "$local_update" > "$HOME/native-guided-replacement.log"
+    grep -F 'Deliver this verified update? [y/N]' "$HOME/native-guided-replacement.log"
+    grep -F 'verified and queued for GNOME' "$HOME/native-guided-replacement.log"
+    test -d "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    python3 - "$registry" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    state = json.load(stream)
+source, = state["sources"]
+delivery, = state["deliveries"]
+assert source["installed"].get("asset") is None
+assert delivery["before"] == source
+assert delivery["target"]["accepted_asset"] == source["accepted_asset"]
+assert not state.get("automatic")
+PY
+    mv "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update" "$HOME/native-guided-replacement-queue"
+    cp "$HOME/native-guided-adoption-source.json" "$registry"
+    rm -rf -- "$installed"
     sha256sum "$registry" > "$HOME/native-registered-only.sha256"
     preview_log="$HOME/registered-preview.log"
     env -u EXTSTREAM_GITHUB_TOKEN \
