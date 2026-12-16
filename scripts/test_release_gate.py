@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 import os
 import sys
+import threading
 
 import release_gate
 import release_orchestrate
@@ -24,6 +25,55 @@ def jobs(names):
 
 
 class ReleaseGateTest(unittest.TestCase):
+    def test_pair_dispatches_once_then_checks_concurrently_with_exact_identity(self):
+        barrier = threading.Barrier(2, timeout=3)
+        calls = []
+        def api(path, payload=None, **kwargs):
+            calls.append((path, payload))
+            if path.endswith("/dispatches"):
+                return {"workflow_run_id": 31 if "ci.yml" in path else 32}
+            raise AssertionError(path)
+        def check(repository, workflow, run_id, branch, sha, event, **kwargs):
+            barrier.wait()
+            self.assertEqual((repository, branch, sha, event), (REPO, "main", SHA, "workflow_dispatch"))
+            self.assertEqual(run_id, 31 if workflow == "ci.yml" else 32)
+            self.assertTrue(kwargs["wait"] and kwargs["new_dispatch"])
+            self.assertEqual(kwargs.get("published_formula", False), workflow == "release.yml")
+            return run_id
+        specs = [("ci.yml", "main", SHA, {}, {}),
+                 ("release.yml", "main", SHA, {"publish": False}, {"published_formula": True})]
+        with patch.object(release_gate, "api", side_effect=api), patch.object(release_gate, "check", side_effect=check):
+            self.assertEqual(release_gate.dispatch_pair(REPO, specs), {"ci.yml": 31, "release.yml": 32})
+        dispatches = [(path, body) for path, body in calls if path.endswith("/dispatches")]
+        self.assertEqual(len(dispatches), 2)
+        self.assertEqual(dispatches[0][1], {"ref": "main", "inputs": {}})
+        self.assertEqual(dispatches[1][1], {"ref": "main", "inputs": {"publish": False}})
+
+    def test_pair_gate_failure_reports_both_run_ids_and_dispatch_failure_fails_closed(self):
+        ids = iter((41, 42))
+        def api(path, payload=None, **kwargs):
+            if path.endswith("/dispatches"):
+                return {"workflow_run_id": next(ids)}
+            raise AssertionError(path)
+        def failed_check(repository, workflow, run_id, *args, **kwargs):
+            if workflow == "release.yml":
+                raise ValueError("jobs failed")
+            return run_id
+        with patch.object(release_gate, "api", side_effect=api), patch.object(release_gate, "check", side_effect=failed_check):
+            with self.assertRaisesRegex(ValueError, r"ci.yml=41, release.yml=42.*release.yml run 42"):
+                release_gate.dispatch_pair(REPO, [("ci.yml", "main", SHA, {}, {}),
+                    ("release.yml", "main", SHA, {"publish": False}, {})])
+        ids = iter((51,))
+        def partial(path, payload=None, **kwargs):
+            if "ci.yml" in path:
+                return {"workflow_run_id": next(ids)}
+            raise release_gate.ApiError(path, "gh: denied (HTTP 403)")
+        with patch.object(release_gate, "api", side_effect=partial), patch.object(release_gate, "check", return_value=51) as checked:
+            with self.assertRaisesRegex(ValueError, r"ci.yml=51.*release.yml on main"):
+                release_gate.dispatch_pair(REPO, [("ci.yml", "main", SHA, {}, {}),
+                    ("release.yml", "main", SHA, {"publish": False}, {})])
+        checked.assert_called_once()
+
     def api_success_responses(self, run=None):
         run = run or RUN
         return [

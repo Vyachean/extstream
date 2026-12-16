@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 CI_JOBS = frozenset({
     "rust", "msrv", "advisories", "licenses", "filesystems", "integration",
@@ -174,9 +175,48 @@ def check(repository, workflow, run_id, branch, sha, event, published_formula=Fa
     return run_id
 
 
+def dispatch_pair(repository, specs):
+    """Dispatch each independent gate once, then validate both concurrently.
+
+    Each spec is (workflow, branch, sha, inputs, check_options). Dispatches
+    finish before waiting starts, so queue and visibility delays overlap.
+    """
+    dispatched = []
+    failures = []
+    for workflow, branch, sha, inputs, options in specs:
+        try:
+            result = api(f"repos/{repository}/actions/workflows/{workflow}/dispatches",
+                         {"ref": branch, "inputs": inputs})
+            run_id = positive_id(result.get("workflow_run_id"))
+            print(f"Dispatched {workflow} on {branch} at {sha}: run {run_id}", flush=True)
+            dispatched.append((workflow, branch, sha, run_id, options))
+        except Exception as error:  # retain the other independent dispatch attempt
+            failures.append(f"{workflow} on {branch} at {sha}: {error}")
+    results = {}
+    if dispatched:
+        with ThreadPoolExecutor(max_workers=len(dispatched)) as pool:
+            futures = {
+                pool.submit(check, repository, workflow, run_id, branch, sha,
+                            "workflow_dispatch", wait=True, new_dispatch=True, **options):
+                    (workflow, branch, sha, run_id)
+                for workflow, branch, sha, run_id, options in dispatched
+            }
+            for future in as_completed(futures):
+                identity = futures[future]
+                try:
+                    results[identity[0]] = future.result()
+                    print(f"Validated {identity[0]} run {identity[3]}", flush=True)
+                except Exception as error:
+                    failures.append(f"{identity[0]} run {identity[3]} ({identity[1]} {identity[2]}): {error}")
+    if failures:
+        ids = ", ".join(f"{workflow}={run_id}" for workflow, _, _, run_id, _ in dispatched) or "none"
+        raise ValueError(f"Parallel release gates failed; dispatched run IDs: {ids}; " + "; ".join(failures))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("workflow", choices=tuple(WORKFLOWS))
+    parser.add_argument("workflow", nargs="?", choices=tuple(WORKFLOWS))
     parser.add_argument("--branch", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-id", type=int)
@@ -184,6 +224,7 @@ def main():
     parser.add_argument("--dispatch", action="store_true")
     parser.add_argument("--published-formula", action="store_true")
     parser.add_argument("--wait", action="store_true")
+    parser.add_argument("--dispatch-pair", action="store_true")
     args = parser.parse_args()
     repository = os.environ["GITHUB_REPOSITORY"]
     if repository.lower() != "vyachean/extstream":
@@ -192,6 +233,17 @@ def main():
         raise ValueError("Expected exact revision SHA")
     if not re.fullmatch(r"main|release/(?:version|homebrew)-v[0-9]+\.[0-9]+\.[0-9]+", args.branch):
         raise ValueError("Unexpected release gate branch")
+    if args.dispatch_pair:
+        if args.workflow is not None or args.run_id is not None or args.event != "workflow_dispatch" or args.published_formula:
+            parser.error("Pair dispatch accepts only branch and SHA")
+        dispatch_pair(repository, [
+            ("ci.yml", args.branch, args.sha, {}, {}),
+            ("release.yml", args.branch, args.sha, {"publish": False}, {}),
+        ])
+        print("Both exact-head gates succeeded", flush=True)
+        return
+    if args.workflow is None:
+        parser.error("workflow is required unless --dispatch-pair is used")
     if args.published_formula and not args.branch.startswith("release/homebrew-v"):
         raise ValueError("Published formula gate requires a formula branch")
     if args.dispatch:
