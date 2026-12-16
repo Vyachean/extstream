@@ -40,6 +40,8 @@ jobs:
           rustup component add --toolchain stable rustfmt clippy
       - name: Test release planning and packaging rules
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Test the README manual installer with local fixtures
+        run: bash scripts/test-manual-install.sh
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
         if: success() || failure()
