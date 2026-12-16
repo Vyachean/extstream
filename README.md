@@ -55,7 +55,7 @@ extstream install https://github.com/Vyachean/gnome-extension-transcode-searchap
 
 Review the verified release, choose notifications (recommended) or explicitly authorize automatic delivery, and choose whether to enable periodic checks. Existing unmanaged files can be kept for tracking or explicitly replaced through GNOME's native update queue if eligible. Existing managed sources are checked before downloading another archive. Enter declines a confirmation. After installation, log out and back in normally if needed, then enable the extension through GNOME's normal extension tools. Extstream never activates extensions or changes their settings.
 
-**Version note:** this documentation describes Extstream 1.1.2. Consult the Releases page for publication status; a source version alone does not establish availability.
+**Version note:** this documentation describes published Extstream 1.1.2. Use the [Releases page](https://github.com/Vyachean/extstream/releases) for downloadable assets and newer versions; a source version alone does not establish binary availability.
 
 | Command | What it does |
 | --- | --- |
