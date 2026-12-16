@@ -9,6 +9,7 @@ from release import (
     ARCHES, REPOSITORY, REQUIRED_README_PATHS, asset_name, prepare,
     render_release_readme, validate_archive, validate_published_release,
     version_number, version_status, release_record, validate_uploaded_release,
+    created_release_record, MissingReleaseRecord,
 )
 
 COMMIT = "a" * 40
@@ -166,9 +167,100 @@ class UploadedReleaseTest(unittest.TestCase):
                     validate_uploaded_release(VERSION, dict(draft, **change), root, draft=True)
 
     def test_release_record_refuses_existing_or_ambiguous_draft(self):
-        draft = {"tag_name": f"v{VERSION}", "draft": True}
+        draft = {"id": 42, "tag_name": f"v{VERSION}", "draft": True}
         self.assertIsNone(release_record([[]], VERSION, required=False))
         self.assertEqual(release_record([[draft]], VERSION, required=True), draft)
         for pages, required in (([[draft]], False), ([[]], True), ([[draft], [draft]], True)):
             with self.assertRaises(ValueError):
                 release_record(pages, VERSION, required=required)
+
+    def test_created_release_waits_only_for_missing_record(self):
+        record = {"id": 42, "tag_name": f"v{VERSION}", "draft": True}
+        responses = iter(([[]], [[record]]))
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        self.assertEqual(
+            created_release_record(lambda **kwargs: next(responses), VERSION, timeout=5,
+                                   interval=1, monotonic=lambda: now[0], sleep=sleep),
+            record,
+        )
+        self.assertEqual(now[0], 1.0)
+
+    def test_created_release_persistent_missing_fails_after_bounded_wait(self):
+        now = [0.0]
+        calls = []
+
+        def fetch(**kwargs):
+            calls.append(None)
+            return [[]]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with self.assertRaises(MissingReleaseRecord):
+            created_release_record(fetch, VERSION, timeout=3, interval=2,
+                                   monotonic=lambda: now[0], sleep=sleep)
+        self.assertEqual(now[0], 3)
+        self.assertEqual(len(calls), 2)
+
+    def test_created_release_fails_immediately_for_bad_identity_or_visibility_error(self):
+        record = {"id": 42, "tag_name": f"v{VERSION}", "draft": True}
+        for bad in (
+            {"id": 0, "tag_name": f"v{VERSION}"},
+        ):
+            with self.subTest(record=bad), self.assertRaises(ValueError):
+                created_release_record(lambda **kwargs: [[bad]], VERSION)
+        with self.assertRaisesRegex(PermissionError, "forbidden"):
+            created_release_record(lambda **kwargs: (_ for _ in ()).throw(PermissionError("forbidden")), VERSION)
+        duplicates = [[record], [dict(record, id=43)]]
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            created_release_record(lambda **kwargs: duplicates, VERSION)
+
+    def test_created_release_rejects_slow_success_at_deadline_and_bounds_fetch(self):
+        now = [0.0]
+        requested_timeouts = []
+        record = {"id": 42, "tag_name": f"v{VERSION}", "draft": True}
+
+        def fetch(*, timeout):
+            requested_timeouts.append(timeout)
+            now[0] += timeout
+            return [[record]]
+
+        with self.assertRaisesRegex(MissingReleaseRecord, "outside the deadline"):
+            created_release_record(fetch, VERSION, timeout=5, monotonic=lambda: now[0],
+                                   sleep=lambda _: None)
+        self.assertEqual(requested_timeouts, [5])
+
+    def test_wrong_tag_only_times_out_without_real_sleep(self):
+        now = [0.0]
+        wrong = {"id": 42, "tag_name": "v9.9.9", "draft": True}
+
+        def fetch(**kwargs):
+            return [[wrong]]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with self.assertRaises(MissingReleaseRecord):
+            created_release_record(fetch, VERSION, timeout=3, interval=2,
+                                   monotonic=lambda: now[0], sleep=sleep)
+        self.assertEqual(now[0], 3)
+
+    def test_uploaded_release_can_be_bound_to_created_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = [asset_name(VERSION, arch) for arch in ARCHES] + ["SHA256SUMS", "extstream.rb"]
+            assets = []
+            for name in names:
+                data = name.encode()
+                (root / name).write_bytes(data)
+                assets.append({"name": name, "state": "uploaded", "size": len(data),
+                               "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
+            draft = {"id": 42, "tag_name": f"v{VERSION}", "draft": True,
+                     "prerelease": True, "assets": assets}
+            validate_uploaded_release(VERSION, draft, root, draft=True, expected_id=42)
+            with self.assertRaisesRegex(ValueError, "Release ID"):
+                validate_uploaded_release(VERSION, draft, root, draft=True, expected_id=43)
