@@ -46,7 +46,7 @@ class ReleaseGateTest(unittest.TestCase):
         return result, mocked_api, sleep
 
     def test_explicit_dispatch_retries_initial_404_once_path_until_run_is_visible(self):
-        sequence = [{"id": 19}, release_gate.ApiError("run", "HTTP 404: Not Found"),
+        sequence = [{"id": 19}, release_gate.ApiError("run", "gh: Not Found (HTTP 404)"),
                     *self.api_success_responses()[1:]]
         result, mocked_api, sleep = self.dispatched(sequence)
         self.assertEqual(result, RUN["id"])
@@ -56,17 +56,58 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertEqual(mocked_api.call_args_list[0].args[1], {"ref": "main", "inputs": {}})
 
     def test_initial_404_expires_at_bounded_visibility_deadline(self):
-        errors = [release_gate.ApiError("run", "HTTP 404: Not Found") for _ in range(40)]
-        times = [0, 0] + [float(i) for i in range(2, 62, 2)]
+        now = [0.0]
+        errors = [release_gate.ApiError("run", "gh: Not Found (HTTP 404)") for _ in range(40)]
         mock_api = Mock(side_effect=[{"workflow_run_id": RUN["id"]}, {"id": 19}, *errors])
         with patch.object(release_orchestrate, "api", mock_api), \
                 patch.object(release_gate, "api", mock_api), \
-                patch.object(release_gate.time, "monotonic", side_effect=times), \
-                patch.object(release_gate.time, "sleep") as sleep:
+                patch.object(release_gate.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(release_gate.time, "sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)) as sleep:
             with self.assertRaisesRegex(ValueError, "remained unavailable.*HTTP 404"):
                 release_orchestrate.dispatch("ci.yml", "main", SHA)
-        self.assertEqual(mock_api.call_count, 33)  # dispatch, workflow, and 31 run GETs
-        self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), 60)
+        self.assertEqual(mock_api.call_count, 32)  # dispatch, workflow, and 30 run GETs
+        self.assertEqual(now[0], 60)
+
+    def test_visibility_retry_never_starts_at_deadline_or_accepts_slow_response(self):
+        # The initial request returns a 404 at t=59; a sleep advances to t=60.
+        mock_api = Mock(side_effect=[{"id": 19}, release_gate.ApiError("run", "gh: Not Found (HTTP 404)")])
+        now = [0.0]
+        def slow_404(path, **kwargs):
+            if path.endswith("/workflows/ci.yml"):
+                return {"id": 19}
+            now[0] = 59
+            raise release_gate.ApiError("run", "gh: Not Found (HTTP 404)")
+        mock_api = Mock(side_effect=slow_404)
+        with patch.object(release_gate, "api", mock_api), \
+                patch.object(release_gate.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(release_gate.time, "sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)) as sleep:
+            with self.assertRaisesRegex(ValueError, "remained unavailable"):
+                release_gate.check(REPO, "ci.yml", RUN["id"], "main", SHA,
+                                   "workflow_dispatch", wait=True, new_dispatch=True)
+        self.assertEqual(mock_api.call_count, 2)
+        sleep.assert_called_once_with(1)
+
+        # A retry starts with one second left, receives a bounded subprocess
+        # timeout, but a successful result arriving exactly at the deadline is rejected.
+        now = [0.0]
+        def slow_success(path, **kwargs):
+            if path.endswith("/workflows/ci.yml"):
+                return {"id": 19}
+            if mock_api.call_count == 2:
+                now[0] = 57
+                raise release_gate.ApiError("run", "gh: Not Found (HTTP 404)")
+            self.assertEqual(kwargs["timeout"], 1)
+            now[0] = 60
+            return RUN
+        mock_api = Mock(side_effect=slow_success)
+        with patch.object(release_gate, "api", mock_api), \
+                patch.object(release_gate.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(release_gate.time, "sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+            with self.assertRaisesRegex(ValueError, "outside the 60s"):
+                release_gate.check(REPO, "ci.yml", RUN["id"], "main", SHA,
+                                   "workflow_dispatch", wait=True, new_dispatch=True)
+        self.assertEqual(mock_api.call_count, 3)
+        self.assertEqual(mock_api.call_args_list[2].kwargs, {"timeout": 1})
 
     def test_only_initial_new_dispatch_404_is_retryable(self):
         for error in (
@@ -82,28 +123,37 @@ class ReleaseGateTest(unittest.TestCase):
                     release_orchestrate.dispatch("ci.yml", "main", SHA)
             sleep.assert_not_called()
 
-        for existing in (True, False):
-            first = self.api_success_responses()[1]
-            sequence = [{"id": 19}, first,
-                        release_gate.ApiError("run", "HTTP 404: Not Found")]
-            mock_api = Mock(side_effect=sequence)
-            with patch.object(release_gate, "api", mock_api), \
-                    patch.object(release_gate.time, "monotonic", return_value=0), \
-                    patch.object(release_gate.time, "sleep") as sleep:
-                if existing:
-                    with self.assertRaises(release_gate.ApiError):
-                        release_gate.check(REPO, "ci.yml", RUN["id"], "main", SHA,
-                                           "workflow_dispatch", wait=True)
-                else:
-                    with self.assertRaises(release_gate.ApiError):
-                        release_gate.check(REPO, "ci.yml", RUN["id"], "main", SHA,
-                                           "workflow_dispatch", wait=True, new_dispatch=True)
-            sleep.assert_not_called()
+        root = f"repos/{REPO}/actions"
+        # Existing-run mode: first run GET is 404 and must fail immediately.
+        mock_api = Mock(side_effect=[{"id": 19}, release_gate.ApiError("run", "gh: Not Found (HTTP 404)")])
+        with patch.object(release_gate, "api", mock_api), \
+                patch.object(release_gate.time, "monotonic", return_value=0), \
+                patch.object(release_gate.time, "sleep") as sleep:
+            with self.assertRaises(release_gate.ApiError):
+                release_gate.check(REPO, "ci.yml", RUN["id"], "main", SHA,
+                                   "workflow_dispatch", wait=True)
+        self.assertEqual([call.args[0] for call in mock_api.call_args_list],
+                         [f"{root}/workflows/ci.yml", f"{root}/runs/{RUN['id']}"])
+        sleep.assert_not_called()
+
+        # Dispatched run is first observed queued; a later poll's 404 is not retried.
+        queued = dict(RUN, status="queued")
+        mock_api = Mock(side_effect=[{"id": 19}, queued,
+                                     release_gate.ApiError("run", "gh: Not Found (HTTP 404)")])
+        with patch.object(release_gate, "api", mock_api), \
+                patch.object(release_gate.time, "monotonic", return_value=0), \
+                patch.object(release_gate.time, "sleep") as sleep:
+            with self.assertRaises(release_gate.ApiError):
+                release_gate.check(REPO, "ci.yml", RUN["id"], "main", SHA,
+                                   "workflow_dispatch", wait=True, new_dispatch=True)
+        self.assertEqual([call.args[0] for call in mock_api.call_args_list],
+                         [f"{root}/workflows/ci.yml", f"{root}/runs/{RUN['id']}", f"{root}/runs/{RUN['id']}"])
+        sleep.assert_called_once_with(15)
 
     def test_wrong_identity_after_initial_404_fails_without_second_dispatch(self):
         wrong = dict(RUN, head_sha="b" * 40)
         mock_api = Mock(side_effect=[{"workflow_run_id": RUN["id"]}, {"id": 19},
-                                     release_gate.ApiError("run", "HTTP 404: Not Found"), wrong])
+                                     release_gate.ApiError("run", "gh: Not Found (HTTP 404)"), wrong])
         with patch.object(release_orchestrate, "api", mock_api), \
                 patch.object(release_gate, "api", mock_api), \
                 patch.object(release_gate.time, "monotonic", return_value=0), \
@@ -114,7 +164,9 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertEqual(sum("dispatches" in call.args[0] for call in mock_api.call_args_list), 1)
 
     def test_cli_dispatch_uses_visibility_retry(self):
-        mock_api = Mock(side_effect=[{"workflow_run_id": RUN["id"]}, *self.api_success_responses()])
+        mock_api = Mock(side_effect=[{"workflow_run_id": RUN["id"]}, {"id": 19},
+                                     release_gate.ApiError("run", "gh: Not Found (HTTP 404)"),
+                                     *self.api_success_responses()[1:]])
         with patch.object(release_gate, "api", mock_api), \
                 patch.object(release_gate.time, "monotonic", return_value=0), \
                 patch.object(release_gate.time, "sleep") as sleep, \
@@ -122,18 +174,68 @@ class ReleaseGateTest(unittest.TestCase):
                                             "--sha", SHA, "--dispatch"]), \
                 patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}):
             release_gate.main()
-        self.assertEqual(mock_api.call_count, 5)
+        self.assertEqual(mock_api.call_count, 6)
         self.assertEqual(sum("dispatches" in call.args[0] for call in mock_api.call_args_list), 1)
-        sleep.assert_not_called()
+        self.assertEqual(mock_api.call_args_list[0].args[0].split("/")[-1], "dispatches")
+        self.assertEqual(mock_api.call_args_list[2].args[0], mock_api.call_args_list[3].args[0])
+        sleep.assert_called_once_with(2)
 
     def test_api_error_preserves_status_and_diagnostic(self):
-        result = type("Result", (), {"returncode": 1, "stderr": "gh: HTTP 404: Not Found",
+        result = type("Result", (), {"returncode": 1, "stderr": "gh: Not Found (HTTP 404)",
                                       "stdout": ""})()
         with patch.object(release_gate.subprocess, "run", return_value=result):
             with self.assertRaises(release_gate.ApiError) as caught:
                 release_gate.api("repos/example/actions/runs/12")
         self.assertEqual(caught.exception.status, 404)
-        self.assertIn("HTTP 404: Not Found", str(caught.exception))
+        self.assertIn("Not Found (HTTP 404)", str(caught.exception))
+
+    def test_api_error_status_requires_gh_http_suffix_from_stderr(self):
+        for stderr, stdout in (("request failed: HTTP 404", ""),
+                               ("response body ended with (HTTP 404)", ""),
+                               ("gh: connection refused", "HTTP 404"),
+                               ("gh: invalid JSON", ""),
+                               ("gh: Resource not accessible (HTTP 403)", "")):
+            result = type("Result", (), {"returncode": 1, "stderr": stderr, "stdout": stdout})()
+            with patch.object(release_gate.subprocess, "run", return_value=result):
+                with self.assertRaises(release_gate.ApiError) as caught:
+                    release_gate.api("repos/example/actions/runs/12")
+            self.assertEqual(caught.exception.status, 403 if "(HTTP 403)" in stderr else None)
+
+        result = type("Result", (), {"returncode": 1, "stderr": "gh: secret-value (HTTP 404)",
+                                      "stdout": "secret-value"})()
+        with patch.object(release_gate.subprocess, "run", return_value=result), \
+                patch.dict(os.environ, {"GITHUB_TOKEN": "secret-value"}):
+            with self.assertRaises(release_gate.ApiError) as caught:
+                release_gate.api("repos/example/actions/runs/12")
+        self.assertEqual(caught.exception.status, 404)
+        self.assertNotIn("secret-value", str(caught.exception))
+        self.assertIn("[REDACTED] (HTTP 404)", str(caught.exception))
+
+    def test_only_initial_run_get_404_is_retryable_not_jobs_or_final_get(self):
+        root = f"repos/{REPO}/actions"
+        for failure_path in (f"{root}/runs/{RUN['id']}/attempts/1/jobs?per_page=100",
+                             f"{root}/runs/{RUN['id']}"):
+            success = self.api_success_responses()
+            # workflow, initial 404, visible completed run, then the selected
+            # validation endpoint; for final GET the jobs listing succeeds first.
+            sequence = [{"id": 19}, release_gate.ApiError("run", "gh: Not Found (HTTP 404)"), RUN]
+            if failure_path.endswith("jobs?per_page=100"):
+                sequence.append(release_gate.ApiError("jobs", "gh: Not Found (HTTP 404)"))
+            else:
+                sequence.append(success[2])
+                sequence.append(release_gate.ApiError("final", "gh: Not Found (HTTP 404)"))
+            mock_api = Mock(side_effect=sequence)
+            with patch.object(release_gate, "api", mock_api), \
+                    patch.object(release_gate.time, "monotonic", return_value=0), \
+                    patch.object(release_gate.time, "sleep") as sleep:
+                with self.assertRaises(release_gate.ApiError):
+                    release_gate.check(REPO, "ci.yml", RUN["id"], "main", SHA,
+                                       "workflow_dispatch", wait=True, new_dispatch=True)
+            paths = [call.args[0] for call in mock_api.call_args_list]
+            self.assertEqual(paths.count(f"{root}/runs/{RUN['id']}"), 2 if failure_path.endswith("jobs?per_page=100") else 3)
+            self.assertEqual(paths.count(f"{root}/runs/{RUN['id']}/attempts/1/jobs?per_page=100"),
+                             1 if failure_path.endswith("jobs?per_page=100") else 1)
+            sleep.assert_called_once_with(2)
 
     def test_run_identity(self):
         self.assertTrue(validate_run(RUN, 19, REPO, "main", SHA, "workflow_dispatch"))

@@ -21,10 +21,10 @@ This index describes the maintained state after the 1.1.2 publication and formul
 | Published formula | [PR #76](https://github.com/Vyachean/extstream/pull/76), [full CI](https://github.com/Vyachean/extstream/actions/runs/48397287414), [HTTPS install and upgrade on both architectures](https://github.com/Vyachean/extstream/actions/runs/48397287371) |
 | Release merge-SHA recovery fix | [PR #77](https://github.com/Vyachean/extstream/pull/77), [full CI](https://github.com/Vyachean/extstream/actions/runs/48478094160), [native preparation](https://github.com/Vyachean/extstream/actions/runs/48478094175), [main CI](https://github.com/Vyachean/extstream/actions/runs/48479745443), [non-publishing rehearsal](https://github.com/Vyachean/extstream/actions/runs/48479745481) |
 
-## Remaining limits
+## Accepted scope and remaining limits
 
-- [#51](https://github.com/Vyachean/extstream/issues/51): additional request/CLI failure and throughput evidence, not a claim that every source or shared anonymous quota is available.
-- [#67](https://github.com/Vyachean/extstream/issues/67): remaining real-desktop usability, persistent alert rendering and unusual lifecycle/failure acceptance.
-- [#70](https://github.com/Vyachean/extstream/issues/70): an uninterrupted one-dispatch publication and formula integration on a future authorized release. Version 1.1.2 published successfully and delivered its formula through automatic recovery after a temporary run-visibility 404; that recovery is complete, but does not establish the uninterrupted path.
+- [#51](https://github.com/Vyachean/extstream/issues/51) is closed as completed. Its request and CLI failure evidence does not guarantee that every source or shared anonymous GitHub quota will always be available.
+- [#67](https://github.com/Vyachean/extstream/issues/67) remains an open backlog item, rather than a blocker to the accepted implementation. Its listed guided-install and desktop UX cases are follow-up acceptance work; real desktop behavior and unusual lifecycle cases remain limited to the evidence documented by their tests and integration notes.
+- [#70](https://github.com/Vyachean/extstream/issues/70): uninterrupted one-dispatch publication and formula integration remain unverified. Version 1.1.2 published successfully, and its formula-only PR [#85](https://github.com/Vyachean/extstream/pull/85) passed exact-head CI and native preparation before automatic merge during recovery. The original run's interruption and complete recovery are documented in [releasing.md](releasing.md); recovery does not establish uninterrupted completion.
 
 Physical Bluefin mutation, ARM64 GNOME session behavior and actual power-loss durability are not certified. No independent security audit. Full review and exact-revision acceptance remain mandatory for subsequent changes.
