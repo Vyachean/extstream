@@ -2,18 +2,18 @@
 class Extstream < Formula
   desc "Independent extension updater for GNOME"
   homepage "https://github.com/Vyachean/extstream"
-  version "1.1.1"
+  version "1.1.2"
   license "MIT"
   depends_on :linux
 
   on_intel do
-    url "https://github.com/Vyachean/extstream/releases/download/v1.1.1/extstream-1.1.1-linux-x86_64.tar.gz"
-    sha256 "efc96e7c10de820aec2173fbc04ff1f7526f9bca843e3b6be9fdada84c3ef9d2"
+    url "https://github.com/Vyachean/extstream/releases/download/v1.1.2/extstream-1.1.2-linux-x86_64.tar.gz"
+    sha256 "60c40e49a810e1656c85d2add84d775d182cb5165e8096592f5587f2da666226"
   end
 
   on_arm do
-    url "https://github.com/Vyachean/extstream/releases/download/v1.1.1/extstream-1.1.1-linux-aarch64.tar.gz"
-    sha256 "3e8ab8fc6a8fdfb09010293939785b7c6c08f35d954bcb0e79860a618ce8caf2"
+    url "https://github.com/Vyachean/extstream/releases/download/v1.1.2/extstream-1.1.2-linux-aarch64.tar.gz"
+    sha256 "71a54f317556a51099941ad8b13933e8e72d82e83acb006a39c85f4da1da427a"
   end
 
   def install
