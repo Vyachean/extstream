@@ -1,6 +1,6 @@
 # Technical review evidence
 
-This index describes the maintained state after the 1.1.1 release and automation recovery fix. Historical source reviews, findings, dispositions and exact-revision evidence remain available in the [complete review archive at 79c00d2](https://github.com/Vyachean/extstream/blob/79c00d261e39a80fce4f9133cd467fcbcf6a5332/docs/review.md). That chronological archive is not a current backlog or a security audit.
+This index describes the maintained state after the 1.1.2 publication and formula recovery. Historical source reviews, findings, dispositions and exact-revision evidence remain available in the [complete review archive at 79c00d2](https://github.com/Vyachean/extstream/blob/79c00d261e39a80fce4f9133cd467fcbcf6a5332/docs/review.md). That chronological archive is not a current backlog or a security audit.
 
 ## Current review index
 
@@ -25,6 +25,6 @@ This index describes the maintained state after the 1.1.1 release and automation
 
 - [#51](https://github.com/Vyachean/extstream/issues/51): additional request/CLI failure and throughput evidence, not a claim that every source or shared anonymous quota is available.
 - [#67](https://github.com/Vyachean/extstream/issues/67): remaining real-desktop usability, persistent alert rendering and unusual lifecycle/failure acceptance.
-- [#70](https://github.com/Vyachean/extstream/issues/70): automatic end-to-end publication and formula integration on a future authorized release. The first 1.1.1 release required manual recovery; its repair and read-only rehearsal passed.
+- [#70](https://github.com/Vyachean/extstream/issues/70): an uninterrupted one-dispatch publication and formula integration on a future authorized release. Version 1.1.2 published successfully and delivered its formula through automatic recovery after a temporary run-visibility 404; that recovery is complete, but does not establish the uninterrupted path.
 
 Physical Bluefin mutation, ARM64 GNOME session behavior and actual power-loss durability are not certified. No independent security audit. Full review and exact-revision acceptance remain mandatory for subsequent changes.
