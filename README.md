@@ -14,11 +14,11 @@ brew install vyachean/extstream/extstream
 extstream --version
 ```
 
-For a manual installation, use the archive and manifest from [Releases](https://github.com/Vyachean/extstream/releases).
+For a manual installation, use the archive and manifest from the same [published release](https://github.com/Vyachean/extstream/releases).
 
 ### Without Homebrew
 
-Download the archive for your architecture and `SHA256SUMS` from the **same published release**. In the directory containing the downloads, run the following (Linux, Bash). Replace the example version with the published version you downloaded.
+Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This first-install procedure downloads one explicitly selected stable release over HTTPS, verifies it before extraction, and installs to `$HOME/.local/bin/extstream`. If you already installed Extstream, follow the [upgrade instructions](docs/user-guide.md#9-upgrade-or-remove-extstream-itself) instead; this procedure refuses to overwrite an executable.
 
 ```bash
 (
@@ -29,21 +29,46 @@ Download the archive for your architecture and `SHA256SUMS` from the **same publ
         aarch64) arch=aarch64 ;;
         *) echo 'Unsupported architecture' >&2; exit 1 ;;
     esac
-    archive="extstream-$version-linux-$arch.tar.gz"
-    awk -v name="$archive" '$2 == name || $2 == "*" name {print}' SHA256SUMS |
-        sha256sum --check --strict
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
-    tar -xzf "$archive" -C "$work" -- extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md
-    install -d -m 0755 "$HOME/.local/bin" "$HOME/.local/share/extstream-package"
-    install -m 0755 "$work/extstream" "$HOME/.local/bin/extstream"
+    base="https://github.com/Vyachean/extstream/releases/download/v$version"
+    archive="extstream-$version-linux-$arch.tar.gz"
+    curl --fail --location --proto '=https' --tlsv1.2 "$base/$archive" -o "$work/$archive"
+    curl --fail --location --proto '=https' --tlsv1.2 "$base/SHA256SUMS" -o "$work/SHA256SUMS"
+    cd "$work"
+    matches=$(awk -v name="$archive" 'NF == 2 && ($2 == name || $2 == "*" name) {n++; line=$0} END {if (n == 1) print line; else exit 1}' "$work/SHA256SUMS") || {
+        echo "Expected exactly one SHA256SUMS entry for $archive" >&2
+        exit 1
+    }
+    printf '%s\n' "$matches" | sha256sum --check --strict
+    dest="$HOME/.local/bin/extstream"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        echo "$dest already exists; use the upgrade instructions instead" >&2
+        exit 1
+    fi
+    package_dir="$HOME/.local/share/extstream-package"
+    for notice in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do
+        if [ -e "$package_dir/$notice" ] || [ -L "$package_dir/$notice" ]; then
+            echo "$package_dir/$notice already exists; inspect it and use the upgrade instructions" >&2
+            exit 1
+        fi
+    done
+    if command -v extstream >/dev/null 2>&1; then
+        echo "An extstream command is already on PATH; inspect it and use the upgrade instructions" >&2
+        exit 1
+    fi
+    tar -xzf "$work/$archive" -C "$work" -- extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md
+    install -d -m 0755 "$HOME/.local/bin" "$package_dir"
     install -m 0644 "$work/"{LICENSE,THIRD-PARTY-LICENSES.txt,BUILD-INFO.txt,README.md} \
-        "$HOME/.local/share/extstream-package/"
-    "$HOME/.local/bin/extstream" --version
+        "$package_dir/"
+    install -m 0755 "$work/extstream" "$dest"
+    "$dest" --version
 )
 ```
 
-Ensure `$HOME/.local/bin` is on PATH in your normal login environment. Keep the same executable path when upgrading. The manifest verifies integrity against the publisher's release; it does not independently authenticate the publisher. See the [user guide](docs/user-guide.md#8-upgrade-or-remove-extstream-itself) before upgrading. Do not run as root.
+The command prints the installed version. If it cannot find the executable afterward, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's login configuration and start a new login shell. Then run `extstream --version` and continue with [Quick start](#quick-start). Keep the same executable path when upgrading. The manifest verifies integrity against the publisher's release; it does not independently authenticate the publisher. This procedure does not enable scheduling. Do not run as root.
+
+For a browser-only or offline transfer, download `extstream-$version-linux-ARCH.tar.gz` and `SHA256SUMS` from the same exact [published release](https://github.com/Vyachean/extstream/releases) into a new private directory, where `ARCH` is `x86_64` or `aarch64` and the tag is `v` followed by the `version` shown above. In the procedure above, replace the two `curl` lines with `cp ./"$archive" "$work/$archive"` and `cp ./SHA256SUMS "$work/SHA256SUMS"`. Keep the exact-entry check and `sha256sum --check --strict`; do not extract until verification succeeds. This works without network access in the installation shell. The [user guide](docs/user-guide.md#9-upgrade-or-remove-extstream-itself) covers upgrades at the same path.
 
 ## Quick start
 

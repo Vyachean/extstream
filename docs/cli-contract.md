@@ -1,6 +1,6 @@
 # CLI and state contract (1.1)
 
-This contract describes the published 1.1.2 CLI. Guided installation and lifecycle commands were published in 1.1.1; 1.1.2 includes the same product capabilities. The earlier v0.1.0 is read-only, and 1.0.0 does not provide the native-delivery commands. Check the installed binary version when applying these instructions to an older installation.
+This contract describes the 1.1 series CLI and state behavior. Guided installation and lifecycle commands were added in 1.1.1; later 1.1 releases include those capabilities. The earlier v0.1.0 is read-only, and 1.0.0 does not provide native-delivery commands. Check the installed binary version and [published releases](https://github.com/Vyachean/extstream/releases) when applying these instructions to an older installation.
 
 ## Commands and exit status
 
