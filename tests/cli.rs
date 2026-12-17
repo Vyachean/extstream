@@ -225,7 +225,10 @@ fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
     let control = run(&["discover", "https://github.com/example/sample"]);
     assert!(!control.status.success());
     let connect = receive.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(connect.starts_with("CONNECT api.github.com:443 "), "{connect:?}");
+    assert!(
+        connect.starts_with("CONNECT api.github.com:443 "),
+        "{connect:?}"
+    );
     assert!(!connect.contains("GET /repos/"));
     assert!(receive.try_recv().is_err(), "expected exactly one proxy attempt");
     server.join().unwrap();

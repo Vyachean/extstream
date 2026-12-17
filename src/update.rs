@@ -759,7 +759,9 @@ mod guidance_tests {
                     std::fs::write(&path, "a delivery recorded").unwrap();
                     Ok(())
                 } else {
-                    Err(github::DiscoveryError::RateLimited { retry_at: Some(1234) })
+                    Err(github::DiscoveryError::RateLimited {
+                        retry_at: Some(1234),
+                    })
                 }
             },
             |_, _| {},
@@ -779,7 +781,10 @@ mod guidance_tests {
                 .collect::<Vec<_>>(),
             ["a@example.org", "b@example.org"]
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a delivery recorded");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a delivery recorded"
+        );
 
         let selected = sources
             .iter()
@@ -804,7 +809,10 @@ mod guidance_tests {
                 .collect::<Vec<_>>(),
             ["b@example.org"]
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a delivery recorded");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a delivery recorded"
+        );
         std::fs::remove_file(path).unwrap();
     }
 }
