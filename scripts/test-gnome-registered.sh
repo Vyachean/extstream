@@ -999,12 +999,13 @@ PY
     local_queue="$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     mkdir -p "$local_queue"
     printf 'pending conflict fixture\n' > "$local_queue/marker"
-    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-conflict.sha256"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" \
+        "$local_queue/marker" > "$HOME/native-guided-adoption-conflict.sha256"
     if "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption-conflict.log" 2>&1; then
         echo "Unexpected adoption with a pending GNOME tree"
         exit 1
     fi
-    grep -F 'System extension or official pending update exists' "$HOME/native-guided-adoption-conflict.log"
+    grep -F 'Official pending update exists' "$HOME/native-guided-adoption-conflict.log"
     sha256sum -c "$HOME/native-guided-adoption-conflict.sha256"
     rm -rf -- "$local_queue"
     # Count proxy requests around the local keep/adopt/cancel choices. This
