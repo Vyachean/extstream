@@ -1063,15 +1063,33 @@ PY
             return 1
         fi
     }
+    # URL installation must identify one registered UUID before it can offer
+    # the local keep/adopt/cancel choice. The two-source fixture above is
+    # intentionally ambiguous by URL, so exercise URL cancellation against
+    # the single-source registry first, then restore the shared-URL case for
+    # the UUID-specific cancellation and adoption checks below.
+    cp "$HOME/native-guided-adoption-source.json" "$registry"
     sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before.sha256"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-adoption-cancel-enabled.txt"
     gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-adoption-cancel-disabled.txt"
-    printf 'n\n' | guided_install "$normalized_url" > "$HOME/native-guided-adoption-url-cancel.log"
+    if printf 'n\n' | guided_install "$normalized_url" > "$HOME/native-guided-adoption-url-cancel.log" 2>&1; then
+        url_cancel_status=0
+    else
+        url_cancel_status=$?
+    fi
+    if [[ "$url_cancel_status" -ne 0 ]]; then
+        echo "URL cancellation returned unexpected status $url_cancel_status; bounded CLI output follows:" >&2
+        tail -n 40 "$HOME/native-guided-adoption-url-cancel.log" >&2 || true
+        exit 1
+    fi
+    grep -F 'Choose [y/r/N]' "$HOME/native-guided-adoption-url-cancel.log"
     grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-url-cancel.log"
     sha256sum -c "$HOME/native-guided-adoption-before.sha256"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-cancel-enabled.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-cancel-disabled.txt" -
     assert_no_adoption_proxy_requests
+    cp "$HOME/native-guided-adoption-shared.json" "$registry"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before.sha256"
     printf 'n\n' | guided_install "$local_update" > "$HOME/native-guided-adoption-cancel.log"
     grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-cancel.log"
     sha256sum -c "$HOME/native-guided-adoption-before.sha256"
