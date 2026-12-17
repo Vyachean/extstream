@@ -58,7 +58,7 @@ For ongoing checks and notifications, see [background checks](background-checks.
 | Symptom | Safe next step |
 | --- | --- |
 | Network, quota or server error | Wait until the printed retry time/problem clears, then run the exact retry command printed by Extstream. For a multi-source check, use its `check --from UUID` continuation. |
-| “registered only” | Registration accepts a source pin but does not install it. For a unique repository URL, preview and retry the exact pin using the URL commands Extstream prints. If multiple UUIDs share the URL, Extstream does not offer an exact-pin URL retry; inspect `extstream list --details`. UUID install is only for an absent extension in the authorized offline console. |
+| “registered only” | Registration accepts a source pin but does not install it. Use the exact-pin command Extstream prints for that UUID; a repository URL shared by multiple UUIDs cannot select a pin unambiguously. In a supported GNOME session, UUID installation uses the guided flow and offers local keep/adopt for existing user-owned files before GitHub release discovery. Otherwise, legacy UUID installation uses the authorized offline console. Offline authorization describes the required local session; it does not mean the operation is network-free, since catalog or source verification may still need network access. |
 | “Already managed: UUID. Recorded verified release is current.” | This exact message means the recorded installation matches its current accepted verified release. Run `extstream check UUID` to review metadata; a newer tag is only a candidate. Other “already managed” or identity conflict errors are different conditions: stop and inspect `extstream doctor UUID`; do not treat them as an up-to-date result. |
 | Files already exist but Extstream does not track them | Adoption requires prior source registration. For an unregistered extension, use the normal guided `extstream install URL` flow, which can offer keep-files adoption after validating the URL; for UUID-based adoption, first register with `extstream add URL`, then inspect `doctor UUID` and adopt only if you intend to track those files. Adoption records local identity and does not prove release provenance. |
 | Update is pending | Do not submit another update. Let GNOME process it at a later ordinary Shell startup, then inspect `extstream list --details` or `doctor UUID`. |
@@ -88,19 +88,19 @@ extstream adopt transcode-appsearch@vyachean.github.io
 
 Adoption changes the registry only. It does not prove that the local files came from the registered release, or that the installed version matches the accepted release baseline. After adoption, an explicit update can install the verified baseline even if `check` reports no release metadata changes.
 
-**Not installed:** preview installation of the registered release:
+**Registered source:** preview the exact pinned installation with the command shown by Extstream:
 
 ```sh
 extstream install transcode-appsearch@vyachean.github.io --dry-run
 ```
 
-In GNOME, UUID installation uses the guided flow. If existing files are present, it offers local keep/adopt before GitHub release discovery; replacement requires fresh remote verification and explicit confirmation. Outside GNOME, the legacy UUID installation path remains subject to the offline procedure below. If the preview is acceptable, run:
+In a supported GNOME session, UUID installation uses the guided flow. If existing files are present, it offers local keep/adopt before GitHub release discovery; replacement requires fresh remote verification and explicit confirmation. Outside GNOME, the legacy UUID installation path remains subject to the authorized offline-console procedure below. That offline gate is a session requirement, not a promise of network-free operation: catalog and source checks may still require network access. If the preview is acceptable, run:
 
 ```sh
 extstream install transcode-appsearch@vyachean.github.io
 ```
 
-Review the exact release and confirm in the local console. After logging into GNOME again, use the usual GNOME extension tools to enable the extension if desired.
+Review the exact release and follow the confirmation prompt in the guided GNOME flow or authorized offline console. After logging into GNOME again, use the usual GNOME extension tools to enable the extension if desired.
 
 ## 6. Exceptional offline file operations
 
