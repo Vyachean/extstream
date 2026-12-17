@@ -50,10 +50,22 @@ if ! printf '%s\n' "$toolchains" | awk '$1 == "stable" || $1 ~ /^stable-/ { foun
     "$rustup" toolchain install stable --profile default
 fi
 "$rustup" default stable
+# Do not select an installed stable channel that predates this package's MSRV.
+required_rust=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"$/\1/p' "$(dirname -- "${BASH_SOURCE[0]}")/../Cargo.toml")
+if [[ ! $required_rust =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    echo 'Could not read a valid rust-version from Cargo.toml' >&2
+    exit 1
+fi
+rust_version=$("$rustup" run stable rustc --version | awk '{print $2}')
+if [[ ! $rust_version =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || \
+    [[ $(printf '%s\n%s\n' "$required_rust" "$rust_version" | sort -V | head -n1) != "$required_rust" ]]; then
+    echo "Installed stable Rust $rust_version does not meet Cargo.toml rust-version $required_rust; update the stable toolchain and rerun setup" >&2
+    exit 1
+fi
 installed_components=$("$rustup" component list --toolchain stable --installed)
 missing=()
 for component in rustfmt clippy; do
-    if ! printf '%s\n' "$installed_components" | awk -v c="$component" '$1 == c"-" { found=1 } END { exit !found }'; then
+    if ! printf '%s\n' "$installed_components" | awk -v c="$component" '$1 == c || index($1, c "-") == 1 { found=1 } END { exit !found }'; then
         missing+=("$component")
     fi
 done

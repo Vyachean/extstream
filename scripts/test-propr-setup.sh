@@ -12,6 +12,7 @@ make_fixture() {
     cat >"$mockbin/curl" <<'MOCK_CURL'
 #!/usr/bin/env bash
 set -euo pipefail
+echo curl >>"${TEST_LOG:?}"
 [[ "${TEST_CURL_FAIL:-0}" != 1 ]] || exit 28
 while (($#)); do
     if [[ $1 == --output ]]; then output=$2; shift 2; else shift; fi
@@ -25,6 +26,7 @@ cat >"$bin/rustup" <<'MOCK_RUSTUP'
 #!/usr/bin/env bash
 set -euo pipefail
 state="${CARGO_HOME:?}/stable-installed"
+echo "rustup $*" >>"${TEST_LOG:?}"
 case "$*" in
     --version) echo 'rustup 1.28.0' ;;
     'toolchain list') [[ -f $state ]] && echo 'stable-x86_64-unknown-linux-gnu (default)' || : ;;
@@ -34,6 +36,9 @@ case "$*" in
         [[ -f "${CARGO_HOME}/components-installed" ]] && cat "${CARGO_HOME}/components-installed" || : ;;
     'component add --toolchain stable rustfmt clippy')
         printf '%s\n' rustfmt-x86_64-unknown-linux-gnu clippy-x86_64-unknown-linux-gnu >"${CARGO_HOME}/components-installed" ;;
+    'component add --toolchain stable clippy')
+        printf '%s\n' rustfmt-x86_64-unknown-linux-gnu clippy-x86_64-unknown-linux-gnu >"${CARGO_HOME}/components-installed" ;;
+    'run stable rustc --version') echo "rustc ${TEST_RUSTC_VERSION:-1.90.0} (mock)" ;;
     *) echo "unexpected rustup args: $*" >&2; exit 2 ;;
 esac
 MOCK_RUSTUP
@@ -65,18 +70,68 @@ home="$work/cold-home"
 mockbin="$work/mock-bin"
 make_fixture "$home" "$mockbin"
 export HOME="$home" CARGO_HOME="$home/.cargo" TEST_CURL_FAIL=0
+export TEST_LOG="$work/operations.log"
 export PATH="$mockbin:$home/.local/bin:/usr/bin:/bin"
 
 bash -n "$setup"
 bash "$setup"
+if [[ -x /usr/bin/cargo ]]; then
+    [[ $(command -v cargo) == "$home/.local/bin/cargo" ]]
+fi
 [[ -L "$home/.local/bin/cargo" ]]
 [[ -L "$home/.local/bin/rustup" ]]
 [[ $(cat "$home/.local/bin/unrelated-entry") == 'preserve me' ]]
 [[ $(find "$home/.cargo" -maxdepth 1 -name stable-installed | wc -l) == 1 ]]
+grep -q '^curl$' "$TEST_LOG"
+grep -q '^rustup component add --toolchain stable rustfmt clippy$' "$TEST_LOG"
 
-# Warm invocation must reuse the installed toolchain without downloading again.
-rm "$mockbin/curl"
+# Warm invocation must not install/add/download anything.
+cp "$TEST_LOG" "$work/warm-before.log"
 bash "$setup"
+cmp "$work/warm-before.log" "$TEST_LOG"
+
+# A single missing component must add only that component.
+single_home="$work/single-home"
+single_bin="$work/single-bin"
+make_fixture "$single_home" "$single_bin"
+mkdir -p "$single_home/.cargo"
+touch "$single_home/.cargo/stable-installed"
+printf '%s\n' rustfmt-x86_64-unknown-linux-gnu >"$single_home/.cargo/components-installed"
+export HOME="$single_home" CARGO_HOME="$single_home/.cargo" TEST_LOG="$work/single.log"
+export PATH="$single_bin:$single_home/.local/bin:/usr/bin:/bin"
+bash "$setup"
+grep -q '^rustup component add --toolchain stable clippy$' "$TEST_LOG"
+! grep -q '^rustup component add --toolchain stable rustfmt clippy$' "$TEST_LOG"
+! grep -q '^curl$' "$TEST_LOG"
+
+# Existing conflicting entries are preserved and setup reports the conflict.
+conflict_home="$work/conflict-home"
+conflict_bin="$work/conflict-bin"
+make_fixture "$conflict_home" "$conflict_bin"
+printf 'keep this file\n' >"$conflict_home/.local/bin/rustfmt"
+export HOME="$conflict_home" CARGO_HOME="$conflict_home/.cargo" TEST_LOG="$work/conflict.log"
+export PATH="$conflict_bin:$conflict_home/.local/bin:/usr/bin:/bin"
+if bash "$setup" >"$work/conflict.out" 2>&1; then
+    echo 'setup unexpectedly replaced a conflicting PATH entry' >&2
+    exit 1
+fi
+[[ $(cat "$conflict_home/.local/bin/rustfmt") == 'keep this file' ]]
+grep -q 'Refusing to replace existing PATH entry' "$work/conflict.out"
+
+# A stale stable compiler is rejected before component setup or proxy linking.
+old_home="$work/old-home"
+old_bin="$work/old-bin"
+make_fixture "$old_home" "$old_bin"
+mkdir -p "$old_home/.cargo"
+touch "$old_home/.cargo/stable-installed"
+export HOME="$old_home" CARGO_HOME="$old_home/.cargo" TEST_LOG="$work/old.log" TEST_RUSTC_VERSION=1.88.0
+export PATH="$old_bin:$old_home/.local/bin:/usr/bin:/bin"
+if bash "$setup" >"$work/old.out" 2>&1; then
+    echo 'setup unexpectedly accepted stable Rust below Cargo.toml rust-version' >&2
+    exit 1
+fi
+grep -q 'does not meet Cargo.toml rust-version 1.89' "$work/old.out"
+unset TEST_RUSTC_VERSION
 
 # A cold installer transport failure must fail instead of reaching system Cargo.
 failure_home="$work/failure-home"
@@ -84,6 +139,7 @@ failure_bin="$work/failure-bin"
 make_fixture "$failure_home" "$failure_bin"
 export HOME="$failure_home" CARGO_HOME="$failure_home/.cargo"
 export PATH="$failure_bin:$failure_home/.local/bin:/usr/bin:/bin" TEST_CURL_FAIL=1
+export TEST_LOG="$work/failure.log"
 if bash "$setup"; then
     echo 'setup unexpectedly succeeded after installer download failure' >&2
     exit 1
