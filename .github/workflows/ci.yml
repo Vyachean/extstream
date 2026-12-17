@@ -5,11 +5,6 @@ on:
     branches: [main]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
-    # Formula-only PRs receive full CI through the exact-head workflow_dispatch
-    # gate in release_orchestrate.py. Avoid the redundant approval-required
-    # pull_request run created by the GITHUB_TOKEN-owned formula PR.
-    paths-ignore:
-      - 'Formula/**'
   workflow_dispatch:
   schedule:
     - cron: '23 6 * * 1'
