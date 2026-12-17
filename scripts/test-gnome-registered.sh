@@ -18,6 +18,9 @@ export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_CONFIG_HOME="$HOME/.config"
 export XDG_DATA_DIRS=/usr/share
+# Keep the registered-source assertions bound to this fixture's registry;
+# the VM runner may export a generic `registry` variable for other phases.
+registry="$XDG_STATE_HOME/extstream/state.json"
 test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
