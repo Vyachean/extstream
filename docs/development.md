@@ -36,4 +36,6 @@ Validation reads the archive without extracting files or running extension code.
 
 See the [design and scope](design.md), [contribution guidelines](../CONTRIBUTING.md) and [security policy](../SECURITY.md).
 
+The ProPR executor's repository-local Rust bootstrap, cache limits and cold-start behavior are documented in [ProPR executor setup](propr-executor.md).
+
 See the [user guide](user-guide.md), [CLI contract](cli-contract.md), [release guide](releasing.md), [review evidence](review.md) and [performance baseline](performance.md).
