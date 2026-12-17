@@ -748,11 +748,20 @@ assert not state.get("deliveries")
 PY
         fi
         chmod 0500 "$workspace"
-        if printf 'y\ny\n' | live_extstream install "$url" > "$HOME/native-partial-registration.log" 2>&1; then
+        # URL installs may ask for both candidate selection and source trust
+        # before reaching filesystem preparation. Supply affirmative answers
+        # to each bounded prompt so this fixture exercises the intended
+        # permission failure rather than treating prompt exhaustion as it.
+        if printf 'y\ny\ny\n' | live_extstream install "$url" > "$HOME/native-partial-registration.log" 2>&1; then
             echo "Expected preparation refusal under the owner-only read/execute workspace"
+            cat "$HOME/native-partial-registration.log"
             exit 1
         fi
-        grep -Ei 'permission denied.*os error 13|os error 13.*permission denied' "$HOME/native-partial-registration.log"
+        if ! grep -Ei 'permission denied.*os error 13|os error 13.*permission denied' "$HOME/native-partial-registration.log"; then
+            echo "Install failed before reaching the expected workspace permission denial"
+            cat "$HOME/native-partial-registration.log"
+            exit 1
+        fi
         grep -F 'registration only (local files not verified)' "$HOME/native-partial-registration.log"
         grep -F 'Inspect extstream doctor' "$HOME/native-partial-registration.log"
         if grep -E 'Installed:|Enable periodic update checks|Automatic updates|Scheduled updates:' "$HOME/native-partial-registration.log"; then
