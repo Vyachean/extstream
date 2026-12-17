@@ -944,43 +944,56 @@ PY
     printf '{"uuid":"%s","name":"Local adoption fixture","description":"CI only","shell-version":["51"],"version":1}\n' "$local_update" > "$installed/metadata.json"
     printf '// disposable local adoption fixture\n' > "$installed/extension.js"
     "$HOME/extstream" list | grep -F "Local files are unmanaged; review with: extstream install $local_update"
-    # Hold the registry lock after install UUID has read its selected source,
-    # change that pin, and verify the real CLI rechecks the selection before
-    # prompting or reaching release discovery.
+    # Pause the real registered-UUID CLI at its local adoption consent prompt,
+    # change that pin, then grant consent. Adoption must recheck the selected
+    # source after the prompt and refuse the stale selection before writing.
     cp "$registry" "$HOME/native-guided-adoption-shared.json"
     sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-pin-change-files.sha256"
-    exec 9>"$XDG_STATE_HOME/extstream/state.lock"
-    flock -n 9
-    "$HOME/extstream" install "$local_update" </dev/null > "$HOME/native-guided-adoption-pin-change.log" 2>&1 9>&- &
+    pin_change_input="$HOME/native-guided-adoption-pin-change.input"
+    pin_change_log="$HOME/native-guided-adoption-pin-change.log"
+    rm -f -- "$pin_change_input"
+    mkfifo -m 0600 "$pin_change_input"
+    exec 8<>"$pin_change_input"
+    "$HOME/extstream" install "$local_update" <&8 > "$pin_change_log" 2>&1 &
     pin_change_pid=$!
-    pin_lock_seen=no
+    pin_prompt_seen=no
     for _ in {1..100}; do
-        for fd in "/proc/$pin_change_pid"/fd/*; do
-            if [[ "$(readlink "$fd" 2>/dev/null || true)" == "$XDG_STATE_HOME/extstream/state.lock" ]]; then
-                pin_lock_seen=yes
-                break 2
-            fi
-        done
+        if grep -Fq 'Choose [y/r/N]' "$pin_change_log"; then
+            pin_prompt_seen=yes
+            break
+        fi
+        if ! kill -0 "$pin_change_pid" 2>/dev/null; then
+            break
+        fi
         sleep 0.1
     done
-    test "$pin_lock_seen" = yes
+    if [[ "$pin_prompt_seen" != yes ]]; then
+        echo 'Registered UUID install did not reach its local adoption prompt; bounded CLI output follows:' >&2
+        tail -n 40 "$pin_change_log" >&2 || true
+        exit 1
+    fi
     python3 - "$registry" "$local_update" <<'PY'
 import json, sys
 path, uuid = sys.argv[1:]
 with open(path) as stream:
     state = json.load(stream)
 source = next(item for item in state["sources"] if item["uuid"] == uuid)
-source["release_tag"] = "changed-while-install-waited-for-lock"
+source["release_tag"] = "changed-while-adoption-awaited-consent"
 with open(path, "w") as stream:
     json.dump(state, stream)
 PY
-    flock -u 9
-    exec 9>&-
+    printf 'y\n' >&8
+    exec 8>&-
     if wait "$pin_change_pid"; then
         echo "Unexpected install after the selected source pin changed"
         exit 1
     fi
-    grep -F 'Selected UUID source or accepted pin changed' "$HOME/native-guided-adoption-pin-change.log"
+    if ! grep -F 'Source changed; review adoption again' "$pin_change_log"; then
+        echo 'Registered UUID adoption did not report the stale pin; bounded CLI output follows:' >&2
+        tail -n 40 "$pin_change_log" >&2 || true
+        exit 1
+    fi
+    rm -f -- "$pin_change_input"
     sha256sum -c "$HOME/native-guided-adoption-pin-change-files.sha256"
     cp "$HOME/native-guided-adoption-shared.json" "$registry"
     local_queue="$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
@@ -999,6 +1012,7 @@ PY
     # GitHub, while the positive control below must reach the proxy.
     proxy_log="$HOME/native-guided-adoption-proxy.log"
     proxy_port_file="$HOME/native-guided-adoption-proxy.port"
+    proxy_error_log="$HOME/native-guided-adoption-proxy.stderr.log"
     cat > "$HOME/native-guided-adoption-proxy.py" <<'PY'
 import socketserver, sys
 
@@ -1020,17 +1034,33 @@ with Server(("127.0.0.1", 0), Handler) as server:
     server.serve_forever()
 PY
     : > "$proxy_log"
-    python3 "$HOME/native-guided-adoption-proxy.py" "$proxy_log" "$proxy_port_file" &
+    python3 "$HOME/native-guided-adoption-proxy.py" "$proxy_log" "$proxy_port_file" 2>"$proxy_error_log" &
     proxy_pid=$!
     for _ in {1..100}; do
         test -s "$proxy_port_file" && break
         sleep 0.05
     done
-    test -s "$proxy_port_file"
+    if [[ ! -s "$proxy_port_file" ]]; then
+        echo 'Rejecting proxy did not publish its listening port; bounded startup diagnostics follow:' >&2
+        tail -n 20 "$proxy_error_log" >&2 || true
+        if kill -0 "$proxy_pid" 2>/dev/null; then
+            echo 'Proxy process is still running but has not published a port.' >&2
+        else
+            echo 'Proxy process exited before publishing a port.' >&2
+        fi
+        exit 1
+    fi
     adoption_proxy="http://127.0.0.1:$(cat "$proxy_port_file")"
     guided_install() {
         HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" \
             ALL_PROXY= all_proxy= NO_PROXY= no_proxy= "$HOME/extstream" install "$@"
+    }
+    assert_no_adoption_proxy_requests() {
+        if [[ -s "$proxy_log" ]]; then
+            echo "Local keep/adopt unexpectedly reached the proxy; bounded request log follows:" >&2
+            tail -n 20 "$proxy_log" >&2
+            return 1
+        fi
     }
     sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before.sha256"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-adoption-cancel-enabled.txt"
@@ -1040,11 +1070,11 @@ PY
     sha256sum -c "$HOME/native-guided-adoption-before.sha256"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-cancel-enabled.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-cancel-disabled.txt" -
-    test ! -s "$proxy_log"
+    assert_no_adoption_proxy_requests
     printf 'n\n' | guided_install "$local_update" > "$HOME/native-guided-adoption-cancel.log"
     grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-cancel.log"
     sha256sum -c "$HOME/native-guided-adoption-before.sha256"
-    test ! -s "$proxy_log"
+    assert_no_adoption_proxy_requests
     # Capture state before the successful consent and compare both state and
     # all shared-URL sibling registrations afterward.
     sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before-success.sha256"
@@ -1067,7 +1097,7 @@ PY
     sha256sum -c "$HOME/native-guided-adoption-before-success.sha256"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-enabled-before.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-disabled-before.txt" -
-    test ! -s "$proxy_log"
+    assert_no_adoption_proxy_requests
     python3 - "$HOME/native-guided-adoption-before-success.json" "$registry" "$local_update" <<'PY'
 import json, sys
 before, after = (json.load(open(p)) for p in sys.argv[:2])
@@ -1083,12 +1113,20 @@ PY
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     # Positive control: discovery of this registered source must make a
     # counted HTTPS proxy request, which the fixture rejects deterministically.
+    proxy_control_log="$HOME/native-guided-adoption-proxy-control.log"
     if HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" ALL_PROXY= all_proxy= NO_PROXY= no_proxy= \
-        "$HOME/extstream" discover "$normalized_url" > "$HOME/native-guided-adoption-proxy-control.log" 2>&1; then
+        "$HOME/extstream" discover "$normalized_url" > "$proxy_control_log" 2>&1; then
         echo "Unexpected discovery success through rejecting proxy"
+        tail -n 20 "$proxy_control_log" >&2 || true
+        tail -n 20 "$proxy_log" >&2 || true
         exit 1
     fi
-    grep -F 'CONNECT api.github.com:443' "$proxy_log"
+    if ! grep -F 'CONNECT api.github.com:443' "$proxy_log"; then
+        echo 'Positive control did not send HTTPS CONNECT to the rejecting proxy; bounded diagnostics follow:' >&2
+        tail -n 20 "$proxy_control_log" >&2 || true
+        tail -n 20 "$proxy_log" >&2 || true
+        exit 1
+    fi
     request_count=$(wc -l < "$proxy_log")
     test "$request_count" -eq 1
     kill "$proxy_pid"
