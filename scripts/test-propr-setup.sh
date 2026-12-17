@@ -86,18 +86,24 @@ grep -q '^curl$' "$TEST_LOG"
 grep -q '^rustup component add --toolchain stable rustfmt clippy$' "$TEST_LOG"
 
 # Warm invocation must not install/add/download anything.
-cp "$TEST_LOG" "$work/warm-before.log"
+awk '$1 == "curl" || $0 ~ /^rustup toolchain install / || $0 ~ /^rustup component add /' "$TEST_LOG" >"$work/warm-before.log"
 bash "$setup"
-cmp "$work/warm-before.log" "$TEST_LOG"
+awk '$1 == "curl" || $0 ~ /^rustup toolchain install / || $0 ~ /^rustup component add /' "$TEST_LOG" >"$work/warm-after.log"
+cmp "$work/warm-before.log" "$work/warm-after.log"
 
 # A single missing component must add only that component.
 single_home="$work/single-home"
 single_bin="$work/single-bin"
 make_fixture "$single_home" "$single_bin"
+export HOME="$single_home" CARGO_HOME="$single_home/.cargo" TEST_LOG="$work/single-seed.log"
 mkdir -p "$single_home/.cargo"
+"$single_bin/curl" --output "$work/mock-rustup-installer"
+chmod 0700 "$work/mock-rustup-installer"
+"$work/mock-rustup-installer" -y --no-modify-path --profile default --default-toolchain stable
 touch "$single_home/.cargo/stable-installed"
 printf '%s\n' rustfmt-x86_64-unknown-linux-gnu >"$single_home/.cargo/components-installed"
-export HOME="$single_home" CARGO_HOME="$single_home/.cargo" TEST_LOG="$work/single.log"
+export TEST_LOG="$work/single.log"
+: >"$TEST_LOG"
 export PATH="$single_bin:$single_home/.local/bin:/usr/bin:/bin"
 bash "$setup"
 grep -q '^rustup component add --toolchain stable clippy$' "$TEST_LOG"
@@ -131,6 +137,9 @@ if bash "$setup" >"$work/old.out" 2>&1; then
     exit 1
 fi
 grep -q 'does not meet Cargo.toml rust-version 1.89' "$work/old.out"
+grep -q '^rustup run stable rustc --version$' "$TEST_LOG"
+! grep -q '^rustup component add ' "$TEST_LOG"
+[[ ! -e "$old_home/.local/bin/cargo" ]]
 unset TEST_RUSTC_VERSION
 
 # A cold installer transport failure must fail instead of reaching system Cargo.

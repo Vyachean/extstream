@@ -8,6 +8,11 @@ request limit and two retries. Rustup distribution requests also have a
 stable toolchain with the default component profile. Existing stable toolchains
 are reused without `rustup update`; only missing `rustfmt` or `clippy`
 components are added.
+Before adding components or exposing proxies, the hook checks the selected
+stable compiler against the repository's `Cargo.toml` `rust-version`. If the
+reused stable toolchain is older than that minimum, setup fails with an
+instruction to update stable and rerun the hook; it does not silently update
+the toolchain or fall back to system Rust.
 
 The setup hook runs as the unprivileged `node` user in a child Bash process.
 Its exports cannot alter the agent process environment, so the hook places
