@@ -1125,13 +1125,55 @@ PY
 import json, sys
 before, after = (json.load(open(p)) for p in sys.argv[1:3])
 uuid = sys.argv[3]
-old, new = (next(x for x in state["sources"] if x["uuid"] == uuid) for state in (before, after))
+def by_uuid(state):
+    return {source["uuid"]: source for source in state["sources"]}
+
+old_sources, new_sources = by_uuid(before), by_uuid(after)
+old, new = old_sources[uuid], new_sources[uuid]
 assert new["installed"]["asset"] is None
 assert {k: v for k, v in new.items() if k != "installed"} == {k: v for k, v in old.items() if k != "installed"}
 assert len(after["sources"]) == len(before["sources"])
-for sibling in (x for x in before["sources"] if x["uuid"] != uuid):
-    assert sibling in after["sources"]
+assert old_sources.keys() == new_sources.keys(), (
+    f"registry UUID set changed: before={sorted(old_sources)} after={sorted(new_sources)}"
+)
+
+def persisted_form(source):
+    # serde skips only absent Option fields. A fixture's explicit JSON null
+    # becomes absent after Registry::save; no populated value is normalized.
+    return {key: value for key, value in source.items()
+            if not (key in ("installed", "previous") and value is None)}
+
+for sibling_uuid in sorted(old_sources.keys() - {uuid}):
+    sibling_before, sibling_after = old_sources[sibling_uuid], new_sources[sibling_uuid]
+    if sibling_before != sibling_after:
+        print(f"Sibling registry diff for {sibling_uuid}:")
+        for field in sorted(sibling_before.keys() | sibling_after.keys()):
+            before_value = sibling_before.get(field, "<absent>")
+            after_value = sibling_after.get(field, "<absent>")
+            if before_value != after_value:
+                print(f"  {field}: before={before_value!r} after={after_value!r}")
+    assert persisted_form(sibling_before) == persisted_form(sibling_after), (
+        f"sibling {sibling_uuid} changed beyond omitted null Option fields"
+    )
+    for protected in ("repository", "asset_name", "release_tag", "accepted_asset"):
+        assert sibling_before[protected] == sibling_after[protected], (
+            f"sibling {sibling_uuid} {protected} changed"
+        )
+    assert sibling_after.get("installed") == sibling_before.get("installed")
+    assert sibling_after.get("previous") == sibling_before.get("previous")
 assert before.get("automatic", []) == after.get("automatic", [])
+
+# Regression fixture: explicit null Option values are omitted on serialization,
+# while changes to pins or any populated optional identity remain detectable.
+fixture = {"uuid": "sibling", "release_tag": "v1", "installed": None, "previous": None}
+round_trip = {"uuid": "sibling", "release_tag": "v1"}
+assert persisted_form(fixture) == persisted_form(round_trip)
+for changed in (
+    {"uuid": "sibling", "release_tag": "v2"},
+    {"uuid": "sibling", "release_tag": "v1", "installed": {"fingerprint": "changed"}},
+    {"uuid": "sibling", "release_tag": "v1", "previous": {"fingerprint": "changed"}},
+):
+    assert persisted_form(fixture) != persisted_form(changed)
 PY
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
     # Positive control: discovery of this registered source must make a
