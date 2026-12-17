@@ -75,14 +75,14 @@ const SHORT_HELP: &str = "\
 Extstream — update user-installed GNOME extensions from trusted releases.
 
 Everyday workflows:
-  extstream install <GITHUB_URL | UUID>   Install, resume or choose how to handle existing files
-  extstream list                          Show installed, pending and recorded local state
-  extstream update [UUID] [--dry-run]     Deliver verified updates; preview with --dry-run
-  extstream check [UUID]                  Check releases without downloading packages
-  extstream status                        Show scheduled-check health
-  extstream mode UUID <notify | auto>     Choose notification or explicitly enabled automatic updates
-  extstream pause | resume               Pause or resume scheduled checks
-  extstream remove UUID                   Stop tracking; keep extension files
+  extstream install <GITHUB_URL | UUID> [--dry-run]  Install or preview (UUID must be registered)
+  extstream list [--details]                        Show installed, pending and recorded local state
+  extstream update [UUID] [--dry-run]               Deliver verified updates; preview with --dry-run
+  extstream check [UUID]                            Check releases without downloading packages
+  extstream status                                  Show scheduled-check health
+  extstream mode UUID <notify | auto>               Choose notification or automatic updates
+  extstream pause | resume                         Pause or resume scheduled checks
+  extstream remove UUID                             Stop tracking; keep extension files
 
 Use `extstream --help-all` for the full command list, diagnostics, recovery, import/export and verification.";
 
