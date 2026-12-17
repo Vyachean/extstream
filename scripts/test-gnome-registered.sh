@@ -1123,7 +1123,7 @@ PY
     assert_no_adoption_proxy_requests
     python3 - "$HOME/native-guided-adoption-before-success.json" "$registry" "$local_update" <<'PY'
 import json, sys
-before, after = (json.load(open(p)) for p in sys.argv[:2])
+before, after = (json.load(open(p)) for p in sys.argv[1:3])
 uuid = sys.argv[3]
 old, new = (next(x for x in state["sources"] if x["uuid"] == uuid) for state in (before, after))
 assert new["installed"]["asset"] is None
