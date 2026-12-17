@@ -751,9 +751,10 @@ impl Checker {
     }
 
     fn download_asset(&mut self, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
-        // Signed CDN responses have a separate quota domain. Only api.github.com
-        // response headers update the anonymous REST quota observation.
-        download_with_quota(&self.agent, url, size, None)
+        // The initial asset request is an API REST dispatch, even when GitHub
+        // redirects the body to its separately metered CDN.
+        self.charge()?;
+        download_with_quota(&self.agent, url, size, Some(&mut self.quota))
     }
 }
 
@@ -1495,7 +1496,9 @@ mod tests {
         }
         steps.extend(retrieval);
         steps.extend(pin_steps(&release));
-        steps.extend(pin_steps(&newer));
+        let mut target_pin = pin_steps(&newer);
+        target_pin[1].url = target_pin[1].url.replace("/releases/3", "/releases/5");
+        steps.extend(target_pin);
         let (mut checker, queue) = scripted_checker(Checker::new(), steps);
         let (repository, latest) = checker.discover(&source.repository.url).unwrap();
         assert_eq!(
@@ -1510,7 +1513,9 @@ mod tests {
         checker.recheck_pin(&source).unwrap();
         checker.download_pin(&target, 51).unwrap();
         checker.recheck_pin(&source).unwrap();
-        checker.recheck_registered(&target, Some("Reviewed notes")).unwrap();
+        checker
+            .recheck_registered(&target, Some("Reviewed notes"))
+            .unwrap();
         // Seventeen REST API dispatches and one CDN archive transfer. The
         // local/API budget tracks the former; CDN traffic has size limits.
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 17);
@@ -1633,6 +1638,66 @@ mod tests {
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 3);
         assert_eq!(checker.quota.remaining, Some(18));
         assert_eq!(checker.retry_at(), None);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn asset_redirect_observes_api_quota_headers_and_ignores_cdn_headers() {
+        let (source, release, bytes) = fixture_package();
+        let mut steps = retrieval_steps(&release, &bytes);
+        steps[2]
+            .headers
+            .push(("x-ratelimit-remaining", "15".into()));
+        steps[3].headers.push(("retry-after", "60".into()));
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        checker.download_pin(&source, 51).unwrap();
+        // The API 302 sets 15 remaining; the two later REST rechecks charge
+        // that value to 13. The CDN's remaining=0 and retry-after are ignored.
+        assert_eq!(checker.quota.remaining, Some(13));
+        assert_eq!(checker.retry_at(), None);
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 5);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn direct_asset_200_observes_api_quota_headers() {
+        let mut response = api_step("/releases/assets/4", 200, b"zip".to_vec());
+        response.headers.push(("x-ratelimit-remaining", "8".into()));
+        let (mut checker, queue) = scripted_checker(Checker::new(), vec![response]);
+        assert_eq!(
+            checker
+                .download_asset(
+                    "https://api.github.com/repos/example/repo/releases/assets/4",
+                    3
+                )
+                .unwrap(),
+            b"zip"
+        );
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 1);
+        assert_eq!(checker.quota.remaining, Some(8));
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exact_quota_exhaustion_stops_before_asset_request() {
+        let (source, release, _) = fixture_package();
+        let mut steps = vec![
+            api_step("", 200, fixture_repo()),
+            api_step("/releases/3", 200, release),
+        ];
+        // Exhaustion is reported by the historical release response. There
+        // are not enough requests left for the asset request and final checks.
+        steps[1].headers.push(("x-ratelimit-remaining", "2".into()));
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        assert!(matches!(
+            checker.download_pin(&source, 51),
+            Err(DiscoveryError::InsufficientQuota {
+                remaining: 2,
+                required: 3,
+                ..
+            })
+        ));
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 2);
         assert!(queue.lock().unwrap().is_empty());
     }
 
