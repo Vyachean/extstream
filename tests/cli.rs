@@ -145,7 +145,7 @@ fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
 
 #[test]
 fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -184,13 +184,20 @@ fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(1)))
                         .unwrap();
-                    let mut request = [0; 2048];
-                    let size = stream.read(&mut request).unwrap_or(0);
-                    let request = String::from_utf8_lossy(&request[..size]).into_owned();
+                    const MAX_REQUEST_LINE_BYTES: usize = 4096;
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = Vec::new();
+                    let size = reader
+                        .by_ref()
+                        .take(MAX_REQUEST_LINE_BYTES as u64)
+                        .read_until(b'\n', &mut request_line)
+                        .unwrap_or(0);
+                    let complete_request_line = size > 0 && request_line.ends_with(b"\r\n");
+                    let request = String::from_utf8_lossy(&request_line).into_owned();
                     let _ = stream.write_all(
                         b"HTTP/1.1 502 Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
-                    send.send(request).unwrap();
+                    send.send((request, complete_request_line)).unwrap();
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= deadline {
@@ -224,7 +231,11 @@ fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
 
     let control = run(&["discover", "https://github.com/example/sample"]);
     assert!(!control.status.success());
-    let connect = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (connect, complete_request_line) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        complete_request_line,
+        "incomplete proxy request line: {connect:?}"
+    );
     assert!(
         connect.starts_with("CONNECT api.github.com:443 "),
         "{connect:?}"

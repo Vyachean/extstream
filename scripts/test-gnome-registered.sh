@@ -1054,7 +1054,8 @@ PY
     adoption_proxy="http://127.0.0.1:$(cat "$proxy_port_file")"
     guided_install() {
         HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" \
-            ALL_PROXY= all_proxy= NO_PROXY= no_proxy= "$HOME/extstream" install "$@"
+            ALL_PROXY= all_proxy= NO_PROXY=extensions.gnome.org no_proxy=extensions.gnome.org \
+            "$HOME/extstream" install "$@"
     }
     assert_no_adoption_proxy_requests() {
         if [[ -s "$proxy_log" ]]; then
@@ -1133,7 +1134,8 @@ PY
     # Positive control: discovery of this registered source must make a
     # counted HTTPS proxy request, which the fixture rejects deterministically.
     proxy_control_log="$HOME/native-guided-adoption-proxy-control.log"
-    if HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" ALL_PROXY= all_proxy= NO_PROXY= no_proxy= \
+    if HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" ALL_PROXY= all_proxy= \
+        NO_PROXY=extensions.gnome.org no_proxy=extensions.gnome.org \
         "$HOME/extstream" discover "$normalized_url" > "$proxy_control_log" 2>&1; then
         echo "Unexpected discovery success through rejecting proxy"
         tail -n 20 "$proxy_control_log" >&2 || true
