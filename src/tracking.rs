@@ -337,25 +337,23 @@ pub(super) fn adopt_source(uuid: &OsStr) -> Result<(), Box<dyn std::error::Error
         println!("Cancelled; no installed identity recorded.");
         return Ok(());
     }
-    let major = gnome::stable_major(&gnome::shell_version()?)
-        .ok_or("Stable GNOME major not established")?;
-    let verified = github::inspect_release(&source.repository, source.accepted_asset, major)?;
-    if verified.package.uuid != uuid
-        || verified.release_tag != source.release_tag
-        || verified.asset_name != source.asset_name
-    {
-        return Err("Accepted upstream release identity changed".into());
-    }
+    // Adoption records only the explicitly approved local snapshot. It does
+    // not install code, validate its provenance, or authorize delivery, so a
+    // GitHub release request here adds quota cost without strengthening the
+    // local identity being recorded. Actual delivery still verifies the pin.
     if gnome::adoption_snapshot(&uuid)? != identity {
         return Err("Installed files changed; review adoption again".into());
     }
     registry.recheck_tracking_directory()?;
     registry.adopt(&source, identity)?;
-    println!("Local installed identity recorded. No extension files or settings changed.");
+    println!(
+        "Local snapshot adopted for tracking; its release provenance remains unverified. No extension files or settings changed."
+    );
     println!(
         "Next: extstream update {uuid} --dry-run, then extstream update {uuid} to approve a verified release."
     );
-    println!("Run extstream setup to enable periodic notifications if desired.");
+    println!("Scheduling unchanged; no timer was enabled.");
+    println!("To enable periodic checks and notifications later, run extstream setup.");
     Ok(())
 }
 
@@ -383,17 +381,53 @@ fn list_compact() -> Result<(), Box<dyn std::error::Error>> {
         println!("{label}");
         println!("  Source: {}", source.repository.url);
         println!("  Accepted release: {:?}", source.release_tag);
+        let observed = gnome::ExtensionPaths::resolve(uuid)
+            .and_then(|paths| paths.installation_layout(uuid))
+            .and_then(|layout| {
+                gnome::installed_status(&layout.destination, uuid, source.installed.as_ref())
+            });
+        match &observed {
+            Ok(status) => println!("  Observed local files: {status}."),
+            Err(_) => println!("  Observed local files: unknown; inspect extstream doctor {uuid}."),
+        }
         match &source.installed {
-            None => println!("  Recorded as not installed; registration only."),
+            None => {
+                println!(
+                    "  Recorded installation: none; source pin and provenance remain registered only."
+                );
+                if registry.pending_intent()?.is_none() && snapshot.pending_delivery(uuid).is_none()
+                {
+                    match &observed {
+                        Ok(gnome::InstalledStatus::Unmanaged) => println!(
+                            "  Local files are unmanaged; review with: extstream install {uuid}"
+                        ),
+                        Ok(gnome::InstalledStatus::Absent) => println!(
+                            "  No local files observed; install with: extstream install {uuid}"
+                        ),
+                        _ => println!(
+                            "  No install action suggested while local ownership is unresolved; inspect extstream doctor {uuid}."
+                        ),
+                    }
+                } else {
+                    println!(
+                        "  Pending state exists; inspect extstream doctor {uuid} before any mutation."
+                    );
+                }
+            }
             Some(_) if source.has_verified_baseline() => {
-                println!("  Installed: recorded at accepted release.");
+                println!(
+                    "  Recorded installation: verified release identity at accepted pin; local provenance is recorded, subject to observed status above."
+                );
             }
             Some(installed) if installed.asset.is_none() => {
-                println!("  Installed: adopted local files; release provenance unverified");
+                println!(
+                    "  Recorded installation: adopted fingerprint {}; release provenance unverified.",
+                    installed.fingerprint
+                );
             }
             Some(_) => {
                 println!(
-                    "  Recorded installed release differs from accepted release; inspect doctor."
+                    "  Recorded installation: verified identity differs from accepted release; inspect doctor."
                 );
             }
         }

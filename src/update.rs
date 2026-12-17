@@ -233,7 +233,7 @@ fn update_one(
             .filter(|candidate| candidate.repository.url == source.repository.url)
             .count()
             > 1;
-        for line in registered_only_guidance(&source.uuid, &source.repository.url, shared_url) {
+        for line in registered_only_guidance(&source.uuid, shared_url) {
             println!("{line}");
         }
         return Ok(());
@@ -265,33 +265,39 @@ fn update_one(
     )
 }
 
-fn registered_only_guidance(
-    uuid: &ExtensionUuid,
-    repository: &extstream::source::RepositoryUrl,
-    shared_url: bool,
-) -> Vec<String> {
+fn registered_only_guidance(uuid: &ExtensionUuid, shared_url: bool) -> Vec<String> {
     let mut lines = vec![format!(
         "{uuid}: registered only; no recorded installation."
     )];
+    lines.push(format!(
+        "Review the accepted pin with: extstream install {uuid} --dry-run"
+    ));
+    lines.push(
+        "This verifies the exact registered pin without installing files or choosing the latest release."
+            .into(),
+    );
+    lines.push(format!(
+        "After reviewing the preview, retry that same pin with: extstream install {uuid}"
+    ));
     if !shared_url {
         lines.push(format!(
-            "Review the source with: extstream install {repository} --dry-run"
+            "If local files already exist, extstream install {uuid} offers keep/adopt locally before remote checks."
         ));
         lines.push(
-            "This checks the exact registered pin without installing files or choosing the latest release."
+            "Adoption records an unverified local fingerprint; it does not grant automatic update permission."
                 .into(),
         );
-        lines.push(format!(
-            "After reviewing the preview, retry that same pin with: extstream install {repository}"
-        ));
     } else {
         lines.push(
-            "Multiple UUIDs share this repository URL. A URL install cannot select this UUID's registered pin; no exact-pin retry is offered through the URL. Inspect `extstream list --details`; UUID install is offline installation for an absent extension and does not adopt existing files."
+            "Multiple UUIDs share this repository URL; install UUID selects this exact registered pin without ambiguity."
                 .into(),
         );
     }
     lines.push(format!(
-        "For offline installation of this UUID, use `extstream install {uuid}` only in a normal local offline tty. To adopt existing files, use `extstream adopt {uuid}`; local identity checks and confirmation are required."
+        "For offline installation of this UUID, use: extstream install {uuid}"
+    ));
+    lines.push(format!(
+        "To adopt existing files, use `extstream adopt {uuid}` after reviewing the local snapshot."
     ));
     lines
 }
@@ -563,6 +569,19 @@ pub(super) fn update_sources(
     uuid: Option<&OsStr>,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    update_sources_from(uuid, None, dry_run)
+}
+
+pub(super) fn update_sources_from(
+    uuid: Option<&OsStr>,
+    from: Option<&OsStr>,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let single_uuid = uuid.is_some();
+    // Reject malformed continuation input before opening or creating state.
+    let from: Option<ExtensionUuid> = from
+        .map(|value| parse(value).ok_or("Invalid update continuation UUID"))
+        .transpose()?;
     let registry = if dry_run {
         Registry::open_default()?
     } else {
@@ -570,6 +589,9 @@ pub(super) fn update_sources(
     };
     let all_sources = registry.list()?;
     let mut sources = all_sources.clone();
+    if let Some(from) = from {
+        sources.retain(|source| source.uuid.as_str() >= from.as_str());
+    }
     if let Some(uuid) = uuid {
         let uuid: ExtensionUuid = parse(uuid).ok_or("Invalid extension UUID")?;
         sources.retain(|source| source.uuid == uuid);
@@ -578,7 +600,7 @@ pub(super) fn update_sources(
         }
     }
     if sources.is_empty() {
-        println!("No registered sources.");
+        println!("No registered sources in the selected update range.");
         return Ok(());
     }
     let major = gnome::graphical_major()?;
@@ -589,33 +611,90 @@ pub(super) fn update_sources(
         }
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
-    let mut failed = 0;
     let mut checker = github::Checker::manual_updates(sources.len());
-    for (index, source) in sources.iter().enumerate() {
-        if let Err(error) = update_one(&registry, source, major, dry_run, &mut checker) {
+    let outcome = run_update_batch(
+        &sources,
+        |source| update_one(&registry, source, major, dry_run, &mut checker),
+        |source, error| {
             eprintln!("Update failed for {}: {error}", source.uuid);
             if let Some(cause) = error.downcast_ref::<github::DiscoveryError>() {
                 super::report_retry_deadline(cause);
             }
             report_update_outcome(&registry, source);
-            failed += 1;
-            if error
+        },
+        |error| {
+            error
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
-            {
-                eprintln!(
-                    "Attempted: {}; failed: {failed}; not attempted: {}. Earlier successful operations are not rolled back.",
-                    index + 1,
-                    sources.len() - index - 1
-                );
-                return Err("Update stopped; inspect the reported cause before retrying".into());
-            }
+        },
+    );
+    if outcome.stopped {
+        eprintln!(
+            "Attempted: {}; failed: {}; not attempted: {}. Earlier successful operations are not rolled back.",
+            outcome.attempted,
+            outcome.failed,
+            sources.len() - outcome.attempted
+        );
+        if outcome.failed > 1 {
+            eprintln!(
+                "Earlier failed sources need separate review; this continuation starts at the current failure."
+            );
         }
+        let failed_uuid = outcome.stopped_uuid.expect("stopping failure has a UUID");
+        if single_uuid {
+            eprintln!(
+                "Retry only this source after the limit resets: extstream update {failed_uuid}{}",
+                if dry_run { " --dry-run" } else { "" }
+            );
+        } else {
+            eprintln!(
+                "After the quota or service limit resets, continue with: extstream update --from {failed_uuid}{}",
+                if dry_run { " --dry-run" } else { "" }
+            );
+        }
+        return Err("Update stopped; inspect the reported cause before retrying".into());
     }
-    if failed != 0 {
+    if outcome.failed != 0 {
+        eprintln!(
+            "Review each listed failed source separately; successful earlier deliveries remain recorded."
+        );
         return Err("Some updates could not be delivered; inspect the reported errors".into());
     }
     Ok(())
+}
+
+struct UpdateBatchOutcome {
+    attempted: usize,
+    failed: usize,
+    stopped: bool,
+    stopped_uuid: Option<ExtensionUuid>,
+}
+
+fn run_update_batch<E>(
+    sources: &[Source],
+    mut update: impl FnMut(&Source) -> Result<(), E>,
+    mut failed: impl FnMut(&Source, &E),
+    stops_batch: impl Fn(&E) -> bool,
+) -> UpdateBatchOutcome {
+    let mut outcome = UpdateBatchOutcome {
+        attempted: 0,
+        failed: 0,
+        stopped: false,
+        stopped_uuid: None,
+    };
+    for source in sources {
+        outcome.attempted += 1;
+        if let Err(error) = update(source) {
+            outcome.failed += 1;
+            failed(source, &error);
+            if stops_batch(&error) {
+                outcome.stopped = true;
+                outcome.stopped_uuid = Some(source.uuid.clone());
+                break;
+            }
+        }
+    }
+    outcome
 }
 
 // Re-observe durable records, without reconciling or claiming a package
@@ -650,20 +729,112 @@ fn report_update_outcome(registry: &Registry, source: &Source) {
 mod guidance_tests {
     use super::*;
 
+    fn source(uuid: &str) -> Source {
+        serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "repository": {"repository_id": 1, "owner_id": 2, "url": "https://github.com/example/repo"},
+            "asset_name": "repo.zip",
+            "release_tag": "v1",
+            "accepted_asset": {"release_id": 3, "asset_id": 4, "digest": format!("sha256:{}", "00".repeat(32))}
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn registered_only_retry_is_url_based_and_shared_urls_are_explicitly_ambiguous() {
+    fn registered_only_guidance_describes_local_adoption_and_shared_urls() {
         let uuid: ExtensionUuid = "sample@example.org".parse().unwrap();
-        let repository = "https://github.com/example/sample".parse().unwrap();
-        let unique = registered_only_guidance(&uuid, &repository, false).join("\n");
-        assert!(unique.contains("extstream install https://github.com/example/sample --dry-run"));
+        let unique = registered_only_guidance(&uuid, false).join("\n");
         assert!(unique.contains(
-            "retry that same pin with: extstream install https://github.com/example/sample"
+            "Review the accepted pin with: extstream install sample@example.org --dry-run"
         ));
-        assert!(unique.contains("checks the exact registered pin"));
-        assert!(unique.contains("normal local offline tty"));
-        let shared = registered_only_guidance(&uuid, &repository, true).join("\n");
-        assert!(shared.contains("cannot select this UUID's registered pin"));
-        assert!(!shared.contains("extstream install https://github.com/example/sample --dry-run"));
-        assert!(!shared.contains("checks the exact registered pin"));
+        assert!(unique.contains(
+            "This verifies the exact registered pin without installing files or choosing the latest release."
+        ));
+        assert!(unique.contains(
+            "After reviewing the preview, retry that same pin with: extstream install sample@example.org"
+        ));
+        assert!(unique.contains("before remote checks"));
+        assert!(unique.contains("does not grant automatic update permission"));
+        let shared = registered_only_guidance(&uuid, true).join("\n");
+        assert!(shared.contains("install UUID selects this exact registered pin"));
+    }
+
+    #[test]
+    fn mixed_batch_stop_preserves_prior_result_and_exact_uuid_retry_skips_suffix() {
+        let sources = [
+            source("a@example.org"),
+            source("b@example.org"),
+            source("c@example.org"),
+        ];
+        let path = std::env::temp_dir().join(format!(
+            "extstream-mixed-batch-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut attempts = Vec::new();
+        let stopped = run_update_batch(
+            &sources,
+            |item| {
+                attempts.push(item.uuid.clone());
+                if item.uuid.as_str() == "a@example.org" {
+                    std::fs::write(&path, "a delivery recorded").unwrap();
+                    Ok(())
+                } else {
+                    Err(github::DiscoveryError::RateLimited {
+                        retry_at: Some(1234),
+                    })
+                }
+            },
+            |_, _| {},
+            |error| error.stops_batch(),
+        );
+        assert!(stopped.stopped);
+        assert_eq!(stopped.attempted, 2);
+        assert_eq!(stopped.failed, 1);
+        assert_eq!(
+            stopped.stopped_uuid.as_ref().unwrap().as_str(),
+            "b@example.org"
+        );
+        assert_eq!(
+            attempts
+                .iter()
+                .map(ExtensionUuid::as_str)
+                .collect::<Vec<_>>(),
+            ["a@example.org", "b@example.org"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a delivery recorded"
+        );
+
+        let selected = sources
+            .iter()
+            .filter(|item| item.uuid.as_str() == "b@example.org")
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut retries = Vec::new();
+        let retry = run_update_batch(
+            &selected,
+            |item| {
+                retries.push(item.uuid.clone());
+                Ok::<_, github::DiscoveryError>(())
+            },
+            |_, _| {},
+            github::DiscoveryError::stops_batch,
+        );
+        assert!(!retry.stopped);
+        assert_eq!(
+            retries
+                .iter()
+                .map(ExtensionUuid::as_str)
+                .collect::<Vec<_>>(),
+            ["b@example.org"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a delivery recorded"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

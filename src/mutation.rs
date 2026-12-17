@@ -270,10 +270,45 @@ fn authorize_fresh(
 pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     let requested: RepositoryUrl = parse(url).ok_or("Invalid GitHub repository URL")?;
     println!("Install from {requested}");
-    let result = install_requested(url, &requested, dry_run);
+    let result = install_requested(url, &requested, dry_run, None, None);
     if let Err(error) = &result {
         eprintln!("Installation from {requested} did not complete.");
-        report_install_failure(&requested, dry_run, error.as_ref());
+        report_install_failure(&requested, None, dry_run, error.as_ref());
+    }
+    result
+}
+
+/// A UUID selects one registered source even when several extensions share a
+/// repository. In a graphical session this reuses the URL guided workflow;
+/// outside it the legacy offline UUID path remains available.
+pub(super) fn install_registered_uuid(
+    uuid: &OsStr,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: extstream::source::ExtensionUuid =
+        super::parse(uuid).ok_or("Invalid extension UUID")?;
+    let registry = Registry::open_default()?;
+    let source = registry
+        .list()?
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .ok_or("UUID is not registered; use install with its upstream URL first")?;
+    let url = source.repository.url.to_string();
+    let result = install_requested(
+        OsStr::new(&url),
+        &source.repository.url,
+        dry_run,
+        Some(&uuid),
+        Some(&source),
+    );
+    if let Err(error) = &result {
+        eprintln!("Installation for {uuid} did not complete.");
+        report_install_failure(
+            &source.repository.url,
+            Some(&source),
+            dry_run,
+            error.as_ref(),
+        );
     }
     result
 }
@@ -282,9 +317,20 @@ pub(super) fn install_url(url: &OsStr, dry_run: bool) -> Result<(), Box<dyn std:
 // previously completed steps were rolled back. Never reconcile here.
 fn report_install_failure(
     requested: &RepositoryUrl,
+    selected: Option<&Source>,
     dry_run: bool,
     error: &(dyn std::error::Error + 'static),
 ) {
+    if let Some(source) = selected {
+        eprintln!(
+            "Selected UUID {} accepted pin {:?} / {:?} (release {}, asset {}).",
+            source.uuid,
+            source.release_tag,
+            source.asset_name,
+            source.accepted_asset.release_id,
+            source.accepted_asset.asset_id
+        );
+    }
     let observed = (|| -> Result<_, Box<dyn std::error::Error>> {
         let registry = Registry::open_default()?;
         Ok((registry.snapshot()?, registry.pending_intent()?))
@@ -355,10 +401,12 @@ fn report_install_failure(
             | github::DiscoveryError::Network(_)
             | github::DiscoveryError::AssetTransport
             | github::DiscoveryError::Http(408 | 500..=599) => {
-                let preview = if dry_run { " --dry-run" } else { "" };
-                eprintln!(
-                    "After the reported problem clears, retry: extstream install {requested}{preview}"
+                let command = selected.map_or_else(
+                    || format!("extstream install {requested}"),
+                    |source| format!("extstream install {}", source.uuid),
                 );
+                let preview = if dry_run { " --dry-run" } else { "" };
+                eprintln!("After the reported problem clears, retry: {command}{preview}");
                 return;
             }
             github::DiscoveryError::Http(401) => {
@@ -405,6 +453,8 @@ fn install_requested(
     url: &OsStr,
     requested: &RepositoryUrl,
     dry_run: bool,
+    selected_uuid: Option<&extstream::source::ExtensionUuid>,
+    expected_source: Option<&Source>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let registry = if dry_run {
         Registry::open_default()?
@@ -416,7 +466,19 @@ fn install_requested(
         .sources()
         .iter()
         .filter(|source| &source.repository.url == requested)
+        .filter(|source| selected_uuid.is_none_or(|uuid| &source.uuid == uuid))
         .collect();
+    if let Some(expected) = expected_source {
+        match matching.as_slice() {
+            [current] if *current == expected => {}
+            _ => {
+                return Err(
+                    "Selected UUID source or accepted pin changed; review the registered source again"
+                        .into(),
+                );
+            }
+        }
+    }
     for source in &matching {
         // A single registered-only source gets a more useful resume message
         // below, rather than repeating internal registry status and UUID.
@@ -467,6 +529,8 @@ fn install_requested(
         }
         return Ok(());
     }
+    // A registered source plus a trusted, unmanaged local tree can be adopted
+    // without contacting GitHub. Keep this local choice ahead of discovery.
     let graphical = gnome::shell_version().is_ok();
     let major = if graphical {
         gnome::graphical_major()?
@@ -474,6 +538,70 @@ fn install_requested(
         gnome::offline_major()?
     };
     let mut checker = github::Checker::new();
+    let mut replace_after_verification = false;
+    if let [source] = matching.as_slice()
+        && source.installed.is_none()
+        && graphical
+    {
+        let uuid = &source.uuid;
+        let paths = gnome::ExtensionPaths::resolve(uuid)?;
+        let layout = paths.installation_layout(uuid)?;
+        layout.check_workspace(uuid)?;
+        if gnome::installed_status(&layout.destination, uuid, None)?
+            == gnome::InstalledStatus::Unmanaged
+        {
+            let identity = gnome::adoption_snapshot(uuid)?;
+            if dry_run {
+                println!(
+                    "Existing files can be adopted locally; provenance will remain unverified."
+                );
+                println!("Dry run only; no GitHub request or local change.");
+                return Ok(());
+            }
+            println!(
+                "Registered source: {}; accepted pin: {:?}",
+                source.repository.url, source.release_tag
+            );
+            println!("Local files are NOT verified to originate from this release.");
+            println!("  y: keep existing files and adopt for tracking (no GitHub request)");
+            println!("  r: verify and offer eligible replacement");
+            println!("  n or Enter: cancel");
+            match prompt("Choose [y/r/N] ")?.to_ascii_lowercase().as_str() {
+                "y" => {
+                    if gnome::graphical_major()? != major
+                        || gnome::adoption_snapshot(uuid)? != identity
+                    {
+                        return Err(
+                            "GNOME session or installed snapshot changed; review again".into()
+                        );
+                    }
+                    if registry.pending_delivery(uuid)?.is_some()
+                        || registry.pending_intent()?.is_some()
+                    {
+                        return Err(
+                            "Pending transaction or delivery; inspect doctor before adoption"
+                                .into(),
+                        );
+                    }
+                    registry.recheck_tracking_directory()?;
+                    registry.adopt(source, identity)?;
+                    println!(
+                        "Existing files adopted; release provenance remains unverified. No files/settings changed; automatic updates remain disabled."
+                    );
+                    println!(
+                        "Next: extstream update {uuid} --dry-run, then extstream update {uuid} to approve a verified release."
+                    );
+                    println!("Scheduling unchanged; no timer was enabled.");
+                    return Ok(());
+                }
+                "r" => replace_after_verification = true,
+                _ => {
+                    println!("Cancelled; no source or extension files changed.");
+                    return Ok(());
+                }
+            }
+        }
+    }
     if let [source] = matching.as_slice()
         && source.installed.is_some()
     {
@@ -572,7 +700,7 @@ fn install_requested(
                 .into());
             }
             return Err(format!(
-                "{uuid} is registered but not installed. Review extstream install {uuid} --dry-run; UUID installation requires a local offline console."
+                "{uuid} is registered but not installed, and the selected release identity differs from its accepted pin. No source changed; inspect extstream list before retrying."
             )
             .into());
         }
@@ -608,22 +736,32 @@ fn install_requested(
                 );
                 return Ok(());
             }
-            println!("  y: keep existing files and start tracking");
-            if !downgrade {
-                println!(
-                    "  r: start tracking and queue the verified release for the next GNOME login"
-                );
-                println!(
-                    "     GNOME replaces the existing files without creating a rollback backup."
-                );
-            }
-            println!("  n or Enter: cancel");
-            let replace = match prompt("Choose [y/r/N] ")?.to_ascii_lowercase().as_str() {
-                "y" => false,
-                "r" if !downgrade => true,
-                _ => {
-                    println!("Cancelled; no source or extension files changed.");
-                    return Ok(());
+            let replace = if replace_after_verification {
+                if downgrade {
+                    return Err(
+                        "Replacement is no longer eligible; review the current release and local files again"
+                            .into(),
+                    );
+                }
+                true
+            } else {
+                println!("  y: keep existing files and start tracking");
+                if !downgrade {
+                    println!(
+                        "  r: start tracking and queue the verified release for the next GNOME login"
+                    );
+                    println!(
+                        "     GNOME replaces the existing files without creating a rollback backup."
+                    );
+                }
+                println!("  n or Enter: cancel");
+                match prompt("Choose [y/r/N] ")?.to_ascii_lowercase().as_str() {
+                    "y" => false,
+                    "r" if !downgrade => true,
+                    _ => {
+                        println!("Cancelled; no source or extension files changed.");
+                        return Ok(());
+                    }
                 }
             };
             if replace {
@@ -637,6 +775,38 @@ fn install_requested(
                 return Err("GNOME session or installed snapshot changed; review again".into());
             }
             registry.recheck_tracking_directory()?;
+            if replace {
+                println!(
+                    "This queues a verified package for GNOME to ingest at a later Shell startup. GNOME ingestion is not transactional and creates no rollback backup; the local snapshot will be replaced, and Extstream cannot restore it after ingestion."
+                );
+                println!(
+                    "Target: {} {:?}; source: {}",
+                    uuid, verified.release_tag, source.repository.url
+                );
+                println!(
+                    "Current local snapshot: {}; its release provenance remains unverified.",
+                    identity.fingerprint
+                );
+                if !prompt(
+                    "Adopt this local snapshot and deliver the verified replacement? [y/N] ",
+                )?
+                .eq_ignore_ascii_case("y")
+                {
+                    println!(
+                        "Cancelled; registry, update queue, installed files and settings are unchanged."
+                    );
+                    return Ok(());
+                }
+                // Consent is followed by a fresh local/host check here; publish_verified
+                // repeats pin and authorization checks immediately before queueing.
+                if gnome::graphical_major()? != major || gnome::adoption_snapshot(uuid)? != identity
+                {
+                    return Err(
+                        "GNOME session or installed snapshot changed after consent; review again"
+                            .into(),
+                    );
+                }
+            }
             if current.is_some() {
                 registry.adopt(source, identity.clone())?;
             } else {

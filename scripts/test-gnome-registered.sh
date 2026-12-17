@@ -18,6 +18,9 @@ export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_CONFIG_HOME="$HOME/.config"
 export XDG_DATA_DIRS=/usr/share
+# Keep the registered-source assertions bound to this fixture's registry;
+# the VM runner may export a generic `registry` variable for other phases.
+registry="$XDG_STATE_HOME/extstream/state.json"
 test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
@@ -435,6 +438,10 @@ shell_pid=$!
 cleanup() {
     status=$?
     trap - EXIT
+    if [[ -n "${proxy_pid:-}" ]]; then
+        kill "$proxy_pid" 2>/dev/null || true
+        wait "$proxy_pid" 2>/dev/null || true
+    fi
     kill "$shell_pid" 2>/dev/null || true
     wait "$shell_pid" 2>/dev/null || true
     cat "$HOME/registered-shell.log"
@@ -741,11 +748,20 @@ assert not state.get("deliveries")
 PY
         fi
         chmod 0500 "$workspace"
-        if printf 'y\ny\n' | live_extstream install "$url" > "$HOME/native-partial-registration.log" 2>&1; then
+        # URL installs may ask for both candidate selection and source trust
+        # before reaching filesystem preparation. Supply affirmative answers
+        # to each bounded prompt so this fixture exercises the intended
+        # permission failure rather than treating prompt exhaustion as it.
+        if printf 'y\ny\ny\n' | live_extstream install "$url" > "$HOME/native-partial-registration.log" 2>&1; then
             echo "Expected preparation refusal under the owner-only read/execute workspace"
+            cat "$HOME/native-partial-registration.log"
             exit 1
         fi
-        grep -Ei 'permission denied.*os error 13|os error 13.*permission denied' "$HOME/native-partial-registration.log"
+        if ! grep -Ei 'permission denied.*os error 13|os error 13.*permission denied' "$HOME/native-partial-registration.log"; then
+            echo "Install failed before reaching the expected workspace permission denial"
+            cat "$HOME/native-partial-registration.log"
+            exit 1
+        fi
         grep -F 'registration only (local files not verified)' "$HOME/native-partial-registration.log"
         grep -F 'Inspect extstream doctor' "$HOME/native-partial-registration.log"
         if grep -E 'Installed:|Enable periodic update checks|Automatic updates|Scheduled updates:' "$HOME/native-partial-registration.log"; then
@@ -838,7 +854,7 @@ PY
     grep -F 'Automatic delivery is blocked' "$HOME/native-adoption-guidance.log"
     grep -F 'Scheduling unchanged' "$HOME/native-adoption-guidance.log"
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
-    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    "$HOME/extstream" list | grep -F 'Recorded installation: adopted fingerprint'
     sha256sum "$registry" > "$HOME/native-adoption-mode.sha256"
     if live_extstream mode "$local_update" auto </dev/null > "$HOME/native-adoption-mode.log" 2>&1; then
         echo "Unexpected automatic permission for an unverified baseline"
@@ -851,7 +867,7 @@ PY
     "$HOME/extstream" remove "$local_update"
     # Verify the replacement option separately, without executing the
     # downloaded code or exposing it at a subsequent Shell startup.
-    printf 'r\nn\n' | live_extstream install "$url" > "$HOME/native-adoption-replace.log"
+    printf 'r\ny\n' | live_extstream install "$url" > "$HOME/native-adoption-replace.log"
     grep -F 'verified and queued for GNOME' "$HOME/native-adoption-replace.log"
     sha256sum -c "$HOME/native-url.sha256"
     python3 - "$registry" <<'PY'
@@ -918,6 +934,318 @@ PY
     # transport refusal on retry, then install the exact recorded pin
     # without using latest or granting unattended permission.
     printf 'y\n' | live_extstream add "$url" 51
+    # Exercise the registered UUID's actual guided path against a local tree.
+    # These host path and status assertions run in the real GNOME fixture,
+    # unlike the host-independent CLI fixture which must report unknown.
+    test ! -e "$installed"
+    "$HOME/extstream" list | grep -F "No local files observed; install with: extstream install $local_update"
+    cp "$registry" "$HOME/native-guided-adoption-source.json"
+    python3 - "$registry" <<'PY'
+import copy, json, sys
+path = sys.argv[1]
+with open(path) as stream:
+    state = json.load(stream)
+source = copy.deepcopy(next(item for item in state["sources"] if item["uuid"] == "transcode-appsearch@vyachean.github.io"))
+source["uuid"] = "shared-url-sibling@example.org"
+source["installed"] = None
+state["sources"].append(source)
+with open(path, "w") as stream:
+    json.dump(state, stream)
+PY
+    mkdir -m 0755 "$installed"
+    printf '{"uuid":"%s","name":"Local adoption fixture","description":"CI only","shell-version":["51"],"version":1}\n' "$local_update" > "$installed/metadata.json"
+    printf '// disposable local adoption fixture\n' > "$installed/extension.js"
+    "$HOME/extstream" list | grep -F "Local files are unmanaged; review with: extstream install $local_update"
+    # Pause the real registered-UUID CLI at its local adoption consent prompt,
+    # change that pin, then grant consent. Adoption must recheck the selected
+    # source after the prompt and refuse the stale selection before writing.
+    cp "$registry" "$HOME/native-guided-adoption-shared.json"
+    sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-pin-change-files.sha256"
+    pin_change_input="$HOME/native-guided-adoption-pin-change.input"
+    pin_change_log="$HOME/native-guided-adoption-pin-change.log"
+    rm -f -- "$pin_change_input"
+    mkfifo -m 0600 "$pin_change_input"
+    exec 8<>"$pin_change_input"
+    "$HOME/extstream" install "$local_update" <&8 > "$pin_change_log" 2>&1 &
+    pin_change_pid=$!
+    pin_prompt_seen=no
+    for _ in {1..100}; do
+        if grep -Fq 'Choose [y/r/N]' "$pin_change_log"; then
+            pin_prompt_seen=yes
+            break
+        fi
+        if ! kill -0 "$pin_change_pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    if [[ "$pin_prompt_seen" != yes ]]; then
+        echo 'Registered UUID install did not reach its local adoption prompt; bounded CLI output follows:' >&2
+        tail -n 40 "$pin_change_log" >&2 || true
+        exit 1
+    fi
+    python3 - "$registry" "$local_update" <<'PY'
+import json, sys
+path, uuid = sys.argv[1:]
+with open(path) as stream:
+    state = json.load(stream)
+source = next(item for item in state["sources"] if item["uuid"] == uuid)
+source["release_tag"] = "changed-while-adoption-awaited-consent"
+with open(path, "w") as stream:
+    json.dump(state, stream)
+PY
+    printf 'y\n' >&8
+    exec 8>&-
+    if wait "$pin_change_pid"; then
+        echo "Unexpected install after the selected source pin changed"
+        exit 1
+    fi
+    if ! grep -F 'Source changed; review adoption again' "$pin_change_log"; then
+        echo 'Registered UUID adoption did not report the stale pin; bounded CLI output follows:' >&2
+        tail -n 40 "$pin_change_log" >&2 || true
+        exit 1
+    fi
+    rm -f -- "$pin_change_input"
+    sha256sum -c "$HOME/native-guided-adoption-pin-change-files.sha256"
+    cp "$HOME/native-guided-adoption-shared.json" "$registry"
+    local_queue="$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    mkdir -p "$local_queue"
+    printf 'pending conflict fixture\n' > "$local_queue/marker"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" \
+        "$local_queue/marker" > "$HOME/native-guided-adoption-conflict.sha256"
+    if "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption-conflict.log" 2>&1; then
+        echo "Unexpected adoption with a pending GNOME tree"
+        exit 1
+    fi
+    grep -F 'Official pending update exists' "$HOME/native-guided-adoption-conflict.log"
+    sha256sum -c "$HOME/native-guided-adoption-conflict.sha256"
+    rm -rf -- "$local_queue"
+    # Count proxy requests around the local keep/adopt/cancel choices. This
+    # fixture uses a loopback rejecting proxy: local adoption must not reach
+    # GitHub, while the positive control below must reach the proxy.
+    proxy_log="$HOME/native-guided-adoption-proxy.log"
+    proxy_port_file="$HOME/native-guided-adoption-proxy.port"
+    proxy_error_log="$HOME/native-guided-adoption-proxy.stderr.log"
+    cat > "$HOME/native-guided-adoption-proxy.py" <<'PY'
+import socketserver, sys
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        line = self.rfile.readline().decode("ascii", "replace").rstrip()
+        with open(sys.argv[1], "a") as log:
+            log.write(line + "\n")
+        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+            pass
+        self.wfile.write(b"HTTP/1.1 502 Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+with Server(("127.0.0.1", 0), Handler) as server:
+    with open(sys.argv[2], "w") as port_file:
+        port_file.write(str(server.server_address[1]))
+    server.serve_forever()
+PY
+    : > "$proxy_log"
+    python3 "$HOME/native-guided-adoption-proxy.py" "$proxy_log" "$proxy_port_file" 2>"$proxy_error_log" &
+    proxy_pid=$!
+    for _ in {1..100}; do
+        test -s "$proxy_port_file" && break
+        sleep 0.05
+    done
+    if [[ ! -s "$proxy_port_file" ]]; then
+        echo 'Rejecting proxy did not publish its listening port; bounded startup diagnostics follow:' >&2
+        tail -n 20 "$proxy_error_log" >&2 || true
+        if kill -0 "$proxy_pid" 2>/dev/null; then
+            echo 'Proxy process is still running but has not published a port.' >&2
+        else
+            echo 'Proxy process exited before publishing a port.' >&2
+        fi
+        exit 1
+    fi
+    adoption_proxy="http://127.0.0.1:$(cat "$proxy_port_file")"
+    guided_install() {
+        HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" \
+            ALL_PROXY= all_proxy= NO_PROXY=extensions.gnome.org no_proxy=extensions.gnome.org \
+            "$HOME/extstream" install "$@"
+    }
+    assert_no_adoption_proxy_requests() {
+        if [[ -s "$proxy_log" ]]; then
+            echo "Local keep/adopt unexpectedly reached the proxy; bounded request log follows:" >&2
+            tail -n 20 "$proxy_log" >&2
+            return 1
+        fi
+    }
+    # URL installation must identify one registered UUID before it can offer
+    # the local keep/adopt/cancel choice. The two-source fixture above is
+    # intentionally ambiguous by URL, so exercise URL cancellation against
+    # the single-source registry first, then restore the shared-URL case for
+    # the UUID-specific cancellation and adoption checks below.
+    cp "$HOME/native-guided-adoption-source.json" "$registry"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before.sha256"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-adoption-cancel-enabled.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-adoption-cancel-disabled.txt"
+    if printf 'n\n' | guided_install "$normalized_url" > "$HOME/native-guided-adoption-url-cancel.log" 2>&1; then
+        url_cancel_status=0
+    else
+        url_cancel_status=$?
+    fi
+    if [[ "$url_cancel_status" -ne 0 ]]; then
+        echo "URL cancellation returned unexpected status $url_cancel_status; bounded CLI output follows:" >&2
+        tail -n 40 "$HOME/native-guided-adoption-url-cancel.log" >&2 || true
+        exit 1
+    fi
+    grep -F 'Choose [y/r/N]' "$HOME/native-guided-adoption-url-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-url-cancel.log"
+    sha256sum -c "$HOME/native-guided-adoption-before.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-cancel-enabled.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-cancel-disabled.txt" -
+    assert_no_adoption_proxy_requests
+    cp "$HOME/native-guided-adoption-shared.json" "$registry"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before.sha256"
+    printf 'n\n' | guided_install "$local_update" > "$HOME/native-guided-adoption-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-cancel.log"
+    sha256sum -c "$HOME/native-guided-adoption-before.sha256"
+    assert_no_adoption_proxy_requests
+    # Capture state before the successful consent and compare both state and
+    # all shared-URL sibling registrations afterward.
+    sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before-success.sha256"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-adoption-enabled-before.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-adoption-disabled-before.txt"
+    cp "$registry" "$HOME/native-guided-adoption-before-success.json"
+    printf 'y\n' | guided_install "$local_update" > "$HOME/native-guided-adoption.log"
+    grep -F 'Existing files adopted; release provenance remains unverified.' "$HOME/native-guided-adoption.log"
+    grep -F 'Scheduling unchanged; no timer was enabled.' "$HOME/native-guided-adoption.log"
+    grep -F "Next: extstream update $local_update --dry-run" "$HOME/native-guided-adoption.log"
+    "$HOME/extstream" list | grep -F 'Recorded installation: adopted fingerprint'
+    "$HOME/extstream" list | grep -F 'Observed local files: matches recorded local fingerprint.'
+    cp "$installed/extension.js" "$HOME/native-guided-adoption-extension.js"
+    printf '// changed after recorded adoption\n' >> "$installed/extension.js"
+    "$HOME/extstream" list | grep -F 'Observed local files: conflict: installed files changed.'
+    mv "$HOME/native-guided-adoption-extension.js" "$installed/extension.js"
+    mv "$installed" "$HOME/native-guided-adoption-managed-tree"
+    "$HOME/extstream" list | grep -F 'Observed local files: conflict: recorded installation missing.'
+    mv "$HOME/native-guided-adoption-managed-tree" "$installed"
+    sha256sum -c "$HOME/native-guided-adoption-before-success.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-enabled-before.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-disabled-before.txt" -
+    assert_no_adoption_proxy_requests
+    python3 - "$HOME/native-guided-adoption-before-success.json" "$registry" "$local_update" <<'PY'
+import json, sys
+before, after = (json.load(open(p)) for p in sys.argv[1:3])
+uuid = sys.argv[3]
+def by_uuid(state):
+    return {source["uuid"]: source for source in state["sources"]}
+
+old_sources, new_sources = by_uuid(before), by_uuid(after)
+old, new = old_sources[uuid], new_sources[uuid]
+assert new["installed"]["asset"] is None
+assert {k: v for k, v in new.items() if k != "installed"} == {k: v for k, v in old.items() if k != "installed"}
+assert len(after["sources"]) == len(before["sources"])
+assert old_sources.keys() == new_sources.keys(), (
+    f"registry UUID set changed: before={sorted(old_sources)} after={sorted(new_sources)}"
+)
+
+def persisted_form(source):
+    # serde skips only absent Option fields. A fixture's explicit JSON null
+    # becomes absent after Registry::save; no populated value is normalized.
+    return {key: value for key, value in source.items()
+            if not (key in ("installed", "previous") and value is None)}
+
+for sibling_uuid in sorted(old_sources.keys() - {uuid}):
+    sibling_before, sibling_after = old_sources[sibling_uuid], new_sources[sibling_uuid]
+    if sibling_before != sibling_after:
+        print(f"Sibling registry diff for {sibling_uuid}:")
+        for field in sorted(sibling_before.keys() | sibling_after.keys()):
+            before_value = sibling_before.get(field, "<absent>")
+            after_value = sibling_after.get(field, "<absent>")
+            if before_value != after_value:
+                print(f"  {field}: before={before_value!r} after={after_value!r}")
+    assert persisted_form(sibling_before) == persisted_form(sibling_after), (
+        f"sibling {sibling_uuid} changed beyond omitted null Option fields"
+    )
+    for protected in ("repository", "asset_name", "release_tag", "accepted_asset"):
+        assert sibling_before[protected] == sibling_after[protected], (
+            f"sibling {sibling_uuid} {protected} changed"
+        )
+    assert sibling_after.get("installed") == sibling_before.get("installed")
+    assert sibling_after.get("previous") == sibling_before.get("previous")
+assert before.get("automatic", []) == after.get("automatic", [])
+
+# Regression fixture: explicit null Option values are omitted on serialization,
+# while changes to pins or any populated optional identity remain detectable.
+fixture = {"uuid": "sibling", "release_tag": "v1", "installed": None, "previous": None}
+round_trip = {"uuid": "sibling", "release_tag": "v1"}
+assert persisted_form(fixture) == persisted_form(round_trip)
+for changed in (
+    {"uuid": "sibling", "release_tag": "v2"},
+    {"uuid": "sibling", "release_tag": "v1", "installed": {"fingerprint": "changed"}},
+    {"uuid": "sibling", "release_tag": "v1", "previous": {"fingerprint": "changed"}},
+):
+    assert persisted_form(fixture) != persisted_form(changed)
+PY
+    test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    # Positive control: discovery of this registered source must make a
+    # counted HTTPS proxy request, which the fixture rejects deterministically.
+    proxy_control_log="$HOME/native-guided-adoption-proxy-control.log"
+    if HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" ALL_PROXY= all_proxy= \
+        NO_PROXY=extensions.gnome.org no_proxy=extensions.gnome.org \
+        "$HOME/extstream" discover "$normalized_url" > "$proxy_control_log" 2>&1; then
+        echo "Unexpected discovery success through rejecting proxy"
+        tail -n 20 "$proxy_control_log" >&2 || true
+        tail -n 20 "$proxy_log" >&2 || true
+        exit 1
+    fi
+    if ! grep -F 'CONNECT api.github.com:443' "$proxy_log"; then
+        echo 'Positive control did not send HTTPS CONNECT to the rejecting proxy; bounded diagnostics follow:' >&2
+        tail -n 20 "$proxy_control_log" >&2 || true
+        tail -n 20 "$proxy_log" >&2 || true
+        exit 1
+    fi
+    request_count=$(wc -l < "$proxy_log")
+    test "$request_count" -eq 1
+    kill "$proxy_pid"
+    wait "$proxy_pid" 2>/dev/null || true
+    cp "$HOME/native-guided-adoption-source.json" "$registry"
+    sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-replacement-cancel.sha256"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-replacement-cancel-enabled.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-replacement-cancel-disabled.txt"
+    printf 'r\nn\n' | live_extstream install "$local_update" > "$HOME/native-guided-replacement-cancel.log"
+    grep -F 'Adopt this local snapshot and deliver the verified replacement? [y/N]' "$HOME/native-guided-replacement-cancel.log"
+    grep -F 'Cancelled; registry, update queue, installed files and settings are unchanged.' "$HOME/native-guided-replacement-cancel.log"
+    sha256sum -c "$HOME/native-guided-replacement-cancel.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-replacement-cancel-enabled.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-replacement-cancel-disabled.txt" -
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    if printf 'r\n' | live_extstream install "$local_update" > "$HOME/native-guided-replacement-eof.log" 2>&1; then
+        echo "Unexpected replacement consent after EOF"
+        exit 1
+    fi
+    grep -F 'Adopt this local snapshot and deliver the verified replacement? [y/N]' "$HOME/native-guided-replacement-eof.log"
+    sha256sum -c "$HOME/native-guided-replacement-cancel.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-replacement-cancel-enabled.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-replacement-cancel-disabled.txt" -
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    # The registered UUID path offers replacement once, then requires a
+    # separate informed confirmation after fresh pin/package verification.
+    printf 'r\ny\n' | live_extstream install "$local_update" > "$HOME/native-guided-replacement.log"
+    grep -F 'Adopt this local snapshot and deliver the verified replacement? [y/N]' "$HOME/native-guided-replacement.log"
+    grep -F 'verified and queued for GNOME' "$HOME/native-guided-replacement.log"
+    test -d "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    python3 - "$registry" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    state = json.load(stream)
+source, = state["sources"]
+delivery, = state["deliveries"]
+assert source["installed"].get("asset") is None
+assert delivery["before"] == source
+assert delivery["target"]["accepted_asset"] == source["accepted_asset"]
+assert not state.get("automatic")
+PY
+    mv "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update" "$HOME/native-guided-replacement-queue"
+    cp "$HOME/native-guided-adoption-source.json" "$registry"
+    rm -rf -- "$installed"
     sha256sum "$registry" > "$HOME/native-registered-only.sha256"
     preview_log="$HOME/registered-preview.log"
     env -u EXTSTREAM_GITHUB_TOKEN \
@@ -925,13 +1253,14 @@ PY
         ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
         NO_PROXY= no_proxy= \
         "$HOME/extstream" update "$local_update" --dry-run > "$preview_log"
-    grep -F "Review the source with: extstream install $normalized_url --dry-run" "$preview_log"
-    grep -F 'This checks the exact registered pin without installing files or choosing the latest release.' "$preview_log"
-    grep -F "After reviewing the preview, retry that same pin with: extstream install $normalized_url" "$preview_log"
-    grep -F 'For offline installation of this UUID' "$preview_log"
-    grep -F "To adopt existing files, use \`extstream adopt $local_update\`" "$preview_log"
+    grep -F "Review the accepted pin with: extstream install $local_update --dry-run" "$preview_log"
+    grep -F 'This verifies the exact registered pin without installing files or choosing the latest release.' "$preview_log"
+    grep -F "After reviewing the preview, retry that same pin with: extstream install $local_update" "$preview_log"
+    grep -F "For offline installation of this UUID, use: extstream install $local_update" "$preview_log"
+    grep -F "To adopt existing files, use \`extstream adopt $local_update\` after reviewing the local snapshot." "$preview_log"
     sha256sum -c "$HOME/native-registered-only.sha256"
     test ! -e "$installed"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"
     rm "$preview_log"
     offline_install() {
@@ -1136,7 +1465,7 @@ PY
     "$HOME/extstream" list > "$HOME/cancelled-adoption.txt"
     cmp "$HOME/before-adoption.txt" "$HOME/cancelled-adoption.txt"
     printf 'y\n' | live_extstream adopt "$local_update"
-    "$HOME/extstream" list | grep -F 'adopted local files; release provenance unverified'
+    "$HOME/extstream" list | grep -F 'Recorded installation: adopted fingerprint'
     "$HOME/extstream" doctor "$local_update" > "$HOME/adoption-doctor.txt" 2>&1 || true
     cat "$HOME/adoption-doctor.txt"
     grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/adoption-doctor.txt"
