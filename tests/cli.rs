@@ -230,7 +230,10 @@ fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
         "{connect:?}"
     );
     assert!(!connect.contains("GET /repos/"));
-    assert!(receive.try_recv().is_err(), "expected exactly one proxy attempt");
+    assert!(
+        receive.try_recv().is_err(),
+        "expected exactly one proxy attempt"
+    );
     server.join().unwrap();
 }
 

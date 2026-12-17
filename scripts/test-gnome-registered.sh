@@ -435,6 +435,10 @@ shell_pid=$!
 cleanup() {
     status=$?
     trap - EXIT
+    if [[ -n "${proxy_pid:-}" ]]; then
+        kill "$proxy_pid" 2>/dev/null || true
+        wait "$proxy_pid" 2>/dev/null || true
+    fi
     kill "$shell_pid" 2>/dev/null || true
     wait "$shell_pid" 2>/dev/null || true
     cat "$HOME/registered-shell.log"
@@ -990,17 +994,64 @@ PY
     grep -F 'System extension or official pending update exists' "$HOME/native-guided-adoption-conflict.log"
     sha256sum -c "$HOME/native-guided-adoption-conflict.sha256"
     rm -rf -- "$local_queue"
+    # Count proxy requests around the local keep/adopt/cancel choices. This
+    # fixture uses a loopback rejecting proxy: local adoption must not reach
+    # GitHub, while the positive control below must reach the proxy.
+    proxy_log="$HOME/native-guided-adoption-proxy.log"
+    proxy_port_file="$HOME/native-guided-adoption-proxy.port"
+    cat > "$HOME/native-guided-adoption-proxy.py" <<'PY'
+import socketserver, sys
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        line = self.rfile.readline().decode("ascii", "replace").rstrip()
+        with open(sys.argv[1], "a") as log:
+            log.write(line + "\n")
+        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+            pass
+        self.wfile.write(b"HTTP/1.1 502 Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+with Server(("127.0.0.1", 0), Handler) as server:
+    with open(sys.argv[2], "w") as port_file:
+        port_file.write(str(server.server_address[1]))
+    server.serve_forever()
+PY
+    : > "$proxy_log"
+    python3 "$HOME/native-guided-adoption-proxy.py" "$proxy_log" "$proxy_port_file" &
+    proxy_pid=$!
+    for _ in {1..100}; do
+        test -s "$proxy_port_file" && break
+        sleep 0.05
+    done
+    test -s "$proxy_port_file"
+    adoption_proxy="http://127.0.0.1:$(cat "$proxy_port_file")"
+    guided_install() {
+        HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" \
+            ALL_PROXY= all_proxy= NO_PROXY= no_proxy= "$HOME/extstream" install "$@"
+    }
     sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before.sha256"
-    printf 'n\n' | "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption-cancel.log"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-adoption-cancel-enabled.txt"
+    gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-adoption-cancel-disabled.txt"
+    printf 'n\n' | guided_install "$normalized_url" > "$HOME/native-guided-adoption-url-cancel.log"
+    grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-url-cancel.log"
+    sha256sum -c "$HOME/native-guided-adoption-before.sha256"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-cancel-enabled.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-cancel-disabled.txt" -
+    test ! -s "$proxy_log"
+    printf 'n\n' | guided_install "$local_update" > "$HOME/native-guided-adoption-cancel.log"
     grep -F 'Cancelled; no source or extension files changed.' "$HOME/native-guided-adoption-cancel.log"
     sha256sum -c "$HOME/native-guided-adoption-before.sha256"
+    test ! -s "$proxy_log"
     # Capture state before the successful consent and compare both state and
     # all shared-URL sibling registrations afterward.
     sha256sum "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-adoption-before-success.sha256"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-adoption-enabled-before.txt"
     gsettings get org.gnome.shell disable-user-extensions > "$HOME/native-guided-adoption-disabled-before.txt"
     cp "$registry" "$HOME/native-guided-adoption-before-success.json"
-    printf 'y\n' | "$HOME/extstream" install "$local_update" > "$HOME/native-guided-adoption.log"
+    printf 'y\n' | guided_install "$local_update" > "$HOME/native-guided-adoption.log"
     grep -F 'Existing files adopted; release provenance remains unverified.' "$HOME/native-guided-adoption.log"
     grep -F 'Scheduling unchanged; no timer was enabled.' "$HOME/native-guided-adoption.log"
     grep -F "Next: extstream update $local_update --dry-run" "$HOME/native-guided-adoption.log"
@@ -1016,6 +1067,7 @@ PY
     sha256sum -c "$HOME/native-guided-adoption-before-success.sha256"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-guided-adoption-enabled-before.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/native-guided-adoption-disabled-before.txt" -
+    test ! -s "$proxy_log"
     python3 - "$HOME/native-guided-adoption-before-success.json" "$registry" "$local_update" <<'PY'
 import json, sys
 before, after = (json.load(open(p)) for p in sys.argv[:2])
@@ -1029,6 +1081,18 @@ for sibling in (x for x in before["sources"] if x["uuid"] != uuid):
 assert before.get("automatic", []) == after.get("automatic", [])
 PY
     test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+    # Positive control: discovery of this registered source must make a
+    # counted HTTPS proxy request, which the fixture rejects deterministically.
+    if HTTPS_PROXY="$adoption_proxy" https_proxy="$adoption_proxy" ALL_PROXY= all_proxy= NO_PROXY= no_proxy= \
+        "$HOME/extstream" discover "$normalized_url" > "$HOME/native-guided-adoption-proxy-control.log" 2>&1; then
+        echo "Unexpected discovery success through rejecting proxy"
+        exit 1
+    fi
+    grep -F 'CONNECT api.github.com:443' "$proxy_log"
+    request_count=$(wc -l < "$proxy_log")
+    test "$request_count" -eq 1
+    kill "$proxy_pid"
+    wait "$proxy_pid" 2>/dev/null || true
     cp "$HOME/native-guided-adoption-source.json" "$registry"
     sha256sum "$registry" "$installed/metadata.json" "$installed/extension.js" > "$HOME/native-guided-replacement-cancel.sha256"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-guided-replacement-cancel-enabled.txt"
