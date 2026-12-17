@@ -6,12 +6,12 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'Formula/**'
       - 'src/**'
       - 'tests/**'
       - 'about.toml'
       - 'scripts/**'
       - 'contrib/**'
+      - 'Formula/**'
       - 'LICENSE'
       - 'README.md'
       - 'docs/**'
