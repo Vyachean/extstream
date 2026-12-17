@@ -751,8 +751,9 @@ impl Checker {
     }
 
     fn download_asset(&mut self, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
-        self.charge()?;
-        download_with_quota(&self.agent, url, size, Some(&mut self.quota))
+        // Signed CDN responses have a separate quota domain. Only api.github.com
+        // response headers update the anonymous REST quota observation.
+        download_with_quota(&self.agent, url, size, None)
     }
 }
 
@@ -1455,6 +1456,64 @@ mod tests {
             );
         }
         assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 34);
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deterministic_dispatch_accounting_separates_api_from_asset_downloads() {
+        let (source, release, bytes) = fixture_package();
+
+        // An ordinary check uses three API dispatches and no asset request.
+        let (mut checker, queue) = scripted_checker(Checker::new(), discovery_steps(&release));
+        assert_eq!(
+            checker.check(&source).unwrap().status,
+            CheckStatus::Unchanged
+        );
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 3);
+        assert!(queue.lock().unwrap().is_empty());
+
+        // A changed release candidate adds a historical source-pin check,
+        // exact target retrieval and post-consent source/target rechecks.
+        let mut newer: serde_json::Value = serde_json::from_slice(&release).unwrap();
+        newer["tag_name"] = serde_json::json!("v2");
+        newer["id"] = serde_json::json!(5);
+        newer["assets"][0]["id"] = serde_json::json!(6);
+        let newer = serde_json::to_vec(&newer).unwrap();
+        let target_asset = AssetIdentity {
+            release_id: 5.try_into().unwrap(),
+            asset_id: 6.try_into().unwrap(),
+            digest: source.accepted_asset.digest,
+        };
+        let mut steps = discovery_steps(&newer);
+        steps.extend(pin_steps(&release));
+        let mut retrieval = retrieval_steps(&newer, &bytes);
+        // retrieval fixture identifies the historical release/asset IDs;
+        // rewrite its exact endpoint paths to the new candidate IDs.
+        for step in &mut retrieval {
+            step.url = step.url.replace("/releases/3", "/releases/5");
+            step.url = step.url.replace("/assets/4", "/assets/6");
+        }
+        steps.extend(retrieval);
+        steps.extend(pin_steps(&release));
+        steps.extend(pin_steps(&newer));
+        let (mut checker, queue) = scripted_checker(Checker::new(), steps);
+        let (repository, latest) = checker.discover(&source.repository.url).unwrap();
+        assert_eq!(
+            classify_check(&source, &repository, &latest),
+            CheckStatus::NewerTag
+        );
+        let target = Source {
+            release_tag: "v2".into(),
+            accepted_asset: target_asset,
+            ..source.clone()
+        };
+        checker.recheck_pin(&source).unwrap();
+        checker.download_pin(&target, 51).unwrap();
+        checker.recheck_pin(&source).unwrap();
+        checker.recheck_registered(&target, Some("Reviewed notes")).unwrap();
+        // Seventeen REST API dispatches and one CDN archive transfer. The
+        // local/API budget tracks the former; CDN traffic has size limits.
+        assert_eq!(CHECK_REQUEST_BUDGET - checker.budget, 17);
         assert!(queue.lock().unwrap().is_empty());
     }
 
