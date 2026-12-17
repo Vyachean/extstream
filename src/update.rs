@@ -269,6 +269,16 @@ fn registered_only_guidance(uuid: &ExtensionUuid, shared_url: bool) -> Vec<Strin
     let mut lines = vec![format!(
         "{uuid}: registered only; no recorded installation."
     )];
+    lines.push(format!(
+        "Review the accepted pin with: extstream install {uuid} --dry-run"
+    ));
+    lines.push(
+        "This verifies the exact registered pin without installing files or choosing the latest release."
+            .into(),
+    );
+    lines.push(format!(
+        "After reviewing the preview, retry that same pin with: extstream install {uuid}"
+    ));
     if !shared_url {
         lines.push(format!(
             "If local files already exist, extstream install {uuid} offers keep/adopt locally before remote checks."
@@ -284,7 +294,10 @@ fn registered_only_guidance(uuid: &ExtensionUuid, shared_url: bool) -> Vec<Strin
         );
     }
     lines.push(format!(
-        "For an absent UUID, install {uuid} verifies the accepted pin before installation."
+        "For offline installation of this UUID, use: extstream install {uuid}"
+    ));
+    lines.push(format!(
+        "To adopt existing files, use `extstream adopt {uuid}` after reviewing the local snapshot."
     ));
     lines
 }
@@ -731,6 +744,15 @@ mod guidance_tests {
     fn registered_only_guidance_describes_local_adoption_and_shared_urls() {
         let uuid: ExtensionUuid = "sample@example.org".parse().unwrap();
         let unique = registered_only_guidance(&uuid, false).join("\n");
+        assert!(unique.contains(
+            "Review the accepted pin with: extstream install sample@example.org --dry-run"
+        ));
+        assert!(unique.contains(
+            "This verifies the exact registered pin without installing files or choosing the latest release."
+        ));
+        assert!(unique.contains(
+            "After reviewing the preview, retry that same pin with: extstream install sample@example.org"
+        ));
         assert!(unique.contains("before remote checks"));
         assert!(unique.contains("does not grant automatic update permission"));
         let shared = registered_only_guidance(&uuid, true).join("\n");

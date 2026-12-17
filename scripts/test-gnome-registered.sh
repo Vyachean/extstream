@@ -1253,13 +1253,14 @@ PY
         ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
         NO_PROXY= no_proxy= \
         "$HOME/extstream" update "$local_update" --dry-run > "$preview_log"
-    grep -F "Review the source with: extstream install $normalized_url --dry-run" "$preview_log"
-    grep -F 'This checks the exact registered pin without installing files or choosing the latest release.' "$preview_log"
-    grep -F "After reviewing the preview, retry that same pin with: extstream install $normalized_url" "$preview_log"
-    grep -F 'For offline installation of this UUID' "$preview_log"
-    grep -F "To adopt existing files, use \`extstream adopt $local_update\`" "$preview_log"
+    grep -F "Review the accepted pin with: extstream install $local_update --dry-run" "$preview_log"
+    grep -F 'This verifies the exact registered pin without installing files or choosing the latest release.' "$preview_log"
+    grep -F "After reviewing the preview, retry that same pin with: extstream install $local_update" "$preview_log"
+    grep -F "For offline installation of this UUID, use: extstream install $local_update" "$preview_log"
+    grep -F "To adopt existing files, use \`extstream adopt $local_update\` after reviewing the local snapshot." "$preview_log"
     sha256sum -c "$HOME/native-registered-only.sha256"
     test ! -e "$installed"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"
     rm "$preview_log"
     offline_install() {
