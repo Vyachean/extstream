@@ -15,9 +15,16 @@ fn order_check_sources(sources: &mut Vec<Source>, from: Option<&ExtensionUuid>) 
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
 }
 
+fn snapshot_suffix_matches(suffix: &[Source], current: &[Source]) -> bool {
+    suffix
+        .iter()
+        .all(|snapshot| current.iter().any(|item| item == snapshot))
+}
+
 pub(super) fn check_sources(
     uuid: Option<&OsStr>,
     from: Option<&OsStr>,
+    wait_for_quota: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let from: Option<ExtensionUuid> = from
         .map(|value| parse(value).ok_or("Invalid check continuation UUID"))
@@ -40,12 +47,47 @@ pub(super) fn check_sources(
         return Ok(());
     }
     let mut checker = github::Checker::new();
+    let wait_end = std::time::Instant::now() + super::FOREGROUND_WAIT_BUDGET;
     let mut failures = 0usize;
     let mut checked = 0usize;
     let mut candidates = 0usize;
     let mut review = 0usize;
-    for source in &sources {
-        match checker.check(source) {
+    for (index, source) in sources.iter().enumerate() {
+        let mut result = checker.check(source);
+        if wait_for_quota {
+            let mut retries = 0;
+            while let Err(error) = &result {
+                let Some(deadline) = super::foreground_quota_deadline(error) else {
+                    break;
+                };
+                if uuid.is_some() {
+                    eprintln!(
+                        "If interrupted, continue with: extstream check {}",
+                        source.uuid
+                    );
+                } else {
+                    eprintln!(
+                        "If interrupted, continue with: extstream check --from {}",
+                        source.uuid
+                    );
+                }
+                if retries >= 3 || !super::wait_for_quota(deadline, wait_end) {
+                    break;
+                }
+                let current = Registry::open_default()?.list()?;
+                let suffix = &sources[index..];
+                if !snapshot_suffix_matches(suffix, &current) {
+                    eprintln!(
+                        "{}: registry source changed while waiting; review and restart the check.",
+                        source.uuid
+                    );
+                    break;
+                }
+                retries += 1;
+                result = checker.check(source);
+            }
+        }
+        match result {
             Ok(result) => {
                 checked += 1;
                 if result.status == github::CheckStatus::NewerTag {
@@ -332,9 +374,8 @@ mod tests {
 
     use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
 
-    #[test]
-    fn check_continuation_is_sorted_inclusive_and_accepts_missing_boundaries() {
-        let source = |uuid: &str| Source {
+    fn source(uuid: &str) -> Source {
+        Source {
             uuid: uuid.parse().unwrap(),
             repository: RepositoryIdentity {
                 repository_id: 1.try_into().unwrap(),
@@ -350,7 +391,21 @@ mod tests {
             },
             installed: None,
             previous: None,
-        };
+        }
+    }
+
+    #[test]
+    fn suffix_validation_rejects_changed_or_removed_later_sources() {
+        let suffix = [source("b@example.org"), source("c@example.org")];
+        assert!(snapshot_suffix_matches(&suffix, &suffix));
+        let mut changed = suffix.to_vec();
+        changed[1].accepted_asset.asset_id = 5.try_into().unwrap();
+        assert!(!snapshot_suffix_matches(&suffix, &changed));
+        assert!(!snapshot_suffix_matches(&suffix, &[suffix[0].clone()]));
+    }
+
+    #[test]
+    fn check_continuation_is_sorted_inclusive_and_accepts_missing_boundaries() {
         for (boundary, expected) in [
             (
                 None,

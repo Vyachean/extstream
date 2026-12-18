@@ -568,14 +568,16 @@ fn publish_verified(
 pub(super) fn update_sources(
     uuid: Option<&OsStr>,
     dry_run: bool,
+    wait_for_quota: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    update_sources_from(uuid, None, dry_run)
+    update_sources_from(uuid, None, dry_run, wait_for_quota)
 }
 
 pub(super) fn update_sources_from(
     uuid: Option<&OsStr>,
     from: Option<&OsStr>,
     dry_run: bool,
+    wait_for_quota: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let single_uuid = uuid.is_some();
     // Reject malformed continuation input before opening or creating state.
@@ -612,7 +614,8 @@ pub(super) fn update_sources_from(
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut checker = github::Checker::manual_updates(sources.len());
-    let outcome = run_update_batch(
+    let wait_end = std::time::Instant::now() + super::FOREGROUND_WAIT_BUDGET;
+    let outcome = run_update_batch_resumable(
         &sources,
         |source| update_one(&registry, source, major, dry_run, &mut checker),
         |source, error| {
@@ -626,6 +629,46 @@ pub(super) fn update_sources_from(
             error
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
+        },
+        |index, source, error| {
+            if !wait_for_quota {
+                return false;
+            }
+            let Some(cause) = error.downcast_ref::<github::DiscoveryError>() else {
+                return false;
+            };
+            let Some(deadline) = super::foreground_quota_deadline(cause) else {
+                return false;
+            };
+            if single_uuid {
+                eprintln!(
+                    "If interrupted, continue with: extstream update {}{}",
+                    source.uuid,
+                    if dry_run { " --dry-run" } else { "" }
+                );
+            } else {
+                eprintln!(
+                    "If interrupted, continue with: extstream update --from {}{}",
+                    source.uuid,
+                    if dry_run { " --dry-run" } else { "" }
+                );
+            }
+            if !super::wait_for_quota(deadline, wait_end) {
+                return false;
+            }
+            // `update_one` has returned before this callback runs, so any
+            // transaction guard from a publication attempt has been dropped.
+            let suffix = &sources[index..];
+            match registry.list() {
+                Ok(current) if snapshot_suffix_matches(suffix, &current) => true,
+                _ => {
+                    eprintln!(
+                        "{}: registry source changed while waiting; review and restart the update.",
+                        source.uuid
+                    );
+                    false
+                }
+            }
         },
     );
     if outcome.stopped {
@@ -663,6 +706,12 @@ pub(super) fn update_sources_from(
     Ok(())
 }
 
+fn snapshot_suffix_matches(suffix: &[Source], current: &[Source]) -> bool {
+    suffix
+        .iter()
+        .all(|snapshot| current.iter().any(|item| item == snapshot))
+}
+
 struct UpdateBatchOutcome {
     attempted: usize,
     failed: usize,
@@ -670,11 +719,12 @@ struct UpdateBatchOutcome {
     stopped_uuid: Option<ExtensionUuid>,
 }
 
-fn run_update_batch<E>(
+fn run_update_batch_resumable<E>(
     sources: &[Source],
     mut update: impl FnMut(&Source) -> Result<(), E>,
     mut failed: impl FnMut(&Source, &E),
     stops_batch: impl Fn(&E) -> bool,
+    mut may_resume: impl FnMut(usize, &Source, &E) -> bool,
 ) -> UpdateBatchOutcome {
     let mut outcome = UpdateBatchOutcome {
         attempted: 0,
@@ -682,9 +732,18 @@ fn run_update_batch<E>(
         stopped: false,
         stopped_uuid: None,
     };
-    for source in sources {
+    for (index, source) in sources.iter().enumerate() {
         outcome.attempted += 1;
-        if let Err(error) = update(source) {
+        let mut result = update(source);
+        let mut retries = 0;
+        while let Err(error) = &result {
+            if !stops_batch(error) || retries >= 3 || !may_resume(index, source, error) {
+                break;
+            }
+            retries += 1;
+            result = update(source);
+        }
+        if let Err(error) = result {
             outcome.failed += 1;
             failed(source, &error);
             if stops_batch(&error) {
@@ -760,81 +819,169 @@ mod guidance_tests {
     }
 
     #[test]
-    fn mixed_batch_stop_preserves_prior_result_and_exact_uuid_retry_skips_suffix() {
-        let sources = [
-            source("a@example.org"),
-            source("b@example.org"),
-            source("c@example.org"),
-        ];
-        let path = std::env::temp_dir().join(format!(
-            "extstream-mixed-batch-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
-        let _ = std::fs::remove_file(&path);
-        let mut attempts = Vec::new();
-        let stopped = run_update_batch(
+    fn production_runner_bounds_cached_quota_retries_and_counts_unique_sources() {
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let mut trace = Vec::new();
+        let outcome = run_update_batch_resumable(
             &sources,
             |item| {
-                attempts.push(item.uuid.clone());
+                trace.push(item.uuid.clone());
                 if item.uuid.as_str() == "a@example.org" {
-                    std::fs::write(&path, "a delivery recorded").unwrap();
                     Ok(())
                 } else {
-                    Err(github::DiscoveryError::RateLimited {
-                        retry_at: Some(1234),
-                    })
+                    Err(github::DiscoveryError::RateLimited { retry_at: Some(1) })
+                }
+            },
+            |_, _| {},
+            github::DiscoveryError::stops_batch,
+            |_, _, _| true,
+        );
+        assert!(outcome.stopped);
+        assert_eq!(outcome.attempted, 2);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(
+            trace.iter().map(ExtensionUuid::as_str).collect::<Vec<_>>(),
+            [
+                "a@example.org",
+                "b@example.org",
+                "b@example.org",
+                "b@example.org",
+                "b@example.org"
+            ]
+        );
+    }
+
+    #[test]
+    fn default_runner_does_not_resume_quota_stops() {
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let mut trace = Vec::new();
+        let outcome = run_update_batch_resumable(
+            &sources,
+            |item| {
+                trace.push(item.uuid.clone());
+                Err::<(), _>(github::DiscoveryError::RateLimited { retry_at: Some(1) })
+            },
+            |_, _| {},
+            github::DiscoveryError::stops_batch,
+            |_, _, _| false,
+        );
+        assert!(outcome.stopped);
+        assert_eq!(outcome.attempted, 1);
+        assert_eq!(
+            outcome.stopped_uuid.as_ref().unwrap().as_str(),
+            "a@example.org"
+        );
+        assert_eq!(
+            trace.iter().map(ExtensionUuid::as_str).collect::<Vec<_>>(),
+            ["a@example.org"]
+        );
+    }
+
+    #[test]
+    fn snapshot_validation_covers_every_remaining_source_identity() {
+        let suffix = [source("b@example.org"), source("c@example.org")];
+        assert!(snapshot_suffix_matches(&suffix, &suffix));
+        let mut changed = suffix.clone();
+        changed[1].accepted_asset.asset_id = 5.try_into().unwrap();
+        assert!(!snapshot_suffix_matches(&suffix, &changed));
+        assert!(!snapshot_suffix_matches(&suffix, &[suffix[0].clone()]));
+    }
+
+    #[test]
+    fn resumable_batch_retries_only_stopped_source_and_keeps_prior_success() {
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let mut seen = Vec::new();
+        let mut b_attempts = 0;
+        let outcome = run_update_batch_resumable(
+            &sources,
+            |item| {
+                seen.push(item.uuid.clone());
+                if item.uuid.as_str() == "a@example.org" {
+                    Ok(())
+                } else {
+                    b_attempts += 1;
+                    if b_attempts == 1 {
+                        Err(github::DiscoveryError::RateLimited {
+                            retry_at: Some(1234),
+                        })
+                    } else {
+                        Ok(())
+                    }
                 }
             },
             |_, _| {},
             |error| error.stops_batch(),
+            |_, _, _| true,
         );
-        assert!(stopped.stopped);
-        assert_eq!(stopped.attempted, 2);
-        assert_eq!(stopped.failed, 1);
+        assert!(!outcome.stopped);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.attempted, 2);
+        assert_eq!(b_attempts, 2);
         assert_eq!(
-            stopped.stopped_uuid.as_ref().unwrap().as_str(),
+            seen.iter()
+                .filter(|uuid| uuid.as_str() == "a@example.org")
+                .count(),
+            1
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|uuid| uuid.as_str() == "b@example.org")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn cancellation_or_expired_wait_and_ambiguous_mutation_never_repeat_work() {
+        #[derive(Debug)]
+        enum Failure {
+            Quota,
+            AmbiguousMutation,
+        }
+
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let trace = std::cell::RefCell::new(Vec::new());
+        let mut a_attempts = 0;
+        let outcome = run_update_batch_resumable(
+            &sources,
+            |item| {
+                trace.borrow_mut().push(("attempt", item.uuid.to_string()));
+                if item.uuid.as_str() == "a@example.org" {
+                    a_attempts += 1;
+                    Err(Failure::AmbiguousMutation)
+                } else {
+                    Err(Failure::Quota)
+                }
+            },
+            |item, _| trace.borrow_mut().push(("failed", item.uuid.to_string())),
+            |error| matches!(error, Failure::Quota),
+            |_, item, _| {
+                trace.borrow_mut().push(("wait", item.uuid.to_string()));
+                // Simulate cancellation or an exhausted foreground budget.
+                false
+            },
+        );
+        assert_eq!(a_attempts, 1);
+        assert!(outcome.stopped);
+        assert_eq!(
+            outcome.stopped_uuid.as_ref().unwrap().as_str(),
             "b@example.org"
         );
+        assert_eq!(outcome.attempted, 2);
+        assert_eq!(outcome.failed, 2);
+        let trace = trace.into_inner();
         assert_eq!(
-            attempts
+            trace
                 .iter()
-                .map(ExtensionUuid::as_str)
+                .map(|(action, uuid)| (*action, uuid.as_str()))
                 .collect::<Vec<_>>(),
-            ["a@example.org", "b@example.org"]
+            [
+                ("attempt", "a@example.org"),
+                ("failed", "a@example.org"),
+                ("attempt", "b@example.org"),
+                ("wait", "b@example.org"),
+                ("failed", "b@example.org")
+            ]
         );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "a delivery recorded"
-        );
-
-        let selected = sources
-            .iter()
-            .filter(|item| item.uuid.as_str() == "b@example.org")
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut retries = Vec::new();
-        let retry = run_update_batch(
-            &selected,
-            |item| {
-                retries.push(item.uuid.clone());
-                Ok::<_, github::DiscoveryError>(())
-            },
-            |_, _| {},
-            github::DiscoveryError::stops_batch,
-        );
-        assert!(!retry.stopped);
-        assert_eq!(
-            retries
-                .iter()
-                .map(ExtensionUuid::as_str)
-                .collect::<Vec<_>>(),
-            ["b@example.org"]
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "a delivery recorded"
-        );
-        std::fs::remove_file(path).unwrap();
     }
 }
