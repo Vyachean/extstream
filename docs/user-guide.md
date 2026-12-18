@@ -37,7 +37,7 @@ For a routine manual update, run:
 extstream update
 ```
 
-This checks registered installations and delivers compatible verified updates. To review the operation without changing files, add `--dry-run`; add a UUID to target one source. To check release metadata only, use `extstream check [UUID]`. Manual update does not enable automatic delivery or scheduling.
+This checks registered installations and delivers compatible verified updates. To review the operation without changing files, add `--dry-run`; add a UUID to target one source. To check release metadata only, use `extstream check [UUID]`. Manual update does not enable automatic delivery or scheduling. For an explicit foreground wait after a known GitHub quota deadline, add `--wait-for-quota` to `check` or `update`. The total wait is capped at one hour per invocation and keeps the same local request budget; unknown or later deadlines stop with the printed continuation. Source changes during the wait stop the resumed operation. This option does not enable or alter scheduled checks.
 
 Checks compare release metadata with accepted upstream baselines rather than installed files. A newer tag is a candidate, not proof of compatibility. The preview validates the proposed operation without writing extension files.
 

@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use extstream::source::{
     AssetIdentity, ExtensionUuid, RepositoryIdentity, RepositoryUrl, Sha256Digest,
@@ -21,7 +22,7 @@ mod update;
 
 use checks::{background_check, background_reset, check_sources};
 use diagnostics::{catalog_status, doctor};
-use mutation::{RecoveryMode, install_source, install_url, recover_source, rollback_source};
+use mutation::{install_source, install_url, recover_source, rollback_source, RecoveryMode};
 use tracking::{
     add_source, adopt_source, export_sources, import_sources, list_sources, remove_source,
 };
@@ -40,10 +41,10 @@ Install and manage extensions:
   extstream retrust <UUID> [--dry-run]
 
 Check and update:
-  extstream update [UUID] [--dry-run]        (manual update)
+  extstream update [UUID] [--dry-run] [--wait-for-quota] (manual update)
   extstream update --from UUID              (continue a stopped batch)
   extstream rollback <UUID> [--dry-run]      (offline local tty only)
-  extstream check [UUID | --from UUID]
+  extstream check [UUID | --from UUID] [--wait-for-quota]
   extstream setup
   extstream resume
   extstream pause
@@ -77,8 +78,8 @@ Extstream — update user-installed GNOME extensions from trusted releases.
 Everyday workflows:
   extstream install <GITHUB_URL | UUID> [--dry-run]  Install or preview (UUID must be registered)
   extstream list [--details]                        Show installed, pending and recorded local state
-  extstream update [UUID] [--dry-run]               Deliver verified updates; preview with --dry-run
-  extstream check [UUID]                            Check releases without downloading packages
+  extstream update [UUID] [--dry-run] [--wait-for-quota]  Deliver verified updates
+  extstream check [UUID] [--wait-for-quota]          Check releases without downloading packages
   extstream status                                  Show scheduled-check health
   extstream mode UUID <notify | auto>               Choose notification or automatic updates
   extstream pause | resume                         Pause or resume scheduled checks
@@ -88,7 +89,7 @@ Use `extstream --help-all` for the full command list, diagnostics, recovery, imp
 
 fn update_uuid(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     if extstream::gnome::shell_version().is_ok() {
-        update::update_sources(Some(uuid), dry_run)
+        update::update_sources(Some(uuid), dry_run, false)
     } else {
         install_source(uuid, true, dry_run)
     }
@@ -137,9 +138,23 @@ fn main() -> ExitCode {
         [command, path, major, option, uuid] if command == "import" && option == "--uuid" => {
             run(import_sources(Path::new(path), Some(major), Some(uuid)))
         }
-        [arg] if arg == "check" => run(check_sources(None, None)),
+        [arg] if arg == "check" => run(check_sources(None, None, false)),
+        [command, option] if command == "check" && option == "--wait-for-quota" => {
+            run(check_sources(None, None, true))
+        }
         [command, option, uuid] if command == "check" && option == "--from" => {
-            run(check_sources(None, Some(uuid)))
+            run(check_sources(None, Some(uuid), false))
+        }
+        [command, option, uuid, wait]
+            if command == "check" && option == "--from" && wait == "--wait-for-quota" =>
+        {
+            run(check_sources(None, Some(uuid), true))
+        }
+        [command, uuid] if command == "check" && uuid != "--wait-for-quota" => {
+            run(check_sources(Some(uuid), None, false))
+        }
+        [command, uuid, wait] if command == "check" && wait == "--wait-for-quota" => {
+            run(check_sources(Some(uuid), None, true))
         }
         [command, uuid, value] if command == "mode" && (value == "notify" || value == "auto") => {
             run(tracking::automatic_updates(uuid, value == "auto"))
@@ -165,7 +180,6 @@ fn main() -> ExitCode {
         [command, token] if command == "notification-update" => {
             run(notification::notification_update(token))
         }
-        [command, uuid] if command == "check" => run(check_sources(Some(uuid), None)),
         [command, uuid] if command == "catalog-status" => run(catalog_status(uuid)),
         [arg] if arg == "doctor" => run(doctor(None)),
         [command, uuid] if command == "doctor" => run(doctor(Some(uuid))),
@@ -195,20 +209,59 @@ fn main() -> ExitCode {
         {
             run(install_url(url, false))
         }
-        [arg] if arg == "update" => run(update::update_sources(None, false)),
+        [arg] if arg == "update" => run(update::update_sources(None, false, false)),
+        [command, wait] if command == "update" && wait == "--wait-for-quota" => {
+            run(update::update_sources(None, false, true))
+        }
         [command, option, uuid] if command == "update" && option == "--from" => {
-            run(update::update_sources_from(None, Some(uuid), false))
+            run(update::update_sources_from(None, Some(uuid), false, false))
         }
         [command, option, uuid, dry]
             if command == "update" && option == "--from" && dry == "--dry-run" =>
         {
-            run(update::update_sources_from(None, Some(uuid), true))
+            run(update::update_sources_from(None, Some(uuid), true, false))
+        }
+        [command, option, uuid, wait]
+            if command == "update" && option == "--from" && wait == "--wait-for-quota" =>
+        {
+            run(update::update_sources_from(None, Some(uuid), false, true))
+        }
+        [command, option, uuid, dry, wait]
+            if command == "update"
+                && option == "--from"
+                && dry == "--dry-run"
+                && wait == "--wait-for-quota" =>
+        {
+            run(update::update_sources_from(None, Some(uuid), true, true))
         }
         [command, option] if command == "update" && option == "--dry-run" => {
-            run(update::update_sources(None, true))
+            run(update::update_sources(None, true, false))
+        }
+        [command, dry, wait]
+            if command == "update" && dry == "--dry-run" && wait == "--wait-for-quota" =>
+        {
+            run(update::update_sources(None, true, true))
+        }
+        [command, wait, dry]
+            if command == "update" && wait == "--wait-for-quota" && dry == "--dry-run" =>
+        {
+            run(update::update_sources(None, true, true))
         }
         [command, uuid, option] if command == "update" && option == "--dry-run" => {
             run(update_uuid(uuid, true))
+        }
+        [command, uuid, wait] if command == "update" && wait == "--wait-for-quota" => {
+            run(update::update_sources(Some(uuid), false, true))
+        }
+        [command, uuid, dry, wait]
+            if command == "update" && dry == "--dry-run" && wait == "--wait-for-quota" =>
+        {
+            run(update::update_sources(Some(uuid), true, true))
+        }
+        [command, uuid, wait, dry]
+            if command == "update" && wait == "--wait-for-quota" && dry == "--dry-run" =>
+        {
+            run(update::update_sources(Some(uuid), true, true))
         }
         [command, uuid] if command == "update" => run(update_uuid(uuid, false)),
         [command, uuid, option] if command == "install" && option == "--dry-run" => {
@@ -287,17 +340,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        [
-            command,
-            url,
-            repo,
-            owner,
-            release,
-            asset,
-            digest,
-            uuid,
-            major,
-        ] if command == "verify-release" => {
+        [command, url, repo, owner, release, asset, digest, uuid, major]
+            if command == "verify-release" =>
+        {
             let params = (
                 parse(url),
                 parse(repo),
@@ -412,6 +457,44 @@ fn report_retry_deadline(error: &github::DiscoveryError) {
     }
 }
 
+const FOREGROUND_WAIT_BUDGET: Duration = Duration::from_secs(60 * 60);
+
+fn wait_for_quota(deadline: u64, budget_end: Instant) -> bool {
+    let Ok(now) = unix_now() else { return false };
+    let remaining_budget = budget_end.saturating_duration_since(Instant::now());
+    let Some(wait) = quota_wait_duration(deadline, now, remaining_budget) else {
+        eprintln!("Quota reset is beyond the one-hour foreground wait budget; stop and continue later.");
+        return false;
+    };
+    if wait.is_zero() {
+        return true;
+    }
+    eprintln!("Waiting for the reported GitHub quota deadline. Press Ctrl-C to stop.");
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        std::thread::sleep((until - Instant::now()).min(Duration::from_secs(1)));
+    }
+    true
+}
+
+fn quota_wait_duration(deadline: u64, now: u64, remaining_budget: Duration) -> Option<Duration> {
+    if deadline <= now {
+        return Some(Duration::ZERO);
+    }
+    let wait = Duration::from_secs(deadline - now);
+    (wait <= remaining_budget).then_some(wait)
+}
+
+fn foreground_quota_deadline(error: &github::DiscoveryError) -> Option<u64> {
+    matches!(
+        error,
+        github::DiscoveryError::RateLimited { .. }
+            | github::DiscoveryError::InsufficientQuota { .. }
+    )
+    .then(|| error.retry_deadline())
+    .flatten()
+}
+
 fn local_deadline(at: u64) -> String {
     let output = std::process::Command::new("/usr/bin/timeout")
         .args(["--kill-after=1s", "2s", "/usr/bin/date"])
@@ -436,6 +519,50 @@ fn local_deadline(at: u64) -> String {
         }
     }
     format!("Unix timestamp {at} (local time unavailable)")
+}
+
+#[cfg(test)]
+mod foreground_wait_tests {
+    use super::*;
+
+    #[test]
+    fn foreground_wait_accepts_known_deadlines_within_budget_only() {
+        let budget = Duration::from_secs(60 * 60);
+        assert_eq!(
+            quota_wait_duration(1_060, 1_000, budget),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            quota_wait_duration(1_000, 1_000, budget),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            quota_wait_duration(1_061, 1_000, Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn only_server_quota_errors_can_request_a_foreground_wait() {
+        assert_eq!(
+            foreground_quota_deadline(&github::DiscoveryError::RateLimited {
+                retry_at: Some(1234)
+            }),
+            Some(1234)
+        );
+        assert_eq!(
+            foreground_quota_deadline(&github::DiscoveryError::RateLimited { retry_at: None }),
+            None
+        );
+        assert_eq!(
+            foreground_quota_deadline(&github::DiscoveryError::BudgetExhausted),
+            None
+        );
+        assert_eq!(
+            foreground_quota_deadline(&github::DiscoveryError::Http(503)),
+            None
+        );
+    }
 }
 
 fn unix_now() -> Result<u64, std::time::SystemTimeError> {

@@ -18,6 +18,7 @@ fn order_check_sources(sources: &mut Vec<Source>, from: Option<&ExtensionUuid>) 
 pub(super) fn check_sources(
     uuid: Option<&OsStr>,
     from: Option<&OsStr>,
+    wait_for_quota: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let from: Option<ExtensionUuid> = from
         .map(|value| parse(value).ok_or("Invalid check continuation UUID"))
@@ -40,12 +41,47 @@ pub(super) fn check_sources(
         return Ok(());
     }
     let mut checker = github::Checker::new();
+    let wait_end = std::time::Instant::now() + super::FOREGROUND_WAIT_BUDGET;
     let mut failures = 0usize;
     let mut checked = 0usize;
     let mut candidates = 0usize;
     let mut review = 0usize;
     for source in &sources {
-        match checker.check(source) {
+        let mut result = checker.check(source);
+        if wait_for_quota {
+            while let Err(error) = &result {
+                let Some(deadline) = super::foreground_quota_deadline(error) else {
+                    break;
+                };
+                if uuid.is_some() {
+                    eprintln!(
+                        "If interrupted, continue with: extstream check {}",
+                        source.uuid
+                    );
+                } else {
+                    eprintln!(
+                        "If interrupted, continue with: extstream check --from {}",
+                        source.uuid
+                    );
+                }
+                if !super::wait_for_quota(deadline, wait_end) {
+                    break;
+                }
+                let current = Registry::open_default()?
+                    .list()?
+                    .into_iter()
+                    .find(|item| item.uuid == source.uuid);
+                if current.as_ref() != Some(source) {
+                    eprintln!(
+                        "{}: registry source changed while waiting; review and restart the check.",
+                        source.uuid
+                    );
+                    break;
+                }
+                result = checker.check(source);
+            }
+        }
+        match result {
             Ok(result) => {
                 checked += 1;
                 if result.status == github::CheckStatus::NewerTag {

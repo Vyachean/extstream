@@ -40,6 +40,7 @@ fn help_groups_common_workflows_and_retains_public_syntax() {
         "extstream install <UUID>",
         "extstream update [UUID] [--dry-run]",
         "extstream update --from UUID",
+        "--wait-for-quota",
         "extstream recover [--dry-run | --abort]",
         "resume/abort: offline local tty only",
         "recover --dry-run is a read-only preview",
@@ -51,6 +52,17 @@ fn help_groups_common_workflows_and_retains_public_syntax() {
     ] {
         assert!(help.contains(syntax), "missing {syntax:?}");
     }
+}
+
+#[test]
+fn opted_in_check_continuation_still_validates_before_opening_state() {
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args(["check", "--from", "invalid", "--wait-for-quota"])
+        .env("XDG_STATE_HOME", "/dev/null")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid check continuation UUID"));
 }
 
 #[test]

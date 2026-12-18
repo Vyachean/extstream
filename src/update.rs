@@ -568,14 +568,16 @@ fn publish_verified(
 pub(super) fn update_sources(
     uuid: Option<&OsStr>,
     dry_run: bool,
+    wait_for_quota: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    update_sources_from(uuid, None, dry_run)
+    update_sources_from(uuid, None, dry_run, wait_for_quota)
 }
 
 pub(super) fn update_sources_from(
     uuid: Option<&OsStr>,
     from: Option<&OsStr>,
     dry_run: bool,
+    wait_for_quota: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let single_uuid = uuid.is_some();
     // Reject malformed continuation input before opening or creating state.
@@ -612,7 +614,8 @@ pub(super) fn update_sources_from(
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut checker = github::Checker::manual_updates(sources.len());
-    let outcome = run_update_batch(
+    let wait_end = std::time::Instant::now() + super::FOREGROUND_WAIT_BUDGET;
+    let outcome = run_update_batch_resumable(
         &sources,
         |source| update_one(&registry, source, major, dry_run, &mut checker),
         |source, error| {
@@ -626,6 +629,39 @@ pub(super) fn update_sources_from(
             error
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
+        },
+        |source, error| {
+            if !wait_for_quota {
+                return false;
+            }
+            let Some(cause) = error.downcast_ref::<github::DiscoveryError>() else { return false };
+            let Some(deadline) = super::foreground_quota_deadline(cause) else { return false };
+            if single_uuid {
+                eprintln!(
+                    "If interrupted, continue with: extstream update {}{}",
+                    source.uuid,
+                    if dry_run { " --dry-run" } else { "" }
+                );
+            } else {
+                eprintln!(
+                    "If interrupted, continue with: extstream update --from {}{}",
+                    source.uuid,
+                    if dry_run { " --dry-run" } else { "" }
+                );
+            }
+            if !super::wait_for_quota(deadline, wait_end) {
+                return false;
+            }
+            match registry.list() {
+                Ok(current) if current.iter().any(|item| item == source) => true,
+                _ => {
+                    eprintln!(
+                        "{}: registry source changed while waiting; review and restart the update.",
+                        source.uuid
+                    );
+                    false
+                }
+            }
         },
     );
     if outcome.stopped {
@@ -670,6 +706,7 @@ struct UpdateBatchOutcome {
     stopped_uuid: Option<ExtensionUuid>,
 }
 
+#[cfg(test)]
 fn run_update_batch<E>(
     sources: &[Source],
     mut update: impl FnMut(&Source) -> Result<(), E>,
@@ -685,6 +722,42 @@ fn run_update_batch<E>(
     for source in sources {
         outcome.attempted += 1;
         if let Err(error) = update(source) {
+            outcome.failed += 1;
+            failed(source, &error);
+            if stops_batch(&error) {
+                outcome.stopped = true;
+                outcome.stopped_uuid = Some(source.uuid.clone());
+                break;
+            }
+        }
+    }
+    outcome
+}
+
+fn run_update_batch_resumable<E>(
+    sources: &[Source],
+    mut update: impl FnMut(&Source) -> Result<(), E>,
+    mut failed: impl FnMut(&Source, &E),
+    stops_batch: impl Fn(&E) -> bool,
+    mut may_resume: impl FnMut(&Source, &E) -> bool,
+) -> UpdateBatchOutcome {
+    let mut outcome = UpdateBatchOutcome {
+        attempted: 0,
+        failed: 0,
+        stopped: false,
+        stopped_uuid: None,
+    };
+    for source in sources {
+        outcome.attempted += 1;
+        let mut result = update(source);
+        while let Err(error) = &result {
+            if !stops_batch(error) || !may_resume(source, error) {
+                break;
+            }
+            outcome.attempted += 1;
+            result = update(source);
+        }
+        if let Err(error) = result {
             outcome.failed += 1;
             failed(source, &error);
             if stops_batch(&error) {
@@ -836,5 +909,49 @@ mod guidance_tests {
             "a delivery recorded"
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn resumable_batch_retries_only_stopped_source_and_keeps_prior_success() {
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let mut seen = Vec::new();
+        let mut b_attempts = 0;
+        let outcome = run_update_batch_resumable(
+            &sources,
+            |item| {
+                seen.push(item.uuid.clone());
+                if item.uuid.as_str() == "a@example.org" {
+                    Ok(())
+                } else {
+                    b_attempts += 1;
+                    if b_attempts == 1 {
+                        Err(github::DiscoveryError::RateLimited {
+                            retry_at: Some(1234),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            |_, _| {},
+            |error| error.stops_batch(),
+            |_, _| true,
+        );
+        assert!(!outcome.stopped);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(outcome.attempted, 3);
+        assert_eq!(b_attempts, 2);
+        assert_eq!(
+            seen.iter()
+                .filter(|uuid| uuid.as_str() == "a@example.org")
+                .count(),
+            1
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|uuid| uuid.as_str() == "b@example.org")
+                .count(),
+            2
+        );
     }
 }
