@@ -31,7 +31,7 @@ Usage:
 
 Install and manage extensions:
   extstream install <GITHUB_URL> [--dry-run]
-  extstream install <UUID> [--dry-run]       (registered UUID uses guided flow; otherwise offline)
+  extstream install <UUID> [--dry-run]       (register its source first; outside GNOME uses offline flow)
   extstream add <GITHUB_URL> [GNOME_MAJOR]   (register source only)
   extstream adopt <UUID>
   extstream remove <UUID> [--backup-moved]   (stop tracking; keep files)
@@ -67,7 +67,7 @@ Advanced verification and portable state:
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream --version
 
-URL install is the normal graphical install path; a registered UUID selects its exact source. Existing files require an explicit keep/adopt or eligible verified replacement choice. Adoption records only a local fingerprint and does not verify release provenance; it uses the GNOME catalog check but makes no GitHub request. UUID install outside GNOME retains the offline installation path. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
+URL install is the normal graphical install path; UUID install requires an already registered source and selects its exact pin. Existing files require an explicit keep/adopt or eligible verified replacement choice. Adoption records only a local fingerprint and does not verify release provenance; it uses the GNOME catalog check but makes no GitHub request. UUID installation outside GNOME uses the offline installation path. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 // Dispatch only; the chosen implementation independently authorizes
 // its host session. Failed Shell discovery is not offline authorization.
@@ -75,16 +75,16 @@ const SHORT_HELP: &str = "\
 Extstream — update user-installed GNOME extensions from trusted releases.
 
 Everyday workflows:
-  extstream install <GITHUB_URL | UUID>   Install, resume or choose how to handle existing files
-  extstream list                          Show local installation and update status
-  extstream update [UUID]                 Check and deliver verified updates
-  extstream check [UUID]                  Check releases without downloading packages
-  extstream status                        Show scheduled-check health
-  extstream mode UUID <notify | auto>     Choose notification or explicitly enabled automatic updates
-  extstream pause | resume               Pause or resume scheduled checks
-  extstream remove UUID                   Stop tracking; keep extension files
+  extstream install <GITHUB_URL | UUID> [--dry-run]  Install or preview (UUID must be registered)
+  extstream list [--details]                        Show installed, pending and recorded local state
+  extstream update [UUID] [--dry-run]               Deliver verified updates; preview with --dry-run
+  extstream check [UUID]                            Check releases without downloading packages
+  extstream status                                  Show scheduled-check health
+  extstream mode UUID <notify | auto>               Choose notification or automatic updates
+  extstream pause | resume                         Pause or resume scheduled checks
+  extstream remove UUID                             Stop tracking; keep extension files
 
-Use `extstream --help-all` for diagnostics, recovery, import/export and verification commands.";
+Use `extstream --help-all` for the full command list, diagnostics, recovery, import/export and verification.";
 
 fn update_uuid(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     if extstream::gnome::shell_version().is_ok() {
