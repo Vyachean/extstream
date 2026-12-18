@@ -634,8 +634,12 @@ pub(super) fn update_sources_from(
             if !wait_for_quota {
                 return false;
             }
-            let Some(cause) = error.downcast_ref::<github::DiscoveryError>() else { return false };
-            let Some(deadline) = super::foreground_quota_deadline(cause) else { return false };
+            let Some(cause) = error.downcast_ref::<github::DiscoveryError>() else {
+                return false;
+            };
+            let Some(deadline) = super::foreground_quota_deadline(cause) else {
+                return false;
+            };
             if single_uuid {
                 eprintln!(
                     "If interrupted, continue with: extstream update {}{}",
@@ -652,6 +656,8 @@ pub(super) fn update_sources_from(
             if !super::wait_for_quota(deadline, wait_end) {
                 return false;
             }
+            // `update_one` has returned before this callback runs, so any
+            // transaction guard from a publication attempt has been dropped.
             let suffix = &sources[index..];
             match registry.list() {
                 Ok(current) if snapshot_suffix_matches(suffix, &current) => true,
@@ -875,10 +881,10 @@ mod guidance_tests {
     fn snapshot_validation_covers_every_remaining_source_identity() {
         let suffix = [source("b@example.org"), source("c@example.org")];
         assert!(snapshot_suffix_matches(&suffix, &suffix));
-        assert!(!snapshot_suffix_matches(&suffix, &[suffix[0].clone()]));
         let mut changed = suffix.clone();
-        changed[1].release_tag = "v2".into();
+        changed[1].accepted_asset.asset_id = 5.try_into().unwrap();
         assert!(!snapshot_suffix_matches(&suffix, &changed));
+        assert!(!snapshot_suffix_matches(&suffix, &[suffix[0].clone()]));
     }
 
     #[test]
@@ -922,6 +928,64 @@ mod guidance_tests {
                 .filter(|uuid| uuid.as_str() == "b@example.org")
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn cancellation_or_expired_wait_and_ambiguous_mutation_never_repeat_work() {
+        #[derive(Debug)]
+        enum Failure {
+            Quota,
+            AmbiguousMutation,
+        }
+
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let trace = std::cell::RefCell::new(Vec::new());
+        let mut a_attempts = 0;
+        let outcome = run_update_batch_resumable(
+            &sources,
+            |item| {
+                trace
+                    .borrow_mut()
+                    .push(("attempt", item.uuid.to_string()));
+                if item.uuid.as_str() == "a@example.org" {
+                    a_attempts += 1;
+                    Err(Failure::AmbiguousMutation)
+                } else {
+                    Err(Failure::Quota)
+                }
+            },
+            |item, _| {
+                trace
+                    .borrow_mut()
+                    .push(("failed", item.uuid.to_string()))
+            },
+            |error| matches!(error, Failure::Quota),
+            |_, item, _| {
+                trace
+                    .borrow_mut()
+                    .push(("wait", item.uuid.to_string()));
+                // Simulate cancellation or an exhausted foreground budget.
+                false
+            },
+        );
+        assert_eq!(a_attempts, 1);
+        assert!(!outcome.stopped);
+        assert_eq!(outcome.attempted, 2);
+        assert_eq!(outcome.failed, 2);
+        let trace = trace.into_inner();
+        assert_eq!(
+            trace
+                .iter()
+                .map(|(action, uuid)| (*action, uuid.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("attempt", "a@example.org"),
+                ("failed", "a@example.org"),
+                ("attempt", "b@example.org"),
+                ("wait", "b@example.org"),
+                ("failed", "b@example.org")
+            ]
         );
     }
 }

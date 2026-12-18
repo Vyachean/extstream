@@ -716,11 +716,15 @@ impl Checker {
     /// Check a known remaining request cost before expensive or durable
     /// phases. The per-request guard remains authoritative as responses arrive.
     pub fn require_requests(&mut self, required: u32) -> Result<(), DiscoveryError> {
+        self.require_requests_at(required, unix_now())
+    }
+
+    fn require_requests_at(&mut self, required: u32, now: u64) -> Result<(), DiscoveryError> {
         if self.budget < required {
             return Err(DiscoveryError::BudgetExhausted);
         }
         self.quota
-            .require(self.reserve.saturating_add(required), unix_now())
+            .require(self.reserve.saturating_add(required), now)
     }
 
     /// Old pin 3 + verified download 5 + old and target pin rechecks 6.
@@ -1919,6 +1923,30 @@ mod tests {
         checker.budget = 2;
         assert!(matches!(
             checker.check(&source),
+            Err(DiscoveryError::BudgetExhausted)
+        ));
+        assert_eq!(checker.budget, 2);
+    }
+
+    #[test]
+    fn checker_expiry_clears_observed_quota_and_local_budget_still_bounds_work() {
+        let mut checker = Checker::manual_updates(1);
+        checker.quota.remaining = Some(1);
+        checker.quota.reset_at = Some(5_000);
+        checker.quota.retry_at = Some(5_000);
+        checker.quota.retry_code = Some(429);
+        assert!(matches!(
+            checker.require_requests_at(3, 4_999),
+            Err(DiscoveryError::RateLimited { retry_at: Some(5_000) })
+        ));
+        assert!(checker.require_requests_at(3, 5_000).is_ok());
+        assert_eq!(checker.quota.remaining, None);
+        assert_eq!(checker.quota.retry_at, None);
+
+        checker.budget = 2;
+        checker.quota.remaining = None;
+        assert!(matches!(
+            checker.require_requests_at(3, 5_000),
             Err(DiscoveryError::BudgetExhausted)
         ));
         assert_eq!(checker.budget, 2);

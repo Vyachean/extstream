@@ -15,6 +15,12 @@ fn order_check_sources(sources: &mut Vec<Source>, from: Option<&ExtensionUuid>) 
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
 }
 
+fn snapshot_suffix_matches(suffix: &[Source], current: &[Source]) -> bool {
+    suffix
+        .iter()
+        .all(|snapshot| current.iter().any(|item| item == snapshot))
+}
+
 pub(super) fn check_sources(
     uuid: Option<&OsStr>,
     from: Option<&OsStr>,
@@ -70,10 +76,7 @@ pub(super) fn check_sources(
                 }
                 let current = Registry::open_default()?.list()?;
                 let suffix = &sources[index..];
-                if !suffix
-                    .iter()
-                    .all(|snapshot| current.iter().any(|item| item == snapshot))
-                {
+                if !snapshot_suffix_matches(suffix, &current) {
                     eprintln!(
                         "{}: registry source changed while waiting; review and restart the check.",
                         source.uuid
@@ -371,9 +374,8 @@ mod tests {
 
     use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
 
-    #[test]
-    fn check_continuation_is_sorted_inclusive_and_accepts_missing_boundaries() {
-        let source = |uuid: &str| Source {
+    fn source(uuid: &str) -> Source {
+        Source {
             uuid: uuid.parse().unwrap(),
             repository: RepositoryIdentity {
                 repository_id: 1.try_into().unwrap(),
@@ -389,7 +391,21 @@ mod tests {
             },
             installed: None,
             previous: None,
-        };
+        }
+    }
+
+    #[test]
+    fn suffix_validation_rejects_changed_or_removed_later_sources() {
+        let suffix = [source("b@example.org"), source("c@example.org")];
+        assert!(snapshot_suffix_matches(&suffix, &suffix));
+        let mut changed = suffix.to_vec();
+        changed[1].accepted_asset.asset_id = 5.try_into().unwrap();
+        assert!(!snapshot_suffix_matches(&suffix, &changed));
+        assert!(!snapshot_suffix_matches(&suffix, &[suffix[0].clone()]));
+    }
+
+    #[test]
+    fn check_continuation_is_sorted_inclusive_and_accepts_missing_boundaries() {
         for (boundary, expected) in [
             (
                 None,

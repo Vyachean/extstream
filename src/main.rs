@@ -22,7 +22,7 @@ mod update;
 
 use checks::{background_check, background_reset, check_sources};
 use diagnostics::{catalog_status, doctor};
-use mutation::{install_source, install_url, recover_source, rollback_source, RecoveryMode};
+use mutation::{RecoveryMode, install_source, install_url, recover_source, rollback_source};
 use tracking::{
     add_source, adopt_source, export_sources, import_sources, list_sources, remove_source,
 };
@@ -348,8 +348,17 @@ fn main() -> ExitCode {
                 }
             }
         }
-        [command, url, repo, owner, release, asset, digest, uuid, major]
-            if command == "verify-release" => {
+        [
+            command,
+            url,
+            repo,
+            owner,
+            release,
+            asset,
+            digest,
+            uuid,
+            major,
+        ] if command == "verify-release" => {
             let params = (
                 parse(url),
                 parse(repo),
@@ -472,14 +481,16 @@ fn wait_for_quota(deadline: u64, budget_end: Instant) -> bool {
         return false;
     }
     let Ok(now) = unix_now() else { return false };
+    if deadline <= now {
+        return false;
+    }
     let remaining_budget = budget_end.saturating_duration_since(monotonic_now);
     let Some(wait) = quota_wait_duration(deadline, now, remaining_budget) else {
-        eprintln!("Quota reset is beyond the one-hour foreground wait budget; stop and continue later.");
+        eprintln!(
+            "Quota reset is beyond the one-hour foreground wait budget; stop and continue later."
+        );
         return false;
     };
-    if wait.is_zero() {
-        return Instant::now() < budget_end;
-    }
     eprintln!("Waiting for the reported GitHub quota deadline; press Ctrl-C to stop.");
     let until = monotonic_now + wait;
     loop {
@@ -501,7 +512,7 @@ fn quota_wait_duration(deadline: u64, now: u64, remaining_budget: Duration) -> O
         return None;
     }
     if deadline <= now {
-        return Some(Duration::ZERO);
+        return None;
     }
     let wait = Duration::from_secs(deadline - now);
     (wait <= remaining_budget).then_some(wait)
@@ -569,10 +580,8 @@ mod foreground_wait_tests {
     #[test]
     fn expired_monotonic_budget_never_resumes_even_for_a_stale_deadline() {
         assert!(!wait_for_quota(0, Instant::now()));
-        assert_eq!(
-            quota_wait_duration(999, 1_000, Duration::from_secs(1)),
-            Some(Duration::ZERO)
-        );
+        assert_eq!(quota_wait_duration(999, 1_000, Duration::from_secs(1)), None);
+        assert_eq!(quota_wait_duration(1_000, 1_000, Duration::from_secs(1)), None);
     }
 
     #[test]
