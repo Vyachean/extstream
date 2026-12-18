@@ -630,7 +630,7 @@ pub(super) fn update_sources_from(
                 .downcast_ref::<github::DiscoveryError>()
                 .is_some_and(github::DiscoveryError::stops_batch)
         },
-        |source, error| {
+        |index, source, error| {
             if !wait_for_quota {
                 return false;
             }
@@ -652,8 +652,9 @@ pub(super) fn update_sources_from(
             if !super::wait_for_quota(deadline, wait_end) {
                 return false;
             }
+            let suffix = &sources[index..];
             match registry.list() {
-                Ok(current) if current.iter().any(|item| item == source) => true,
+                Ok(current) if snapshot_suffix_matches(suffix, &current) => true,
                 _ => {
                     eprintln!(
                         "{}: registry source changed while waiting; review and restart the update.",
@@ -699,6 +700,12 @@ pub(super) fn update_sources_from(
     Ok(())
 }
 
+fn snapshot_suffix_matches(suffix: &[Source], current: &[Source]) -> bool {
+    suffix
+        .iter()
+        .all(|snapshot| current.iter().any(|item| item == snapshot))
+}
+
 struct UpdateBatchOutcome {
     attempted: usize,
     failed: usize,
@@ -706,40 +713,12 @@ struct UpdateBatchOutcome {
     stopped_uuid: Option<ExtensionUuid>,
 }
 
-#[cfg(test)]
-fn run_update_batch<E>(
-    sources: &[Source],
-    mut update: impl FnMut(&Source) -> Result<(), E>,
-    mut failed: impl FnMut(&Source, &E),
-    stops_batch: impl Fn(&E) -> bool,
-) -> UpdateBatchOutcome {
-    let mut outcome = UpdateBatchOutcome {
-        attempted: 0,
-        failed: 0,
-        stopped: false,
-        stopped_uuid: None,
-    };
-    for source in sources {
-        outcome.attempted += 1;
-        if let Err(error) = update(source) {
-            outcome.failed += 1;
-            failed(source, &error);
-            if stops_batch(&error) {
-                outcome.stopped = true;
-                outcome.stopped_uuid = Some(source.uuid.clone());
-                break;
-            }
-        }
-    }
-    outcome
-}
-
 fn run_update_batch_resumable<E>(
     sources: &[Source],
     mut update: impl FnMut(&Source) -> Result<(), E>,
     mut failed: impl FnMut(&Source, &E),
     stops_batch: impl Fn(&E) -> bool,
-    mut may_resume: impl FnMut(&Source, &E) -> bool,
+    mut may_resume: impl FnMut(usize, &Source, &E) -> bool,
 ) -> UpdateBatchOutcome {
     let mut outcome = UpdateBatchOutcome {
         attempted: 0,
@@ -747,14 +726,15 @@ fn run_update_batch_resumable<E>(
         stopped: false,
         stopped_uuid: None,
     };
-    for source in sources {
+    for (index, source) in sources.iter().enumerate() {
         outcome.attempted += 1;
         let mut result = update(source);
+        let mut retries = 0;
         while let Err(error) = &result {
-            if !stops_batch(error) || !may_resume(source, error) {
+            if !stops_batch(error) || retries >= 3 || !may_resume(index, source, error) {
                 break;
             }
-            outcome.attempted += 1;
+            retries += 1;
             result = update(source);
         }
         if let Err(error) = result {
@@ -833,82 +813,72 @@ mod guidance_tests {
     }
 
     #[test]
-    fn mixed_batch_stop_preserves_prior_result_and_exact_uuid_retry_skips_suffix() {
-        let sources = [
-            source("a@example.org"),
-            source("b@example.org"),
-            source("c@example.org"),
-        ];
-        let path = std::env::temp_dir().join(format!(
-            "extstream-mixed-batch-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
-        let _ = std::fs::remove_file(&path);
-        let mut attempts = Vec::new();
-        let stopped = run_update_batch(
+    fn production_runner_bounds_cached_quota_retries_and_counts_unique_sources() {
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let mut trace = Vec::new();
+        let outcome = run_update_batch_resumable(
             &sources,
             |item| {
-                attempts.push(item.uuid.clone());
+                trace.push(item.uuid.clone());
                 if item.uuid.as_str() == "a@example.org" {
-                    std::fs::write(&path, "a delivery recorded").unwrap();
                     Ok(())
                 } else {
-                    Err(github::DiscoveryError::RateLimited {
-                        retry_at: Some(1234),
-                    })
+                    Err(github::DiscoveryError::RateLimited { retry_at: Some(1) })
                 }
             },
             |_, _| {},
-            |error| error.stops_batch(),
+            github::DiscoveryError::stops_batch,
+            |_, _, _| true,
         );
-        assert!(stopped.stopped);
-        assert_eq!(stopped.attempted, 2);
-        assert_eq!(stopped.failed, 1);
+        assert!(outcome.stopped);
+        assert_eq!(outcome.attempted, 2);
+        assert_eq!(outcome.failed, 1);
         assert_eq!(
-            stopped.stopped_uuid.as_ref().unwrap().as_str(),
-            "b@example.org"
+            trace.iter().map(ExtensionUuid::as_str).collect::<Vec<_>>(),
+            [
+                "a@example.org",
+                "b@example.org",
+                "b@example.org",
+                "b@example.org",
+                "b@example.org"
+            ]
         );
-        assert_eq!(
-            attempts
-                .iter()
-                .map(ExtensionUuid::as_str)
-                .collect::<Vec<_>>(),
-            ["a@example.org", "b@example.org"]
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "a delivery recorded"
-        );
+    }
 
-        let selected = sources
-            .iter()
-            .filter(|item| item.uuid.as_str() == "b@example.org")
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut retries = Vec::new();
-        let retry = run_update_batch(
-            &selected,
+    #[test]
+    fn default_runner_does_not_resume_quota_stops() {
+        let sources = [source("a@example.org"), source("b@example.org")];
+        let mut trace = Vec::new();
+        let outcome = run_update_batch_resumable(
+            &sources,
             |item| {
-                retries.push(item.uuid.clone());
-                Ok::<_, github::DiscoveryError>(())
+                trace.push(item.uuid.clone());
+                Err::<(), _>(github::DiscoveryError::RateLimited { retry_at: Some(1) })
             },
             |_, _| {},
             github::DiscoveryError::stops_batch,
+            |_, _, _| false,
         );
-        assert!(!retry.stopped);
+        assert!(outcome.stopped);
+        assert_eq!(outcome.attempted, 1);
         assert_eq!(
-            retries
-                .iter()
-                .map(ExtensionUuid::as_str)
-                .collect::<Vec<_>>(),
-            ["b@example.org"]
+            outcome.stopped_uuid.as_ref().unwrap().as_str(),
+            "a@example.org"
         );
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "a delivery recorded"
+            trace.iter().map(ExtensionUuid::as_str).collect::<Vec<_>>(),
+            ["a@example.org"]
         );
-        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn snapshot_validation_covers_every_remaining_source_identity() {
+        let suffix = [source("b@example.org"), source("c@example.org")];
+        assert!(snapshot_suffix_matches(&suffix, &suffix));
+        assert!(!snapshot_suffix_matches(&suffix, &[suffix[0].clone()]));
+        let mut changed = suffix.clone();
+        changed[1].release_tag = "v2".into();
+        assert!(!snapshot_suffix_matches(&suffix, &changed));
     }
 
     #[test]
@@ -935,11 +905,11 @@ mod guidance_tests {
             },
             |_, _| {},
             |error| error.stops_batch(),
-            |_, _| true,
+            |_, _, _| true,
         );
         assert!(!outcome.stopped);
         assert_eq!(outcome.failed, 0);
-        assert_eq!(outcome.attempted, 3);
+        assert_eq!(outcome.attempted, 2);
         assert_eq!(b_attempts, 2);
         assert_eq!(
             seen.iter()

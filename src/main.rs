@@ -41,7 +41,7 @@ Install and manage extensions:
   extstream retrust <UUID> [--dry-run]
 
 Check and update:
-  extstream update [UUID] [--dry-run] [--wait-for-quota] (manual update)
+  extstream update [UUID] [--dry-run] [--wait-for-quota] (foreground manual update)
   extstream update --from UUID              (continue a stopped batch)
   extstream rollback <UUID> [--dry-run]      (offline local tty only)
   extstream check [UUID | --from UUID] [--wait-for-quota]
@@ -68,7 +68,7 @@ Advanced verification and portable state:
   extstream import <JSON> [GNOME_MAJOR] [--uuid UUID]
   extstream --version
 
-URL install is the normal graphical install path; UUID install requires an already registered source and selects its exact pin. Existing files require an explicit keep/adopt or eligible verified replacement choice. Adoption records only a local fingerprint and does not verify release provenance; it uses the GNOME catalog check but makes no GitHub request. UUID installation outside GNOME uses the offline installation path. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
+URL install is the normal graphical install path; UUID install requires an already registered source and selects its exact pin. Existing files require an explicit keep/adopt or eligible verified replacement choice. Adoption records only a local fingerprint and does not verify release provenance; it uses the GNOME catalog check but makes no GitHub request. UUID installation outside GNOME uses the offline installation path. UUID update retains its offline fallback, but --wait-for-quota is unavailable for offline UUID updates. Rollback and recovery mutations require a normal local offline tty; recover --dry-run is a read-only preview. Updates use GNOME 51 Wayland native delivery. Explicit graphical update authorizes ordinary newer verified releases from an accepted baseline; other manual deliveries, including adopted or mismatched baselines and interrupted delivery, require confirmation. Automatic delivery requires explicit per-source consent; notification actions authorize only their exact candidate. Extstream never activates extensions.\nGitHub URLs must be HTTPS repository URLs. verify-package validates a local archive; verify-release downloads the exact selected asset into memory. Periodic discovery defaults to 24 hours per source. Optional EXTSTREAM_GITHUB_TOKEN authorizes GitHub API requests only.";
 
 // Dispatch only; the chosen implementation independently authorizes
 // its host session. Failed Shell discovery is not offline authorization.
@@ -87,9 +87,17 @@ Everyday workflows:
 
 Use `extstream --help-all` for the full command list, diagnostics, recovery, import/export and verification.";
 
-fn update_uuid(uuid: &OsStr, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if extstream::gnome::shell_version().is_ok() {
-        update::update_sources(Some(uuid), dry_run, false)
+fn update_uuid(
+    uuid: &OsStr,
+    dry_run: bool,
+    wait_for_quota: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let graphical = extstream::gnome::shell_version().is_ok();
+    if wait_for_quota && !graphical {
+        return Err("--wait-for-quota is not supported for offline UUID updates; use update UUID without it".into());
+    }
+    if graphical {
+        update::update_sources(Some(uuid), dry_run, wait_for_quota)
     } else {
         install_source(uuid, true, dry_run)
     }
@@ -248,22 +256,22 @@ fn main() -> ExitCode {
             run(update::update_sources(None, true, true))
         }
         [command, uuid, option] if command == "update" && option == "--dry-run" => {
-            run(update_uuid(uuid, true))
+            run(update_uuid(uuid, true, false))
         }
         [command, uuid, wait] if command == "update" && wait == "--wait-for-quota" => {
-            run(update::update_sources(Some(uuid), false, true))
+            run(update_uuid(uuid, false, true))
         }
         [command, uuid, dry, wait]
             if command == "update" && dry == "--dry-run" && wait == "--wait-for-quota" =>
         {
-            run(update::update_sources(Some(uuid), true, true))
+            run(update_uuid(uuid, true, true))
         }
         [command, uuid, wait, dry]
             if command == "update" && wait == "--wait-for-quota" && dry == "--dry-run" =>
         {
-            run(update::update_sources(Some(uuid), true, true))
+            run(update_uuid(uuid, true, true))
         }
-        [command, uuid] if command == "update" => run(update_uuid(uuid, false)),
+        [command, uuid] if command == "update" => run(update_uuid(uuid, false, false)),
         [command, uuid, option] if command == "install" && option == "--dry-run" => {
             run(install_uuid(uuid, true))
         }
@@ -460,24 +468,39 @@ fn report_retry_deadline(error: &github::DiscoveryError) {
 const FOREGROUND_WAIT_BUDGET: Duration = Duration::from_secs(60 * 60);
 
 fn wait_for_quota(deadline: u64, budget_end: Instant) -> bool {
+    let monotonic_now = Instant::now();
+    if monotonic_now >= budget_end {
+        return false;
+    }
     let Ok(now) = unix_now() else { return false };
-    let remaining_budget = budget_end.saturating_duration_since(Instant::now());
+    let remaining_budget = budget_end.saturating_duration_since(monotonic_now);
     let Some(wait) = quota_wait_duration(deadline, now, remaining_budget) else {
         eprintln!("Quota reset is beyond the one-hour foreground wait budget; stop and continue later.");
         return false;
     };
     if wait.is_zero() {
-        return true;
+        return Instant::now() < budget_end;
     }
     eprintln!("Waiting for the reported GitHub quota deadline. Press Ctrl-C to stop.");
-    let until = Instant::now() + wait;
-    while Instant::now() < until {
-        std::thread::sleep((until - Instant::now()).min(Duration::from_secs(1)));
+    let until = monotonic_now + wait;
+    loop {
+        let now = Instant::now();
+        if now >= until || now >= budget_end {
+            break;
+        }
+        std::thread::sleep(
+            until
+                .saturating_duration_since(now)
+                .min(Duration::from_secs(1)),
+        );
     }
-    true
+    Instant::now() < budget_end
 }
 
 fn quota_wait_duration(deadline: u64, now: u64, remaining_budget: Duration) -> Option<Duration> {
+    if remaining_budget.is_zero() {
+        return None;
+    }
     if deadline <= now {
         return Some(Duration::ZERO);
     }
@@ -539,6 +562,17 @@ mod foreground_wait_tests {
         assert_eq!(
             quota_wait_duration(1_061, 1_000, Duration::from_secs(60)),
             None
+        );
+        assert_eq!(quota_wait_duration(1_000, 1_000, Duration::ZERO), None);
+        assert_eq!(quota_wait_duration(999, 1_000, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn expired_monotonic_budget_never_resumes_even_for_a_stale_deadline() {
+        assert!(!wait_for_quota(0, Instant::now()));
+        assert_eq!(
+            quota_wait_duration(999, 1_000, Duration::from_secs(1)),
+            Some(Duration::ZERO)
         );
     }
 

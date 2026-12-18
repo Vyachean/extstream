@@ -46,9 +46,10 @@ pub(super) fn check_sources(
     let mut checked = 0usize;
     let mut candidates = 0usize;
     let mut review = 0usize;
-    for source in &sources {
+    for (index, source) in sources.iter().enumerate() {
         let mut result = checker.check(source);
         if wait_for_quota {
+            let mut retries = 0;
             while let Err(error) = &result {
                 let Some(deadline) = super::foreground_quota_deadline(error) else {
                     break;
@@ -64,20 +65,22 @@ pub(super) fn check_sources(
                         source.uuid
                     );
                 }
-                if !super::wait_for_quota(deadline, wait_end) {
+                if retries >= 3 || !super::wait_for_quota(deadline, wait_end) {
                     break;
                 }
-                let current = Registry::open_default()?
-                    .list()?
-                    .into_iter()
-                    .find(|item| item.uuid == source.uuid);
-                if current.as_ref() != Some(source) {
+                let current = Registry::open_default()?.list()?;
+                let suffix = &sources[index..];
+                if !suffix
+                    .iter()
+                    .all(|snapshot| current.iter().any(|item| item == snapshot))
+                {
                     eprintln!(
                         "{}: registry source changed while waiting; review and restart the check.",
                         source.uuid
                     );
                     break;
                 }
+                retries += 1;
                 result = checker.check(source);
             }
         }
