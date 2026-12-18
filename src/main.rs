@@ -349,8 +349,7 @@ fn main() -> ExitCode {
             }
         }
         [command, url, repo, owner, release, asset, digest, uuid, major]
-            if command == "verify-release" =>
-        {
+            if command == "verify-release" => {
             let params = (
                 parse(url),
                 parse(repo),
@@ -481,7 +480,7 @@ fn wait_for_quota(deadline: u64, budget_end: Instant) -> bool {
     if wait.is_zero() {
         return Instant::now() < budget_end;
     }
-    eprintln!("Waiting for the reported GitHub quota deadline. Press Ctrl-C to stop.");
+    eprintln!("Waiting for the reported GitHub quota deadline; press Ctrl-C to stop.");
     let until = monotonic_now + wait;
     loop {
         let now = Instant::now();
