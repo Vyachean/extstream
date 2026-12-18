@@ -1,6 +1,16 @@
 # Compatibility and evidence
 
-This matrix distinguishes verified published Extstream behavior from historical development and distribution tests. Consult [GitHub Releases](https://github.com/Vyachean/extstream/releases) for the current published version; version-specific acceptance evidence is recorded below. It is not a blanket runtime guarantee. Each subsequent revision requires its own acceptance evidence. The v0.1.0 preview remains read-only. Compatibility follows actual host prerequisites, not a list of named distributions.
+This page separates current compatibility guidance from version-specific historical evidence. The published v1.2.0 is the current stable release; later source revisions are not release evidence. Consult [GitHub Releases](https://github.com/Vyachean/extstream/releases) to confirm publication. This is not a blanket runtime guarantee; each revision requires its own acceptance evidence. The v0.1.0 preview remains read-only. Compatibility follows actual host prerequisites, not a list of named distributions.
+
+## Current guidance
+
+GNOME 51 Wayland on Linux is the tested target for native fresh installation and pending update delivery. Legacy file replacement, rollback and recovery use the documented offline local TTY path. Fedora x86-64 VM fixtures establish the recorded GNOME lifecycle; x86-64 and ARM64 native builds and package checks do not establish ARM64 GNOME runtime support. Standard user-owned XDG paths are required. Other GNOME majors, filesystems, physical Bluefin mutation, physical seat/GDM behavior, power-loss recovery and long-running suspend/resume timing remain unverified. See [security limits](../SECURITY.md) and [GNOME integration](gnome-integration.md) for operational boundaries.
+
+## Historical release and development evidence
+
+The records below preserve the tested revisions, exact results and limitations. They are evidence for those releases or development stages, not additional certification of v1.2.0 or unreleased main.
+
+Published v1.2.0 is the current stable release. Its formula-only [#110](https://github.com/Vyachean/extstream/pull/110) exact-head CI and native preparation passed, including published HTTPS formula install/upgrade coverage; final main CI passed on merge `62029c34386a75ffe7ada407a094821f1d57dad1`. The original Release gate had an unexplained first-attempt observation failure before recovery succeeded. See the detailed [release record](releasing.md#release-automation-70). These release and package checks do not extend the older GNOME runtime evidence below to later source revisions.
 
 | Area | Evidence / limitations |
 | --- | --- |
