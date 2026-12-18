@@ -565,10 +565,7 @@ mod foreground_wait_tests {
             quota_wait_duration(1_060, 1_000, budget),
             Some(Duration::from_secs(60))
         );
-        assert_eq!(
-            quota_wait_duration(1_000, 1_000, budget),
-            None
-        );
+        assert_eq!(quota_wait_duration(1_000, 1_000, budget), None);
         assert_eq!(
             quota_wait_duration(1_061, 1_000, Duration::from_secs(60)),
             None
