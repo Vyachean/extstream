@@ -1,6 +1,6 @@
 # User guide
 
-Extstream 1.1.3 is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage. See [published releases](https://github.com/Vyachean/extstream/releases) and [compatibility evidence](compatibility.md) for version-specific availability and tested environments.
+Extstream is a command-line tool for managing **independently distributed, user-installed GNOME extensions** from public GitHub Releases. It does not replace the official GNOME catalog or the Extensions app. The examples below use a real independently distributed extension, Transcode App Search. Substitute the repository and UUID of the extension you want to manage. See [published releases](https://github.com/Vyachean/extstream/releases) and [compatibility evidence](compatibility.md) for version-specific availability and tested environments.
 
 ## 1. Install Extstream
 
@@ -29,13 +29,15 @@ The examples below use `transcode-appsearch@vyachean.github.io`; use the UUID ac
 
 ## 3. Check and apply updates
 
+For a routine manual update, run:
+
 ```sh
-extstream check
-extstream check transcode-appsearch@vyachean.github.io
-extstream update transcode-appsearch@vyachean.github.io --dry-run
+extstream update
 ```
 
-The first command checks all registered sources; the second checks one. A newer tag is a candidate, not proof of compatibility. Checks compare against accepted upstream baselines rather than installed files. The preview validates the proposed operation without writing extension files.
+This checks registered installations and delivers compatible verified updates. To review the operation without changing files, add `--dry-run`; add a UUID to target one source. To check release metadata only, use `extstream check [UUID]`. Manual update does not enable automatic delivery or scheduling.
+
+Checks compare release metadata with accepted upstream baselines rather than installed files. A newer tag is a candidate, not proof of compatibility. The preview validates the proposed operation without writing extension files.
 
 To deliver a compatible newer release from an already verified source in GNOME 51 Wayland, run:
 
@@ -43,7 +45,7 @@ To deliver a compatible newer release from an already verified source in GNOME 5
 extstream update transcode-appsearch@vyachean.github.io
 ```
 
-Use `extstream update` without a UUID to update registered installations. Invoking either command explicitly authorizes ordinary newer verified releases when the installed asset matches the accepted baseline; no repeated confirmation is needed in either update mode. Adopted files or a rolled-back baseline that does not match the accepted asset, and resumption of interrupted delivery, still require confirmation. Preview with `--dry-run`; the manual command does not enable automatic delivery. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
+An explicit update authorizes ordinary newer verified releases when the installed asset matches the accepted baseline. Adopted files, a rolled-back baseline that does not match the accepted asset, and interrupted delivery still require confirmation. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
 
 If a historical accepted release or asset is unavailable, ordinary updates remain blocked. See [exceptional source re-trust](source-retrust.md) for the narrow explicit pin-only recovery workflow. It never installs or authorizes unattended updates.
 

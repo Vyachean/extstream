@@ -16,6 +16,35 @@ extstream --version
 
 For a manual installation, use the archive and manifest from the same [published release](https://github.com/Vyachean/extstream/releases).
 
+## Quick start
+
+Install an extension directly from its GitHub repository:
+
+```sh
+extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
+```
+
+Review the verified release, choose notifications (recommended) or explicitly authorize automatic delivery, and choose whether to enable periodic checks. For an already registered UUID with existing unmanaged files, Extstream offers local keep/adopt before GitHub release discovery; catalog and host checks still apply. Adoption records only a local fingerprint, leaves release provenance unverified, and does not enable automatic delivery or scheduling. Choose replacement to verify the accepted release and continue to an informed confirmation if replacement is eligible. Existing managed sources are checked before downloading another archive. Enter declines a confirmation. After installation, log out and back in normally if needed, then enable the extension through GNOME's normal extension tools. Extstream never activates extensions or changes their settings.
+
+**Version note:** this documentation describes Extstream 1.2.0. Consult the Releases page for publication status; a source version alone does not establish availability.
+
+Downloadable assets and newer versions are listed on the [Releases page](https://github.com/Vyachean/extstream/releases).
+
+| Command | What it does |
+| --- | --- |
+| `extstream list` / `list --details` | Installed and pending files, recorded local state, accepted releases and update modes |
+| `extstream status` | Observed scheduler health and recorded background results |
+| `extstream update [UUID]` | Deliver compatible updates from trusted sources |
+| `extstream mode UUID notify` / `auto` | Change per-source update authorization |
+| `extstream pause` / `resume` | Pause or resume scheduled checks |
+| `extstream unsetup` | Remove recognized scheduling/notification integration; retain extension data |
+| `extstream doctor [UUID]` | Inspect local state and GNOME conflicts |
+| `extstream remove UUID` | Stop tracking; keep extension files |
+
+A queued update is not yet installed. GNOME applies queued packages at a later supported Shell startup, usually after logout/login, without a new rollback backup. Manual updates remain available when scheduling is disabled. If setup fails after installation, resolve the reported problem and use `extstream resume`; do not reinstall unnecessarily. If a GitHub quota error occurs, follow the reported retry guidance rather than repeatedly retrying. Public repositories do not require an account or token; anonymous quota is shared by IP and can be exhausted.
+
+Extstream requires a compatible publisher-provided release ZIP and published SHA-256. It does not install source archives or take over extensions in the official GNOME catalog. Integrity verification does not establish publisher authenticity or code safety. Exceptional re-trust and offline recovery are described in the user guide.
+
 ### Without Homebrew
 
 Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This procedure downloads one explicitly selected published stable release over HTTPS, verifies it before extraction, and installs to `$HOME/.local/bin/extstream`. The pinned `version` marker below can be ahead of publication: choose an already published version on the [Releases page](https://github.com/Vyachean/extstream/releases) and set `version` to that exact release. Set `operation=upgrade` to replace an existing manual installation in place.
@@ -90,42 +119,14 @@ The command prints the installed version. If it cannot find the executable after
 
 For a browser-only or offline transfer, download `extstream-$version-linux-ARCH.tar.gz` and `SHA256SUMS` from the same exact [published release](https://github.com/Vyachean/extstream/releases) into a new private directory, where `ARCH` is `x86_64` or `aarch64` and the tag is `v` followed by the `version` shown above. In the procedure above, replace the two `curl` lines with `cp ./"$archive" "$work/$archive"` and `cp ./SHA256SUMS "$work/SHA256SUMS"`. Keep the exact-entry check and `sha256sum --check --strict`; do not extract until verification succeeds. This works without network access in the installation shell. The [user guide](docs/user-guide.md#9-upgrade-or-remove-extstream-itself) covers upgrades at the same path.
 
-## Quick start
-
-Install an extension directly from its GitHub repository:
-
-```sh
-extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
-```
-
-Review the verified release, choose notifications (recommended) or explicitly authorize automatic delivery, and choose whether to enable periodic checks. For an already registered UUID with existing unmanaged files, Extstream offers local keep/adopt before GitHub release discovery; catalog and host checks still apply. Adoption records only a local fingerprint, leaves release provenance unverified, and does not enable automatic delivery or scheduling. Choose replacement to verify the accepted release and continue to an informed confirmation if replacement is eligible. Existing managed sources are checked before downloading another archive. Enter declines a confirmation. After installation, log out and back in normally if needed, then enable the extension through GNOME's normal extension tools. Extstream never activates extensions or changes their settings.
-
-**Version note:** this documentation describes Extstream 1.2.0. Consult the Releases page for publication status; a source version alone does not establish availability.
-
-Downloadable assets and newer versions are listed on the [Releases page](https://github.com/Vyachean/extstream/releases).
-
-| Command | What it does |
-| --- | --- |
-| `extstream list` / `list --details` | Recorded extensions, accepted releases and update modes |
-| `extstream status` | Observed scheduler health and recorded background results |
-| `extstream update [UUID]` | Deliver compatible updates from trusted sources |
-| `extstream mode UUID notify` / `auto` | Change per-source update authorization |
-| `extstream pause` / `resume` | Pause or resume scheduled checks |
-| `extstream unsetup` | Remove recognized scheduling/notification integration; retain extension data |
-| `extstream doctor [UUID]` | Inspect local state and GNOME conflicts |
-| `extstream remove UUID` | Stop tracking; keep extension files |
-
-A queued update is not yet installed. GNOME applies queued packages at a later supported Shell startup, usually after logout/login, without a new rollback backup. Manual updates remain available when scheduling is disabled. If setup fails after installation, resolve the reported problem and use `extstream resume`; do not reinstall unnecessarily. If a GitHub quota error occurs, follow the reported retry guidance rather than repeatedly retrying. Public repositories do not require an account or token; anonymous quota is shared by IP and can be exhausted.
-
-Extstream requires a compatible publisher-provided release ZIP and published SHA-256. It does not install source archives or take over extensions in the official GNOME catalog. Integrity verification does not establish publisher authenticity or code safety. Exceptional re-trust and offline recovery are described in the user guide.
-
 ## Learn more
 
-- [User guide](docs/user-guide.md) — step-by-step installation, adoption, updates, rollback, recovery and upgrading Extstream itself.
+- [User guide](docs/user-guide.md) — routine installation and updates, with advanced adoption, rollback, recovery and upgrade guidance.
+- [Manual installation](#without-homebrew) — verified first install and in-place upgrade procedure.
 - [Background notifications](docs/background-checks.md) — optional scheduling ([service](contrib/systemd/extstream-check.service), [timer](contrib/systemd/extstream-check.timer)).
 - [CLI reference](docs/cli-contract.md) · [Exceptional source re-trust](docs/source-retrust.md) · [1.1 changes](docs/changes-1.1.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
 - [For extension developers](docs/extension-publishing.md) · [Contributing](CONTRIBUTING.md).
 
-Run `extstream --help` for all commands.
+Run `extstream --help` for everyday commands or `extstream --help-all` for the full command list.
 
 [MIT license](LICENSE). Independent project, not affiliated with GNOME or GitHub.
