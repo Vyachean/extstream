@@ -567,7 +567,7 @@ mod foreground_wait_tests {
         );
         assert_eq!(
             quota_wait_duration(1_000, 1_000, budget),
-            Some(Duration::ZERO)
+            None
         );
         assert_eq!(
             quota_wait_duration(1_061, 1_000, Duration::from_secs(60)),
@@ -580,8 +580,14 @@ mod foreground_wait_tests {
     #[test]
     fn expired_monotonic_budget_never_resumes_even_for_a_stale_deadline() {
         assert!(!wait_for_quota(0, Instant::now()));
-        assert_eq!(quota_wait_duration(999, 1_000, Duration::from_secs(1)), None);
-        assert_eq!(quota_wait_duration(1_000, 1_000, Duration::from_secs(1)), None);
+        assert_eq!(
+            quota_wait_duration(999, 1_000, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            quota_wait_duration(1_000, 1_000, Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]

@@ -945,9 +945,7 @@ mod guidance_tests {
         let outcome = run_update_batch_resumable(
             &sources,
             |item| {
-                trace
-                    .borrow_mut()
-                    .push(("attempt", item.uuid.to_string()));
+                trace.borrow_mut().push(("attempt", item.uuid.to_string()));
                 if item.uuid.as_str() == "a@example.org" {
                     a_attempts += 1;
                     Err(Failure::AmbiguousMutation)
@@ -955,22 +953,20 @@ mod guidance_tests {
                     Err(Failure::Quota)
                 }
             },
-            |item, _| {
-                trace
-                    .borrow_mut()
-                    .push(("failed", item.uuid.to_string()))
-            },
+            |item, _| trace.borrow_mut().push(("failed", item.uuid.to_string())),
             |error| matches!(error, Failure::Quota),
             |_, item, _| {
-                trace
-                    .borrow_mut()
-                    .push(("wait", item.uuid.to_string()));
+                trace.borrow_mut().push(("wait", item.uuid.to_string()));
                 // Simulate cancellation or an exhausted foreground budget.
                 false
             },
         );
         assert_eq!(a_attempts, 1);
-        assert!(!outcome.stopped);
+        assert!(outcome.stopped);
+        assert_eq!(
+            outcome.stopped_uuid.as_ref().unwrap().as_str(),
+            "b@example.org"
+        );
         assert_eq!(outcome.attempted, 2);
         assert_eq!(outcome.failed, 2);
         let trace = trace.into_inner();

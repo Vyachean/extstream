@@ -1937,7 +1937,9 @@ mod tests {
         checker.quota.retry_code = Some(429);
         assert!(matches!(
             checker.require_requests_at(3, 4_999),
-            Err(DiscoveryError::RateLimited { retry_at: Some(5_000) })
+            Err(DiscoveryError::RateLimited {
+                retry_at: Some(5_000)
+            })
         ));
         assert!(checker.require_requests_at(3, 5_000).is_ok());
         assert_eq!(checker.quota.remaining, None);
