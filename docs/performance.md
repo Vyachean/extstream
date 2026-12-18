@@ -16,6 +16,16 @@ The opt-in runner builds the existing library in locked release mode and invokes
 
 The dedicated Performance baseline workflow runs when the measurement files change or on manual dispatch. Keep results with the run/commit rather than enforce a flaky timing threshold. Real GNOME 51 host checks run separately in CI; their debug-build timings are not release-mode or network-free measurements.
 
+## Current conclusions
+
+The [#115 maintenance review](maintenance-review.md#focused-final-review-115) found no confirmed material defect in its reviewed baseline and recommended maintenance mode: address narrowly scoped, evidence-backed defects or compatibility updates, and avoid speculative refactors. That source and fixture review was not an independent security audit and does not establish runtime guarantees.
+
+The #107 quota investigation identified no safe production request to remove. Existing request counts are bounded by `Checker`-level tests and call-path traces, not complete CLI dispatch measurements. Required identity, digest, consent and mutation-boundary checks remain in place. Anonymous quota is shared by originating IP, and authenticated conditional-request savings cannot be claimed for anonymous use. Measurement scope and remaining CLI orchestration gaps are recorded in [GitHub quota investigation (#107)](#github-quota-investigation-107) below. No quota reduction or many-source throughput improvement is claimed.
+
+## Historical measurements and review records
+
+The following measurements and CI notes retain their original dates, revisions, provenance and limitations. They describe those runs, not current performance guarantees.
+
 ## Recorded baseline (2026-12-07)
 
 [Performance run 47759557419](https://github.com/Vyachean/extstream/actions/runs/47759557419), PR head `40b49f9083157c8d3aaad9ae9fa338688f3023b6`, tested checkout merge `8454cd0`. Ubuntu 24.04 runner, Linux 7.0.0-1018-aws x86-64, four logical CPUs, Intel Xeon 6975P-C, filesystem type reported by stat as ext2/ext3 (does not identify exact ext variant), Rust 1.89.0. Two trials; ranges below are observed min/max, not percentiles or guaranteed latency.

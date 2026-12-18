@@ -8,13 +8,18 @@ A lightweight command-line tool for installing and updating independently distri
 
 Linux with GNOME 51 is the current tested target. Native packages are available for x86-64 and ARM64; see [compatibility](docs/compatibility.md) for runtime limitations.
 
+Choose an installation method:
+
+- **Homebrew:** use the commands below.
+- **No Homebrew:** follow [Without Homebrew](#without-homebrew) for a verified archive install to `$HOME/.local/bin`; it works with an internet connection or with a separately downloaded archive and checksum.
+
 ```sh
 brew tap vyachean/extstream https://github.com/Vyachean/extstream
 brew install vyachean/extstream/extstream
 extstream --version
 ```
 
-For a manual installation, use the archive and manifest from the same [published release](https://github.com/Vyachean/extstream/releases).
+For Homebrew, run `extstream --version` after installation. The manual procedure below verifies the archive against the release's SHA-256 manifest before extracting or installing it.
 
 ## Quick start
 

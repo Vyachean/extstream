@@ -4,6 +4,8 @@ Extstream is a command-line tool for managing **independently distributed, user-
 
 ## 1. Install Extstream
 
+Choose Homebrew or the [verified manual installation](../README.md#without-homebrew). The manual procedure supports an offline transfer and verifies the published archive before extraction.
+
 On a supported Linux host with Homebrew:
 
 ```sh
@@ -13,7 +15,7 @@ extstream --version
 extstream doctor
 ```
 
-The 1.1 series includes guided installation, lifecycle commands and native pending delivery. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. For manual installation, follow the [verified first-install procedure](../README.md#without-homebrew). It uses a stable user-owned executable path and preserves the supplied notices. Do not run an unverified archive or upstream installer.
+The published 1.2.0 includes guided installation, lifecycle commands and native pending delivery; changes in the source tree may be unreleased. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. The manual procedure uses a stable user-owned executable path and preserves the supplied notices. Do not run an unverified archive or upstream installer.
 
 ## 2. Install directly
 
