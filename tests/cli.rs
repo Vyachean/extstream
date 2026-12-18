@@ -63,7 +63,9 @@ fn bare_and_short_help_show_everyday_workflows_and_find_full_help() {
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains("Everyday workflows:"));
-        assert!(help.contains("extstream install <GITHUB_URL | UUID>"));
+        assert!(help.contains("extstream install <GITHUB_URL | UUID> [--dry-run]"));
+        assert!(help.contains("UUID must be registered"));
+        assert!(help.contains("extstream list [--details]"));
         assert!(help.contains("extstream --help-all"));
         assert!(!help.contains("verify-release"));
     }
