@@ -163,6 +163,17 @@ fi
 grep -q 'Expected cargo from .* on the agent PATH' "$work/order.out"
 ! grep -q 'unexpected system tool' "$work/order.out"
 
+# Actual Codex hook PATH may contain neither user directory.
+fallback_home="$work/fallback-home"
+fallback_bin="$work/fallback-bin"
+make_fixture "$fallback_home" "$fallback_bin"
+export HOME="$fallback_home" CARGO_HOME="$fallback_home/.cargo" TEST_LOG="$work/fallback.log"
+export PATH="$fallback_bin:$system_bin:/usr/bin:/bin"
+bash "$setup"
+[[ $(command -v cargo) == "$system_bin/cargo" ]]
+env PATH="$CARGO_HOME/bin:$PATH" bash --noprofile --norc -c '[[ $(command -v cargo) == "$CARGO_HOME/bin/cargo" ]]; cargo --version; rustc --version'
+grep -Fqx 'cargo fetch --locked' "$TEST_LOG"
+
 # A stale stable compiler is rejected before component setup or proxy linking.
 old_home="$work/old-home"
 old_bin="$work/old-bin"

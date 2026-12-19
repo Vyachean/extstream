@@ -11,6 +11,10 @@ Read README.md, docs/design.md and SECURITY.md before making implementation chan
 - Keep user-facing documentation accurate about implemented versus planned features. Record unresolved security and compatibility issues explicitly.
 - Keep changes focused and reviewable. Do not publish releases or change repository settings unless requested.
 
+## ProPR Rust environment
+
+In ProPR, prepend `export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"` in every independent shell invocation running Rust commands. Verify `cargo --version` and `rustc --version` against the manifest MSRV before building. Hook exports do not persist into agent shells; never silently use system Rust.
+
 ## Mandatory executor self-verification before handoff
 
 The implementing agent owns verification, not just implementation. Before reporting a task or follow-up as complete, reread the acceptance criteria and inspect the actual final diff against the current base, perform a self-review of the complete affected paths (including callers, tests, docs, and error paths), and correct material findings. Verify every requested scenario, including negative cases and the actual CLI dispatch path. Check the committed tree for unintended files, generated artifacts, stale base content and unrelated changes. A successful commit, opened PR, or plausible test by inspection is not completion.
