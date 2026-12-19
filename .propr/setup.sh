@@ -19,7 +19,7 @@ case ":${PATH:-}:" in
         user_bin="$home/bin"
         case ":${PATH:-}:" in
             *":$user_bin:"*) ;;
-            *) echo 'Neither ~/.local/bin nor ~/bin is on the executor PATH' >&2; exit 1 ;;
+            *) user_bin="$cargo_bin" ;;
         esac
         ;;
 esac
@@ -83,6 +83,7 @@ for proxy in rustup cargo rustc rustfmt cargo-fmt clippy-driver cargo-clippy; do
     source="$cargo_bin/$proxy"
     [[ -x "$source" ]] || continue
     destination="$user_bin/$proxy"
+    [[ "$destination" != "$source" ]] || continue
     if [[ -e "$destination" || -L "$destination" ]]; then
         if [[ -L "$destination" && "$(readlink -- "$destination")" == "$source" ]]; then
             continue
@@ -95,6 +96,10 @@ done
 
 # Verify what the agent will see after this hook's shell exits. An explicit
 # original PATH also catches accidental reliance on this process's environment.
+if [[ "$user_bin" == "$cargo_bin" ]]; then
+    echo 'Executor PATH lacks user bin; agent must prepend ${CARGO_HOME:-$HOME/.cargo}/bin before Rust commands' >&2
+    export PATH="$cargo_bin:$PATH"
+fi
 env PATH="$PATH" HOME="$home" CARGO_HOME="$cargo_home" USER_RUST_BIN="$user_bin" bash --noprofile --norc -c '
     set -euo pipefail
     expected_bin=${USER_RUST_BIN:?}
