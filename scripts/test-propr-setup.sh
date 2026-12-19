@@ -45,11 +45,19 @@ MOCK_RUSTUP
 cat >"$bin/cargo" <<'MOCK_CARGO'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ ${1:-} == +stable ]] || { echo "missing +stable: $*" >&2; exit 2; }
-case "${2:-}" in
-    --version) echo 'cargo 1.90.0' ;;
-    fmt) [[ ${3:-} == --version ]] && echo 'rustfmt 1.90.0' ;;
-    clippy) [[ ${3:-} == --version ]] && echo 'clippy 0.1.90' ;;
+echo "cargo $*" >>"${TEST_LOG:?}"
+tool=${0##*/}
+if [[ ${1:-} == +stable ]]; then shift; fi
+case "${1:-}" in
+    --version)
+        case "$tool" in
+            rustc) echo 'rustc 1.90.0 (mock)' ;;
+            rustfmt) echo 'rustfmt 1.90.0-stable (mock)' ;;
+            *) echo 'cargo 1.90.0' ;;
+        esac ;;
+    fmt) [[ ${2:-} == --version ]] && echo 'rustfmt 1.90.0' ;;
+    clippy) [[ ${2:-} == --version ]] && echo 'clippy 0.1.90' ;;
+    fetch) [[ ${2:-} == --locked ]] ;;
     *) echo "unexpected cargo args: $*" >&2; exit 2 ;;
 esac
 MOCK_CARGO
@@ -74,15 +82,21 @@ export TEST_LOG="$work/operations.log"
 export PATH="$mockbin:$home/.local/bin:/usr/bin:/bin"
 
 bash -n "$setup"
+bash -n "$root/scripts/test-propr-setup.sh"
+grep -q '^  after_create: bash .propr/setup.sh$' "$root/.propr/workflow.yml"
+grep -q '^on_blocker: report$' "$root/.propr/workflow.yml"
 bash "$setup"
-if [[ -x /usr/bin/cargo ]]; then
-    [[ $(command -v cargo) == "$home/.local/bin/cargo" ]]
-fi
+[[ $(command -v cargo) == "$home/.local/bin/cargo" ]]
+[[ $(command -v rustc) == "$home/.local/bin/rustc" ]]
+[[ $(command -v rustfmt) == "$home/.local/bin/rustfmt" ]]
 [[ -L "$home/.local/bin/cargo" ]]
 [[ -L "$home/.local/bin/rustup" ]]
 [[ $(cat "$home/.local/bin/unrelated-entry") == 'preserve me' ]]
 [[ $(find "$home/.cargo" -maxdepth 1 -name stable-installed | wc -l) == 1 ]]
 grep -q '^curl$' "$TEST_LOG"
+grep -Fqx 'cargo --version' "$TEST_LOG"
+grep -Fqx 'cargo +stable --version' "$TEST_LOG"
+grep -Fqx 'cargo fetch --locked' "$TEST_LOG"
 grep -q '^rustup component add --toolchain stable rustfmt clippy$' "$TEST_LOG"
 
 # Warm invocation must not install/add/download anything.
@@ -124,6 +138,31 @@ fi
 [[ $(cat "$conflict_home/.local/bin/rustfmt") == 'keep this file' ]]
 grep -q 'Refusing to replace existing PATH entry' "$work/conflict.out"
 
+# A user Rust directory that appears after system Rust on PATH is not enough;
+# the post-hook agent shell must resolve the installed proxies first.
+order_home="$work/order-home"
+order_bin="$work/order-bin"
+make_fixture "$order_home" "$order_bin"
+system_bin="$work/mock-system-bin"
+mkdir -p "$system_bin"
+for tool in cargo rustc rustfmt; do
+    cat >"$system_bin/$tool" <<'MOCK_SYSTEM_TOOL'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "unexpected system tool: $0 $*" >&2
+exit 99
+MOCK_SYSTEM_TOOL
+    chmod 0755 "$system_bin/$tool"
+done
+export HOME="$order_home" CARGO_HOME="$order_home/.cargo" TEST_LOG="$work/order.log"
+export PATH="$order_bin:$system_bin:$order_home/.local/bin:/usr/bin:/bin"
+if bash "$setup" >"$work/order.out" 2>&1; then
+    echo 'setup unexpectedly accepted system Rust ahead of its installed proxies' >&2
+    exit 1
+fi
+grep -q 'Expected cargo from .* on the agent PATH' "$work/order.out"
+! grep -q 'unexpected system tool' "$work/order.out"
+
 # A stale stable compiler is rejected before component setup or proxy linking.
 old_home="$work/old-home"
 old_bin="$work/old-bin"
@@ -138,6 +177,7 @@ if bash "$setup" >"$work/old.out" 2>&1; then
 fi
 grep -q 'does not meet Cargo.toml rust-version 1.89' "$work/old.out"
 grep -q '^rustup run stable rustc --version$' "$TEST_LOG"
+! grep -q '^cargo fetch --locked$' "$TEST_LOG"
 ! grep -q '^rustup component add ' "$TEST_LOG"
 [[ ! -e "$old_home/.local/bin/cargo" ]]
 unset TEST_RUSTC_VERSION

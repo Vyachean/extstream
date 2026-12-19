@@ -9,6 +9,10 @@ cargo_home=${CARGO_HOME:-"$home/.cargo"}
 cargo_bin="$cargo_home/bin"
 user_bin="$home/.local/bin"
 export RUSTUP_HTTP_TIMEOUT=120
+# Bound registry/index access during setup as well as the later build. The
+# fetch preflight below has an outer wall-clock limit too.
+export CARGO_HTTP_TIMEOUT=30
+export CARGO_NET_RETRY=2
 case ":${PATH:-}:" in
     *":$user_bin:"*) ;;
     *)
@@ -91,9 +95,34 @@ done
 
 # Verify what the agent will see after this hook's shell exits. An explicit
 # original PATH also catches accidental reliance on this process's environment.
-env PATH="$PATH" HOME="$home" CARGO_HOME="$cargo_home" bash --noprofile --norc -c '
+env PATH="$PATH" HOME="$home" CARGO_HOME="$cargo_home" USER_RUST_BIN="$user_bin" bash --noprofile --norc -c '
     set -euo pipefail
+    expected_bin=${USER_RUST_BIN:?}
+    for tool in cargo rustc rustfmt; do
+        resolved=$(command -v "$tool")
+        if [[ $resolved != "$expected_bin/$tool" ]]; then
+            echo "Expected $tool from $expected_bin on the agent PATH, got $resolved" >&2
+            exit 1
+        fi
+    done
     cargo +stable --version
+    rustc +stable --version
+    rustfmt +stable --version
     cargo +stable fmt --version
     cargo +stable clippy --version
+    # Confirm default toolchain selection, not just explicit +stable access.
+    stable_cargo=$(cargo +stable --version | awk "{print \$2}")
+    default_cargo=$(cargo --version | awk "{print \$2}")
+    stable_rustc=$(rustc +stable --version | awk "{print \$2}")
+    default_rustc=$(rustc --version | awk "{print \$2}")
+    stable_rustfmt=$(rustfmt +stable --version | awk "{print \$2}" | cut -d- -f1)
+    default_rustfmt=$(rustfmt --version | awk "{print \$2}" | cut -d- -f1)
+    [[ $default_cargo == "$stable_cargo" && $default_rustc == "$stable_rustc" && $default_rustfmt == "$stable_rustfmt" ]] || {
+        echo "Default Rust selection differs from stable (cargo $default_cargo/$stable_cargo, rustc $default_rustc/$stable_rustc, rustfmt $default_rustfmt/$stable_rustfmt)" >&2
+        exit 1
+    }
+    echo "Default Rust versions: cargo $default_cargo, rustc $default_rustc, rustfmt $default_rustfmt"
+    # Ensure every locked dependency is reachable before handing off to the
+    # agent. Cargo HTTP timeouts/retries above and this wall limit bound it.
+    timeout 180 cargo fetch --locked
 '

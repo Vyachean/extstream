@@ -1,0 +1,13 @@
+hooks:
+  after_create: bash .propr/setup.sh
+
+network:
+  # Add the Rust distribution and crates.io endpoints only when the instance
+  # runs this repository in restricted mode. The instance still controls the
+  # effective network mode and any stricter network policy.
+  allow:
+    - static.rust-lang.org
+    - index.crates.io
+    - static.crates.io
+
+on_blocker: report
