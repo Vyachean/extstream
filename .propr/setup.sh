@@ -91,9 +91,19 @@ done
 
 # Verify what the agent will see after this hook's shell exits. An explicit
 # original PATH also catches accidental reliance on this process's environment.
-env PATH="$PATH" HOME="$home" CARGO_HOME="$cargo_home" bash --noprofile --norc -c '
+env PATH="$PATH" HOME="$home" CARGO_HOME="$cargo_home" USER_RUST_BIN="$user_bin" bash --noprofile --norc -c '
     set -euo pipefail
+    expected_bin=${USER_RUST_BIN:?}
+    for tool in cargo rustc rustfmt; do
+        resolved=$(command -v "$tool")
+        if [[ $resolved != "$expected_bin/$tool" ]]; then
+            echo "Expected $tool from $expected_bin on the agent PATH, got $resolved" >&2
+            exit 1
+        fi
+    done
     cargo +stable --version
+    rustc +stable --version
+    rustfmt +stable --version
     cargo +stable fmt --version
     cargo +stable clippy --version
 '

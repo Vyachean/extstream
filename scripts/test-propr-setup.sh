@@ -74,10 +74,13 @@ export TEST_LOG="$work/operations.log"
 export PATH="$mockbin:$home/.local/bin:/usr/bin:/bin"
 
 bash -n "$setup"
+bash -n "$root/scripts/test-propr-setup.sh"
+grep -q '^  after_create: bash .propr/setup.sh$' "$root/.propr/workflow.yml"
+grep -q '^on_blocker: report$' "$root/.propr/workflow.yml"
 bash "$setup"
-if [[ -x /usr/bin/cargo ]]; then
-    [[ $(command -v cargo) == "$home/.local/bin/cargo" ]]
-fi
+[[ $(command -v cargo) == "$home/.local/bin/cargo" ]]
+[[ $(command -v rustc) == "$home/.local/bin/rustc" ]]
+[[ $(command -v rustfmt) == "$home/.local/bin/rustfmt" ]]
 [[ -L "$home/.local/bin/cargo" ]]
 [[ -L "$home/.local/bin/rustup" ]]
 [[ $(cat "$home/.local/bin/unrelated-entry") == 'preserve me' ]]
@@ -123,6 +126,19 @@ if bash "$setup" >"$work/conflict.out" 2>&1; then
 fi
 [[ $(cat "$conflict_home/.local/bin/rustfmt") == 'keep this file' ]]
 grep -q 'Refusing to replace existing PATH entry' "$work/conflict.out"
+
+# A user Rust directory that appears after system Rust on PATH is not enough;
+# the post-hook agent shell must resolve the installed proxies first.
+order_home="$work/order-home"
+order_bin="$work/order-bin"
+make_fixture "$order_home" "$order_bin"
+export HOME="$order_home" CARGO_HOME="$order_home/.cargo" TEST_LOG="$work/order.log"
+export PATH="$order_bin:/usr/bin:$order_home/.local/bin:/bin"
+if bash "$setup" >"$work/order.out" 2>&1; then
+    echo 'setup unexpectedly accepted system Rust ahead of its installed proxies' >&2
+    exit 1
+fi
+grep -q 'Expected cargo from .* on the agent PATH' "$work/order.out"
 
 # A stale stable compiler is rejected before component setup or proxy linking.
 old_home="$work/old-home"
