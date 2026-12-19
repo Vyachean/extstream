@@ -69,3 +69,7 @@ system toolchain surviving a setup failure, but the specific cause of those two
 runs is unconfirmed. This ProPR execution cannot be exercised against the
 change before it is on the selected base branch; verify the actual
 after-create run through issue #121 after merge.
+
+## Codex PATH without user directories
+
+The actual #121 hook failed because neither user bin directory was on PATH. In that case setup installs into Cargo home and verifies with its bin directory explicitly prepended. This does not change the parent or agent PATH. Agents must follow AGENTS.md and prepend Cargo home bin in each independent Rust shell. The fatal hook and locked fetch remain required. Real ProPR execution must still be verified after merge.
