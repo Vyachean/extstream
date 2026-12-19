@@ -594,7 +594,7 @@ pub(super) fn retrust_source(
         "New: {:?}, SHA-256 {}",
         target.release_tag, target.accepted_asset.digest
     );
-    super::mutation::print_release_notes(verified.notes.as_deref());
+    super::mutation::print_release_notes(verified.notes.as_deref(), &source.repository.url);
     println!(
         "Only the source pin changes. Existing installed and backup identities are preserved; automatic updates and old notification actions will be revoked."
     );
