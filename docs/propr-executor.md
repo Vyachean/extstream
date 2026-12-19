@@ -13,10 +13,17 @@ components are added.
 hook, where a failure aborts the attempt. This replaces ProPR v0.9.4's implicit
 setup-hook path, which continues after a failure unless strict mode is enabled.
 The workflow adds `static.rust-lang.org`, `index.crates.io`, and
-`static.crates.io` to the allowlist used when a run is already in restricted
-network mode. It does not select or relax network mode, and instance policy can
-still override repository allowlist entries. These hosts cover Rustup
-distribution and crates.io index and crate downloads.
+`static.crates.io` to the repository allowlist. Under ProPR v0.9.4 this does
+not select restricted mode: networking remains controlled by the effective
+instance mode. In restricted mode, allowed HTTP(S) requests still go through
+ProPR's proxy; entries without a port permit ports 80 and 443, and repository
+entries do not grant access to private addresses or raw TCP services. Instance
+policy can impose stricter limits. In open mode these entries do not restrict
+other network access. They are the hosts needed by the documented Rustup and
+crates.io endpoints, not a guarantee that every redirect, DNS route, proxy
+configuration, or instance policy will permit a successful download. See
+[ProPR v0.9.4 workflow documentation](https://github.com/integry/propr/blob/v0.9.4/docs/docs/features/repository-workflow.md#lifecycle-hooks)
+and its [restricted-network guidance](https://github.com/integry/propr/blob/v0.9.4/docs/docs/features/repository-workflow.md#fresh-worktrees).
 Before adding components or exposing proxies, the hook checks the selected
 stable compiler against the repository's `Cargo.toml` `rust-version`. If the
 reused stable toolchain is older than that minimum, setup fails with an
@@ -45,12 +52,15 @@ cross-run Cargo registry or build-artifact cache is configured here.
 
 After installation the hook starts a separate shell with the original PATH,
 checks that `cargo`, `rustc`, and `rustfmt` resolve from the selected user PATH
-directory, then checks `cargo +stable --version`, `rustc +stable --version`,
-`rustfmt +stable --version`, `cargo +stable fmt --version` and
-`cargo +stable clippy --version`. It fails on download, installation,
-component, proxy conflict, or verification errors; it does not fall back to
-system Rust. The full repository checks remain the responsibility of the task
-or CI.
+directory, then checks both explicit `+stable` commands and plain
+`cargo --version`, `rustc --version`, and `rustfmt --version` selection. It
+also runs `cargo fetch --locked` with a 180-second wall limit, 30-second Cargo
+HTTP timeout, and two Cargo retries to confirm locked dependencies are
+available before handing off. This preflight can fail on slow or unavailable
+registries; later builds can still need additional network requests or fail
+for other reasons. It fails on download, installation, component, proxy
+conflict, preflight, or verification errors; it does not fall back to system
+Rust. The full repository checks remain the responsibility of the task or CI.
 
 No ProPR task log for the reported Rust 1.63/Cargo 1.65 runs is available in
 this repository. The nonfatal implicit-hook behavior is confirmed from ProPR
