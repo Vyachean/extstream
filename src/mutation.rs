@@ -1,6 +1,7 @@
 //! Explicit offline extension mutation and recovery coordination.
 
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::path::Path;
 
 use extstream::source::{ExtensionUuid, RepositoryUrl};
@@ -95,8 +96,7 @@ pub(super) fn install_source(
         layout.destination
     );
     let _ = report_package(&verified.package);
-    println!("Upstream release notes: {}/releases", target.repository.url);
-    print_release_notes(verified.notes.as_deref());
+    print_release_notes(verified.notes.as_deref(), &target.repository.url);
     if dry_run {
         println!("Dry run only; no extension files or tracking state changed.");
         println!("Session safety and transaction authorization are not established.");
@@ -845,8 +845,7 @@ fn install_requested(
         authorize_layout(uuid, &layout, major, false)?;
     }
     if dry_run {
-        print_release_notes(verified.notes.as_deref());
-        println!("Full release notes: {}/releases", source.repository.url);
+        print_release_notes(verified.notes.as_deref(), &source.repository.url);
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
@@ -1019,20 +1018,81 @@ fn install_notes_excerpt(notes: &str) -> (Vec<String>, bool) {
     (result, truncated)
 }
 
-pub(super) fn print_release_notes(notes: Option<&str>) {
+const MAX_RELEASE_NOTE_LINES: usize = 100;
+const MAX_RELEASE_NOTE_LINE_CHARS: usize = 300;
+const MAX_RELEASE_NOTE_INPUT_BYTES: usize = 30_000;
+const MAX_RENDERED_RELEASE_NOTES_BYTES: usize = 128 * 1024;
+
+fn render_release_notes(notes: &str, color: bool, width: Option<usize>) -> (String, bool) {
+    let mut sanitized = String::new();
+    let mut truncated = false;
+    for (index, line) in notes.lines().enumerate() {
+        if index == MAX_RELEASE_NOTE_LINES {
+            truncated = true;
+            break;
+        }
+        let mut chars = line.chars();
+        let excerpt: String = chars.by_ref().take(MAX_RELEASE_NOTE_LINE_CHARS).collect();
+        truncated |= chars.next().is_some();
+        let safe = super::tracking::terminal_text(&excerpt);
+        let remaining = MAX_RELEASE_NOTE_INPUT_BYTES.saturating_sub(sanitized.len());
+        if safe.len() > remaining {
+            let mut end = remaining.min(safe.len());
+            while !safe.is_char_boundary(end) {
+                end -= 1;
+            }
+            sanitized.push_str(&safe[..end]);
+            truncated = true;
+            break;
+        }
+        sanitized.push_str(&safe);
+        sanitized.push('\n');
+        if sanitized.len() >= MAX_RELEASE_NOTE_INPUT_BYTES {
+            truncated = true;
+            break;
+        }
+    }
+
+    let skin = if color {
+        termimad::MadSkin::default()
+    } else {
+        termimad::MadSkin::no_style()
+    };
+    let width = width.unwrap_or(80).clamp(40, 100);
+    let rendered = skin.text(&sanitized, Some(width)).to_string();
+    if rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES {
+        return (rendered, truncated);
+    }
+
+    // A pathological table or formatting pattern can expand substantially.
+    // Fall back to the already bounded and sanitized source in that case.
+    (sanitized, true)
+}
+
+fn release_notes_color(is_terminal: bool, no_color: bool) -> bool {
+    is_terminal && !no_color
+}
+
+pub(super) fn print_release_notes(notes: Option<&str>, repository_url: &RepositoryUrl) {
     let Some(notes) = notes.filter(|notes| !notes.trim().is_empty()) else {
         println!("No release notes supplied.");
+        println!("Full release notes: {repository_url}/releases");
         return;
     };
-    // Quote upstream text; escape terminal controls, formatting and bidi
-    // characters via Debug. Never interpret notes as commands or markup.
-    println!("Release notes (upstream, untrusted text):");
-    for line in notes.lines().take(100) {
-        println!("  {:?}", line.chars().take(300).collect::<String>());
+    let color = release_notes_color(
+        std::io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").is_some(),
+    );
+    let width = termimad::terminal_size().0 as usize;
+    let (rendered, truncated) = render_release_notes(notes, color, Some(width));
+    println!("Release notes (upstream, untrusted Markdown):");
+    for line in rendered.lines() {
+        println!("  │ {line}");
     }
-    if notes.lines().count() > 100 || notes.lines().any(|line| line.chars().count() > 300) {
+    if truncated {
         println!("Notes truncated; review the full upstream release before approving.");
     }
+    println!("Full release notes: {repository_url}/releases");
 }
 
 pub(super) fn rollback_source(
@@ -1402,6 +1462,59 @@ mod tests {
         let (lines, truncated) = install_notes_excerpt(&"x".repeat(161));
         assert!(lines[0].ends_with('…'));
         assert!(truncated);
+    }
+
+    #[test]
+    fn release_notes_render_common_markdown_without_color() {
+        let notes = "# Release\n\nA **bold** fix and `safe code`.\n\n- first item\n- second item\n\n| Area | Change |\n| --- | --- |\n| UI | Better layout |";
+        let (rendered, truncated) = render_release_notes(notes, false, Some(50));
+        assert!(!truncated);
+        assert!(rendered.contains("Release"));
+        assert!(rendered.contains("bold"));
+        assert!(rendered.contains("safe code"));
+        assert!(rendered.contains("first item"));
+        assert!(rendered.contains("- first item"));
+        assert!(rendered.contains('│'));
+        assert!(rendered.contains("Better layout"));
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn release_notes_escape_controls_and_bound_unicode_lines() {
+        let hostile =
+            "hello\x1b[2J\x1b]8;;https://attacker.invalid\u{009b}31m\u{202e}evil\u{0085}\r\n";
+        let (rendered, truncated) = render_release_notes(hostile, false, Some(60));
+        assert!(!truncated);
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{009b}'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\u{0085}'));
+        assert!(!rendered.contains('\r'));
+        assert!(rendered.contains("evil"));
+
+        let (rendered, truncated) = render_release_notes(&"🦀".repeat(500), false, Some(20));
+        assert!(truncated);
+        assert!(rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES);
+        assert!(rendered.contains("🦀"));
+
+        let (rendered, truncated) = render_release_notes(&"line\n".repeat(105), false, Some(80));
+        assert!(truncated);
+        assert_eq!(rendered.matches("line").count(), MAX_RELEASE_NOTE_LINES);
+    }
+
+    #[test]
+    fn release_notes_keep_renderer_styles_owned_and_respect_width_fallback() {
+        let (plain, _) = render_release_notes("**bold**", false, None);
+        assert!(!plain.contains('\x1b'));
+        let (styled, _) = render_release_notes("**bold**", true, Some(20));
+        assert!(styled.contains('\x1b'));
+        assert!(!styled.contains("\x1b]"));
+        assert!(styled.contains("bold"));
+        let (wrapped, _) = render_release_notes(&"word ".repeat(40), false, Some(20));
+        assert!(wrapped.lines().count() > 1);
+        assert!(!release_notes_color(false, false));
+        assert!(!release_notes_color(true, true));
+        assert!(release_notes_color(true, false));
     }
 
     #[test]
