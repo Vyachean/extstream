@@ -616,6 +616,9 @@ if [[ "$phase" == after ]]; then
         "type='signal',path='/org/gnome/Shell',interface='org.gnome.Shell.Extensions',member='ExtensionStatusChanged'" \
         > "$HOME/native-dbus-signals.log" 2>&1 &
     signal_monitor_pid=$!
+    # Create the capture path synchronously. The monitor may not have been
+    # scheduled yet when the later assertion reads it.
+    touch "$HOME/native-dbus-signals.log"
     sleep 1
 fi
 if [[ "$phase" == after ]]; then
@@ -805,18 +808,40 @@ PY
 import re
 import sys
 
-signals = open(sys.argv[1], encoding="utf-8").read()
-uuid = sys.argv[2]
-records = re.split(r"(?=^signal time=)", signals, flags=re.MULTILINE)
-state = [record for record in records
-         if "member=ExtensionStateChanged" in record and f'string "{uuid}"' in record]
-status = [record for record in records
-          if "member=ExtensionStatusChanged" in record and f'string "{uuid}"' in record]
-assert any(re.search(r'string "state"\s+variant\s+double 1', record, re.S)
-           and re.search(r'string "hasUpdate"\s+variant\s+boolean true', record, re.S)
-           for record in state), "missing target enabled/update state signal"
-assert any(re.search(r'int32 1\s+string ""', record, re.S) for record in status), \
-    "missing target status=1 signal"
+path, uuid = sys.argv[1:]
+try:
+    signals = open(path, encoding="utf-8").read()
+except OSError as error:
+    raise SystemExit(f"cannot read D-Bus capture {path}: {error}")
+
+# dbus-monitor starts each message with a header line. Restrict matching to
+# one complete message so a UUID or field from a neighboring signal cannot
+# satisfy an assertion. GNOME serializes ExtensionStateChanged's state as
+# uint32; the status signal's first argument is int32.
+records = [part.strip() for part in re.split(r"(?m)(?=^signal\s)", signals) if part.strip()]
+def relevant(member):
+    return [record for record in records
+            if re.search(rf"(?m)^\s*member={re.escape(member)}\s*$", record)
+            and re.search(rf'(?m)^\s*string "{re.escape(uuid)}"\s*$', record)]
+
+state = relevant("ExtensionStateChanged")
+status = relevant("ExtensionStatusChanged")
+state_ok = any(re.search(r'string "state"\s+variant\s+uint32 1\b', record)
+               and re.search(r'string "hasUpdate"\s+variant\s+boolean true\b', record)
+               for record in state)
+status_ok = any(re.search(r'(?m)^\s*int32 1\s*$.*?^\s*string ""\s*$', record, re.S)
+                for record in status)
+if not state_ok or not status_ok:
+    print(f"D-Bus signal assertion failed for UUID {uuid}: "
+          f"state records={len(state)}, status records={len(status)}", file=sys.stderr)
+    # Keep CI diagnostics bounded and focused on messages for this UUID.
+    for label, matches in (("state", state), ("status", status)):
+        print(f"--- relevant {label} records (up to 3, 1200 chars each) ---", file=sys.stderr)
+        for record in matches[:3]:
+            print(record[:1200], file=sys.stderr)
+        if not matches:
+            print("(none)", file=sys.stderr)
+    raise SystemExit(1)
 print("Observed target ExtensionStateChanged(state=1, hasUpdate=true) and ExtensionStatusChanged(status=1)")
 PY
     # Duplicate IPC delivery must not create another fixture result. Then
