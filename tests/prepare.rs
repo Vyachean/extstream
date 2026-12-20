@@ -1496,14 +1496,24 @@ fn host_tty_live_github() {
         .unwrap();
     let declined = run(&["install", uuid.as_str()], b"n\n");
     let declined_text = String::from_utf8_lossy(&declined.stdout);
-    assert!(declined_text.contains("Release notes (upstream, untrusted Markdown):"));
-    assert!(declined_text.contains("Apply this verified release? [y/N]"));
+    let declined_heading = declined_text
+        .find("Release notes (upstream, untrusted Markdown):")
+        .unwrap();
+    let declined_prompt = declined_text
+        .find("Apply this verified release? [y/N]")
+        .unwrap();
+    assert!(declined_heading < declined_prompt);
     assert!(!layout.destination.exists());
     assert_eq!(registry.list().unwrap(), vec![historical.clone()]);
     let approved = run(&["install", uuid.as_str()], b"y\n");
-    assert!(
-        String::from_utf8_lossy(&approved.stdout).contains("Apply this verified release? [y/N]")
-    );
+    let approved_text = String::from_utf8_lossy(&approved.stdout);
+    let approved_heading = approved_text
+        .find("Release notes (upstream, untrusted Markdown):")
+        .unwrap();
+    let approved_prompt = approved_text
+        .find("Apply this verified release? [y/N]")
+        .unwrap();
+    assert!(approved_heading < approved_prompt);
     let installed = registry.list().unwrap().pop().unwrap();
     assert_eq!(installed.accepted_asset, historical.accepted_asset);
     let old = installed.installed.as_ref().unwrap();

@@ -1023,6 +1023,7 @@ const MAX_RELEASE_NOTE_LINE_CHARS: usize = 300;
 const MAX_RELEASE_NOTE_INPUT_BYTES: usize = 30_000;
 const MAX_RENDERED_RELEASE_NOTES_BYTES: usize = 128 * 1024;
 const RELEASE_NOTE_PREFIX: &str = "  │ ";
+const TINY_RELEASE_NOTE_PREFIX: &str = " ";
 const MIN_MARKDOWN_WIDTH: usize = 24;
 
 fn render_release_notes(notes: &str, color: bool, width: Option<usize>) -> (String, bool) {
@@ -1084,7 +1085,7 @@ fn render_release_notes(notes: &str, color: bool, width: Option<usize>) -> (Stri
 }
 
 fn plain_release_note_wrap(text: &str, terminal_width: usize) -> (String, bool) {
-    let prefix_width = unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX);
+    let prefix_width = unicode_width::UnicodeWidthStr::width(release_note_prefix(terminal_width));
     let content_width = terminal_width.saturating_sub(prefix_width).max(1);
     let mut output = String::new();
     let mut truncated = false;
@@ -1146,6 +1147,12 @@ fn plain_release_note_wrap(text: &str, terminal_width: usize) -> (String, bool) 
                         line.clone_from(&indent);
                         line_width = indent_width;
                     }
+                    if character_width > content_width.saturating_sub(indent_width) {
+                        line.push('?');
+                        line_width += 1;
+                        has_word = true;
+                        continue;
+                    }
                     line.push(character);
                     line_width += character_width;
                     has_word = true;
@@ -1185,6 +1192,16 @@ fn plain_release_note_wrap(text: &str, terminal_width: usize) -> (String, bool) 
     (output, truncated)
 }
 
+fn release_note_prefix(width: usize) -> &'static str {
+    if width <= 1 {
+        ""
+    } else if width <= 4 {
+        TINY_RELEASE_NOTE_PREFIX
+    } else {
+        RELEASE_NOTE_PREFIX
+    }
+}
+
 fn release_notes_color(is_terminal: bool, no_color: bool) -> bool {
     is_terminal && !no_color
 }
@@ -1210,7 +1227,7 @@ pub(super) fn print_release_notes(notes: Option<&str>, repository_url: &Reposito
     let (rendered, truncated) = render_release_notes(notes, color, width);
     println!("Release notes (upstream, untrusted Markdown):");
     for line in rendered.lines() {
-        println!("{RELEASE_NOTE_PREFIX}{line}");
+        println!("{}{line}", release_note_prefix(width.unwrap_or(80)));
     }
     if truncated {
         println!("Notes truncated; review the full upstream release before approving.");
@@ -1666,6 +1683,27 @@ mod tests {
                     + unicode_width::UnicodeWidthStr::width(line)
                     <= width
             );
+        }
+    }
+
+    #[test]
+    fn release_notes_tiny_widths_use_bounded_prefix_and_replace_wide_glyphs() {
+        for width in 1..=4 {
+            let (rendered, _) = render_release_notes("界 wide", false, Some(width));
+            let prefix = release_note_prefix(width);
+            assert!(prefix.len() <= width);
+            for line in rendered.lines() {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(prefix)
+                        + unicode_width::UnicodeWidthStr::width(line)
+                        <= width,
+                    "width {width}: {prefix:?}{line:?}"
+                );
+            }
+            if width == 2 {
+                assert!(rendered.contains('?'));
+                assert!(!rendered.contains('界'));
+            }
         }
     }
 
