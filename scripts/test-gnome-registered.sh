@@ -609,7 +609,12 @@ if [[ "$phase" == after ]]; then
     # observations deliberately make no claims about undocumented semantics.
     busctl --user introspect org.gnome.Shell /org/gnome/Shell \
         org.gnome.Shell.Extensions > "$HOME/native-dbus-introspection.txt"
-    busctl --user monitor org.gnome.Shell > "$HOME/native-dbus-signals.log" 2>&1 &
+    # Match only the two observed Extensions signals at the Shell object path.
+    # A bounded run keeps unrelated systemd traffic out of the VM artifact.
+    timeout --signal=INT 45s dbus-monitor --session \
+        "type='signal',path='/org/gnome/Shell',interface='org.gnome.Shell.Extensions',member='ExtensionStateChanged'" \
+        "type='signal',path='/org/gnome/Shell',interface='org.gnome.Shell.Extensions',member='ExtensionStatusChanged'" \
+        > "$HOME/native-dbus-signals.log" 2>&1 &
     signal_monitor_pid=$!
     sleep 1
 fi
@@ -796,6 +801,64 @@ PY
     done
     grep -F 'notified sha256:' "$HOME/native-prototype-result"
     grep -F 'native-notification=present' "$HOME/native-prototype-result"
+    python3 - "$HOME/native-dbus-signals.log" "$sentinel" <<'PY'
+import re
+import sys
+
+signals = open(sys.argv[1], encoding="utf-8").read()
+uuid = sys.argv[2]
+records = re.split(r"(?=^signal time=)", signals, flags=re.MULTILINE)
+state = [record for record in records
+         if "member=ExtensionStateChanged" in record and f'string "{uuid}"' in record]
+status = [record for record in records
+          if "member=ExtensionStatusChanged" in record and f'string "{uuid}"' in record]
+assert any(re.search(r'string "state"\s+variant\s+double 1', record, re.S)
+           and re.search(r'string "hasUpdate"\s+variant\s+boolean true', record, re.S)
+           for record in state), "missing target enabled/update state signal"
+assert any(re.search(r'int32 1\s+string ""', record, re.S) for record in status), \
+    "missing target status=1 signal"
+print("Observed target ExtensionStateChanged(state=1, hasUpdate=true) and ExtensionStatusChanged(status=1)")
+PY
+    # Duplicate IPC delivery must not create another fixture result. Then
+    # disable and re-enable the registered fixture while the same candidate
+    # is already present to cover adapter restart ingestion.
+    cp "$HOME/native-prototype-result" "$HOME/native-prototype-result.once"
+    touch "$HOME/native-prototype-request"
+    for ((attempt=0; attempt<30; attempt++)); do
+        test ! -e "$HOME/native-prototype-request" && break
+        sleep 0.1
+    done
+    cmp "$HOME/native-prototype-result.once" "$HOME/native-prototype-result"
+    gnome-extensions disable "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] in (2,6)' 2>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 0.2
+    done
+    test "$ready" = true
+    cp "$HOME/native-prototype-result" "$HOME/native-prototype-result.disabled"
+    touch "$HOME/native-prototype-request"
+    sleep 0.5
+    test -e "$HOME/native-prototype-request"
+    cmp "$HOME/native-prototype-result.disabled" "$HOME/native-prototype-result"
+    gnome-extensions enable "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if grep -Fq 'notified sha256:' "$HOME/native-prototype-result" &&
+            busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+                python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["hasUpdate"]["data"] is True' 2>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 0.2
+    done
+    test "$ready" = true
+    test ! -e "$HOME/native-prototype-request"
+    echo "Duplicate request deduplicated; disabled target ignored IPC; re-enabled adapter observed existing candidate"
     busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
         python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["hasUpdate"]["data"] is True'
     echo "Test-only pending monitor/IPC adapter emitted native update state for the verified fixture UUID"
