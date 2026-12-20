@@ -466,6 +466,7 @@ pub struct Checker {
 pub enum AuthMode {
     Anonymous,
     EnvironmentToken,
+    InvalidEnvironmentToken,
     GitHubCli,
 }
 
@@ -474,6 +475,7 @@ impl fmt::Display for AuthMode {
         f.write_str(match self {
             Self::Anonymous => "anonymous",
             Self::EnvironmentToken => "environment token",
+            Self::InvalidEnvironmentToken => "invalid environment token",
             Self::GitHubCli => "GitHub CLI",
         })
     }
@@ -649,7 +651,11 @@ impl Checker {
     }
 
     fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
-        if self.auth_mode == AuthMode::EnvironmentToken && self.authorization.is_none() {
+        if matches!(
+            self.auth_mode,
+            AuthMode::EnvironmentToken | AuthMode::InvalidEnvironmentToken
+        ) && self.authorization.is_none()
+        {
             return Err(DiscoveryError::Invalid("Invalid EXTSTREAM_GITHUB_TOKEN"));
         }
         self.charge()?;
@@ -791,7 +797,11 @@ impl Checker {
     }
 
     fn download_asset(&mut self, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
-        if self.auth_mode == AuthMode::EnvironmentToken && self.authorization.is_none() {
+        if matches!(
+            self.auth_mode,
+            AuthMode::EnvironmentToken | AuthMode::InvalidEnvironmentToken
+        ) && self.authorization.is_none()
+        {
             return Err(DiscoveryError::Invalid("Invalid EXTSTREAM_GITHUB_TOKEN"));
         }
         // The initial asset request is an API REST dispatch, even when GitHub
@@ -886,18 +896,19 @@ fn configured_authorization(url: &str) -> Result<Option<HeaderValue>, DiscoveryE
 fn resolve_authorization() -> (Option<HeaderValue>, AuthMode) {
     match std::env::var("EXTSTREAM_GITHUB_TOKEN") {
         Ok(value) => {
-            return (
-                api_authorization(API, Some(&value)).ok().flatten(),
-                AuthMode::EnvironmentToken,
-            );
+            return match api_authorization(API, Some(&value)) {
+                Ok(Some(token)) => (Some(token), AuthMode::EnvironmentToken),
+                _ => (None, AuthMode::InvalidEnvironmentToken),
+            };
         }
-        Err(std::env::VarError::NotUnicode(_)) => return (None, AuthMode::Anonymous),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return (None, AuthMode::InvalidEnvironmentToken);
+        }
         Err(std::env::VarError::NotPresent) => {}
     }
     if std::env::var_os("EXTSTREAM_GITHUB_CLI").is_some_and(|value| value == "0") {
         return (None, AuthMode::Anonymous);
     }
-    use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = match Command::new("gh")
         .args(["auth", "token", "--hostname", "github.com", "--no-refresh"])
@@ -916,30 +927,74 @@ fn resolve_authorization() -> (Option<HeaderValue>, AuthMode) {
         Err(_) => return (None, AuthMode::Anonymous),
     };
     let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return (None, AuthMode::Anonymous);
     };
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::with_capacity(4097);
-        let _ = stdout.by_ref().take(4097).read_to_end(&mut bytes);
-        bytes
-    });
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    if nix::fcntl::fcntl(
+        &stdout,
+        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+    )
+    .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (None, AuthMode::Anonymous);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut bytes = Vec::with_capacity(4097);
+    let mut eof = false;
+    let mut oversized = false;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20))
+        let now = std::time::Instant::now();
+        if now >= deadline || oversized {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        let mut pollfd = [nix::poll::PollFd::new(
+            stdout.as_fd(),
+            nix::poll::PollFlags::POLLIN | nix::poll::PollFlags::POLLHUP,
+        )];
+        let ms = (deadline - now).as_millis().clamp(1, 100) as u16;
+        let _ = nix::poll::poll(&mut pollfd, ms);
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(count) => {
+                    let remaining = 4097usize.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+                    if bytes.len() > 4096 || count > remaining {
+                        oversized = true;
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    oversized = true;
+                    break;
+                }
             }
-            _ => {
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if eof => break Some(status),
+            Ok(Some(status)) => {
+                // Once the child exits, never wait for a descendant that inherited stdout.
+                break Some(status);
+            }
+            Ok(None) => {}
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
             }
         }
-    };
-    let bytes = match reader.join() {
-        Ok(bytes) => bytes,
-        Err(_) => return (None, AuthMode::Anonymous),
     };
     let Some(_status) = status.filter(|status| status.success()) else {
         return (None, AuthMode::Anonymous);
