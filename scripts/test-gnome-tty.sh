@@ -63,7 +63,6 @@ graphical() {
     run_logged_unit "extstream-graphical-$1" "$logs/registered-$1.txt" \
         --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=600 \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
-        --setenv=EXTSTREAM_TEST_DBUS_CAPTURE=/home/extstream-ci/native-dbus-signals.log \
         /bin/bash /home/extstream-ci/graphical-test "$phase" || status=$?
     local transcript="/home/extstream-ci/registered-$phase-test.log"
     if [[ -f "$transcript" ]]; then

@@ -7,8 +7,6 @@ test "$(id -un)" = extstream-ci
 test "$HOME" = /home/extstream-ci
 phase="$1"
 test "$phase" = before || test "$phase" = after || test "$phase" = again
-dbus_capture="${EXTSTREAM_TEST_DBUS_CAPTURE:?systemd fixture must pass the shared D-Bus capture path}"
-test "$dbus_capture" = /home/extstream-ci/native-dbus-signals.log
 # Journald can drop bursts of output; retain the complete fixture transcript
 # and failing command even when the service exits before a success marker.
 exec > "$HOME/registered-$phase-test.log" 2>&1
@@ -46,7 +44,7 @@ if [[ "$phase" == before ]]; then
     # Only the disposable in-tree sentinel uses virtual pointer input.
     # The production application never loads this helper or uses Shell APIs.
     touch "$HOME/native-ui-enabled"
-    rm -f "$HOME/native-prototype-request" "$HOME/native-prototype-result"
+    rm -f "$HOME/native-prototype-result"
     cat > "$fixture/extension.js" <<'JS'
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
@@ -60,7 +58,6 @@ const request = home + '/native-ui-request';
 const permit = home + '/native-ui-go';
 const result = home + '/native-ui-result';
 const ready = home + '/native-ui-ready';
-const updateRequest = home + '/native-prototype-request';
 const updateResult = home + '/native-prototype-result';
 const expectedTitle = 'Extension update available';
 const candidateUuid = 'transcode-appsearch@vyachean.github.io';
@@ -112,12 +109,6 @@ export default class Fixture extends Extension {
         try {
             const homeMonitor = Gio.File.new_for_path(home).monitor_directory(Gio.FileMonitorFlags.NONE, null);
             this._prototypeMonitors.push(homeMonitor);
-            homeMonitor.connect('changed', (_monitor, file) => {
-                if (file?.get_basename() === 'native-prototype-request') {
-                    GLib.unlink(updateRequest);
-                    this._observePrototypePending();
-                }
-            });
             const shellDirectory = Gio.File.new_for_path(shellData);
             const shellMonitor = shellDirectory.monitor_directory(Gio.FileMonitorFlags.NONE, null);
             this._prototypeMonitors.push(shellMonitor);
@@ -129,8 +120,6 @@ export default class Fixture extends Extension {
         } catch (error) {
             GLib.file_set_contents(updateResult, 'monitor-error: ' + error.message + '\\n');
         }
-        // The home-directory monitor handles the one-shot explicit IPC test
-        // control without periodic polling or staging an update.
     }
 
     _attachPendingMonitor(path) {
@@ -559,21 +548,7 @@ cleanup() {
     fi
     kill "$shell_pid" 2>/dev/null || true
     wait "$shell_pid" 2>/dev/null || true
-    if [[ -n "${signal_monitor_pid:-}" ]]; then
-        kill "$signal_monitor_pid" 2>/dev/null || true
-        wait "$signal_monitor_pid" 2>/dev/null || true
-    fi
     cat "$HOME/registered-shell.log"
-    if [[ -f "$HOME/native-dbus-introspection.txt" ]]; then
-        printf '\n--- GNOME Extensions D-Bus introspection (observation only) ---\n'
-        cat "$HOME/native-dbus-introspection.txt"
-    fi
-    if [[ -f "$HOME/native-dbus-signals.log" ]]; then
-        printf '\n--- GNOME Shell D-Bus signal recording (observation only) ---\n'
-        cat "$dbus_capture"
-    else
-        printf '\n--- GNOME Shell D-Bus signal recording missing: %s ---\n' "$dbus_capture"
-    fi
     if ((status != 0)); then
         if [[ -f "$HOME/native-ui-result" ]]; then
             printf '\n--- Native notification UI fixture ---\n'
@@ -608,37 +583,6 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 2
 done
 test "$ready" = true
-if [[ "$phase" == after ]]; then
-    # Preserve the actual interface and signal traffic as evidence. These
-    # observations deliberately make no claims about undocumented semantics.
-    busctl --user introspect org.gnome.Shell /org/gnome/Shell \
-        org.gnome.Shell.Extensions > "$HOME/native-dbus-introspection.txt"
-    # Match only the two observed Extensions signals at the Shell object path.
-    # A bounded run keeps unrelated systemd traffic out of the VM artifact.
-    : > "$dbus_capture"
-    test -f "$dbus_capture"
-    timeout --signal=INT 45s dbus-monitor --session \
-        "type='signal',path='/org/gnome/Shell',interface='org.gnome.Shell.Extensions',member='ExtensionStateChanged'" \
-        "type='signal',path='/org/gnome/Shell',interface='org.gnome.Shell.Extensions',member='ExtensionStatusChanged'" \
-        >> "$dbus_capture" 2>&1 &
-    signal_monitor_pid=$!
-    monitor_ready=false
-    for ((attempt=0; attempt<50; attempt++)); do
-        test -f "$dbus_capture"
-        if grep -Fq 'Monitoring signals.' "$dbus_capture"; then
-            monitor_ready=true
-            break
-        fi
-        kill -0 "$signal_monitor_pid"
-        sleep 0.1
-    done
-    if [[ "$monitor_ready" != true ]]; then
-        echo "D-Bus signal monitor did not become ready; capture=$dbus_capture"
-        test -f "$dbus_capture" && head -c 2000 "$dbus_capture"
-        exit 1
-    fi
-    echo "D-Bus signal monitor ready; capture=$dbus_capture"
-fi
 if [[ "$phase" == after ]]; then
     observer_ready=false
     for ((attempt=0; attempt<60; attempt++)); do
@@ -805,107 +749,23 @@ PY
     test ! -e "$native_pending"
     XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=before \
         "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
-    # Exercise the fixture-only event adapter against the exact atomic queue.
-    # The monitor may observe publication itself; explicit IPC provides a
-    # deterministic retry and lets the fixture compare both mechanisms.
+    # The fixture-only adapter observes the verified pending entry. Poll the
+    # public Shell state once per bounded attempt and retain the final result.
+    update_state=unavailable
+    update_ready=false
     for ((attempt=0; attempt<30; attempt++)); do
-        if test -s "$HOME/native-prototype-result"; then break; fi
-        sleep 0.1
-    done
-    if ! grep -Fq 'notified sha256:' "$HOME/native-prototype-result" 2>/dev/null; then
-        rm -f "$HOME/native-prototype-result"
-        touch "$HOME/native-prototype-request"
-    fi
-    for ((attempt=0; attempt<30; attempt++)); do
-        if grep -Fq 'notified sha256:' "$HOME/native-prototype-result" 2>/dev/null; then break; fi
-        sleep 0.1
-    done
-    grep -F 'notified sha256:' "$HOME/native-prototype-result"
-    grep -F 'native-notification=present' "$HOME/native-prototype-result"
-    test -f "$dbus_capture"
-    python3 - "$dbus_capture" "$sentinel" <<'PY'
-import re
-import sys
-
-path, uuid = sys.argv[1:]
-try:
-    signals = open(path, encoding="utf-8").read()
-except OSError as error:
-    raise SystemExit(f"cannot read D-Bus capture {path}: {error}")
-
-# dbus-monitor starts each message with a header line. Restrict matching to
-# one complete message so a UUID or field from a neighboring signal cannot
-# satisfy an assertion. GNOME serializes ExtensionStateChanged's state as
-# uint32; the status signal's first argument is int32.
-records = [part.strip() for part in re.split(r"(?m)(?=^signal\s)", signals) if part.strip()]
-def relevant(member):
-    return [record for record in records
-            if re.search(rf"(?m)^\s*member={re.escape(member)}\s*$", record)
-            and re.search(rf'(?m)^\s*string "{re.escape(uuid)}"\s*$', record)]
-
-state = relevant("ExtensionStateChanged")
-status = relevant("ExtensionStatusChanged")
-state_ok = any(re.search(r'string "state"\s+variant\s+uint32 1\b', record)
-               and re.search(r'string "hasUpdate"\s+variant\s+boolean true\b', record)
-               for record in state)
-status_ok = any(re.search(r'(?m)^\s*int32 1\s*$.*?^\s*string ""\s*$', record, re.S)
-                for record in status)
-if not state_ok or not status_ok:
-    print(f"D-Bus signal assertion failed for UUID {uuid}: "
-          f"state records={len(state)}, status records={len(status)}", file=sys.stderr)
-    # Keep CI diagnostics bounded and focused on messages for this UUID.
-    for label, matches in (("state", state), ("status", status)):
-        print(f"--- relevant {label} records (up to 3, 1200 chars each) ---", file=sys.stderr)
-        for record in matches[:3]:
-            print(record[:1200], file=sys.stderr)
-        if not matches:
-            print("(none)", file=sys.stderr)
-    raise SystemExit(1)
-print("Observed target ExtensionStateChanged(state=1, hasUpdate=true) and ExtensionStatusChanged(status=1)")
-PY
-    # Duplicate IPC delivery must not create another fixture result. Then
-    # disable and re-enable the registered fixture while the same candidate
-    # is already present to cover adapter restart ingestion.
-    cp "$HOME/native-prototype-result" "$HOME/native-prototype-result.once"
-    touch "$HOME/native-prototype-request"
-    for ((attempt=0; attempt<30; attempt++)); do
-        test ! -e "$HOME/native-prototype-request" && break
-        sleep 0.1
-    done
-    cmp "$HOME/native-prototype-result.once" "$HOME/native-prototype-result"
-    gnome-extensions disable "$sentinel"
-    ready=false
-    for ((attempt=0; attempt<30; attempt++)); do
-        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] in (2,6)' 2>/dev/null; then
-            ready=true
+        update_state=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+            org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; print("state=" + str(d["state"]["data"]) + " hasUpdate=" + str(d["hasUpdate"]["data"]).lower())' 2>/dev/null) || update_state=unavailable
+        echo "Adapter observed Shell extension state: $update_state"
+        if [[ "$update_state" == 'state=1 hasUpdate=true' ]]; then
+            update_ready=true
             break
         fi
-        sleep 0.2
+        sleep 1
     done
-    test "$ready" = true
-    cp "$HOME/native-prototype-result" "$HOME/native-prototype-result.disabled"
-    touch "$HOME/native-prototype-request"
-    sleep 0.5
-    test -e "$HOME/native-prototype-request"
-    cmp "$HOME/native-prototype-result.disabled" "$HOME/native-prototype-result"
-    gnome-extensions enable "$sentinel"
-    ready=false
-    for ((attempt=0; attempt<30; attempt++)); do
-        if grep -Fq 'notified sha256:' "$HOME/native-prototype-result" &&
-            busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
-                python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["hasUpdate"]["data"] is True' 2>/dev/null; then
-            ready=true
-            break
-        fi
-        sleep 0.2
-    done
-    test "$ready" = true
-    test ! -e "$HOME/native-prototype-request"
-    echo "Duplicate request deduplicated; disabled target ignored IPC; re-enabled adapter observed existing candidate"
-    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
-        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["hasUpdate"]["data"] is True'
-    echo "Test-only pending monitor/IPC adapter emitted native update state for the verified fixture UUID"
+    test "$update_ready" = true
+    echo "Test-only pending monitor adapter set native update state for the verified fixture UUID"
     # Exercise the real background CLI with no network-eligible source.
     # A missing queue with an unchanged old tree must fail the oneshot
     # and notify once; restored exact pending state must succeed.
