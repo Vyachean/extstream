@@ -1,6 +1,8 @@
 # ProPR task setter workflow
 
-This document guides the repository's manager-architect when setting and reviewing work through ProPR. The manager-architect owns task setting and semantic acceptance. ProPR executors (GPT/Codex) implement the accepted contract. GitHub Actions verifies exact revisions. Vyachean owns releases. Executor requirements and repository-wide merge gates remain in [AGENTS.md](../AGENTS.md).
+This document guides the repository's manager-architect when setting and reviewing work through ProPR. The manager-architect owns task setting and semantic acceptance. ProPR executors (GPT/Codex) implement the accepted contract. GitHub Actions verifies exact revisions. Executor requirements and repository-wide merge gates remain in [AGENTS.md](../AGENTS.md).
+
+By owner decision on 2026-12-20, the manager-architect may start a stable release of verified changes already on `main` only after full CI is green on that exact `main` revision, using the documented **Release** workflow (`release-plan.yml`, `publish=true`) and following [docs/releasing.md](releasing.md). This authority also permits merging only the release-generated version-only and formula-only PRs after the exact-head gates required there pass. Do not make hand-made tags, move or overwrite tags or assets, change repository settings or protections, bypass required checks, or retry blindly; follow “Recover an interrupted release” for recovery. Owner-authored PRs remain outside this authority and are not merged by the manager.
 
 ## 1. Start from the observable goal
 
@@ -40,8 +42,8 @@ Classify each finding as an implementation defect, missing test, documentation d
 
 ## 7. Merge and establish completion
 
-Squash-merge only after semantic acceptance and all required checks are green on the exact final head, with the branch up to date against `main`. Immediately before merging, recheck the live head SHA and checks, and merge the reviewed SHA. Do not enable auto-merge. Do not merge release/version PRs or owner-authored PRs. A merge is not completion while any acceptance criterion remains unverified. The manager does not create releases or tags, bump versions, or change repository settings.
+Squash-merge only after semantic acceptance and all required checks are green on the exact final head, with the branch up to date against `main`. Immediately before merging, recheck the live head SHA and checks, and merge the reviewed SHA. Do not enable auto-merge. Do not merge owner-authored PRs. A merge is not completion while any acceptance criterion remains unverified. The manager may merge release-generated version-only and formula-only PRs only under the authority and gates in the release decision above.
 
 ## 8. Report briefly
 
-Report merged work with its head SHA, work sent back with findings, and newly dispatched work. List owner-only items separately: release decisions, real GNOME-session verification, and blockers with the condition needed to resume. Keep the report tied to observed evidence and unresolved acceptance criteria.
+Report merged work with its head SHA, work sent back with findings, and newly dispatched work. List owner-only items separately: real GNOME-session verification and blockers with the condition needed to resume. Keep the report tied to observed evidence and unresolved acceptance criteria.
