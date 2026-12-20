@@ -31,7 +31,7 @@ extstream install https://github.com/Vyachean/gnome-extension-transcode-searchap
 
 Review the verified release, choose notifications (recommended) or explicitly authorize automatic delivery, and choose whether to enable periodic checks. For an already registered UUID with existing unmanaged files, Extstream offers local keep/adopt before GitHub release discovery; catalog and host checks still apply. Adoption records only a local fingerprint, leaves release provenance unverified, and does not enable automatic delivery or scheduling. Choose replacement to verify the accepted release and continue to an informed confirmation if replacement is eligible. Existing managed sources are checked before downloading another archive. Enter declines a confirmation. After installation, log out and back in normally if needed, then enable the extension through GNOME's normal extension tools. Extstream never activates extensions or changes their settings.
 
-**Version note:** this documentation describes Extstream 1.2.0. Consult the Releases page for publication status; a source version alone does not establish availability.
+**Version note:** this documentation describes Extstream 1.3.0. Consult the Releases page for publication status; a source version alone does not establish availability.
 
 Downloadable assets and newer versions are listed on the [Releases page](https://github.com/Vyachean/extstream/releases).
 
@@ -46,7 +46,7 @@ Downloadable assets and newer versions are listed on the [Releases page](https:/
 | `extstream doctor [UUID]` | Inspect local state and GNOME conflicts |
 | `extstream remove UUID` | Stop tracking; keep extension files |
 
-A queued update is not yet installed. GNOME applies queued packages at a later supported Shell startup, usually after logout/login, without a new rollback backup. Manual updates remain available when scheduling is disabled. If setup fails after installation, resolve the reported problem and use `extstream resume`; do not reinstall unnecessarily. If a GitHub quota error occurs, follow the reported retry guidance rather than repeatedly retrying. Public repositories do not require an account or token; anonymous quota is shared by IP and can be exhausted.
+A queued update is not yet installed. GNOME applies queued packages at a later supported Shell startup, usually after logout/login, without a new rollback backup. Manual updates remain available when scheduling is disabled. If setup fails after installation, resolve the reported problem and use `extstream resume`; do not reinstall unnecessarily. If anonymous GitHub primary quota is exhausted, optional recovery is to install GitHub CLI, run `gh auth login --hostname github.com`, then retry the same safe operation. Extstream can reuse an existing GitHub CLI login; it never prompts or logs in itself. Authenticated quota may also be exhausted, and secondary throttling still requires waiting. Public repositories continue to work anonymously; that quota is shared by IP.
 
 Extstream requires a compatible publisher-provided release ZIP and published SHA-256. It does not install source archives or take over extensions in the official GNOME catalog. Integrity verification does not establish publisher authenticity or code safety. Exceptional re-trust and offline recovery are described in the user guide.
 
@@ -60,7 +60,7 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This proc
     if [ "$(id -u)" -eq 0 ]; then echo 'Do not install Extstream as root' >&2; exit 1; fi
     operation=install # change to upgrade only for an existing manual installation
     recovery_confirmed=no # set yes after completing the upgrade preparation steps below
-    version=1.2.0
+    version=1.3.0
     case "$(uname -m)" in
         x86_64) arch=x86_64 ;;
         aarch64) arch=aarch64 ;;

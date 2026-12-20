@@ -28,6 +28,9 @@ pub enum DiscoveryError {
     RateLimited {
         retry_at: Option<u64>,
     },
+    SecondaryThrottle {
+        retry_at: Option<u64>,
+    },
     InsufficientQuota {
         remaining: u32,
         required: u32,
@@ -59,7 +62,7 @@ impl fmt::Display for DiscoveryError {
                 "No accessible stable release found (GitHub latest-release endpoint returned 404)",
             ),
             Self::RateLimited { retry_at } => {
-                f.write_str("GitHub API rate limit reached")?;
+                f.write_str("GitHub API primary quota exhausted. Anonymous quota is shared by IP address. If this process is anonymous, optional recovery is to install GitHub CLI, run `gh auth login --hostname github.com`, then retry this safe operation. If already authenticated, wait for the reported reset. Login does not resolve secondary throttling.")?;
                 write_retry(f, *retry_at)
             }
             Self::InsufficientQuota {
@@ -69,8 +72,12 @@ impl fmt::Display for DiscoveryError {
             } => {
                 write!(
                     f,
-                    "Insufficient GitHub API quota: {remaining} remaining, {required} required (including any reserve)"
+                    "Insufficient GitHub API quota: {remaining} remaining, {required} required (including any reserve). Anonymous quota is shared by IP address; if anonymous, optional recovery is `gh auth login --hostname github.com`, then retry this operation. If already authenticated, wait for the reported reset. Login does not resolve secondary throttling"
                 )?;
+                write_retry(f, *retry_at)
+            }
+            Self::SecondaryThrottle { retry_at } => {
+                f.write_str("GitHub secondary throttling detected. Wait before retrying; authentication does not bypass secondary limits")?;
                 write_retry(f, *retry_at)
             }
             Self::BudgetExhausted => {
@@ -80,7 +87,7 @@ impl fmt::Display for DiscoveryError {
                 f.write_str("GitHub rejected authentication; check the optional token")
             }
             Self::Http(403) => {
-                f.write_str("GitHub request forbidden (possibly a secondary rate limit)")
+                f.write_str("GitHub request forbidden (possibly a secondary rate limit). Authentication does not necessarily resolve secondary throttling; wait before retrying")
             }
             Self::Http(300..=399) => {
                 f.write_str("GitHub redirected the request; check the source URL")
@@ -97,7 +104,9 @@ impl DiscoveryError {
     /// Validated remote deadline, if supplied by quota accounting.
     pub fn retry_deadline(&self) -> Option<u64> {
         match self {
-            Self::RateLimited { retry_at } | Self::InsufficientQuota { retry_at, .. } => *retry_at,
+            Self::RateLimited { retry_at }
+            | Self::SecondaryThrottle { retry_at }
+            | Self::InsufficientQuota { retry_at, .. } => *retry_at,
             _ => None,
         }
     }
@@ -109,6 +118,7 @@ impl DiscoveryError {
             self,
             Self::Network(_)
                 | Self::RateLimited { .. }
+                | Self::SecondaryThrottle { .. }
                 | Self::InsufficientQuota { .. }
                 | Self::BudgetExhausted
                 | Self::Http(403 | 408 | 429 | 500..=599)
@@ -120,6 +130,7 @@ impl DiscoveryError {
         matches!(
             self,
             Self::RateLimited { .. }
+                | Self::SecondaryThrottle { .. }
                 | Self::InsufficientQuota { .. }
                 | Self::BudgetExhausted
                 | Self::Http(401 | 403 | 500..=599)
@@ -458,6 +469,27 @@ pub struct Checker {
     budget: u32,
     quota: Quota,
     reserve: u32,
+    authorization: Option<HeaderValue>,
+    auth_mode: AuthMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    Anonymous,
+    EnvironmentToken,
+    InvalidEnvironmentToken,
+    GitHubCli,
+}
+
+impl fmt::Display for AuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Anonymous => "anonymous",
+            Self::EnvironmentToken => "environment token",
+            Self::InvalidEnvironmentToken => "invalid environment token",
+            Self::GitHubCli => "GitHub CLI",
+        })
+    }
 }
 
 /// In-memory observations for one credential and operation. Never persist
@@ -537,12 +569,21 @@ impl Quota {
 
 impl Checker {
     pub fn new() -> Self {
+        static AUTHORIZATION: std::sync::OnceLock<(Option<HeaderValue>, AuthMode)> =
+            std::sync::OnceLock::new();
+        let (authorization, auth_mode) = AUTHORIZATION.get_or_init(resolve_authorization).clone();
         Self {
             agent: crate::https_agent(),
             budget: CHECK_REQUEST_BUDGET,
             quota: Quota::default(),
             reserve: 0,
+            authorization,
+            auth_mode,
         }
+    }
+
+    pub fn auth_mode(&self) -> AuthMode {
+        self.auth_mode
     }
 
     /// Bound a manual batch by the maximum successful per-source cost
@@ -621,8 +662,20 @@ impl Checker {
     }
 
     fn get(&mut self, url: &str) -> Result<Vec<u8>, DiscoveryError> {
+        if matches!(
+            self.auth_mode,
+            AuthMode::EnvironmentToken | AuthMode::InvalidEnvironmentToken
+        ) && self.authorization.is_none()
+        {
+            return Err(DiscoveryError::Invalid("Invalid EXTSTREAM_GITHUB_TOKEN"));
+        }
         self.charge()?;
-        get_with_quota(&self.agent, url, Some(&mut self.quota))
+        get_with_authorization(
+            &self.agent,
+            url,
+            Some(&mut self.quota),
+            self.authorization.as_ref(),
+        )
     }
 }
 
@@ -755,10 +808,23 @@ impl Checker {
     }
 
     fn download_asset(&mut self, url: &str, size: u64) -> Result<Vec<u8>, DiscoveryError> {
+        if matches!(
+            self.auth_mode,
+            AuthMode::EnvironmentToken | AuthMode::InvalidEnvironmentToken
+        ) && self.authorization.is_none()
+        {
+            return Err(DiscoveryError::Invalid("Invalid EXTSTREAM_GITHUB_TOKEN"));
+        }
         // The initial asset request is an API REST dispatch, even when GitHub
         // redirects the body to its separately metered CDN.
         self.charge()?;
-        download_with_quota(&self.agent, url, size, Some(&mut self.quota))
+        download_with_authorization(
+            &self.agent,
+            url,
+            size,
+            Some(&mut self.quota),
+            self.authorization.clone(),
+        )
     }
 }
 
@@ -826,6 +892,7 @@ fn api_authorization(
     Ok(Some(value))
 }
 
+#[cfg(test)]
 fn configured_authorization(url: &str) -> Result<Option<HeaderValue>, DiscoveryError> {
     let token = match std::env::var("EXTSTREAM_GITHUB_TOKEN") {
         Ok(token) => Some(token),
@@ -837,10 +904,147 @@ fn configured_authorization(url: &str) -> Result<Option<HeaderValue>, DiscoveryE
     api_authorization(url, token.as_deref())
 }
 
-fn get_with_quota(
+fn resolve_authorization() -> (Option<HeaderValue>, AuthMode) {
+    let explicit = match std::env::var("EXTSTREAM_GITHUB_TOKEN") {
+        Ok(value) => Some(Ok(value)),
+        Err(std::env::VarError::NotUnicode(_)) => Some(Err(())),
+        Err(std::env::VarError::NotPresent) => None,
+    };
+    resolve_authorization_with(
+        explicit,
+        std::env::var_os("EXTSTREAM_GITHUB_CLI").is_some_and(|value| value == "0"),
+        std::ffi::OsStr::new("gh"),
+        std::time::Duration::from_secs(5),
+    )
+}
+
+fn resolve_authorization_with(
+    explicit: Option<Result<String, ()>>,
+    cli_disabled: bool,
+    gh_path: &std::ffi::OsStr,
+    timeout: std::time::Duration,
+) -> (Option<HeaderValue>, AuthMode) {
+    if let Some(explicit) = explicit {
+        return match explicit.and_then(|value| api_authorization(API, Some(&value)).map_err(|_| ()))
+        {
+            Ok(Some(token)) => (Some(token), AuthMode::EnvironmentToken),
+            _ => (None, AuthMode::InvalidEnvironmentToken),
+        };
+    }
+    if cli_disabled {
+        return (None, AuthMode::Anonymous);
+    }
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new(gh_path)
+        .args(["auth", "token", "--hostname", "github.com", "--no-refresh"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN")
+        .env_remove("GH_HOST")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return (None, AuthMode::Anonymous),
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (None, AuthMode::Anonymous);
+    };
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    if nix::fcntl::fcntl(
+        &stdout,
+        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+    )
+    .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (None, AuthMode::Anonymous);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut bytes = Vec::with_capacity(4097);
+    let mut eof = false;
+    let mut oversized = false;
+    let status = loop {
+        let now = std::time::Instant::now();
+        if now >= deadline || oversized {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        let mut pollfd = [nix::poll::PollFd::new(
+            stdout.as_fd(),
+            nix::poll::PollFlags::POLLIN | nix::poll::PollFlags::POLLHUP,
+        )];
+        let ms = (deadline - now).as_millis().clamp(1, 100) as u16;
+        let _ = nix::poll::poll(&mut pollfd, ms);
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(count) => {
+                    let remaining = 4097usize.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+                    if bytes.len() > 4096 || count > remaining {
+                        oversized = true;
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    oversized = true;
+                    break;
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if eof => break Some(status),
+            Ok(Some(status)) => {
+                // Once the child exits, never wait for a descendant that inherited stdout.
+                break Some(status);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(_status) = status.filter(|status| status.success()) else {
+        return (None, AuthMode::Anonymous);
+    };
+    if bytes.len() > 4096 {
+        return (None, AuthMode::Anonymous);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return (None, AuthMode::Anonymous);
+    };
+    let token = text.trim();
+    if token.is_empty() || token.lines().count() != 1 {
+        return (None, AuthMode::Anonymous);
+    }
+    match api_authorization(API, Some(token)).ok().flatten() {
+        Some(token) => (Some(token), AuthMode::GitHubCli),
+        None => (None, AuthMode::Anonymous),
+    }
+}
+
+fn get_with_authorization(
     agent: &ureq::Agent,
     url: &str,
     quota: Option<&mut Quota>,
+    authorization: Option<&HeaderValue>,
 ) -> Result<Vec<u8>, DiscoveryError> {
     let mut request = agent
         .get(url)
@@ -850,8 +1054,10 @@ fn get_with_quota(
             "User-Agent",
             concat!("extstream/", env!("CARGO_PKG_VERSION")),
         );
-    if let Some(authorization) = configured_authorization(url)? {
-        request = request.header("Authorization", authorization);
+    if let Some(authorization) = authorization
+        && api_authorization(url, Some("safe-check"))?.is_some()
+    {
+        request = request.header("Authorization", authorization.clone());
     }
     let mut response = request
         .call()
@@ -929,8 +1135,11 @@ fn api_error(
         } else {
             None
         };
-        DiscoveryError::RateLimited {
-            retry_at: reset.max(retry_after(headers, now)),
+        let retry_at = reset.max(retry_after(headers, now));
+        if exhausted || code == 429 {
+            DiscoveryError::RateLimited { retry_at }
+        } else {
+            DiscoveryError::SecondaryThrottle { retry_at }
         }
     } else {
         DiscoveryError::Http(code)
@@ -1170,6 +1379,7 @@ fn download(agent: &ureq::Agent, url: &str, size: u64) -> Result<Vec<u8>, Discov
     download_with_quota(agent, url, size, None)
 }
 
+#[cfg(test)]
 fn download_with_quota(
     agent: &ureq::Agent,
     url: &str,
@@ -1198,7 +1408,9 @@ fn download_with_authorization(
             "User-Agent",
             concat!("extstream/", env!("CARGO_PKG_VERSION")),
         );
-    if let Some(authorization) = authorization {
+    if let Some(authorization) = authorization
+        && api_authorization(url, Some("safe-check"))?.is_some()
+    {
         request = request.header("Authorization", authorization);
     }
     let mut response = request
@@ -1246,6 +1458,134 @@ fn download_with_authorization(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    fn fake_gh(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "extstream-fake-gh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("gh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_resolution_is_bounded_and_fails_closed() {
+        let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
+        assert_eq!(mode, AuthMode::GitHubCli);
+        assert_eq!(auth.unwrap(), "Bearer gh_fixture_token");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, path) = fake_gh("(sleep 0.3) & printf 'gh_fixture_token\\n'");
+        let start = std::time::Instant::now();
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_millis(300));
+        assert_eq!(mode, AuthMode::GitHubCli);
+        assert!(auth.is_some());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, path) = fake_gh("sleep 1");
+        let start = std::time::Instant::now();
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_millis(150));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_missing_executable_and_malformed_output_are_anonymous() {
+        let missing =
+            std::env::temp_dir().join(format!("extstream-missing-gh-{}", std::process::id()));
+        let (auth, mode) =
+            resolve_authorization_with(None, false, missing.as_os_str(), Duration::from_secs(1));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+
+        for body in ["exit 1", "printf 'two\\nlines\\n'", "printf 'bad token\\n'"] {
+            let (dir, path) = fake_gh(body);
+            let (auth, mode) =
+                resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
+            assert!(auth.is_none(), "unexpected token from {body}");
+            assert_eq!(mode, AuthMode::Anonymous);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_auth_lookup_is_noninteractive_and_falls_back_anonymously() {
+        use std::os::unix::fs::PermissionsExt;
+        let missing =
+            std::env::temp_dir().join(format!("extstream-no-gh-on-path-{}", std::process::id()));
+        let (auth, mode) =
+            resolve_authorization_with(None, false, missing.as_os_str(), Duration::from_secs(1));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "extstream-noninteractive-gh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("gh");
+        let calls = dir.join("calls");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*|$GH_PROMPT_DISABLED\" >> '{}'\n\nif read input; then exit 9; fi\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "auth token --hostname github.com --no-refresh|1\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_token_takes_precedence_over_gh_and_invalid_token_fails_closed() {
+        let missing =
+            std::env::temp_dir().join(format!("extstream-missing-gh-{}", std::process::id()));
+        let (auth, mode) = resolve_authorization_with(
+            Some(Ok("explicit_fixture_token".into())),
+            false,
+            missing.as_os_str(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(auth.unwrap(), "Bearer explicit_fixture_token");
+        assert_eq!(mode, AuthMode::EnvironmentToken);
+        let (auth, mode) = resolve_authorization_with(
+            Some(Err(())),
+            false,
+            missing.as_os_str(),
+            Duration::from_secs(1),
+        );
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::InvalidEnvironmentToken);
+    }
 
     // Intercept at the same middleware boundary as live_request_cost.
     // No production URL overrides or real requests; credentials are synthetic.
@@ -2307,8 +2647,29 @@ mod tests {
         headers.insert("retry-after", "60".parse().unwrap());
         assert!(matches!(
             api_error(403, &headers, None, 2000),
-            DiscoveryError::RateLimited { retry_at: Some(_) }
+            DiscoveryError::SecondaryThrottle { retry_at: Some(_) }
         ));
+    }
+
+    #[test]
+    fn quota_recovery_text_distinguishes_primary_from_secondary_and_local_budget() {
+        let primary = DiscoveryError::RateLimited {
+            retry_at: Some(2_000),
+        }
+        .to_string();
+        assert!(primary.contains("shared by IP address"));
+        assert!(primary.contains("gh auth login --hostname github.com"));
+        assert!(primary.contains("does not resolve secondary throttling"));
+        assert!(
+            DiscoveryError::Http(403)
+                .to_string()
+                .contains("secondary rate limit")
+        );
+        assert!(
+            DiscoveryError::BudgetExhausted
+                .to_string()
+                .contains("Local request budget")
+        );
     }
 
     #[test]

@@ -614,6 +614,7 @@ pub(super) fn update_sources_from(
     }
     sources.sort_unstable_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     let mut checker = github::Checker::manual_updates(sources.len());
+    println!("GitHub API authentication: {}.", checker.auth_mode());
     let wait_end = std::time::Instant::now() + super::FOREGROUND_WAIT_BUDGET;
     let outcome = run_update_batch_resumable(
         &sources,
