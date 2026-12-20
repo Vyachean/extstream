@@ -47,6 +47,7 @@ pub(super) fn check_sources(
         return Ok(());
     }
     let mut checker = github::Checker::new();
+    println!("GitHub API authentication: {}.", checker.auth_mode());
     let wait_end = std::time::Instant::now() + super::FOREGROUND_WAIT_BUDGET;
     let mut failures = 0usize;
     let mut checked = 0usize;
@@ -205,6 +206,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         return Ok(());
     }
     let mut checker = github::Checker::background();
+    println!("GitHub API authentication: {}.", checker.auth_mode());
     let mut queued = Vec::new();
     let mut batch = background::check_batch(&due, state.cursor(), |source| {
         let result = checker.check(source)?;

@@ -118,7 +118,7 @@ impl std::fmt::Display for HealthProblem {
         match self {
             Self::Review(status) => write!(f, "{status}"),
             Self::Network => f.write_str("GitHub connection repeatedly failed"),
-            Self::Quota => f.write_str("GitHub quota repeatedly prevented checks"),
+            Self::Quota => f.write_str("GitHub quota repeatedly prevented checks. Anonymous quota is shared by IP; optional recovery: `gh auth login --hostname github.com`, then retry the safe operation. Secondary throttling still requires waiting. Inspect extstream status for the recorded retry guidance."),
             Self::Http(code) => write!(f, "GitHub HTTP {code}"),
             Self::Package => f.write_str("package validation failed"),
             Self::AssetTransport => f.write_str("archive retrieval failed"),
