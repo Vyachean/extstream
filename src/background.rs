@@ -90,6 +90,7 @@ pub enum HealthProblem {
     LegacyQuota,
     AnonymousPrimaryQuota,
     AuthenticatedPrimaryQuota,
+    PrimaryQuotaCredentialUnavailable,
     SecondaryThrottle,
     Http(u16),
     Package,
@@ -126,6 +127,7 @@ impl std::fmt::Display for HealthProblem {
             Self::LegacyQuota => f.write_str("GitHub quota repeatedly prevented checks. Wait for the retry delay, then inspect the current authentication mode and quota guidance."),
             Self::AnonymousPrimaryQuota => f.write_str("Anonymous GitHub primary quota repeatedly prevented checks. This quota is shared by IP; optional recovery is `gh auth login --hostname github.com`, then retry after the current retry delay."),
             Self::AuthenticatedPrimaryQuota => f.write_str("Authenticated GitHub primary quota repeatedly prevented checks. Wait for the reported reset before retrying."),
+            Self::PrimaryQuotaCredentialUnavailable => f.write_str("GitHub primary quota repeatedly prevented checks, but the explicit environment token was invalid. Check EXTSTREAM_GITHUB_TOKEN; Extstream did not use GitHub CLI credentials."),
             Self::SecondaryThrottle => f.write_str("GitHub secondary throttling repeatedly prevented checks. Wait before retrying; changing authentication does not bypass this limit."),
             Self::Http(code) => write!(f, "GitHub HTTP {code}"),
             Self::Package => f.write_str("package validation failed"),
@@ -591,14 +593,14 @@ impl BackgroundState {
                         }
                         DiscoveryError::RateLimited { .. }
                         | DiscoveryError::InsufficientQuota { .. } => Some(match auth_mode {
-                            AuthMode::Anonymous | AuthMode::InvalidEnvironmentToken => {
-                                HealthProblem::AnonymousPrimaryQuota
+                            AuthMode::Anonymous => HealthProblem::AnonymousPrimaryQuota,
+                            AuthMode::InvalidEnvironmentToken => {
+                                HealthProblem::PrimaryQuotaCredentialUnavailable
                             }
                             AuthMode::EnvironmentToken | AuthMode::GitHubCli => {
                                 HealthProblem::AuthenticatedPrimaryQuota
                             }
                         }),
-                        DiscoveryError::Http(403) => Some(HealthProblem::SecondaryThrottle),
                         _ => HealthProblem::from_error(error),
                     };
                     previous

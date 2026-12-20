@@ -796,6 +796,69 @@ fn authenticated_primary_quota_guidance_does_not_suggest_login() {
 }
 
 #[test]
+fn generic_forbidden_is_not_reported_as_secondary_throttle() {
+    use extstream::background::{BackgroundState, HealthProblem, check_batch};
+    use extstream::github::{AuthMode, DiscoveryError};
+    let source = pinned_source();
+    let sources = [source];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| Err(DiscoveryError::Http(403)));
+    state
+        .record_attempts_with_auth(&sources, &batch, 100, None, AuthMode::Anonymous)
+        .unwrap();
+    for time in [22_000, 43_600, 65_200] {
+        state
+            .record_attempts_with_auth(&sources, &batch, time, None, AuthMode::Anonymous)
+            .unwrap();
+    }
+    let warnings = state.health_warnings(&sources, 65_200).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.problem == HealthProblem::Http(403))
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.problem == HealthProblem::SecondaryThrottle)
+    );
+    assert_eq!(state.shared_problem(), Some(HealthProblem::Http(403)));
+}
+
+#[test]
+fn invalid_explicit_token_quota_is_not_described_as_anonymous() {
+    use extstream::background::{BackgroundState, HealthProblem, check_batch};
+    use extstream::github::{AuthMode, DiscoveryError};
+    let source = pinned_source();
+    let sources = [source];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
+    for time in [100, 22_000, 43_600, 65_200] {
+        state
+            .record_attempts_with_auth(
+                &sources,
+                &batch,
+                time,
+                None,
+                AuthMode::InvalidEnvironmentToken,
+            )
+            .unwrap();
+    }
+    let warnings = state.health_warnings(&sources, 65_200).unwrap();
+    assert!(warnings.iter().any(|warning| {
+        warning.problem == HealthProblem::PrimaryQuotaCredentialUnavailable
+            && warning
+                .problem
+                .to_string()
+                .contains("explicit environment token was invalid")
+            && !warning.problem.to_string().contains("anonymous")
+            && !warning.problem.to_string().contains("gh auth login")
+    }));
+}
+
+#[test]
 fn login_does_not_clear_secondary_throttle_backoff() {
     use extstream::background::{BackgroundState, HealthProblem, check_batch};
     use extstream::github::{AuthMode, DiscoveryError};
