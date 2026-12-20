@@ -7,6 +7,8 @@ test "$(id -un)" = extstream-ci
 test "$HOME" = /home/extstream-ci
 phase="$1"
 test "$phase" = before || test "$phase" = after || test "$phase" = again
+dbus_capture="${EXTSTREAM_TEST_DBUS_CAPTURE:?systemd fixture must pass the shared D-Bus capture path}"
+test "$dbus_capture" = /home/extstream-ci/native-dbus-signals.log
 # Journald can drop bursts of output; retain the complete fixture transcript
 # and failing command even when the service exits before a success marker.
 exec > "$HOME/registered-$phase-test.log" 2>&1
@@ -568,7 +570,9 @@ cleanup() {
     fi
     if [[ -f "$HOME/native-dbus-signals.log" ]]; then
         printf '\n--- GNOME Shell D-Bus signal recording (observation only) ---\n'
-        cat "$HOME/native-dbus-signals.log"
+        cat "$dbus_capture"
+    else
+        printf '\n--- GNOME Shell D-Bus signal recording missing: %s ---\n' "$dbus_capture"
     fi
     if ((status != 0)); then
         if [[ -f "$HOME/native-ui-result" ]]; then
@@ -611,15 +615,29 @@ if [[ "$phase" == after ]]; then
         org.gnome.Shell.Extensions > "$HOME/native-dbus-introspection.txt"
     # Match only the two observed Extensions signals at the Shell object path.
     # A bounded run keeps unrelated systemd traffic out of the VM artifact.
+    : > "$dbus_capture"
+    test -f "$dbus_capture"
     timeout --signal=INT 45s dbus-monitor --session \
         "type='signal',path='/org/gnome/Shell',interface='org.gnome.Shell.Extensions',member='ExtensionStateChanged'" \
         "type='signal',path='/org/gnome/Shell',interface='org.gnome.Shell.Extensions',member='ExtensionStatusChanged'" \
-        > "$HOME/native-dbus-signals.log" 2>&1 &
+        >> "$dbus_capture" 2>&1 &
     signal_monitor_pid=$!
-    # Create the capture path synchronously. The monitor may not have been
-    # scheduled yet when the later assertion reads it.
-    touch "$HOME/native-dbus-signals.log"
-    sleep 1
+    monitor_ready=false
+    for ((attempt=0; attempt<50; attempt++)); do
+        test -f "$dbus_capture"
+        if grep -Fq 'Monitoring signals.' "$dbus_capture"; then
+            monitor_ready=true
+            break
+        fi
+        kill -0 "$signal_monitor_pid"
+        sleep 0.1
+    done
+    if [[ "$monitor_ready" != true ]]; then
+        echo "D-Bus signal monitor did not become ready; capture=$dbus_capture"
+        test -f "$dbus_capture" && head -c 2000 "$dbus_capture"
+        exit 1
+    fi
+    echo "D-Bus signal monitor ready; capture=$dbus_capture"
 fi
 if [[ "$phase" == after ]]; then
     observer_ready=false
@@ -804,7 +822,8 @@ PY
     done
     grep -F 'notified sha256:' "$HOME/native-prototype-result"
     grep -F 'native-notification=present' "$HOME/native-prototype-result"
-    python3 - "$HOME/native-dbus-signals.log" "$sentinel" <<'PY'
+    test -f "$dbus_capture"
+    python3 - "$dbus_capture" "$sentinel" <<'PY'
 import re
 import sys
 
