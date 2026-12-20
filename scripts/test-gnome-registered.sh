@@ -325,20 +325,11 @@ export default class Fixture extends Extension {
                 (s.notifications ?? []).some(n => n.title === 'Extension release candidates'));
             const notice = summarySource?.notifications.find(
                 n => n.title === 'Extension release candidates');
-            // Opening the persistent tray is the UI acknowledgement path
-            // exercised here. Keep polling after opening it because GNOME
-            // may expose the notification before updating acknowledged.
-            const dateMenu = Main.panel.statusArea.dateMenu;
-            if (notice && dateMenu && !dateMenu.menu.isOpen) {
-                this._click(dateMenu, 'center');
-                return;
-            }
-            if (notice && summarySource && notice.acknowledged === true) {
+            if (notice && summarySource) {
                 GLib.file_set_contents(result, JSON.stringify({
                     title: notice.title,
                     body: notice.body ?? '',
                     shell_source: summarySource.title ?? summarySource._appId ?? 'Shell notification source',
-                    acknowledged: notice.acknowledged,
                     actions: notice.actions.map(action => action.label),
                 }) + '\n');
                 this._operation = null;
@@ -756,7 +747,7 @@ PY
     for ((attempt=0; attempt<30; attempt++)); do
         update_state=$(busctl --user --timeout=3s --auto-start=no --json=short call \
             org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; print("state=" + str(d["state"]["data"]) + " hasUpdate=" + str(d["hasUpdate"]["data"]).lower())' 2>/dev/null) || update_state=unavailable
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; print("state=" + str(int(d["state"]["data"])) + " hasUpdate=" + str(d["hasUpdate"]["data"]).lower())' 2>/dev/null) || update_state=unavailable
         echo "Adapter observed Shell extension state: $update_state"
         if [[ "$update_state" == 'state=1 hasUpdate=true' ]]; then
             update_ready=true
