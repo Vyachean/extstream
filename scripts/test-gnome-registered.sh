@@ -557,7 +557,19 @@ cleanup() {
     fi
     kill "$shell_pid" 2>/dev/null || true
     wait "$shell_pid" 2>/dev/null || true
+    if [[ -n "${signal_monitor_pid:-}" ]]; then
+        kill "$signal_monitor_pid" 2>/dev/null || true
+        wait "$signal_monitor_pid" 2>/dev/null || true
+    fi
     cat "$HOME/registered-shell.log"
+    if [[ -f "$HOME/native-dbus-introspection.txt" ]]; then
+        printf '\n--- GNOME Extensions D-Bus introspection (observation only) ---\n'
+        cat "$HOME/native-dbus-introspection.txt"
+    fi
+    if [[ -f "$HOME/native-dbus-signals.log" ]]; then
+        printf '\n--- GNOME Shell D-Bus signal recording (observation only) ---\n'
+        cat "$HOME/native-dbus-signals.log"
+    fi
     if ((status != 0)); then
         if [[ -f "$HOME/native-ui-result" ]]; then
             printf '\n--- Native notification UI fixture ---\n'
@@ -592,6 +604,15 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 2
 done
 test "$ready" = true
+if [[ "$phase" == after ]]; then
+    # Preserve the actual interface and signal traffic as evidence. These
+    # observations deliberately make no claims about undocumented semantics.
+    busctl --user introspect org.gnome.Shell /org/gnome/Shell \
+        org.gnome.Shell.Extensions > "$HOME/native-dbus-introspection.txt"
+    busctl --user monitor org.gnome.Shell > "$HOME/native-dbus-signals.log" 2>&1 &
+    signal_monitor_pid=$!
+    sleep 1
+fi
 if [[ "$phase" == after ]]; then
     observer_ready=false
     for ((attempt=0; attempt<60; attempt++)); do
