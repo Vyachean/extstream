@@ -145,6 +145,9 @@ export default class Fixture extends Extension {
                 if (file?.get_basename() === 'extstream-test@example.org')
                     this._observePrototypePending();
             });
+            // The directory can already contain an atomically published
+            // queue entry when Shell starts or the monitor is reattached.
+            this._observePrototypePending();
         } catch (error) {
             GLib.file_set_contents(updateResult, 'monitor-error: ' + error.message + '\\n');
         }
@@ -159,7 +162,11 @@ export default class Fixture extends Extension {
             if (!ok)
                 return;
             const state = JSON.parse(new TextDecoder().decode(stateBytes));
-            const delivery = state.deliveries?.find(item => item.before.uuid === uuid && item.target.uuid === uuid);
+            // Match the fixture UUID on both sides of the actual registry
+            // delivery schema, and accept only a well-formed candidate digest.
+            const delivery = state.deliveries?.find(item =>
+                item.before?.uuid === uuid && item.target?.uuid === uuid &&
+                /^sha256:[0-9a-f]{64}$/.test(item.candidate));
             if (!delivery || !GLib.file_test(pending + '/metadata.json', GLib.FileTest.IS_REGULAR))
                 return;
             const [metaOk, metadataBytes] = GLib.file_get_contents(pending + '/metadata.json');
@@ -167,12 +174,19 @@ export default class Fixture extends Extension {
                 return;
             if (this._prototypeSeen.has(delivery.candidate))
                 return;
-            if (!Main.extensionManager.lookup(uuid))
+            const extension = Main.extensionManager.lookup(uuid);
+            if (!extension)
                 return;
-            this._prototypeSeen.add(delivery.candidate);
             Main.extensionManager.notifyExtensionUpdate(uuid);
+            // A queue event may arrive before GNOME has exposed the update
+            // state. Keep it retryable until the observable state is set.
+            if (!extension.hasUpdate)
+                return;
             const notification = Main.messageTray.getSources().some(source =>
                 source.notifications?.some(item => item.title === 'Extension Updates Available'));
+            if (!notification)
+                return;
+            this._prototypeSeen.add(delivery.candidate);
             GLib.file_set_contents(updateResult, 'notified ' + delivery.candidate +
                 ' native-notification=' + (notification ? 'present' : 'missing') + '\\n');
         } catch (error) {
@@ -320,7 +334,15 @@ export default class Fixture extends Extension {
                 (s.notifications ?? []).some(n => n.title === 'Extension release candidates'));
             const notice = summarySource?.notifications.find(
                 n => n.title === 'Extension release candidates');
-            if (notice && summarySource) {
+            // Opening the persistent tray is the UI acknowledgement path
+            // exercised here. Keep polling after opening it because GNOME
+            // may expose the notification before updating acknowledged.
+            const dateMenu = Main.panel.statusArea.dateMenu;
+            if (notice && dateMenu && !dateMenu.menu.isOpen) {
+                this._click(dateMenu, 'center');
+                return;
+            }
+            if (notice && summarySource && notice.acknowledged === true) {
                 GLib.file_set_contents(result, JSON.stringify({
                     title: notice.title,
                     body: notice.body ?? '',
