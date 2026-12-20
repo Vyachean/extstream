@@ -1056,15 +1056,14 @@ fn render_release_notes(notes: &str, color: bool, width: Option<usize>) -> (Stri
     }
 
     let Some(width) = width.filter(|width| *width >= MIN_MARKDOWN_WIDTH) else {
-        return (
-            plain_release_note_wrap(&sanitized, width.unwrap_or(80)),
-            truncated,
-        );
+        let (rendered, overflow) = plain_release_note_wrap(&sanitized, width.unwrap_or(80));
+        return (rendered, truncated || overflow);
     };
     let content_width =
         width.saturating_sub(unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX));
     if content_width < MIN_MARKDOWN_WIDTH {
-        return (plain_release_note_wrap(&sanitized, width), truncated);
+        let (rendered, overflow) = plain_release_note_wrap(&sanitized, width);
+        return (rendered, truncated || overflow);
     }
     let skin = if color {
         termimad::MadSkin::default()
@@ -1080,72 +1079,110 @@ fn render_release_notes(notes: &str, color: bool, width: Option<usize>) -> (Stri
 
     // A pathological table or formatting pattern can expand substantially.
     // Fall back to the already bounded and sanitized source in that case.
-    (plain_release_note_wrap(&sanitized, width), true)
+    let (rendered, _) = plain_release_note_wrap(&sanitized, width);
+    (rendered, true)
 }
 
-fn plain_release_note_wrap(text: &str, terminal_width: usize) -> String {
+fn plain_release_note_wrap(text: &str, terminal_width: usize) -> (String, bool) {
     let prefix_width = unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX);
     let content_width = terminal_width.saturating_sub(prefix_width).max(1);
     let mut output = String::new();
+    let mut truncated = false;
+    let append = |output: &mut String, value: &str, truncated: &mut bool| {
+        let remaining = MAX_RENDERED_RELEASE_NOTES_BYTES.saturating_sub(output.len());
+        if value.len() <= remaining {
+            output.push_str(value);
+        } else {
+            let mut end = remaining.min(value.len());
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            output.push_str(&value[..end]);
+            *truncated = true;
+        }
+    };
     for source_line in text.lines() {
         if source_line.is_empty() {
-            output.push('\n');
+            append(&mut output, "\n", &mut truncated);
+            if truncated {
+                break;
+            }
             continue;
         }
-        let indent: String = source_line
+        let source_indent: String = source_line
             .chars()
             .take_while(|c| c.is_whitespace())
             .collect();
-        let indent_width = unicode_width::UnicodeWidthStr::width(indent.as_str())
-            .min(content_width.saturating_sub(1));
-        let mut line = String::new();
+        let indent_width = unicode_width::UnicodeWidthStr::width(source_indent.as_str())
+            .min(content_width.saturating_sub(2));
+        // Recreate only the capped display indentation. Retaining the original
+        // whitespace here defeats both the terminal width and output bound.
+        let indent = " ".repeat(indent_width);
+        let mut line = indent.clone();
         let mut line_width = indent_width;
-        if !indent.is_empty() {
-            line.push_str(&indent);
-        }
-        for word in source_line[indent.len()..].split_whitespace() {
+        let mut has_word = false;
+        for word in source_line[source_indent.len()..].split_whitespace() {
             let word_width = unicode_width::UnicodeWidthStr::width(word);
             if word_width > content_width.saturating_sub(indent_width) {
-                if line_width > indent_width {
-                    output.push_str(line.trim_end());
-                    output.push('\n');
-                    line.clear();
-                    line.push_str(&" ".repeat(indent_width));
+                if has_word {
+                    append(&mut output, line.trim_end(), &mut truncated);
+                    append(&mut output, "\n", &mut truncated);
+                    if truncated {
+                        break;
+                    }
+                    line.clone_from(&indent);
                     line_width = indent_width;
+                    has_word = false;
                 }
                 for character in word.chars() {
                     let character_width =
                         unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
-                    if line_width + character_width > content_width && line_width > indent_width {
-                        output.push_str(line.trim_end());
-                        output.push('\n');
-                        line.clear();
-                        line.push_str(&" ".repeat(indent_width));
+                    if line_width + character_width > content_width && has_word {
+                        append(&mut output, line.trim_end(), &mut truncated);
+                        append(&mut output, "\n", &mut truncated);
+                        if truncated {
+                            break;
+                        }
+                        line.clone_from(&indent);
                         line_width = indent_width;
                     }
                     line.push(character);
                     line_width += character_width;
+                    has_word = true;
+                }
+                if truncated {
+                    break;
                 }
                 continue;
             }
-            if line_width > indent_width && line_width + 1 + word_width > content_width {
-                output.push_str(line.trim_end());
-                output.push('\n');
-                line.clear();
-                line.push_str(&" ".repeat(indent_width));
+            if has_word && line_width + 1 + word_width > content_width {
+                append(&mut output, line.trim_end(), &mut truncated);
+                append(&mut output, "\n", &mut truncated);
+                if truncated {
+                    break;
+                }
+                line.clone_from(&indent);
                 line_width = indent_width;
+                has_word = false;
             }
-            if line_width > indent_width {
+            if has_word {
                 line.push(' ');
                 line_width += 1;
             }
             line.push_str(word);
             line_width += word_width;
+            has_word = true;
         }
-        output.push_str(line.trim_end());
-        output.push('\n');
+        if truncated {
+            break;
+        }
+        append(&mut output, line.trim_end(), &mut truncated);
+        append(&mut output, "\n", &mut truncated);
+        if truncated {
+            break;
+        }
     }
-    output
+    (output, truncated)
 }
 
 fn release_notes_color(is_terminal: bool, no_color: bool) -> bool {
@@ -1668,6 +1705,30 @@ mod tests {
         assert!(truncated);
         assert!(rendered.len() <= MAX_RELEASE_NOTE_INPUT_BYTES + MAX_RELEASE_NOTE_LINES);
         assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn plain_fallback_caps_deep_indent_and_keeps_zero_width_word_separator() {
+        let input = format!("{}\u{0301}\u{0301} {}", " ".repeat(30), "界".repeat(20));
+        let (rendered, _) = plain_release_note_wrap(&input, 20);
+        assert!(rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES);
+        for line in rendered.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX)
+                    + unicode_width::UnicodeWidthStr::width(line)
+                    <= 20
+            );
+        }
+        assert!(rendered.starts_with(&" ".repeat(14)));
+        assert!(!rendered.lines().any(|line| line == " "));
+    }
+
+    #[test]
+    fn plain_fallback_bounds_output_with_repeated_deep_indentation() {
+        let input = format!("{}\n", format!("{}x", " ".repeat(300)).repeat(10_000));
+        let (rendered, truncated) = plain_release_note_wrap(&input, 20);
+        assert!(truncated);
+        assert!(rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES);
     }
 
     #[test]
