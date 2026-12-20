@@ -706,12 +706,15 @@ fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
     let warnings = state.health_warnings(&sources, 22_000).unwrap();
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].uuid, None);
-    assert_eq!(warnings[0].problem, HealthProblem::Quota);
+    assert_eq!(warnings[0].problem, HealthProblem::AnonymousPrimaryQuota);
     let mut state: BackgroundState =
         serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     assert_eq!(state.health_warnings(&sources, 22_000).unwrap(), warnings);
     state.acknowledge_health(&warnings);
     assert!(state.health_warnings(&sources, 23_000).unwrap().is_empty());
+    assert_eq!(state.retry_deadline(23_000), Some(36_400));
+    state.recover_anonymous_quota_after_login(extstream::github::AuthMode::GitHubCli);
+    assert_eq!(state.retry_deadline(23_000), None);
     let blocked = check_batch(&sources, None, |_| {
         Ok(CheckResult {
             status: CheckStatus::AssetUnavailable,
@@ -759,6 +762,124 @@ fn persistent_health_is_retry_aware_deduplicated_and_recovers() {
         .record_attempts(&sources, &budget, 480_000, None)
         .unwrap();
     assert_eq!(state.shared_problem(), None);
+}
+
+#[test]
+fn authenticated_primary_quota_guidance_does_not_suggest_login() {
+    use extstream::background::{BackgroundState, HealthProblem, check_batch};
+    use extstream::github::{AuthMode, DiscoveryError};
+    let source = pinned_source();
+    let sources = [source];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
+    state
+        .record_attempts_with_auth(&sources, &batch, 100, None, AuthMode::GitHubCli)
+        .unwrap();
+    for time in [22_000, 43_600, 65_200] {
+        state
+            .record_attempts_with_auth(&sources, &batch, time, None, AuthMode::GitHubCli)
+            .unwrap();
+    }
+    let warnings = state.health_warnings(&sources, 65_200).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.problem == HealthProblem::AuthenticatedPrimaryQuota)
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| !warning.problem.to_string().contains("gh auth login"))
+    );
+}
+
+#[test]
+fn generic_forbidden_is_not_reported_as_secondary_throttle() {
+    use extstream::background::{BackgroundState, HealthProblem, check_batch};
+    use extstream::github::{AuthMode, DiscoveryError};
+    let source = pinned_source();
+    let sources = [source];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| Err(DiscoveryError::Http(403)));
+    state
+        .record_attempts_with_auth(&sources, &batch, 100, None, AuthMode::Anonymous)
+        .unwrap();
+    for time in [22_000, 43_600, 65_200] {
+        state
+            .record_attempts_with_auth(&sources, &batch, time, None, AuthMode::Anonymous)
+            .unwrap();
+    }
+    let warnings = state.health_warnings(&sources, 65_200).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.problem == HealthProblem::Http(403))
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.problem == HealthProblem::SecondaryThrottle)
+    );
+    assert_eq!(state.shared_problem(), Some(HealthProblem::Http(403)));
+}
+
+#[test]
+fn invalid_explicit_token_quota_is_not_described_as_anonymous() {
+    use extstream::background::{BackgroundState, HealthProblem, check_batch};
+    use extstream::github::{AuthMode, DiscoveryError};
+    let source = pinned_source();
+    let sources = [source];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::RateLimited { retry_at: None })
+    });
+    for time in [100, 22_000, 43_600, 65_200] {
+        state
+            .record_attempts_with_auth(
+                &sources,
+                &batch,
+                time,
+                None,
+                AuthMode::InvalidEnvironmentToken,
+            )
+            .unwrap();
+    }
+    let warnings = state.health_warnings(&sources, 65_200).unwrap();
+    assert!(warnings.iter().any(|warning| {
+        warning.problem == HealthProblem::PrimaryQuotaCredentialUnavailable
+            && warning
+                .problem
+                .to_string()
+                .contains("explicit environment token was invalid")
+            && !warning.problem.to_string().contains("anonymous")
+            && !warning.problem.to_string().contains("gh auth login")
+    }));
+}
+
+#[test]
+fn login_does_not_clear_secondary_throttle_backoff() {
+    use extstream::background::{BackgroundState, HealthProblem, check_batch};
+    use extstream::github::{AuthMode, DiscoveryError};
+    let source = pinned_source();
+    let sources = [source];
+    let mut state = BackgroundState::default();
+    let batch = check_batch(&sources, None, |_| {
+        Err(DiscoveryError::SecondaryThrottle {
+            retry_at: Some(10_000),
+        })
+    });
+    state
+        .record_attempts_with_auth(&sources, &batch, 100, Some(10_000), AuthMode::Anonymous)
+        .unwrap();
+    assert_eq!(
+        state.shared_problem(),
+        Some(HealthProblem::SecondaryThrottle)
+    );
+    let deadline = state.retry_deadline(101);
+    state.recover_anonymous_quota_after_login(AuthMode::GitHubCli);
+    assert_eq!(state.retry_deadline(101), deadline);
 }
 
 #[test]
