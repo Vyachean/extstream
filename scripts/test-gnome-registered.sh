@@ -44,8 +44,10 @@ if [[ "$phase" == before ]]; then
     # Only the disposable in-tree sentinel uses virtual pointer input.
     # The production application never loads this helper or uses Shell APIs.
     touch "$HOME/native-ui-enabled"
+    rm -f "$HOME/native-prototype-request" "$HOME/native-prototype-result"
     cat > "$fixture/extension.js" <<'JS'
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -56,6 +58,8 @@ const request = home + '/native-ui-request';
 const permit = home + '/native-ui-go';
 const result = home + '/native-ui-result';
 const ready = home + '/native-ui-ready';
+const updateRequest = home + '/native-prototype-request';
+const updateResult = home + '/native-prototype-result';
 const expectedTitle = 'Extension update available';
 const candidateUuid = 'transcode-appsearch@vyachean.github.io';
 const candidateMetadata = home + '/.local/share/gnome-shell/extensions/' + candidateUuid + '/metadata.json';
@@ -67,6 +71,10 @@ export default class Fixture extends Extension {
         const seat = global.stage.context.get_backend().get_default_seat();
         this._pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
         this._operation = null;
+        this._prototypeSeen = new Set();
+        this._prototypeMonitors = [];
+        this._pendingMonitorAttached = false;
+        this._watchPendingPrototype();
         this._pressed = false;
         this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             try {
@@ -87,6 +95,89 @@ export default class Fixture extends Extension {
         this._pointer?.run_dispose();
         this._pointer = null;
         this._operation = null;
+        for (const monitor of this._prototypeMonitors)
+            monitor.cancel();
+        this._prototypeMonitors = [];
+        this._pendingMonitorAttached = false;
+    }
+
+    _watchPendingPrototype() {
+        // Test-only adapter prototype. It observes the existing atomic queue
+        // and accepts only a registry delivery record for this fixture UUID.
+        // No production installation or lifecycle code uses this path.
+        const shellData = home + '/.local/share/gnome-shell';
+        const pendingDir = shellData + '/extension-updates';
+        try {
+            const homeMonitor = Gio.File.new_for_path(home).monitor_directory(Gio.FileMonitorFlags.NONE, null);
+            this._prototypeMonitors.push(homeMonitor);
+            homeMonitor.connect('changed', (_monitor, file) => {
+                if (file?.get_basename() === 'native-prototype-request') {
+                    GLib.unlink(updateRequest);
+                    this._observePrototypePending();
+                }
+            });
+            const shellDirectory = Gio.File.new_for_path(shellData);
+            const shellMonitor = shellDirectory.monitor_directory(Gio.FileMonitorFlags.NONE, null);
+            this._prototypeMonitors.push(shellMonitor);
+            shellMonitor.connect('changed', (_monitor, file) => {
+                if (file?.get_basename() === 'extension-updates')
+                    this._attachPendingMonitor(pendingDir);
+            });
+            this._attachPendingMonitor(pendingDir);
+        } catch (error) {
+            GLib.file_set_contents(updateResult, 'monitor-error: ' + error.message + '\\n');
+        }
+        // The home-directory monitor handles the one-shot explicit IPC test
+        // control without periodic polling or staging an update.
+    }
+
+    _attachPendingMonitor(path) {
+        if (this._pendingMonitorAttached)
+            return;
+        try {
+            const directory = Gio.File.new_for_path(path);
+            if (!directory.query_exists(null))
+                return;
+            const monitor = directory.monitor_directory(Gio.FileMonitorFlags.NONE, null);
+            this._prototypeMonitors.push(monitor);
+            this._pendingMonitorAttached = true;
+            monitor.connect('changed', (_monitor, file) => {
+                if (file?.get_basename() === 'extstream-test@example.org')
+                    this._observePrototypePending();
+            });
+        } catch (error) {
+            GLib.file_set_contents(updateResult, 'monitor-error: ' + error.message + '\\n');
+        }
+    }
+
+    _observePrototypePending() {
+        const uuid = 'extstream-test@example.org';
+        const pending = home + '/.local/share/gnome-shell/extension-updates/' + uuid;
+        const registry = home + '/native-delivery-state/extstream/state.json';
+        try {
+            const [ok, stateBytes] = GLib.file_get_contents(registry);
+            if (!ok)
+                return;
+            const state = JSON.parse(new TextDecoder().decode(stateBytes));
+            const delivery = state.deliveries?.find(item => item.before.uuid === uuid && item.target.uuid === uuid);
+            if (!delivery || !GLib.file_test(pending + '/metadata.json', GLib.FileTest.IS_REGULAR))
+                return;
+            const [metaOk, metadataBytes] = GLib.file_get_contents(pending + '/metadata.json');
+            if (!metaOk || JSON.parse(new TextDecoder().decode(metadataBytes)).uuid !== uuid)
+                return;
+            if (this._prototypeSeen.has(delivery.candidate))
+                return;
+            if (!Main.extensionManager.lookup(uuid))
+                return;
+            this._prototypeSeen.add(delivery.candidate);
+            Main.extensionManager.notifyExtensionUpdate(uuid);
+            const notification = Main.messageTray.getSources().some(source =>
+                source.notifications?.some(item => item.title === 'Extension Updates Available'));
+            GLib.file_set_contents(updateResult, 'notified ' + delivery.candidate +
+                ' native-notification=' + (notification ? 'present' : 'missing') + '\\n');
+        } catch (error) {
+            GLib.file_set_contents(updateResult, 'refused: ' + error.message + '\\n');
+        }
     }
 
     _release() {
@@ -645,6 +736,26 @@ PY
     test ! -e "$native_pending"
     XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=before \
         "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    # Exercise the fixture-only event adapter against the exact atomic queue.
+    # The monitor may observe publication itself; explicit IPC provides a
+    # deterministic retry and lets the fixture compare both mechanisms.
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -s "$HOME/native-prototype-result"; then break; fi
+        sleep 0.1
+    done
+    if ! grep -Fq 'notified sha256:' "$HOME/native-prototype-result" 2>/dev/null; then
+        rm -f "$HOME/native-prototype-result"
+        touch "$HOME/native-prototype-request"
+    fi
+    for ((attempt=0; attempt<30; attempt++)); do
+        if grep -Fq 'notified sha256:' "$HOME/native-prototype-result" 2>/dev/null; then break; fi
+        sleep 0.1
+    done
+    grep -F 'notified sha256:' "$HOME/native-prototype-result"
+    grep -F 'native-notification=present' "$HOME/native-prototype-result"
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["hasUpdate"]["data"] is True'
+    echo "Test-only pending monitor/IPC adapter emitted native update state for the verified fixture UUID"
     # Exercise the real background CLI with no network-eligible source.
     # A missing queue with an unchanged old tree must fail the oneshot
     # and notify once; restored exact pending state must succeed.
