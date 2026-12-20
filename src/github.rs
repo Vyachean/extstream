@@ -1526,6 +1526,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn background_auth_lookup_is_noninteractive_and_falls_back_anonymously() {
+        use std::os::unix::fs::PermissionsExt;
+        let missing =
+            std::env::temp_dir().join(format!("extstream-no-gh-on-path-{}", std::process::id()));
+        let (auth, mode) =
+            resolve_authorization_with(None, false, missing.as_os_str(), Duration::from_secs(1));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "extstream-noninteractive-gh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("gh");
+        let calls = dir.join("calls");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*|$GH_PROMPT_DISABLED\" >> '{}'\n\nif read input; then exit 9; fi\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "auth token --hostname github.com --no-refresh|1\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn explicit_token_takes_precedence_over_gh_and_invalid_token_fails_closed() {
         let missing =
             std::env::temp_dir().join(format!("extstream-missing-gh-{}", std::process::id()));
