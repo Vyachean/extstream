@@ -894,23 +894,37 @@ fn configured_authorization(url: &str) -> Result<Option<HeaderValue>, DiscoveryE
 }
 
 fn resolve_authorization() -> (Option<HeaderValue>, AuthMode) {
-    match std::env::var("EXTSTREAM_GITHUB_TOKEN") {
-        Ok(value) => {
-            return match api_authorization(API, Some(&value)) {
-                Ok(Some(token)) => (Some(token), AuthMode::EnvironmentToken),
-                _ => (None, AuthMode::InvalidEnvironmentToken),
-            };
-        }
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return (None, AuthMode::InvalidEnvironmentToken);
-        }
-        Err(std::env::VarError::NotPresent) => {}
+    let explicit = match std::env::var("EXTSTREAM_GITHUB_TOKEN") {
+        Ok(value) => Some(Ok(value)),
+        Err(std::env::VarError::NotUnicode(_)) => Some(Err(())),
+        Err(std::env::VarError::NotPresent) => None,
+    };
+    resolve_authorization_with(
+        explicit,
+        std::env::var_os("EXTSTREAM_GITHUB_CLI").is_some_and(|value| value == "0"),
+        std::ffi::OsStr::new("gh"),
+        std::time::Duration::from_secs(5),
+    )
+}
+
+fn resolve_authorization_with(
+    explicit: Option<Result<String, ()>>,
+    cli_disabled: bool,
+    gh_path: &std::ffi::OsStr,
+    timeout: std::time::Duration,
+) -> (Option<HeaderValue>, AuthMode) {
+    if let Some(explicit) = explicit {
+        return match explicit.and_then(|value| api_authorization(API, Some(&value)).map_err(|_| ()))
+        {
+            Ok(Some(token)) => (Some(token), AuthMode::EnvironmentToken),
+            _ => (None, AuthMode::InvalidEnvironmentToken),
+        };
     }
-    if std::env::var_os("EXTSTREAM_GITHUB_CLI").is_some_and(|value| value == "0") {
+    if cli_disabled {
         return (None, AuthMode::Anonymous);
     }
     use std::process::{Command, Stdio};
-    let mut child = match Command::new("gh")
+    let mut child = match Command::new(gh_path)
         .args(["auth", "token", "--hostname", "github.com", "--no-refresh"])
         .env("GH_PROMPT_DISABLED", "1")
         .env_remove("GH_TOKEN")
@@ -943,7 +957,7 @@ fn resolve_authorization() -> (Option<HeaderValue>, AuthMode) {
         let _ = child.wait();
         return (None, AuthMode::Anonymous);
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
     let mut bytes = Vec::with_capacity(4097);
     let mut eof = false;
     let mut oversized = false;
@@ -1430,6 +1444,94 @@ fn download_with_authorization(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    fn fake_gh(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "extstream-fake-gh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("gh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_resolution_is_bounded_and_fails_closed() {
+        let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
+        assert_eq!(mode, AuthMode::GitHubCli);
+        assert_eq!(auth.unwrap(), "Bearer gh_fixture_token");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, path) = fake_gh("(sleep 0.3) & printf 'gh_fixture_token\\n'");
+        let start = std::time::Instant::now();
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_millis(300));
+        assert_eq!(mode, AuthMode::GitHubCli);
+        assert!(auth.is_some());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, path) = fake_gh("sleep 1");
+        let start = std::time::Instant::now();
+        let (auth, mode) =
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_millis(150));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_missing_executable_and_malformed_output_are_anonymous() {
+        let missing =
+            std::env::temp_dir().join(format!("extstream-missing-gh-{}", std::process::id()));
+        let (auth, mode) =
+            resolve_authorization_with(None, false, missing.as_os_str(), Duration::from_secs(1));
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::Anonymous);
+
+        for body in ["exit 1", "printf 'two\\nlines\\n'", "printf 'bad token\\n'"] {
+            let (dir, path) = fake_gh(body);
+            let (auth, mode) =
+                resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
+            assert!(auth.is_none(), "unexpected token from {body}");
+            assert_eq!(mode, AuthMode::Anonymous);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_token_takes_precedence_over_gh_and_invalid_token_fails_closed() {
+        let missing =
+            std::env::temp_dir().join(format!("extstream-missing-gh-{}", std::process::id()));
+        let (auth, mode) = resolve_authorization_with(
+            Some(Ok("explicit_fixture_token".into())),
+            false,
+            missing.as_os_str(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(auth.unwrap(), "Bearer explicit_fixture_token");
+        assert_eq!(mode, AuthMode::EnvironmentToken);
+        let (auth, mode) = resolve_authorization_with(
+            Some(Err(())),
+            false,
+            missing.as_os_str(),
+            Duration::from_secs(1),
+        );
+        assert!(auth.is_none());
+        assert_eq!(mode, AuthMode::InvalidEnvironmentToken);
+    }
 
     // Intercept at the same middleware boundary as live_request_cost.
     // No production URL overrides or real requests; credentials are synthetic.

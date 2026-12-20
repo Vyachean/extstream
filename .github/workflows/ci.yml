@@ -356,7 +356,7 @@ jobs:
           # a release blocker. All other failures remain fatal.
           if env -u EXTSTREAM_GITHUB_TOKEN target/debug/extstream discover https://github.com/Vyachean/gnome-extension-transcode-searchapp > "$RUNNER_TEMP/anonymous.out" 2> "$RUNNER_TEMP/anonymous.err"; then
             cat "$RUNNER_TEMP/anonymous.out"
-          elif grep -Eq '^(GitHub API rate limit reached|Insufficient GitHub API quota: [0-9]+ remaining, [0-9]+ required \(including any reserve\)); retry (in about [0-9]+ minute\(s\) or later|later \(reset time unknown or elapsed\))$' "$RUNNER_TEMP/anonymous.err"; then
+          elif grep -Eq '^(GitHub API primary quota exhausted\..*|Insufficient GitHub API quota: [0-9]+ remaining, [0-9]+ required \(including any reserve\)\..*); retry (in about [0-9]+ minute\(s\) or later|later \(reset time unknown or elapsed\))$' "$RUNNER_TEMP/anonymous.err"; then
             echo "::warning::Anonymous GitHub quota exhausted; authenticated discovery remains mandatory"
           else
             cat "$RUNNER_TEMP/anonymous.err" >&2
