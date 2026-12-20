@@ -187,6 +187,8 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     }
     let sources = registry.list()?;
     let pruned = state.prune(&sources);
+    let mut checker = github::Checker::background();
+    state.recover_anonymous_quota_after_login(checker.auth_mode());
     let mut due = state.due(&sources, unix_now()?, interval_hours)?;
     due.retain(|source| {
         !waiting
@@ -205,7 +207,6 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
         }
         return Ok(());
     }
-    let mut checker = github::Checker::background();
     println!("GitHub API authentication: {}.", checker.auth_mode());
     let mut queued = Vec::new();
     let mut batch = background::check_batch(&due, state.cursor(), |source| {
@@ -274,7 +275,13 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     }
     let now = unix_now()?;
     let pending = state.observe(&sources, &batch)?;
-    state.record_attempts(&sources, &batch, now, checker.retry_at())?;
+    state.record_attempts_with_auth(
+        &sources,
+        &batch,
+        now,
+        checker.retry_at(),
+        checker.auth_mode(),
+    )?;
     let health = state.health_warnings(&sources, now)?;
     if !health.is_empty() {
         // Persist before the desktop call, preserving candidate retry

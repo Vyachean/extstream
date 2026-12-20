@@ -28,6 +28,9 @@ pub enum DiscoveryError {
     RateLimited {
         retry_at: Option<u64>,
     },
+    SecondaryThrottle {
+        retry_at: Option<u64>,
+    },
     InsufficientQuota {
         remaining: u32,
         required: u32,
@@ -73,6 +76,10 @@ impl fmt::Display for DiscoveryError {
                 )?;
                 write_retry(f, *retry_at)
             }
+            Self::SecondaryThrottle { retry_at } => {
+                f.write_str("GitHub secondary throttling detected. Wait before retrying; authentication does not bypass secondary limits")?;
+                write_retry(f, *retry_at)
+            }
             Self::BudgetExhausted => {
                 f.write_str("Local request budget exhausted; retry this operation separately")
             }
@@ -97,7 +104,9 @@ impl DiscoveryError {
     /// Validated remote deadline, if supplied by quota accounting.
     pub fn retry_deadline(&self) -> Option<u64> {
         match self {
-            Self::RateLimited { retry_at } | Self::InsufficientQuota { retry_at, .. } => *retry_at,
+            Self::RateLimited { retry_at }
+            | Self::SecondaryThrottle { retry_at }
+            | Self::InsufficientQuota { retry_at, .. } => *retry_at,
             _ => None,
         }
     }
@@ -109,6 +118,7 @@ impl DiscoveryError {
             self,
             Self::Network(_)
                 | Self::RateLimited { .. }
+                | Self::SecondaryThrottle { .. }
                 | Self::InsufficientQuota { .. }
                 | Self::BudgetExhausted
                 | Self::Http(403 | 408 | 429 | 500..=599)
@@ -120,6 +130,7 @@ impl DiscoveryError {
         matches!(
             self,
             Self::RateLimited { .. }
+                | Self::SecondaryThrottle { .. }
                 | Self::InsufficientQuota { .. }
                 | Self::BudgetExhausted
                 | Self::Http(401 | 403 | 500..=599)
@@ -1124,8 +1135,11 @@ fn api_error(
         } else {
             None
         };
-        DiscoveryError::RateLimited {
-            retry_at: reset.max(retry_after(headers, now)),
+        let retry_at = reset.max(retry_after(headers, now));
+        if exhausted || code == 429 {
+            DiscoveryError::RateLimited { retry_at }
+        } else {
+            DiscoveryError::SecondaryThrottle { retry_at }
         }
     } else {
         DiscoveryError::Http(code)
@@ -2593,7 +2607,7 @@ mod tests {
         headers.insert("retry-after", "60".parse().unwrap());
         assert!(matches!(
             api_error(403, &headers, None, 2000),
-            DiscoveryError::RateLimited { retry_at: Some(_) }
+            DiscoveryError::SecondaryThrottle { retry_at: Some(_) }
         ));
     }
 

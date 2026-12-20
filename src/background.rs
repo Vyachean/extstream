@@ -6,7 +6,7 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::github::{CheckResult, CheckStatus, DiscoveryError};
+use crate::github::{AuthMode, CheckResult, CheckStatus, DiscoveryError};
 use crate::source::{ExtensionUuid, Sha256Digest};
 use crate::state::{Source, StateError};
 
@@ -86,7 +86,11 @@ impl std::fmt::Display for CheckOutcome {
 pub enum HealthProblem {
     Review(CheckStatus),
     Network,
-    Quota,
+    #[serde(alias = "Quota")]
+    LegacyQuota,
+    AnonymousPrimaryQuota,
+    AuthenticatedPrimaryQuota,
+    SecondaryThrottle,
     Http(u16),
     Package,
     AssetTransport,
@@ -98,8 +102,9 @@ impl HealthProblem {
     fn from_error(error: &DiscoveryError) -> Option<Self> {
         Some(match error {
             DiscoveryError::BudgetExhausted => return None,
+            DiscoveryError::SecondaryThrottle { .. } => return Some(Self::SecondaryThrottle),
             DiscoveryError::RateLimited { .. } | DiscoveryError::InsufficientQuota { .. } => {
-                Self::Quota
+                return None;
             }
             DiscoveryError::Network(_) => Self::Network,
             DiscoveryError::Http(code) => Self::Http(*code),
@@ -118,7 +123,10 @@ impl std::fmt::Display for HealthProblem {
         match self {
             Self::Review(status) => write!(f, "{status}"),
             Self::Network => f.write_str("GitHub connection repeatedly failed"),
-            Self::Quota => f.write_str("GitHub quota repeatedly prevented checks. Anonymous quota is shared by IP; optional recovery: `gh auth login --hostname github.com`, then retry the safe operation. Secondary throttling still requires waiting. Inspect extstream status for the recorded retry guidance."),
+            Self::LegacyQuota => f.write_str("GitHub quota repeatedly prevented checks. Wait for the retry delay, then inspect the current authentication mode and quota guidance."),
+            Self::AnonymousPrimaryQuota => f.write_str("Anonymous GitHub primary quota repeatedly prevented checks. This quota is shared by IP; optional recovery is `gh auth login --hostname github.com`, then retry after the current retry delay."),
+            Self::AuthenticatedPrimaryQuota => f.write_str("Authenticated GitHub primary quota repeatedly prevented checks. Wait for the reported reset before retrying."),
+            Self::SecondaryThrottle => f.write_str("GitHub secondary throttling repeatedly prevented checks. Wait before retrying; changing authentication does not bypass this limit."),
             Self::Http(code) => write!(f, "GitHub HTTP {code}"),
             Self::Package => f.write_str("package validation failed"),
             Self::AssetTransport => f.write_str("archive retrieval failed"),
@@ -547,6 +555,17 @@ impl BackgroundState {
         now: u64,
         quota_retry_at: Option<u64>,
     ) -> Result<(), StateError> {
+        self.record_attempts_with_auth(sources, batch, now, quota_retry_at, AuthMode::Anonymous)
+    }
+
+    pub fn record_attempts_with_auth(
+        &mut self,
+        sources: &[Source],
+        batch: &Batch,
+        now: u64,
+        quota_retry_at: Option<u64>,
+        auth_mode: AuthMode,
+    ) -> Result<(), StateError> {
         self.checked
             .retain(|entry| sources.iter().any(|source| source.uuid == entry.uuid));
         let mut stopped = false;
@@ -566,7 +585,22 @@ impl BackgroundState {
                 .and_then(|entry| entry.health.clone());
             let health = match result {
                 Err(error) if error.stops_batch() => {
-                    shared = HealthProblem::from_error(error);
+                    shared = match error {
+                        DiscoveryError::SecondaryThrottle { .. } => {
+                            Some(HealthProblem::SecondaryThrottle)
+                        }
+                        DiscoveryError::RateLimited { .. }
+                        | DiscoveryError::InsufficientQuota { .. } => Some(match auth_mode {
+                            AuthMode::Anonymous | AuthMode::InvalidEnvironmentToken => {
+                                HealthProblem::AnonymousPrimaryQuota
+                            }
+                            AuthMode::EnvironmentToken | AuthMode::GitHubCli => {
+                                HealthProblem::AuthenticatedPrimaryQuota
+                            }
+                        }),
+                        DiscoveryError::Http(403) => Some(HealthProblem::SecondaryThrottle),
+                        _ => HealthProblem::from_error(error),
+                    };
                     previous
                 }
                 Err(error) => HealthProblem::from_error(error)
@@ -617,6 +651,18 @@ impl BackgroundState {
             self.failures = 0;
         }
         Ok(())
+    }
+
+    /// A newly available authenticated identity supersedes only a persisted
+    /// anonymous primary-quota delay. Other shared failures retain their timers.
+    pub fn recover_anonymous_quota_after_login(&mut self, auth_mode: AuthMode) {
+        if matches!(auth_mode, AuthMode::EnvironmentToken | AuthMode::GitHubCli)
+            && self.shared_problem() == Some(HealthProblem::AnonymousPrimaryQuota)
+        {
+            self.retry_at = 0;
+            self.retry_from = 0;
+            self.failures = 0;
+        }
     }
 
     /// At most one aggregate desktop alert per attempted batch. A failed
