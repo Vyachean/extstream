@@ -328,6 +328,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "termimad",
+ "unicode-width",
  "ureq",
  "zip",
 ]
