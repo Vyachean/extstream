@@ -1,6 +1,7 @@
 //! Explicit offline extension mutation and recovery coordination.
 
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::path::Path;
 
 use extstream::source::{ExtensionUuid, RepositoryUrl};
@@ -95,8 +96,7 @@ pub(super) fn install_source(
         layout.destination
     );
     let _ = report_package(&verified.package);
-    println!("Upstream release notes: {}/releases", target.repository.url);
-    print_release_notes(verified.notes.as_deref());
+    print_release_notes(verified.notes.as_deref(), &target.repository.url);
     if dry_run {
         println!("Dry run only; no extension files or tracking state changed.");
         println!("Session safety and transaction authorization are not established.");
@@ -845,8 +845,7 @@ fn install_requested(
         authorize_layout(uuid, &layout, major, false)?;
     }
     if dry_run {
-        print_release_notes(verified.notes.as_deref());
-        println!("Full release notes: {}/releases", source.repository.url);
+        print_release_notes(verified.notes.as_deref(), &source.repository.url);
         println!("Dry run: verified source and fresh installation candidate; no changes.");
         return Ok(());
     }
@@ -1019,20 +1018,221 @@ fn install_notes_excerpt(notes: &str) -> (Vec<String>, bool) {
     (result, truncated)
 }
 
-pub(super) fn print_release_notes(notes: Option<&str>) {
+const MAX_RELEASE_NOTE_LINES: usize = 100;
+const MAX_RELEASE_NOTE_LINE_CHARS: usize = 300;
+const MAX_RELEASE_NOTE_INPUT_BYTES: usize = 30_000;
+const MAX_RENDERED_RELEASE_NOTES_BYTES: usize = 128 * 1024;
+const RELEASE_NOTE_PREFIX: &str = "  │ ";
+const TINY_RELEASE_NOTE_PREFIX: &str = " ";
+const MIN_MARKDOWN_WIDTH: usize = 24;
+
+fn render_release_notes(notes: &str, color: bool, width: Option<usize>) -> (String, bool) {
+    let mut sanitized = String::new();
+    let mut truncated = false;
+    for (index, line) in notes.lines().enumerate() {
+        if index == MAX_RELEASE_NOTE_LINES {
+            truncated = true;
+            break;
+        }
+        let mut chars = line.chars();
+        let excerpt: String = chars.by_ref().take(MAX_RELEASE_NOTE_LINE_CHARS).collect();
+        truncated |= chars.next().is_some();
+        let safe = super::tracking::terminal_text(&excerpt);
+        let remaining = MAX_RELEASE_NOTE_INPUT_BYTES.saturating_sub(sanitized.len());
+        if safe.len() > remaining {
+            let mut end = remaining.min(safe.len());
+            while !safe.is_char_boundary(end) {
+                end -= 1;
+            }
+            sanitized.push_str(&safe[..end]);
+            truncated = true;
+            break;
+        }
+        sanitized.push_str(&safe);
+        sanitized.push('\n');
+        if sanitized.len() >= MAX_RELEASE_NOTE_INPUT_BYTES {
+            truncated = true;
+            break;
+        }
+    }
+
+    let Some(width) = width.filter(|width| *width >= MIN_MARKDOWN_WIDTH) else {
+        let (rendered, overflow) = plain_release_note_wrap(&sanitized, width.unwrap_or(80));
+        return (rendered, truncated || overflow);
+    };
+    let content_width =
+        width.saturating_sub(unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX));
+    if content_width < MIN_MARKDOWN_WIDTH {
+        let (rendered, overflow) = plain_release_note_wrap(&sanitized, width);
+        return (rendered, truncated || overflow);
+    }
+    let skin = if color {
+        termimad::MadSkin::default()
+    } else {
+        termimad::MadSkin::no_style()
+    };
+    let rendered = skin
+        .text(&sanitized, Some(content_width.min(100)))
+        .to_string();
+    if rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES {
+        return (rendered, truncated);
+    }
+
+    // A pathological table or formatting pattern can expand substantially.
+    // Fall back to the already bounded and sanitized source in that case.
+    let (rendered, _) = plain_release_note_wrap(&sanitized, width);
+    (rendered, true)
+}
+
+fn plain_release_note_wrap(text: &str, terminal_width: usize) -> (String, bool) {
+    let prefix_width = unicode_width::UnicodeWidthStr::width(release_note_prefix(terminal_width));
+    let content_width = terminal_width.saturating_sub(prefix_width).max(1);
+    let mut output = String::new();
+    let mut truncated = false;
+    let append = |output: &mut String, value: &str, truncated: &mut bool| {
+        let remaining = MAX_RENDERED_RELEASE_NOTES_BYTES.saturating_sub(output.len());
+        if value.len() <= remaining {
+            output.push_str(value);
+        } else {
+            let mut end = remaining.min(value.len());
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            output.push_str(&value[..end]);
+            *truncated = true;
+        }
+    };
+    for source_line in text.lines() {
+        if source_line.is_empty() {
+            append(&mut output, "\n", &mut truncated);
+            if truncated {
+                break;
+            }
+            continue;
+        }
+        let source_indent: String = source_line
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let indent_width = unicode_width::UnicodeWidthStr::width(source_indent.as_str())
+            .min(content_width.saturating_sub(2));
+        // Recreate only the capped display indentation. Retaining the original
+        // whitespace here defeats both the terminal width and output bound.
+        let indent = " ".repeat(indent_width);
+        let mut line = indent.clone();
+        let mut line_width = indent_width;
+        let mut has_word = false;
+        for word in source_line[source_indent.len()..].split_whitespace() {
+            let word_width = unicode_width::UnicodeWidthStr::width(word);
+            if word_width > content_width.saturating_sub(indent_width) {
+                if has_word {
+                    append(&mut output, line.trim_end(), &mut truncated);
+                    append(&mut output, "\n", &mut truncated);
+                    if truncated {
+                        break;
+                    }
+                    line.clone_from(&indent);
+                    line_width = indent_width;
+                    has_word = false;
+                }
+                for character in word.chars() {
+                    let character_width =
+                        unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+                    if line_width + character_width > content_width && has_word {
+                        append(&mut output, line.trim_end(), &mut truncated);
+                        append(&mut output, "\n", &mut truncated);
+                        if truncated {
+                            break;
+                        }
+                        line.clone_from(&indent);
+                        line_width = indent_width;
+                    }
+                    if character_width > content_width.saturating_sub(indent_width) {
+                        line.push('?');
+                        line_width += 1;
+                        has_word = true;
+                        continue;
+                    }
+                    line.push(character);
+                    line_width += character_width;
+                    has_word = true;
+                }
+                if truncated {
+                    break;
+                }
+                continue;
+            }
+            if has_word && line_width + 1 + word_width > content_width {
+                append(&mut output, line.trim_end(), &mut truncated);
+                append(&mut output, "\n", &mut truncated);
+                if truncated {
+                    break;
+                }
+                line.clone_from(&indent);
+                line_width = indent_width;
+                has_word = false;
+            }
+            if has_word {
+                line.push(' ');
+                line_width += 1;
+            }
+            line.push_str(word);
+            line_width += word_width;
+            has_word = true;
+        }
+        if truncated {
+            break;
+        }
+        append(&mut output, line.trim_end(), &mut truncated);
+        append(&mut output, "\n", &mut truncated);
+        if truncated {
+            break;
+        }
+    }
+    (output, truncated)
+}
+
+fn release_note_prefix(width: usize) -> &'static str {
+    if width <= 1 {
+        ""
+    } else if width <= 4 {
+        TINY_RELEASE_NOTE_PREFIX
+    } else {
+        RELEASE_NOTE_PREFIX
+    }
+}
+
+fn release_notes_color(is_terminal: bool, no_color: bool) -> bool {
+    is_terminal && !no_color
+}
+
+fn release_notes_width(is_terminal: bool, detected_width: usize) -> Option<usize> {
+    (is_terminal && detected_width > 0).then_some(detected_width)
+}
+
+pub(super) fn print_release_notes(notes: Option<&str>, repository_url: &RepositoryUrl) {
     let Some(notes) = notes.filter(|notes| !notes.trim().is_empty()) else {
         println!("No release notes supplied.");
+        println!("Full release notes: {repository_url}/releases");
         return;
     };
-    // Quote upstream text; escape terminal controls, formatting and bidi
-    // characters via Debug. Never interpret notes as commands or markup.
-    println!("Release notes (upstream, untrusted text):");
-    for line in notes.lines().take(100) {
-        println!("  {:?}", line.chars().take(300).collect::<String>());
+    let color = release_notes_color(
+        std::io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").is_some(),
+    );
+    let width = release_notes_width(
+        std::io::stdout().is_terminal(),
+        termimad::terminal_size().0 as usize,
+    );
+    let (rendered, truncated) = render_release_notes(notes, color, width);
+    println!("Release notes (upstream, untrusted Markdown):");
+    for line in rendered.lines() {
+        println!("{}{line}", release_note_prefix(width.unwrap_or(80)));
     }
-    if notes.lines().count() > 100 || notes.lines().any(|line| line.chars().count() > 300) {
+    if truncated {
         println!("Notes truncated; review the full upstream release before approving.");
     }
+    println!("Full release notes: {repository_url}/releases");
 }
 
 pub(super) fn rollback_source(
@@ -1402,6 +1602,171 @@ mod tests {
         let (lines, truncated) = install_notes_excerpt(&"x".repeat(161));
         assert!(lines[0].ends_with('…'));
         assert!(truncated);
+    }
+
+    #[test]
+    fn release_notes_render_common_markdown_without_color() {
+        let notes = "# Release\n\nA **bold** fix and `safe code`.\n\n- first item\n- second item\n\n| Area | Change |\n| --- | --- |\n| UI | Better layout |";
+        let (rendered, truncated) = render_release_notes(notes, false, Some(50));
+        assert!(!truncated);
+        assert!(rendered.contains("Release"));
+        assert!(rendered.contains("bold"));
+        assert!(rendered.contains("safe code"));
+        assert!(rendered.contains("first item"));
+        assert!(rendered.contains("- first item"));
+        assert!(rendered.contains('│'));
+        assert!(rendered.contains("Better layout"));
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn release_notes_escape_controls_and_bound_unicode_lines() {
+        let hostile =
+            "hello\x1b[2J\x1b]8;;https://attacker.invalid\u{009b}31m\u{202e}evil\u{0085}\r\n";
+        let (rendered, truncated) = render_release_notes(hostile, false, Some(60));
+        assert!(!truncated);
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{009b}'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\u{0085}'));
+        assert!(!rendered.contains('\r'));
+        assert!(rendered.contains("evil"));
+
+        let (rendered, truncated) = render_release_notes(&"🦀".repeat(500), false, Some(20));
+        assert!(truncated);
+        assert!(rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES);
+        assert!(rendered.contains("🦀"));
+
+        let (rendered, truncated) = render_release_notes(&"line\n".repeat(105), false, Some(80));
+        assert!(truncated);
+        assert_eq!(rendered.matches("line").count(), MAX_RELEASE_NOTE_LINES);
+    }
+
+    #[test]
+    fn release_notes_keep_renderer_styles_owned_and_respect_width_fallback() {
+        let (plain, _) = render_release_notes("**bold**", false, None);
+        assert!(!plain.contains('\x1b'));
+        let (styled, _) = render_release_notes("**bold**", true, Some(50));
+        assert!(styled.contains('\x1b'));
+        assert!(!styled.contains("\x1b]"));
+        assert!(styled.contains("bold"));
+        let (wrapped, _) = render_release_notes(&"word ".repeat(40), false, Some(20));
+        assert!(wrapped.lines().count() > 1);
+        assert!(!release_notes_color(false, false));
+        assert!(!release_notes_color(true, true));
+        assert!(release_notes_color(true, false));
+    }
+
+    #[test]
+    fn release_notes_width_includes_prefix_and_unicode() {
+        let width = 20;
+        let (rendered, _) = render_release_notes("🦀 word word word word", false, Some(width));
+        for line in rendered.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX)
+                    + unicode_width::UnicodeWidthStr::width(line)
+                    <= width
+            );
+        }
+        let (rendered, _) = render_release_notes("🦀 words", false, Some(40));
+        for line in rendered.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX)
+                    + unicode_width::UnicodeWidthStr::width(line)
+                    <= 40
+            );
+        }
+        let (rendered, _) = render_release_notes(&"界".repeat(80), false, Some(width));
+        for line in rendered.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX)
+                    + unicode_width::UnicodeWidthStr::width(line)
+                    <= width
+            );
+        }
+    }
+
+    #[test]
+    fn release_notes_tiny_widths_use_bounded_prefix_and_replace_wide_glyphs() {
+        for width in 1..=4 {
+            let (rendered, _) = render_release_notes("界 wide", false, Some(width));
+            let prefix = release_note_prefix(width);
+            assert!(prefix.len() <= width);
+            for line in rendered.lines() {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(prefix)
+                        + unicode_width::UnicodeWidthStr::width(line)
+                        <= width,
+                    "width {width}: {prefix:?}{line:?}"
+                );
+            }
+            if width == 2 {
+                assert!(rendered.contains('?'));
+                assert!(!rendered.contains('界'));
+            }
+        }
+    }
+
+    #[test]
+    fn release_notes_unknown_width_and_narrow_width_use_plain_fallback() {
+        assert_eq!(release_notes_width(false, 120), None);
+        assert_eq!(release_notes_width(true, 0), None);
+        assert_eq!(release_notes_width(true, 20), Some(20));
+        let (unknown, _) = render_release_notes("* item\n  indented", false, None);
+        assert!(unknown.contains("* item"));
+        assert!(unknown.contains("  indented"));
+        let (narrow, _) = render_release_notes(
+            "| a | b |\n| --- | --- |\n| very long cell | another long cell |",
+            false,
+            Some(20),
+        );
+        assert!(narrow.contains("very long"));
+        assert!(!narrow.contains("┌"));
+        for line in narrow.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX)
+                    + unicode_width::UnicodeWidthStr::width(line)
+                    <= 20
+            );
+        }
+    }
+
+    #[test]
+    fn release_notes_pathological_tables_fall_back_with_bounded_output() {
+        let table = format!(
+            "|{}|\n|{}|\n|{}|",
+            " cell |".repeat(100),
+            " --- |".repeat(100),
+            " 🦀 |".repeat(100)
+        );
+        let (rendered, truncated) = render_release_notes(&table, false, Some(30));
+        assert!(truncated);
+        assert!(rendered.len() <= MAX_RELEASE_NOTE_INPUT_BYTES + MAX_RELEASE_NOTE_LINES);
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn plain_fallback_caps_deep_indent_and_keeps_zero_width_word_separator() {
+        let input = format!("{}\u{0301}\u{0301} {}", " ".repeat(30), "界".repeat(20));
+        let (rendered, _) = plain_release_note_wrap(&input, 20);
+        assert!(rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES);
+        for line in rendered.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(RELEASE_NOTE_PREFIX)
+                    + unicode_width::UnicodeWidthStr::width(line)
+                    <= 20
+            );
+        }
+        assert!(rendered.starts_with(&" ".repeat(14)));
+        assert!(!rendered.lines().any(|line| line == " "));
+    }
+
+    #[test]
+    fn plain_fallback_bounds_output_with_repeated_deep_indentation() {
+        let input = format!("{}\n", format!("{}x", " ".repeat(300)).repeat(10_000));
+        let (rendered, truncated) = plain_release_note_wrap(&input, 20);
+        assert!(truncated);
+        assert!(rendered.len() <= MAX_RENDERED_RELEASE_NOTES_BYTES);
     }
 
     #[test]

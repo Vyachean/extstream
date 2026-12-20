@@ -444,7 +444,7 @@ fn deliver_candidate(
             println!("Source: {}", target.repository.url);
             println!("Asset: {:?}", verified.asset_name);
         }
-        super::mutation::print_release_notes(verified.notes.as_deref());
+        super::mutation::print_release_notes(verified.notes.as_deref(), &target.repository.url);
     }
     if approval.dry_run() {
         println!("Dry run; no files or tracking state changed.");
