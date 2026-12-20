@@ -1,5 +1,7 @@
 # Agent guidelines
 
+Manager-architects setting ProPR work follow [docs/task-setter-workflow.md](docs/task-setter-workflow.md).
+
 Read README.md, docs/design.md and SECURITY.md before making implementation changes.
 
 - Preserve the project scope: upstream updates for user-installed GNOME extensions.

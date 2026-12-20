@@ -130,7 +130,7 @@ For a browser-only or offline transfer, download `extstream-$version-linux-ARCH.
 - [Manual installation](#without-homebrew) — verified first install and in-place upgrade procedure.
 - [Background notifications](docs/background-checks.md) — optional scheduling ([service](contrib/systemd/extstream-check.service), [timer](contrib/systemd/extstream-check.timer)).
 - [CLI reference](docs/cli-contract.md) · [Exceptional source re-trust](docs/source-retrust.md) · [1.1 changes](docs/changes-1.1.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
-- [For extension developers](docs/extension-publishing.md) · [Contributing](CONTRIBUTING.md).
+- [For extension developers](docs/extension-publishing.md) · [Contributing](CONTRIBUTING.md) · [ProPR task setter workflow](docs/task-setter-workflow.md).
 
 Run `extstream --help` for everyday commands or `extstream --help-all` for the full command list.
 
