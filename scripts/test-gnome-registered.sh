@@ -35,12 +35,46 @@ sentinel=extstream-test@example.org
 local_update=transcode-appsearch@vyachean.github.io
 native_fresh=extstream-native-fresh@example.org
 native_invalid=extstream-native-invalid@example.org
+adapter_uuid=extstream-update-adapter@example.org
 fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
 native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
 fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
 if [[ "$phase" == before ]]; then
     mkdir -p "$fixture"
     printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
+    # Install the disabled adapter before Shell starts so GNOME discovers it
+    # during its normal extension scan; enable it only in the later probe.
+    adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
+    mkdir -p "$adapter_dir"
+    printf '{"uuid":"%s","name":"Extstream test adapter","description":"CI-only native update-state probe","shell-version":["51"],"version":1}\n' "$adapter_uuid" > "$adapter_dir/metadata.json"
+    cat > "$adapter_dir/extension.js" <<'JS'
+import GLib from 'gi://GLib';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+export default class ExtstreamUpdateAdapter extends Extension {
+    enable() {
+        const home = GLib.get_home_dir();
+        const uuid = 'extstream-test@example.org';
+        const pending = home + '/.local/share/gnome-shell/extension-updates/' + uuid;
+        const metadata = pending + '/metadata.json';
+        const marker = pending + '/extstream-verified.sha256';
+        if (!GLib.file_test(metadata, GLib.FileTest.IS_REGULAR) ||
+            !GLib.file_test(marker, GLib.FileTest.IS_REGULAR))
+            throw new Error('No verified Extstream pending entry');
+        const [ok, bytes] = GLib.file_get_contents(metadata);
+        const [markerOk, markerBytes] = GLib.file_get_contents(marker);
+        if (!ok || !markerOk ||
+            new TextDecoder().decode(markerBytes).trim() !==
+                GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes))
+            throw new Error('Extstream pending entry verification failed');
+        Main.extensionManager.notifyExtensionUpdate(uuid);
+        GLib.file_set_contents(home + '/native-adapter-result.json',
+            JSON.stringify({uuid, pending: true, invoked: true}) + '\n');
+    }
+    disable() {}
+}
+JS
     # Only the disposable in-tree sentinel uses virtual pointer input.
     # The production application never loads this helper or uses Shell APIs.
     touch "$HOME/native-ui-enabled"
@@ -1529,6 +1563,70 @@ PY
     grep -F 'Failed to install extension updates for extstream-mover-failure@example.org' "$HOME/registered-shell.log"
     XDG_STATE_HOME="$HOME/native-mover-failure-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=after \
         "$HOME/host-test" --ignored --exact host_native_mover_failure --nocapture
+fi
+if [[ "$phase" == after ]]; then
+    # Isolated prototype: the temporary Shell extension marks a synthetic,
+    # locally validated pending tree as ready through GNOME's native API.
+    adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
+    adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
+    adapter_result="$HOME/native-adapter-result.json"
+    rm -f -- "$adapter_result"
+    python3 - "$fixture/metadata.json" "$adapter_target" "$sentinel" <<'PY'
+import json, pathlib, sys
+metadata = json.loads(pathlib.Path(sys.argv[1]).read_text())
+metadata['version'] += 1
+target = pathlib.Path(sys.argv[2])
+target.mkdir(parents=True, exist_ok=False)
+(target / 'metadata.json').write_text(json.dumps(metadata) + '\n')
+(target / 'extension.js').write_text('// Synthetic pending update; never executed in this session.\n')
+assert metadata['uuid'] == sys.argv[3]
+PY
+    # Bind this test entry to the current fixture identity and exact pending
+    # metadata before the adapter is enabled or run.
+    python3 - "$fixture/metadata.json" "$adapter_target/metadata.json" "$sentinel" <<'PY'
+import hashlib, json, pathlib, sys
+installed, pending = (json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:3])
+assert installed['uuid'] == pending['uuid'] == sys.argv[3]
+assert int(pending['version']) == int(installed['version']) + 1
+digest = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()
+pathlib.Path(sys.argv[2]).with_name('extstream-verified.sha256').write_text(digest + '\n')
+PY
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-adapter-enabled-before.txt"
+    python3 - "$HOME/native-adapter-enabled-before.txt" "$adapter_uuid" > "$HOME/native-adapter-enabled-with.txt" <<'PY'
+import ast, sys
+enabled = ast.literal_eval(open(sys.argv[1]).read())
+if sys.argv[2] not in enabled:
+    enabled.append(sys.argv[2])
+print(repr(enabled))
+PY
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-with.txt")"
+    adapter_loaded=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if test -s "$adapter_result"; then
+            adapter_loaded=true
+            break
+        fi
+        sleep 1
+    done
+    test "$adapter_loaded" = true
+    state_ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+            org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null) || state_json='{}'
+        if printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; state=int(d["state"]["data"]); assert state == 1 and d["hasUpdate"]["data"] is True' 2>/dev/null; then
+            state_ready=true
+        fi
+        printf 'Adapter observed Shell extension state: state=%s hasUpdate=%s\n' \
+            "$(printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin).get("data", [{}])[0]; print(d.get("state", {}).get("data", "unavailable"))')" \
+            "$(printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin).get("data", [{}])[0]; print(d.get("hasUpdate", {}).get("data", "unavailable"))')"
+        test "$state_ready" != true || break
+        sleep 1
+    done
+    test "$state_ready" = true
+    grep -F '"invoked":true' "$adapter_result"
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")"
+    rm -rf -- "$adapter_dir" "$adapter_target"
+    echo "Test-only native update adapter evidence recorded in $HOME/registered-$phase-test.log"
 fi
 touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"
