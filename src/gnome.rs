@@ -1,5 +1,6 @@
 //! GNOME catalog, session and installed-file diagnostics.
 
+use std::borrow::Cow;
 use std::fmt;
 
 mod bus;
@@ -29,11 +30,21 @@ pub use session::{
 pub use systemd::check_setup_config;
 
 #[derive(Debug)]
-pub struct DiagnosticError(&'static str);
+pub struct DiagnosticError(Cow<'static, str>);
+
+impl DiagnosticError {
+    pub const fn new(message: &'static str) -> Self {
+        Self(Cow::Borrowed(message))
+    }
+
+    pub fn new_owned(message: String) -> Self {
+        Self(Cow::Owned(message))
+    }
+}
 
 impl fmt::Display for DiagnosticError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 

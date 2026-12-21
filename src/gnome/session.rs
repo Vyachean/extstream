@@ -74,7 +74,7 @@ pub fn session_types() -> Result<Vec<String>, DiagnosticError> {
         &[],
     )?;
     if sessions != user_sessions(&reply, nix::unistd::geteuid().as_raw())? {
-        return Err(DiagnosticError("Logind session list changed"));
+        return Err(DiagnosticError::new("Logind session list changed"));
     }
     Ok(types)
 }
@@ -156,12 +156,13 @@ pub fn shell_services_present() -> Result<bool, DiagnosticError> {
 /// not proof against hidden processes, other namespaces or new logins.
 pub fn shell_processes_present() -> Result<bool, DiagnosticError> {
     let uid = nix::unistd::geteuid().as_raw();
-    let entries = fs::read_dir("/proc").map_err(|_| DiagnosticError("Cannot inspect procfs"))?;
+    let entries =
+        fs::read_dir("/proc").map_err(|_| DiagnosticError::new("Cannot inspect procfs"))?;
     for (index, entry) in entries.enumerate() {
         if index >= 65536 {
-            return Err(DiagnosticError("Process inspection limit exceeded"));
+            return Err(DiagnosticError::new("Process inspection limit exceeded"));
         }
-        let entry = entry.map_err(|_| DiagnosticError("Cannot inspect process entry"))?;
+        let entry = entry.map_err(|_| DiagnosticError::new("Cannot inspect process entry"))?;
         if !entry
             .file_name()
             .to_str()
@@ -176,7 +177,7 @@ pub fn shell_processes_present() -> Result<bool, DiagnosticError> {
         {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(DiagnosticError("Cannot read process status")),
+            Err(_) => return Err(DiagnosticError::new("Cannot read process status")),
         };
         let mut bytes = Vec::new();
         if let Err(error) = file.take(65537).read_to_end(&mut bytes) {
@@ -185,10 +186,10 @@ pub fn shell_processes_present() -> Result<bool, DiagnosticError> {
             {
                 continue;
             }
-            return Err(DiagnosticError("Cannot read process status"));
+            return Err(DiagnosticError::new("Cannot read process status"));
         }
         if bytes.len() > 65536 {
-            return Err(DiagnosticError("Process status exceeds limit"));
+            return Err(DiagnosticError::new("Process status exceeds limit"));
         }
         if relevant_process(&String::from_utf8_lossy(&bytes), uid)? {
             return Ok(true);
@@ -241,7 +242,7 @@ pub fn offline_session_candidate() -> Result<bool, DiagnosticError> {
 pub fn offline_major() -> Result<u32, DiagnosticError> {
     require_host_buses()?;
     if !local_tty_session()? || !offline_session_candidate()? {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Log out of GNOME, close preferences and use a local tty session",
         ));
     }
@@ -254,7 +255,7 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| DiagnosticError("Cannot query installed host GNOME version"))?;
+        .map_err(|_| DiagnosticError::new("Cannot query installed host GNOME version"))?;
     let mut bytes = Vec::new();
     let result = child
         .stdout
@@ -265,14 +266,14 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
     if result.is_err() || bytes.len() > 1024 {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(DiagnosticError("Invalid host GNOME version output"));
+        return Err(DiagnosticError::new("Invalid host GNOME version output"));
     }
     if !child
         .wait()
-        .map_err(|_| DiagnosticError("Cannot wait for host GNOME version"))?
+        .map_err(|_| DiagnosticError::new("Cannot wait for host GNOME version"))?
         .success()
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Cannot establish installed host GNOME version",
         ));
     }
@@ -280,9 +281,11 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
         .ok()
         .and_then(|version| version.trim().strip_prefix("GNOME Shell "))
         .and_then(stable_major)
-        .ok_or(DiagnosticError("Stable host GNOME major not established"))?;
+        .ok_or(DiagnosticError::new(
+            "Stable host GNOME major not established",
+        ))?;
     if !local_tty_session()? || !offline_session_candidate()? {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "GNOME session changed during authorization",
         ));
     }
@@ -293,19 +296,33 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
 /// placement only. This never authorizes replacing a loaded extension.
 pub fn graphical_major() -> Result<u32, DiagnosticError> {
     require_host_buses()?;
-    if session_types()? != ["wayland"] {
-        return Err(DiagnosticError("Use one normal GNOME Wayland session"));
+    let types = session_types()?;
+    if types != ["wayland"] {
+        return Err(DiagnosticError::new_owned(graphical_session_refusal(
+            &types,
+        )));
     }
     require_manager_environment()?;
     let version = shell_version()?;
     let major =
-        stable_major(&version).ok_or(DiagnosticError("Stable GNOME major not established"))?;
+        stable_major(&version).ok_or(DiagnosticError::new("Stable GNOME major not established"))?;
     if session_types()? != ["wayland"] || shell_version()? != version {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "GNOME session changed during authorization",
         ));
     }
     Ok(major)
+}
+
+fn graphical_session_refusal(types: &[String]) -> String {
+    let observed = if types.is_empty() {
+        "none".to_owned()
+    } else {
+        types.join(", ")
+    };
+    format!(
+        "Use one normal GNOME Wayland session (logind sessions seen: {observed}); run: loginctl list-sessions"
+    )
 }
 
 /// Check GNOME 51's native ingestion prerequisites. A desktop file is a
@@ -324,9 +341,9 @@ pub fn native_update_policy() -> Result<(), DiagnosticError> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|_| DiagnosticError("Cannot inspect GNOME installation policy"))?;
+        .map_err(|_| DiagnosticError::new("Cannot inspect GNOME installation policy"))?;
     if !output.status.success() || output.stdout != b"true\n" {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "GNOME extension installation is not allowed",
         ));
     }
@@ -334,7 +351,7 @@ pub fn native_update_policy() -> Result<(), DiagnosticError> {
         .filter(|path| PathBuf::from(path).is_absolute())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or(DiagnosticError("No XDG data home"))?;
+        .ok_or(DiagnosticError::new("No XDG data home"))?;
     let system = std::env::var_os("XDG_DATA_DIRS")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
@@ -349,7 +366,7 @@ pub fn native_update_policy() -> Result<(), DiagnosticError> {
             .any(|name| root.join("applications").join(name).is_file())
         })
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "GNOME Extensions or Extension Manager is required for native updates",
         ));
     }
@@ -513,6 +530,27 @@ fn parse_running_extension(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphical_session_refusal_shows_observed_types() {
+        let cases = [
+            (
+                vec![],
+                "Use one normal GNOME Wayland session (logind sessions seen: none); run: loginctl list-sessions",
+            ),
+            (
+                vec!["x11".to_owned()],
+                "Use one normal GNOME Wayland session (logind sessions seen: x11); run: loginctl list-sessions",
+            ),
+            (
+                vec!["wayland".to_owned(), "tty".to_owned()],
+                "Use one normal GNOME Wayland session (logind sessions seen: wayland, tty); run: loginctl list-sessions",
+            ),
+        ];
+        for (types, expected) in cases {
+            assert_eq!(graphical_session_refusal(&types), expected);
+        }
+    }
 
     #[test]
     fn parses_shell_version_and_stable_major() {
