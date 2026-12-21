@@ -689,7 +689,34 @@ PY
     normalized_url=https://github.com/vyachean/gnome-extension-transcode-searchapp
     installed="$XDG_DATA_HOME/gnome-shell/extensions/$local_update"
     live_extstream() {
-        EXTSTREAM_GITHUB_TOKEN="$(cat "$HOME/.extstream-ci-token")" "$HOME/extstream" "$@"
+        local token output attempt status
+        token=$(cat "$HOME/.extstream-ci-token")
+        if [[ ${1:-} != install && ${1:-} != register ]]; then
+            EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@"
+            return
+        fi
+        output=$(mktemp "$HOME/extstream-live.XXXXXX")
+        for attempt in 1 2 3; do
+            if EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@" >"$output" 2>&1; then
+                cat "$output"
+                rm -f -- "$output"
+                return 0
+            else
+                status=$?
+            fi
+            cat "$output"
+            if ! grep -Fq 'GitHub request failed (network or HTTP transport error)' "$output" || (( attempt == 3 )); then
+                rm -f -- "$output"
+                return "$status"
+            fi
+            printf 'Live GitHub transport failure; retry attempt %d/2 at %s\n' "$attempt" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >&2
+            printf 'GitHub diagnostic probe (HTTP status, seconds): ' >&2
+            curl -sS -o /dev/null -w '%{http_code} %{time_total}\n' \
+                -H "Authorization: Bearer $token" \
+                https://api.github.com/rate_limit >&2 || true
+            sleep 2
+        done
+        rm -f -- "$output"
     }
     # Register the production handler with a stable executable symlink, as
     # for a package-manager upgrade. The descriptor will never be edited
