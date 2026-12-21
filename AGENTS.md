@@ -11,7 +11,7 @@ Read README.md, docs/design.md and SECURITY.md before making implementation chan
 - Use deterministic tests with local fixtures for hostile archives, source mismatches and interrupted installations. Do not require live GitHub or a GNOME session for unit tests.
 - Once a Cargo project exists, run available local `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` checks before handoff. If a required local tool or host is unavailable, report the exact blocker and use the corresponding repository CI on the exact final revision; do not treat an unrun check as passing.
 - Keep user-facing documentation accurate about implemented versus planned features. Record unresolved security and compatibility issues explicitly.
-- Keep changes focused and reviewable. Do not publish releases or change repository settings unless requested.
+- Keep changes focused and reviewable. Executors must not publish releases or change repository settings unless requested; the manager-architect's release authority is defined in [docs/task-setter-workflow.md](docs/task-setter-workflow.md).
 
 ## ProPR Rust environment
 
