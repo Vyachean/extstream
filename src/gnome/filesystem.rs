@@ -93,14 +93,14 @@ fn data_directories(
                 .filter(|path| path.is_absolute())
                 .map(|home| home.join(".local/share"))
         })
-        .ok_or(DiagnosticError("No absolute XDG_DATA_HOME or HOME"))?;
+        .ok_or(DiagnosticError::new("No absolute XDG_DATA_HOME or HOME"))?;
     let system = system
         .filter(|value| !value.is_empty())
         .unwrap_or(OsStr::new("/usr/local/share:/usr/share"));
     let mut system_dirs = Vec::new();
     for dir in std::env::split_paths(system) {
         if !dir.is_absolute() {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "XDG_DATA_DIRS contains a nonabsolute directory",
             ));
         }
@@ -131,7 +131,7 @@ fn check_outside_extension_paths(
     let base = checked_directory(base, true)?;
     let workspace = checked_directory(&base.join("extstream"), false)?;
     if overlap(directory, &workspace) {
-        return Err(DiagnosticError("State overlaps package workspace"));
+        return Err(DiagnosticError::new("State overlaps package workspace"));
     }
     for root in std::iter::once(&base).chain(system.iter()) {
         // A system data root may be read-only or managed by the distribution.
@@ -145,7 +145,7 @@ fn check_outside_extension_paths(
             checked_directory(&shell.join("extension-updates"), true)?,
         ] {
             if overlap(directory, &scan) {
-                return Err(DiagnosticError("State overlaps GNOME scan paths"));
+                return Err(DiagnosticError::new("State overlaps GNOME scan paths"));
             }
         }
     }
@@ -174,13 +174,13 @@ fn checked_directory(path: &Path, aliases: bool) -> Result<PathBuf, DiagnosticEr
 
 fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf, DiagnosticError> {
     if depth > 16 {
-        return Err(DiagnosticError("Too many directory aliases"));
+        return Err(DiagnosticError::new("Too many directory aliases"));
     }
     // Caller-supplied paths still reject parent traversal. A trusted
     // symlink may legitimately use a relative target such as ../var/share.
     // Walk that target in order, never lexically cancel an unchecked path.
     let path = if depth == 0 {
-        normalized_absolute(path).map_err(|_| DiagnosticError("Invalid directory path"))?
+        normalized_absolute(path).map_err(|_| DiagnosticError::new("Invalid directory path"))?
     } else {
         path.to_path_buf()
     };
@@ -188,7 +188,7 @@ fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf
     for part in path.components().skip(1) {
         if part == Component::ParentDir {
             if !fs::symlink_metadata(&resolved).is_ok_and(|meta| trusted_directory(&meta)) {
-                return Err(DiagnosticError(
+                return Err(DiagnosticError::new(
                     "Untrusted directory before parent component",
                 ));
             }
@@ -204,25 +204,29 @@ fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf
                     && (meta.uid() == 0 || meta.uid() == nix::unistd::geteuid().as_raw()) =>
             {
                 let target = fs::read_link(&resolved)
-                    .map_err(|_| DiagnosticError("Cannot read directory alias"))?;
+                    .map_err(|_| DiagnosticError::new("Cannot read directory alias"))?;
                 let target = if target.is_absolute() {
                     target
                 } else {
                     resolved
                         .parent()
-                        .ok_or(DiagnosticError("Invalid directory alias"))?
+                        .ok_or(DiagnosticError::new("Invalid directory alias"))?
                         .join(target)
                 };
                 resolved = resolve_directory(&target, true, depth + 1)?;
                 if !fs::symlink_metadata(&resolved).is_ok_and(|meta| trusted_directory(&meta)) {
-                    return Err(DiagnosticError(
+                    return Err(DiagnosticError::new(
                         "Missing or untrusted directory alias target",
                     ));
                 }
             }
-            Ok(_) => return Err(DiagnosticError("Untrusted directory or unexpected link")),
+            Ok(_) => {
+                return Err(DiagnosticError::new(
+                    "Untrusted directory or unexpected link",
+                ));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(DiagnosticError("Cannot inspect directory ancestors")),
+            Err(_) => return Err(DiagnosticError::new("Cannot inspect directory ancestors")),
         }
     }
     Ok(resolved)
@@ -233,9 +237,9 @@ fn resolve_directory(path: &Path, aliases: bool, depth: usize) -> Result<PathBuf
 pub(crate) fn registry_directory(path: &Path) -> Result<PathBuf, DiagnosticError> {
     let base = path
         .parent()
-        .ok_or(DiagnosticError("Missing registry parent"))?;
+        .ok_or(DiagnosticError::new("Missing registry parent"))?;
     if path.file_name() != Some(OsStr::new("extstream")) {
-        return Err(DiagnosticError("Unexpected registry directory name"));
+        return Err(DiagnosticError::new("Unexpected registry directory name"));
     }
     let base = checked_directory(base, true)?;
     let directory = checked_directory(&base.join("extstream"), false)?;
@@ -311,7 +315,7 @@ fn user_directory_if_present(path: &Path) -> Result<(), DiagnosticError> {
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err(DiagnosticError("Expected user-owned directory")),
+        _ => Err(DiagnosticError::new("Expected user-owned directory")),
     }
 }
 
@@ -345,7 +349,7 @@ impl ExtensionPaths {
         require_clear: bool,
     ) -> Result<InstallationLayout, DiagnosticError> {
         if nix::unistd::geteuid().is_root() {
-            return Err(DiagnosticError("Extstream must not run as root"));
+            return Err(DiagnosticError::new("Extstream must not run as root"));
         }
         let suffix = Path::new("gnome-shell/extensions").join(uuid.as_str());
         let base = self
@@ -353,12 +357,12 @@ impl ExtensionPaths {
             .ancestors()
             .nth(3)
             .filter(|base| base.join(&suffix) == self.user)
-            .ok_or(DiagnosticError("Unexpected user extension path"))?;
+            .ok_or(DiagnosticError::new("Unexpected user extension path"))?;
         let base = checked_directory(base, true)?;
         if !fs::symlink_metadata(&base).is_ok_and(|meta| {
             trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw()
         }) {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Expected existing user-owned XDG data home",
             ));
         }
@@ -373,34 +377,37 @@ impl ExtensionPaths {
         user_directory_if_present(&destination)?;
         let pending = updates.join(uuid.as_str());
         if require_clear
-            && presence(&pending).map_err(|_| DiagnosticError("Cannot inspect pending update"))?
+            && presence(&pending)
+                .map_err(|_| DiagnosticError::new("Cannot inspect pending update"))?
                 != Presence::Missing
         {
-            return Err(DiagnosticError("Official pending update exists"));
+            return Err(DiagnosticError::new("Official pending update exists"));
         }
         for path in self.system.iter().chain(&self.pending) {
             let parent = path
                 .parent()
-                .ok_or(DiagnosticError("Invalid GNOME scan path"))?;
+                .ok_or(DiagnosticError::new("Invalid GNOME scan path"))?;
             if path.file_name() != Some(OsStr::new(uuid.as_str())) {
-                return Err(DiagnosticError("Invalid GNOME scan UUID"));
+                return Err(DiagnosticError::new("Invalid GNOME scan UUID"));
             }
             let root = checked_directory(parent, true)?;
             if overlap(&workspace, &root) {
-                return Err(DiagnosticError("Workspace overlaps GNOME scan path"));
+                return Err(DiagnosticError::new("Workspace overlaps GNOME scan path"));
             }
             if root == updates && self.pending.contains(path) {
                 continue; // Already checked the user pending directory.
             }
             if overlap(&extensions, &root) {
-                return Err(DiagnosticError("User and system GNOME scan paths overlap"));
+                return Err(DiagnosticError::new(
+                    "User and system GNOME scan paths overlap",
+                ));
             }
             if require_clear
                 && presence(&root.join(uuid.as_str()))
-                    .map_err(|_| DiagnosticError("Cannot inspect GNOME conflict path"))?
+                    .map_err(|_| DiagnosticError::new("Cannot inspect GNOME conflict path"))?
                     != Presence::Missing
             {
-                return Err(DiagnosticError(
+                return Err(DiagnosticError::new(
                     "System extension or official pending update exists",
                 ));
             }
@@ -410,12 +417,12 @@ impl ExtensionPaths {
         let device = |path: &Path| match fs::symlink_metadata(path) {
             Ok(meta) if trusted_directory(&meta) => Ok(Some(meta.dev())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            _ => Err(DiagnosticError("Cannot inspect directory device")),
+            _ => Err(DiagnosticError::new("Cannot inspect directory device")),
         };
         let work_device = device(&workspace)?;
         let dest_device = device(&extensions)?;
         if work_device.is_some() && dest_device.is_some() && work_device != dest_device {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Workspace and destination filesystems differ",
             ));
         }
@@ -456,7 +463,11 @@ impl InstallationLayout {
                         && meta.uid() == nix::unistd::geteuid().as_raw()
                         && meta.mode() & 0o077 == 0 => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                _ => return Err(DiagnosticError("Workspace must be private and user-owned")),
+                _ => {
+                    return Err(DiagnosticError::new(
+                        "Workspace must be private and user-owned",
+                    ));
+                }
             }
         }
         Ok(())
@@ -466,12 +477,12 @@ impl InstallationLayout {
         let extensions = self
             .destination
             .parent()
-            .ok_or(DiagnosticError("Missing extension parent"))?;
+            .ok_or(DiagnosticError::new("Missing extension parent"))?;
         let shell = extensions
             .parent()
-            .ok_or(DiagnosticError("Missing Shell directory"))?;
+            .ok_or(DiagnosticError::new("Missing Shell directory"))?;
         if overlap(directory, shell) || overlap(directory, &self.workspace_parent) {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "Registry overlaps Shell or package workspace",
             ));
         }
@@ -518,7 +529,7 @@ impl InstallationLayout {
             .destination
             .parent()
             .and_then(Path::parent)
-            .ok_or(DiagnosticError("Missing Shell directory"))?;
+            .ok_or(DiagnosticError::new("Missing Shell directory"))?;
         let updates = checked_directory(&shell.join("extension-updates"), false)?;
         user_directory_if_present(&updates)?;
         Ok(updates.join(uuid.as_str()))
@@ -578,16 +589,16 @@ pub fn check_ownership(
     match catalog {
         Ok(CatalogStatus::NotFound) => {}
         Ok(CatalogStatus::Listed) => {
-            return Err(DiagnosticError("UUID listed in official catalog"));
+            return Err(DiagnosticError::new("UUID listed in official catalog"));
         }
         Err(_) if allow_unknown_catalog => {}
-        Err(_) => return Err(DiagnosticError("Official catalog status unknown")),
+        Err(_) => return Err(DiagnosticError::new("Official catalog status unknown")),
     }
     for path in paths.system.iter().chain(&paths.pending) {
-        if presence(path).map_err(|_| DiagnosticError("Cannot check conflict path"))?
+        if presence(path).map_err(|_| DiagnosticError::new("Cannot check conflict path"))?
             != Presence::Missing
         {
-            return Err(DiagnosticError(
+            return Err(DiagnosticError::new(
                 "System extension or official pending update exists",
             ));
         }
@@ -595,7 +606,7 @@ pub fn check_ownership(
     if running?.is_some_and(|info| {
         info.system || info.path != paths.user || info.pending_update != Some(false)
     }) {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Shell ownership, path or update flag conflicts or is unknown",
         ));
     }
@@ -606,7 +617,7 @@ fn check_entrypoint(path: &Path) -> Result<(), DiagnosticError> {
     if !fs::symlink_metadata(path.join("extension.js"))
         .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
     {
-        return Err(DiagnosticError("Missing or invalid root extension.js"));
+        return Err(DiagnosticError::new("Missing or invalid root extension.js"));
     }
     Ok(())
 }
@@ -619,7 +630,7 @@ pub fn adoption_snapshot(uuid: &ExtensionUuid) -> Result<InstalledIdentity, Diag
     installed_metadata(&path, uuid)?;
     check_entrypoint(&path)?;
     let fingerprint = fingerprint_installed(&path)
-        .map_err(|_| DiagnosticError("Cannot fingerprint installed tree"))?;
+        .map_err(|_| DiagnosticError::new("Cannot fingerprint installed tree"))?;
     Ok(InstalledIdentity {
         path,
         fingerprint: crate::source::Sha256Digest::from_bytes(fingerprint),
@@ -656,9 +667,10 @@ pub fn installed_status(
     uuid: &ExtensionUuid,
     recorded: Option<&InstalledIdentity>,
 ) -> Result<InstalledStatus, DiagnosticError> {
-    let path = normalized_absolute(path).map_err(|_| DiagnosticError("Invalid installed path"))?;
+    let path =
+        normalized_absolute(path).map_err(|_| DiagnosticError::new("Invalid installed path"))?;
     if path.file_name() != Some(OsStr::new(uuid.as_str())) {
-        return Err(DiagnosticError("Installed path does not match UUID"));
+        return Err(DiagnosticError::new("Installed path does not match UUID"));
     }
     if recorded.is_some_and(|record| {
         record.path != path
@@ -670,20 +682,20 @@ pub fn installed_status(
     }) {
         return Ok(InstalledStatus::PathMismatch);
     }
-    match presence(&path).map_err(|_| DiagnosticError("Cannot inspect installed path"))? {
+    match presence(&path).map_err(|_| DiagnosticError::new("Cannot inspect installed path"))? {
         Presence::Missing => Ok(if recorded.is_some() {
             InstalledStatus::MissingRecorded
         } else {
             InstalledStatus::Absent
         }),
-        Presence::Unexpected => Err(DiagnosticError("Unexpected installed path type")),
+        Presence::Unexpected => Err(DiagnosticError::new("Unexpected installed path type")),
         Presence::Directory => {
             let Some(record) = recorded else {
                 return Ok(InstalledStatus::Unmanaged);
             };
             installed_metadata(&path, uuid)?;
             let fingerprint = fingerprint_installed(&path)
-                .map_err(|_| DiagnosticError("Cannot fingerprint installed tree"))?;
+                .map_err(|_| DiagnosticError::new("Cannot fingerprint installed tree"))?;
             Ok(if &fingerprint == record.fingerprint.as_bytes() {
                 InstalledStatus::Matches
             } else {
@@ -711,39 +723,47 @@ pub fn installed_metadata(
     uuid: &ExtensionUuid,
 ) -> Result<InstalledMetadata, DiagnosticError> {
     if presence(path).ok() != Some(Presence::Directory) {
-        return Err(DiagnosticError("Extension directory missing or unexpected"));
+        return Err(DiagnosticError::new(
+            "Extension directory missing or unexpected",
+        ));
     }
     let path = path.join("metadata.json");
     if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-        return Err(DiagnosticError("Expected regular installed metadata file"));
+        return Err(DiagnosticError::new(
+            "Expected regular installed metadata file",
+        ));
     }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| DiagnosticError("Cannot open installed metadata"))?;
+        .map_err(|_| DiagnosticError::new("Cannot open installed metadata"))?;
     let meta = file
         .metadata()
-        .map_err(|_| DiagnosticError("Cannot inspect installed metadata"))?;
+        .map_err(|_| DiagnosticError::new("Cannot inspect installed metadata"))?;
     if !meta.is_file() || meta.len() > MAX_METADATA {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Installed metadata is not a bounded regular file",
         ));
     }
     let mut bytes = Vec::new();
     file.take(MAX_METADATA + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| DiagnosticError("Cannot read installed metadata"))?;
+        .map_err(|_| DiagnosticError::new("Cannot read installed metadata"))?;
     if bytes.len() as u64 > MAX_METADATA {
-        return Err(DiagnosticError("Installed metadata exceeds size limit"));
+        return Err(DiagnosticError::new(
+            "Installed metadata exceeds size limit",
+        ));
     }
     let metadata: InstalledMetadata = serde_json::from_slice(&bytes)
-        .map_err(|_| DiagnosticError("Invalid installed metadata"))?;
+        .map_err(|_| DiagnosticError::new("Invalid installed metadata"))?;
     if &metadata.uuid != uuid
         || metadata.shell_versions.is_empty()
         || metadata.shell_versions.iter().any(String::is_empty)
     {
-        return Err(DiagnosticError("Installed UUID or shell-version mismatch"));
+        return Err(DiagnosticError::new(
+            "Installed UUID or shell-version mismatch",
+        ));
     }
     Ok(metadata)
 }

@@ -31,6 +31,12 @@ pub use systemd::check_setup_config;
 #[derive(Debug)]
 pub struct DiagnosticError(&'static str);
 
+impl DiagnosticError {
+    pub const fn new(message: &'static str) -> Self {
+        Self(message)
+    }
+}
+
 impl fmt::Display for DiagnosticError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)

@@ -51,7 +51,7 @@ pub(super) fn require_manager_environment() -> Result<(), DiagnosticError> {
         let value = environment.get(key).map(OsStr::new);
         let local = std::env::var_os(key);
         if local.as_deref() != value {
-            return Err(DiagnosticError(match key {
+            return Err(DiagnosticError::new(match key {
                 "HOME" => "Session and systemd user manager HOME differ",
                 "XDG_DATA_HOME" => "Session and systemd user manager XDG_DATA_HOME differ",
                 "XDG_DATA_DIRS" => "Session and systemd user manager XDG_DATA_DIRS differ",
@@ -85,7 +85,7 @@ pub fn check_setup_config(config: &Path, require_unit_path: bool) -> Result<(), 
     let configured = environment.get("XDG_CONFIG_HOME").map(String::as_str);
     let home = Path::new(environment.get("HOME").ok_or_else(invalid_reply)?);
     if !home.is_absolute() || !same_config_path(config, &effective_config(home, configured)) {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Session and systemd user manager XDG_CONFIG_HOME differ; use the normal login environment",
         ));
     }
@@ -99,7 +99,7 @@ pub fn check_setup_config(config: &Path, require_unit_path: bool) -> Result<(), 
             .iter()
             .any(|path| same_config_path(Path::new(path), &units))
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Systemd user manager does not search the selected configuration directory",
         ));
     }
@@ -112,7 +112,7 @@ pub fn check_setup_config(config: &Path, require_unit_path: bool) -> Result<(), 
             match fs::symlink_metadata(path.join(name)) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => {
-                    return Err(DiagnosticError(
+                    return Err(DiagnosticError::new(
                         "Competing systemd unit path; inspect existing Extstream units before setup",
                     ));
                 }

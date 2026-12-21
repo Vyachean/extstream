@@ -21,6 +21,8 @@ The published 1.2.0 includes guided installation, lifecycle commands and native 
 
 For a fresh extension in a normal GNOME Wayland session:
 
+The graphical path requires a reachable GNOME Shell 51 on the user bus. The offline path requires a local tty session with no Shell running; helper sessions from the systemd user manager are ignored unless logind reports them as graphical or tty sessions.
+
 ```sh
 extstream install https://github.com/Vyachean/gnome-extension-transcode-searchapp
 ```

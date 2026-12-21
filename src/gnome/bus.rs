@@ -13,7 +13,7 @@ const MAX_BUS_REPLY: u64 = 2 * 1024 * 1024;
 const MAX_BUS_ERROR: u64 = 4096;
 
 pub(super) fn invalid_reply() -> DiagnosticError {
-    DiagnosticError("Unexpected GNOME D-Bus response")
+    DiagnosticError::new("Unexpected GNOME D-Bus response")
 }
 
 pub(super) fn bus_call(
@@ -44,7 +44,7 @@ pub(super) fn bus_call(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| DiagnosticError("Cannot launch host busctl"))?;
+        .map_err(|_| DiagnosticError::new("Cannot launch host busctl"))?;
     let mut bytes = Vec::new();
     let stderr = child.stderr.take().expect("piped stderr");
     let stderr_reader = thread::spawn(move || {
@@ -61,23 +61,23 @@ pub(super) fn bus_call(
     if result.is_err() || bytes.len() as u64 > MAX_BUS_REPLY {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Host D-Bus response unreadable or too large",
         ));
     }
     let (result, error) = stderr_reader
         .join()
-        .map_err(|_| DiagnosticError("Cannot read host bus diagnostic"))?;
+        .map_err(|_| DiagnosticError::new("Cannot read host bus diagnostic"))?;
     if result.is_err() || error.len() as u64 > MAX_BUS_ERROR {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Host D-Bus call failed; diagnostic exceeded limit",
         ));
     }
     if !child
         .wait()
-        .map_err(|_| DiagnosticError("Cannot wait for busctl"))?
+        .map_err(|_| DiagnosticError::new("Cannot wait for busctl"))?
         .success()
     {
         // Never print raw busctl stderr: it can contain paths or arbitrary
@@ -93,7 +93,7 @@ pub(super) fn bus_call(
             "call failed"
         };
         eprintln!("Host D-Bus phase {interface}.{method} at {destination}: {reason}.");
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Host D-Bus request failed; see phase diagnostic",
         ));
     }
@@ -124,7 +124,9 @@ pub(super) fn require_host_buses() -> Result<(), DiagnosticError> {
             .is_some_and(|value| value != OsStr::new(&address))
         || std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some()
     {
-        return Err(DiagnosticError("Use the normal host user and system buses"));
+        return Err(DiagnosticError::new(
+            "Use the normal host user and system buses",
+        ));
     }
     Ok(())
 }
