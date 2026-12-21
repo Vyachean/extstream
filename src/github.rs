@@ -1470,8 +1470,10 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("gh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let temporary = dir.join("gh.tmp");
+        std::fs::write(&temporary, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(temporary, &path).unwrap();
         (dir, path)
     }
 
@@ -1485,13 +1487,13 @@ mod tests {
         assert_eq!(auth.unwrap(), "Bearer gh_fixture_token");
         std::fs::remove_dir_all(dir).unwrap();
 
-        let (dir, path) = fake_gh("(sleep 0.3) & printf 'gh_fixture_token\\n'");
+        let (dir, path) = fake_gh("(sleep 5) & printf 'gh_fixture_token\\n'");
         let start = std::time::Instant::now();
         let (auth, mode) =
-            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_millis(300));
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(8));
         assert_eq!(mode, AuthMode::GitHubCli);
         assert!(auth.is_some());
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(3));
         std::fs::remove_dir_all(dir).unwrap();
 
         let (dir, path) = fake_gh("sleep 1");
