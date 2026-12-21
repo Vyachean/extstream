@@ -92,10 +92,13 @@ fn login_session_type(class: &Value, kind: &Value) -> Result<Option<String>, Dia
 
     let class = session_property(class)?;
     let kind = session_property(kind)?;
-    // Fedora 45/systemd registers user@.service as a separate session
-    // (manager/unspecified). Exclude only this exact non-login observation.
-    // Unknown classes/types must not hide potentially graphical sessions.
-    if class == "manager" && kind == "unspecified" {
+    // systemd user-manager and background helper sessions are not interactive
+    // logins unless logind reports a graphical or tty session type.
+    if matches!(
+        class,
+        "manager" | "manager-early" | "manager-light" | "background" | "background-light"
+    ) && !matches!(kind, "wayland" | "x11" | "mir" | "tty")
+    {
         return Ok(None);
     }
     Ok(Some(kind.to_owned()))
@@ -296,33 +299,16 @@ pub fn offline_major() -> Result<u32, DiagnosticError> {
 /// placement only. This never authorizes replacing a loaded extension.
 pub fn graphical_major() -> Result<u32, DiagnosticError> {
     require_host_buses()?;
-    let types = session_types()?;
-    if types != ["wayland"] {
-        return Err(DiagnosticError::new_owned(graphical_session_refusal(
-            &types,
-        )));
-    }
     require_manager_environment()?;
     let version = shell_version()?;
     let major =
         stable_major(&version).ok_or(DiagnosticError::new("Stable GNOME major not established"))?;
-    if session_types()? != ["wayland"] || shell_version()? != version {
+    if shell_version()? != version {
         return Err(DiagnosticError::new(
             "GNOME session changed during authorization",
         ));
     }
     Ok(major)
-}
-
-fn graphical_session_refusal(types: &[String]) -> String {
-    let observed = if types.is_empty() {
-        "none".to_owned()
-    } else {
-        types.join(", ")
-    };
-    format!(
-        "Use one normal GNOME Wayland session (logind sessions seen: {observed}); run: loginctl list-sessions"
-    )
 }
 
 /// Check GNOME 51's native ingestion prerequisites. A desktop file is a
@@ -532,27 +518,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn graphical_session_refusal_shows_observed_types() {
-        let cases = [
-            (
-                vec![],
-                "Use one normal GNOME Wayland session (logind sessions seen: none); run: loginctl list-sessions",
-            ),
-            (
-                vec!["x11".to_owned()],
-                "Use one normal GNOME Wayland session (logind sessions seen: x11); run: loginctl list-sessions",
-            ),
-            (
-                vec!["wayland".to_owned(), "tty".to_owned()],
-                "Use one normal GNOME Wayland session (logind sessions seen: wayland, tty); run: loginctl list-sessions",
-            ),
-        ];
-        for (types, expected) in cases {
-            assert_eq!(graphical_session_refusal(&types), expected);
-        }
-    }
-
-    #[test]
     fn parses_shell_version_and_stable_major() {
         let value = serde_json::json!({"type":"v","data":[{"type":"s","data":"51.1"}]});
         assert_eq!(parse_shell_version(&value).unwrap(), "51.1");
@@ -642,15 +607,42 @@ mod tests {
             ("user", "tty"),
             ("user", "unspecified"),
             ("user", "wayland"),
+            ("user-helper", "unspecified"),
             ("manager", "wayland"),
+            ("background", "wayland"),
+            ("background", "x11"),
+            ("manager", "tty"),
+            ("greeter", "wayland"),
             ("unknown", "unspecified"),
-            ("background", "unspecified"),
         ] {
             assert_eq!(
                 login_session_type(&property(class), &property(kind)).unwrap(),
                 Some(kind.to_owned())
             );
         }
+        for (class, kind) in [
+            ("background", "unspecified"),
+            ("background-light", "unspecified"),
+            ("manager-light", "unspecified"),
+            ("manager-early", "unspecified"),
+        ] {
+            assert_eq!(
+                login_session_type(&property(class), &property(kind)).unwrap(),
+                None
+            );
+        }
+        let owner_sessions = [
+            ("user", "wayland"),
+            ("manager", "unspecified"),
+            ("background", "unspecified"),
+        ];
+        let observed: Vec<_> = owner_sessions
+            .iter()
+            .filter_map(|(class, kind)| {
+                login_session_type(&property(class), &property(kind)).unwrap()
+            })
+            .collect();
+        assert_eq!(observed, ["wayland"]);
         assert!(login_session_type(&property(""), &property("tty")).is_err());
         assert!(login_session_type(&property("manager"), &serde_json::json!({})).is_err());
     }
