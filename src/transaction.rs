@@ -964,7 +964,7 @@ mod tests {
                 candidate: candidate.clone(),
                 previous: root.join("previous"),
             };
-            let guard = registry.transaction().unwrap();
+            let guard = transaction_retry(&registry);
             begin(&guard, &intent).unwrap();
             crate::faults::arm(point);
             assert!(abandon(&guard, &intent).is_err());
@@ -974,7 +974,7 @@ mod tests {
             assert_eq!(observe_tree(&candidate).unwrap(), Some(fingerprint));
             drop(guard);
             let reopened = Registry::new(root.join("state")).unwrap();
-            let guard = reopened.transaction().unwrap();
+            let guard = transaction_retry(&reopened);
             if let Some(pending) = guard.pending().unwrap() {
                 assert_eq!(pending, intent);
                 abandon(&guard, &intent).unwrap();
