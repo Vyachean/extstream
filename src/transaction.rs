@@ -559,7 +559,21 @@ pub fn advance(
 mod tests {
     use super::*;
     use crate::source::{AssetIdentity, RepositoryIdentity};
-    use crate::state::InstalledIdentity;
+    use crate::state::{InstalledIdentity, Registry, RegistryTransaction, StateError};
+
+    fn transaction_retry(registry: &Registry) -> RegistryTransaction<'_> {
+        // Parallel tests spawn gh; a forked child can briefly retain this flock across exec.
+        for attempt in 0..200 {
+            match registry.transaction() {
+                Ok(transaction) => return transaction,
+                Err(StateError::Busy) if attempt < 199 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not acquire registry transaction: {error}"),
+            }
+        }
+        unreachable!("the final transaction attempt returns or panics")
+    }
 
     fn digest(value: u8) -> Sha256Digest {
         Sha256Digest::from_bytes([value; 32])
@@ -844,7 +858,7 @@ mod tests {
                     crate::faults::arm(point);
                 }
                 {
-                    let guard = registry.transaction().unwrap();
+                    let guard = transaction_retry(&registry);
                     if begin(&guard, &intent).is_err() {
                         assert_eq!(version, 3);
                         assert!(crate::faults::consumed(), "{point}");
@@ -853,12 +867,12 @@ mod tests {
                 // A failed journal publication may leave only a temp file.
                 // The recognized candidate remains available for a retry.
                 if registry.pending_intent().unwrap().is_none() {
-                    let guard = registry.transaction().unwrap();
+                    let guard = transaction_retry(&registry);
                     begin(&guard, &intent).unwrap();
                 }
                 for _ in 0..8 {
                     let reopened = Registry::new(root.join("state")).unwrap();
-                    let guard = reopened.transaction().unwrap();
+                    let guard = transaction_retry(&reopened);
                     if guard.pending().unwrap().is_none() {
                         break;
                     }
