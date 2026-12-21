@@ -1,0 +1,98 @@
+# Companion GNOME Shell extension design
+
+Status: approved architecture contract for the companion implementation. This document makes no claim that the companion is implemented or shipped yet. The supported target is GNOME Shell 51.
+
+## Responsibilities and boundary
+
+The Rust `extstream` CLI remains the only component that owns source state and performs trust decisions, source/catalog checks, release discovery, digest verification, archive validation, download, delivery, reconciliation and registry changes. It remains synchronous and does not gain a resident service.
+
+The companion has exactly two responsibilities:
+
+1. Read the CLI's pending-delivery view and call GNOME Shell's `notifyExtensionUpdate(uuid)` for each verified delivery awaiting native ingestion. This sets GNOME's native update indication; it does not install, enable, activate or restart an extension. GNOME applies queued delivery at a later supported Shell startup. The behavior is grounded in the test-only #126/#127 proof, where `GetExtensionInfo` reported `state=1 hasUpdate=true`.
+2. Present preferences for adding, listing and removing tracked sources. All changes run fixed `extstream` command paths with an argv array and no shell. The companion never reads, writes or watches registry/state files directly.
+
+The Shell process already has the API needed to publish the native update indication; duplicating release and verification logic in JavaScript would cross the trust boundary and is prohibited.
+
+## CLI interface and change detection
+
+Add these stable machine-readable read commands. They emit one JSON object to stdout, one JSON document per invocation, and no human progress text on stdout. Errors remain nonzero and use the existing human CLI error text on stderr so the preferences window can show the same message. JSON format versioning is explicit; unknown major versions or malformed output are errors.
+
+`extstream sources --json` returns the registry-backed source view:
+
+```json
+{
+  "format": "extstream-companion-sources",
+  "version": 1,
+  "sources": [
+    {
+      "uuid": "example@example.org",
+      "url": "https://github.com/owner/repository",
+      "mode": "notify",
+      "installed_version": "1",
+      "available_version": null,
+      "state": "installed"
+    }
+  ]
+}
+```
+
+Sources are ordered by UUID. `mode` is `notify` or `auto`; version fields are nullable strings because upstream version labels are opaque. `state` is one of `installed`, `registered`, `pending`, `conflict`, or `unknown`. State describes local observations and must not be treated as authorization. `available_version` is populated only from a recorded, verified candidate, never by a preferences-triggered network lookup.
+
+`extstream pending --json` returns only verified native deliveries not yet confirmed installed:
+
+```json
+{
+  "format": "extstream-companion-pending",
+  "version": 1,
+  "pending": [
+    { "uuid": "example@example.org", "version": "2" }
+  ]
+}
+```
+
+Entries are ordered by UUID. Empty state is represented by an empty array. This command is read-only and must use the same durable pending-delivery records that the CLI reconciles; a candidate update without a verified staged delivery is not pending.
+
+Existing operations are `install URL --dry-run`, `install URL`, `add URL` (register only), `remove UUID` (stop tracking; keep extension files), `setup`, and `unsetup`. `install URL --dry-run` already performs the guided discovery, verification and preview; it is not a JSON API and its output is not parsed as a stable protocol. Add an explicit JSON preview/result mode to that flow so preferences can display the verified UUID, source, selected release/asset, digest, compatibility and CLI confirmation text without scraping human output. The final install command is still the CLI's existing guided operation and uses its existing explicit source consent. `add URL` is not used as a substitute for installing a new source from the preferences add flow. `sources --json`, `pending --json`, and the structured dry-run preview are additions; there is no current `register` command. `install`, `remove`, setup and unsetup already exist.
+
+Use bounded polling every 30 seconds while the preferences window is open and every 60 seconds while the Shell session is active for pending deliveries. A successful poll replaces the last complete snapshot; a failed poll retains the last display and presents the CLI error. Polling has a fixed maximum one invocation at a time and a short subprocess timeout; do not queue overlapping calls. Polling is chosen over monitoring a file because the CLI state directory is private implementation state, a monitor would couple Shell code to registry formats and atomic rename behavior, and the #126 evidence establishes Shell notification behavior rather than a public state-file event contract. Polling requires no file access from the companion and observes CLI changes made by any caller.
+
+## Location, runtime and packaging
+
+Place source under `companion/` in this repository. Implement it as a GNOME Shell 51 ES module extension, with preferences using GTK 4 and libadwaita (Adw). It is an optional user-installed companion; the CLI remains usable without it. The extension subprocess must resolve an approved executable path and invoke it using argv, never a shell command string.
+
+`extstream setup` installs or updates the companion from a versioned package bundled with the matching CLI distribution. It must verify the bundled package identity/integrity before installation and use a safe user-owned GNOME extension destination. `extstream unsetup` removes the recognized companion installation while preserving unrelated files and all tracked extension data. Setup/update must refuse a conflicting or unrecognized destination rather than overwrite it. The companion does not install itself or update its own files.
+
+The CLI and companion share the exact same release version. One repository version source drives the CLI version, companion metadata version, bundled package name and archive contents; CI fails if any rendered version differs. Release archives include the companion package plus its notice/license material. The Homebrew formula installs the bundled package alongside the CLI in its versioned package data location so `extstream setup` can install it without network access. Formula packaging and native archives must contain the same package bytes for a given release.
+
+## Preferences behavior
+
+The source list shows UUID, source URL, mode, installed version, available version, and state from `sources --json`. It refreshes from the CLI and does not imply that a version comparison or source trust decision happened in the UI.
+
+Adding a source starts with a URL field and runs the CLI's JSON dry-run preview. On success, show the same candidate identity, digest, compatibility information and confirmation wording/choices as the guided CLI prompt. Confirming delegates installation and consent to the CLI. Cancellation makes no change. A failed preview or install displays the CLI's stderr error message as text, escaped by GTK, without interpreting markup or control sequences.
+
+Removing tracking invokes `remove UUID`, explains that tracking stops while installed extension files remain, and requires an explicit preferences confirmation before invoking it. It does not uninstall or disable the GNOME extension. The list refreshes after each successful operation.
+
+## Security requirements
+
+- No access token, credential storage, token prompt or authenticated GitHub request exists in the companion. It invokes the local CLI, which retains its existing credential policy.
+- Use `Gio.Subprocess` (or an equivalent argv-based API) with an argument vector; never invoke a shell, construct shell syntax, or use `Eval`/dynamic code evaluation.
+- Never patch Shell internals, monkey-patch methods, or modify extension metadata to imitate catalog state. Use only the supported `notifyExtensionUpdate(uuid)` interface for verified pending deliveries.
+- Resolve the CLI only from a trusted absolute location established by setup. Refuse PATH search, relative paths, symlinks or non-regular/untrusted executable paths. Do not let preferences settings choose an executable.
+- Treat subprocess output as untrusted text/JSON: impose output and time limits, validate the protocol/version and UUIDs, and render errors as plain text. The companion never interprets release notes or error text as markup or code.
+- Do not directly access CLI state, extension package staging or download paths. No new network access is added to the companion.
+
+## Verification plan
+
+Rust unit tests use local fixtures to assert exact JSON format/version, stable ordering, null handling, valid state values, pending-only semantics, bounded output and nonzero/error behavior. Tests cover absent, malformed and interrupted state, including reconciliation changing pending to installed; they require no GitHub or GNOME session.
+
+CI runs companion lint and build/package checks and verifies that CLI and companion versions match and that the package is present in release archives and Homebrew's staged payload. A `gnome_51` fixture check validates the extension metadata/API compatibility, preferences launch/build, fixed-path argv invocation, subprocess timeout/output bounds, and the call to `notifyExtensionUpdate` for exactly the UUIDs from a valid pending response. The fixture must also assert that malformed JSON, unknown protocol versions and CLI failures do not produce Shell update notifications. The fixture does not claim to emulate GNOME rendering or Shell lifecycle behavior.
+
+Visual review of the preferences window and native update indication in a real GNOME 51 desktop is an owner step before release. No source or fixture test substitutes for that visual check.
+
+## Ordered implementation increments
+
+1. **Add stable companion JSON reads.** Add `sources --json` and `pending --json` with versioned schemas and fixture-backed Rust tests. Acceptance: deterministic ordering and output; all documented states/nulls; pending contains verified unconfirmed deliveries only; malformed or unsafe local state fails closed; existing human command output and exit behavior remain unchanged.
+2. **Build the GNOME 51 companion shell and preferences.** Add `companion/` ESM metadata, Adw/Gtk4 preferences, lint/build checks and fixture harness. Acceptance: GNOME 51 fixture accepts the package; preferences list all required fields; CLI subprocesses use fixed absolute argv with timeout/output bounds; no shell, Eval, token handling, file access or Shell patch appears.
+3. **Connect pending delivery notification and guided add/remove.** Implement bounded polling and supported `notifyExtensionUpdate`, plus a structured `install URL --dry-run` preview consumable by preferences and CLI-delegated install/remove. Acceptance: only verified pending UUIDs are notified; invalid/failing CLI responses do not notify; preview mirrors CLI confirmation; cancellation and errors cause no unintended mutation; removal preserves extension files.
+4. **Bundle and install the companion through setup.** Add verified companion install/update and safe uninstall to `setup`/`unsetup`; include the package in native archives and Homebrew. Acceptance: setup installs/updates only the exact trusted bundled package; conflicts and tampering fail closed; unsetup removes only recognized companion files; one version source is enforced; archive and formula payloads match.
+5. **Complete release-facing validation.** Wire companion lint/build and GNOME 51 fixture checks into CI and update user documentation to describe availability accurately. Acceptance: Rust JSON contract, companion checks and packaging/version checks pass on the release candidate; CI evidence covers the final revision; owner completes real GNOME 51 visual checks before release.
