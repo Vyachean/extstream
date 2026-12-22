@@ -51,41 +51,7 @@ pub(super) fn report_pending(
         let guard = registry.transaction()?;
         delivery::reconcile(&guard, &layout, record)?
     };
-    match observed {
-        DeliveryStatus::Pending => println!(
-            "{uuid}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.",
-            record.target.release_tag
-        ),
-        DeliveryStatus::Applied => {
-            println!(
-                "{uuid}: {:?} observed on disk{}; activation is managed by GNOME.",
-                record.target.release_tag,
-                if dry_run {
-                    " (preview; record unchanged)"
-                } else {
-                    " and recorded as installed"
-                }
-            )
-        }
-        DeliveryStatus::Prepared => {
-            return Err(format!(
-                "Delivery interrupted before publication; prepared files preserved. Review extstream update {uuid} --dry-run."
-            )
-            .into());
-        }
-        DeliveryStatus::Conflict => {
-            let guidance = if delivery::can_abandon(&layout, record).unwrap_or(false) {
-                format!(
-                    "Native delivery conflict; exact old tree preserved. In a local offline console, extstream recover-delivery {uuid} --abort can clear the unapplied record."
-                )
-            } else {
-                format!(
-                    "Native delivery conflict; preserve all installed, pending and staged files. Inspect extstream doctor {uuid}. Automatic recovery is not safe."
-                )
-            };
-            return Err(guidance.into());
-        }
-    }
+    report_pending_status(record, observed, dry_run, Some(&layout))?;
     Ok(observed)
 }
 
@@ -221,48 +187,55 @@ fn update_one(
         let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
         let layout = paths.bookkeeping_layout(&source.uuid)?;
         layout.check_workspace(&source.uuid)?;
-        let observed = if dry_run {
-            delivery::status(&layout, &record)?
+        let (observed, applied_source) = if dry_run {
+            (delivery::status(&layout, &record)?, None)
         } else {
             let guard = registry.transaction()?;
-            delivery::reconcile(&guard, &layout, &record)?
+            let observed = delivery::reconcile(&guard, &layout, &record)?;
+            let applied_source = if observed == DeliveryStatus::Applied {
+                let current = registry
+                    .list()?
+                    .into_iter()
+                    .find(|current| current.uuid == source.uuid)
+                    .ok_or("Source disappeared after delivery reconciliation")?;
+                if registry.pending_delivery(&source.uuid)?.is_some() {
+                    return Err("Applied delivery state changed; run extstream update again".into());
+                }
+                Some(current)
+            } else {
+                None
+            };
+            drop(guard);
+            (observed, applied_source)
         };
         if observed == DeliveryStatus::Prepared {
             return resume_prepared(registry, &record, major, dry_run, checker);
         }
         if observed == DeliveryStatus::Pending {
             let queued = record.target.clone();
+            println!(
+                "{}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.",
+                source.uuid, queued.release_tag
+            );
             let (repository, release) = checker.discover(&queued.repository.url)?;
             let status = github::classify_check(&queued, &repository, &release);
             if status == github::CheckStatus::NewerTag {
                 println!(
-                    "queued {}; newer {} available (package not verified); log out/in, then run extstream update again; queue unchanged",
-                    record.target.release_tag, release.tag
-                );
-            } else {
-                println!(
-                    "{}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.",
-                    source.uuid, record.target.release_tag
+                    "{}: newer {:?} available (package not verified); log out/in, then run extstream update again; queue unchanged",
+                    source.uuid, release.tag
                 );
             }
             return Ok(());
         }
         if observed == DeliveryStatus::Conflict {
-            report_pending_status(&record, observed, dry_run)?;
+            report_pending_status(&record, observed, dry_run, Some(&layout))?;
             return Ok(());
         }
-        report_pending_status(&record, observed, dry_run)?;
+        report_pending_status(&record, observed, dry_run, Some(&layout))?;
         if dry_run {
             return Ok(());
         }
-        let source = registry
-            .list()?
-            .into_iter()
-            .find(|current| current.uuid == source.uuid)
-            .ok_or("Source disappeared after delivery reconciliation")?;
-        if source != record.target || registry.pending_delivery(&source.uuid)?.is_some() {
-            return Err("Applied delivery state changed; run extstream update again".into());
-        }
+        let source = applied_source.ok_or("Applied delivery state was not captured")?;
         return update_ordinary(registry, &source, major, dry_run, checker);
     }
     update_ordinary(registry, source, major, dry_run, checker)
@@ -272,13 +245,21 @@ fn report_pending_status(
     record: &PendingDelivery,
     observed: DeliveryStatus,
     dry_run: bool,
+    layout: Option<&gnome::InstallationLayout>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let uuid = &record.before.uuid;
     match observed {
         DeliveryStatus::Pending => println!("{uuid}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.", record.target.release_tag),
         DeliveryStatus::Applied => println!("{uuid}: {:?} observed on disk{}; activation is managed by GNOME.", record.target.release_tag, if dry_run { " (preview; record unchanged)" } else { " and recorded as installed" }),
-        DeliveryStatus::Prepared => return Err("Delivery interrupted before publication; prepared files preserved. Review extstream update {uuid} --dry-run.".into()),
-        DeliveryStatus::Conflict => return Err(format!("Native delivery conflict; preserve all installed, pending and staged files. Inspect extstream doctor {uuid}. Automatic recovery is not safe.").into()),
+        DeliveryStatus::Prepared => return Err(format!("Delivery interrupted before publication; prepared files preserved. Review extstream update {uuid} --dry-run.").into()),
+        DeliveryStatus::Conflict => {
+            let guidance = if layout.is_some_and(|layout| delivery::can_abandon(layout, record).unwrap_or(false)) {
+                format!("Native delivery conflict; exact old tree preserved. In a local offline console, extstream recover-delivery {uuid} --abort can clear the unapplied record.")
+            } else {
+                format!("Native delivery conflict; preserve all installed, pending and staged files. Inspect extstream doctor {uuid}. Automatic recovery is not safe.")
+            };
+            return Err(guidance.into());
+        }
     }
     Ok(())
 }

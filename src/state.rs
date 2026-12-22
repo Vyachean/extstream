@@ -1376,6 +1376,7 @@ mod tests {
             candidate: Sha256Digest::from_bytes([4; 32]),
             delivered: Sha256Digest::from_bytes([5; 32]),
         };
+        assert_eq!(record.target.installed, record.before.installed);
         let guard = registry.transaction().unwrap();
         guard.record_delivery(&record).unwrap();
         // Model the exact observed fingerprint after GNOME recreates
@@ -1387,6 +1388,7 @@ mod tests {
         };
         guard.finish_delivery(&record, installed.clone()).unwrap();
         target.installed = Some(installed);
+        assert_ne!(target.installed, record.target.installed);
         assert_eq!(registry.list().unwrap(), vec![target.clone()]);
         assert_eq!(target.previous, before.previous);
         assert!(registry.pending_delivery(&uuid).unwrap().is_none());
