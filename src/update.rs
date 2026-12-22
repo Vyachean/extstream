@@ -40,7 +40,7 @@ pub(super) fn report_pending(
     registry: &Registry,
     record: &PendingDelivery,
     dry_run: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<DeliveryStatus, Box<dyn std::error::Error>> {
     let uuid = &record.before.uuid;
     let paths = gnome::ExtensionPaths::resolve(uuid)?;
     let layout = paths.bookkeeping_layout(uuid)?;
@@ -86,7 +86,7 @@ pub(super) fn report_pending(
             return Err(guidance.into());
         }
     }
-    Ok(())
+    Ok(observed)
 }
 
 /// Exceptional recovery: no Shell ingestion may be in progress. Only remove
@@ -226,10 +226,24 @@ fn update_one(
             return resume_prepared(registry, &record, major, dry_run, checker);
         }
         if observed == DeliveryStatus::Conflict {
-            return report_pending(registry, &record, dry_run);
+            report_pending(registry, &record, dry_run)?;
+            return Ok(());
         }
         if observed == DeliveryStatus::Pending {
-            report_pending(registry, &record, dry_run)?;
+            // Reconciliation is a second observation under the registry lock.
+            // Shell may have consumed the package since `status` above; only
+            // discover newer releases if the queue is still pending.
+            if report_pending(registry, &record, dry_run)? != DeliveryStatus::Pending {
+                if dry_run {
+                    return Ok(());
+                }
+                let source = registry
+                    .list()?
+                    .into_iter()
+                    .find(|current| current.uuid == source.uuid)
+                    .ok_or("Source disappeared after delivery reconciliation")?;
+                return update_one(registry, &source, major, dry_run, checker);
+            }
             let queued = record.target.clone();
             let (repository, release) = checker.discover(&queued.repository.url)?;
             let status = github::classify_check(&queued, &repository, &release);
@@ -247,7 +261,8 @@ fn update_one(
             return Ok(());
         }
         if dry_run {
-            return report_pending(registry, &record, true);
+            report_pending(registry, &record, true)?;
+            return Ok(());
         }
         report_pending(registry, &record, false)?;
         let source = registry

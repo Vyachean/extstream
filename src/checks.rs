@@ -156,7 +156,7 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let mut warnings = Vec::new();
     for record in reconciliations {
         match super::update::report_pending(&registry, &record, false) {
-            Ok(()) => state.clear_delivery_warning(&record.before.uuid),
+            Ok(_) => state.clear_delivery_warning(&record.before.uuid),
             Err(error) => {
                 reconciliation_failures += 1;
                 eprintln!("{}: {error}", record.before.uuid);
