@@ -221,57 +221,75 @@ fn update_one(
         let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
         let layout = paths.bookkeeping_layout(&source.uuid)?;
         layout.check_workspace(&source.uuid)?;
-        let observed = delivery::status(&layout, &record)?;
+        let observed = if dry_run {
+            delivery::status(&layout, &record)?
+        } else {
+            let guard = registry.transaction()?;
+            delivery::reconcile(&guard, &layout, &record)?
+        };
         if observed == DeliveryStatus::Prepared {
             return resume_prepared(registry, &record, major, dry_run, checker);
         }
-        if observed == DeliveryStatus::Conflict {
-            report_pending(registry, &record, dry_run)?;
-            return Ok(());
-        }
         if observed == DeliveryStatus::Pending {
-            // Reconciliation is a second observation under the registry lock.
-            // Shell may have consumed the package since `status` above; only
-            // discover newer releases if the queue is still pending.
-            if report_pending(registry, &record, dry_run)? != DeliveryStatus::Pending {
-                if dry_run {
-                    return Ok(());
-                }
-                let source = registry
-                    .list()?
-                    .into_iter()
-                    .find(|current| current.uuid == source.uuid)
-                    .ok_or("Source disappeared after delivery reconciliation")?;
-                return update_one(registry, &source, major, dry_run, checker);
-            }
             let queued = record.target.clone();
             let (repository, release) = checker.discover(&queued.repository.url)?;
             let status = github::classify_check(&queued, &repository, &release);
             if status == github::CheckStatus::NewerTag {
                 println!(
-                    "{}: accepted {:?}; queued {:?}; newer stable candidate {:?} is available. GNOME owns ingestion; the queue is unchanged and will not be replaced while Shell may consume it.",
-                    source.uuid, source.release_tag, record.target.release_tag, release.tag
+                    "queued {}; newer {} available (package not verified); log out/in, then run extstream update again; queue unchanged",
+                    record.target.release_tag, release.tag
                 );
-            } else if status.requires_review() {
+            } else {
                 println!(
-                    "{}: accepted {:?}; queued {:?}; latest release needs review ({status}). The queue is unchanged.",
-                    source.uuid, source.release_tag, record.target.release_tag
+                    "{}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.",
+                    source.uuid, record.target.release_tag
                 );
             }
             return Ok(());
         }
-        if dry_run {
-            report_pending(registry, &record, true)?;
+        if observed == DeliveryStatus::Conflict {
+            report_pending_status(&record, observed, dry_run)?;
             return Ok(());
         }
-        report_pending(registry, &record, false)?;
+        report_pending_status(&record, observed, dry_run)?;
+        if dry_run {
+            return Ok(());
+        }
         let source = registry
             .list()?
             .into_iter()
             .find(|current| current.uuid == source.uuid)
             .ok_or("Source disappeared after delivery reconciliation")?;
-        return update_one(registry, &source, major, dry_run, checker);
+        if source != record.target || registry.pending_delivery(&source.uuid)?.is_some() {
+            return Err("Applied delivery state changed; run extstream update again".into());
+        }
+        return update_ordinary(registry, &source, major, dry_run, checker);
     }
+    update_ordinary(registry, source, major, dry_run, checker)
+}
+
+fn report_pending_status(
+    record: &PendingDelivery,
+    observed: DeliveryStatus,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid = &record.before.uuid;
+    match observed {
+        DeliveryStatus::Pending => println!("{uuid}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.", record.target.release_tag),
+        DeliveryStatus::Applied => println!("{uuid}: {:?} observed on disk{}; activation is managed by GNOME.", record.target.release_tag, if dry_run { " (preview; record unchanged)" } else { " and recorded as installed" }),
+        DeliveryStatus::Prepared => return Err("Delivery interrupted before publication; prepared files preserved. Review extstream update {uuid} --dry-run.".into()),
+        DeliveryStatus::Conflict => return Err(format!("Native delivery conflict; preserve all installed, pending and staged files. Inspect extstream doctor {uuid}. Automatic recovery is not safe.").into()),
+    }
+    Ok(())
+}
+
+fn update_ordinary(
+    registry: &Registry,
+    source: &Source,
+    major: u32,
+    dry_run: bool,
+    checker: &mut github::Checker,
+) -> Result<(), Box<dyn std::error::Error>> {
     if source.installed.is_none() {
         let sources = registry.list()?;
         let shared_url = sources
