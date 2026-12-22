@@ -51,6 +51,8 @@ extstream update transcode-appsearch@vyachean.github.io
 
 An explicit update authorizes ordinary newer verified releases when the installed asset matches the accepted baseline. Adopted files, a rolled-back baseline that does not match the accepted asset, and interrupted delivery still require confirmation. Native delivery publishes a verified package to GNOME's pending directory without replacing the live tree. GNOME applies it at a later Shell startup; Extstream records the new installed identity only after observing the matching delivered files. Native ingestion is not transactional and creates no new rollback backup. The legacy UUID-based update remains available in an authorized offline console. If a check or preview refuses the operation, inspect with `doctor UUID`; do not force it.
 
+If an exact delivery is still queued, `extstream update UUID` compares the latest stable release with the queued release and reports a newer candidate only when its stable numeric ordering, repository identity, selected asset and published digest are known. It does not download or replace the queue because Shell may already be consuming it. If Shell has applied the exact queued package, a real update reconciles the observed identity and continues to select the newest release in that same invocation. Dry run only reports the observed local status and leaves registry state unchanged.
+
 If a historical accepted release or asset is unavailable, ordinary updates remain blocked. See [exceptional source re-trust](source-retrust.md) for the narrow explicit pin-only recovery workflow. It never installs or authorizes unattended updates.
 
 ## 4. Day-to-day update choices

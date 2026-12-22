@@ -221,10 +221,41 @@ fn update_one(
         let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
         let layout = paths.bookkeeping_layout(&source.uuid)?;
         layout.check_workspace(&source.uuid)?;
-        if delivery::status(&layout, &record)? == DeliveryStatus::Prepared {
+        let observed = delivery::status(&layout, &record)?;
+        if observed == DeliveryStatus::Prepared {
             return resume_prepared(registry, &record, major, dry_run, checker);
         }
-        return report_pending(registry, &record, dry_run);
+        if observed == DeliveryStatus::Conflict {
+            return report_pending(registry, &record, dry_run);
+        }
+        if observed == DeliveryStatus::Pending {
+            report_pending(registry, &record, dry_run)?;
+            let queued = record.target.clone();
+            let (repository, release) = checker.discover(&queued.repository.url)?;
+            let status = github::classify_check(&queued, &repository, &release);
+            if status == github::CheckStatus::NewerTag {
+                println!(
+                    "{}: accepted {:?}; queued {:?}; newer stable candidate {:?} is available. GNOME owns ingestion; the queue is unchanged and will not be replaced while Shell may consume it.",
+                    source.uuid, source.release_tag, record.target.release_tag, release.tag
+                );
+            } else if status.requires_review() {
+                println!(
+                    "{}: accepted {:?}; queued {:?}; latest release needs review ({status}). The queue is unchanged.",
+                    source.uuid, source.release_tag, record.target.release_tag
+                );
+            }
+            return Ok(());
+        }
+        if dry_run {
+            return report_pending(registry, &record, true);
+        }
+        report_pending(registry, &record, false)?;
+        let source = registry
+            .list()?
+            .into_iter()
+            .find(|current| current.uuid == source.uuid)
+            .ok_or("Source disappeared after delivery reconciliation")?;
+        return update_one(registry, &source, major, dry_run, checker);
     }
     if source.installed.is_none() {
         let sources = registry.list()?;
