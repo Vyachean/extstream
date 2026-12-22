@@ -1571,7 +1571,7 @@ if [[ "$phase" == after ]]; then
     adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
     adapter_result="$HOME/native-adapter-result.json"
     rm -rf -- "$adapter_target"
-    trap 'rm -rf -- "$adapter_target"' EXIT
+    trap 'adapter_status=$?; rm -rf -- "$adapter_target" || true; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
     rm -f -- "$adapter_result"
     python3 - "$fixture/metadata.json" "$adapter_target" "$sentinel" <<'PY'
 import json, pathlib, sys
@@ -1627,7 +1627,8 @@ PY
     test "$state_ready" = true
     grep -F '"invoked":true' "$adapter_result"
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")"
-    rm -rf -- "$adapter_dir" "$adapter_target"
+    rm -rf -- "$adapter_dir"
+    rm -rf -- "$adapter_target" || true
     echo "Test-only native update adapter evidence recorded in $HOME/registered-$phase-test.log"
 fi
 touch "$HOME/registered-$phase-passed"
