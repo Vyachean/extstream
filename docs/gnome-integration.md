@@ -143,3 +143,21 @@ CI run 47792594547, job 146538907987 failed on the synthetic fixture's first org
 The disposable GNOME 51 sentinel now attempts to operate the production notification's close and Update buttons through a Mutter virtual pointer. The test reads the rendered banner actors only to locate their centers, checks the reactive hit target, and injects motion and distinct press/release events; it does not emit a clicked signal, call the notification action or activate the valid token over D-Bus directly. The close path requires GNOME's DISMISSED destruction reason and unchanged installed tree, registry and background state. A fresh notification must deliver the same verified package through the actual action handler, consume its token, refuse replay and exit. The separate unknown-token D-Bus probe remains. No production code, dependencies, permissions, or Shell API usage are added. The private GNOME 51 actor lookup is confined to the existing synthetic test sentinel; CI must establish the behavior. Virtual pointer input in headless Wayland is not a physical hardware/seat test.
 
 First pointer run [47854079281](https://github.com/Vyachean/extstream/actions/runs/47854079281) passed nine non-GNOME jobs and release preparation, but timed out waiting for the transient banner after the real background check succeeded. The exact cause of banner absence was not observed. The revised fixture locates the exact notification in Shell's source list, opens the persistent notification center by pointer input, expands the actual message if necessary, then clicks its real control. It logs bounded change-only observations of notification presence, banner policy/state and menu visibility without logging action targets. It does not alter notification policy, emit signals or call notification action methods. [CI 47858317923](https://github.com/Vyachean/extstream/actions/runs/47858317923) passed all ten jobs; [native preparation 47858317835](https://github.com/Vyachean/extstream/actions/runs/47858317835) passed both architectures and install/upgrade tests. The GNOME job confirmed dismissal preserved registry/background/installed files, Update delivered the exact candidate, replay was refused, handler exited, and manual/automatic paths delivered the same package. Guest result 0. Merged in #53. Banner visibility/interaction itself and physical hardware remain unproven.
+# Pending package supersession decision (GNOME 51)
+
+**Decision: no graphical queue replacement.** At the pinned GNOME Shell 51
+source revision, `ExtensionSystem._installExtensionUpdates()` removes the
+installed extension tree, recursively moves children from the pending tree,
+then removes the pending directory. The move helper is per-child, not an
+atomic directory consume. A fingerprint check followed by overwrite, rename,
+or directory exchange therefore has a time-of-check race with Shell and can
+leave a mixed installed tree. Extstream's registry lock is not shared with
+Shell, and the supported graphical APIs expose no lock or completion boundary
+that could serialize those operations. See the pinned
+[`extensionSystem.js`](https://github.com/GNOME/gnome-shell/blob/29ce2aaacbdd3f0b9eee8418a931487ca39289d0/js/ui/extensionSystem.js)
+and [`fileUtils.js`](https://github.com/GNOME/gnome-shell/blob/29ce2aaacbdd3f0b9eee8418a931487ca39289d0/js/misc/fileUtils.js).
+
+Queued packages are never overwritten: GNOME may be consuming the pending
+tree while Extstream runs, and its supported APIs provide no synchronization
+boundary. A newer release can be reported, but the queue and registry pin
+remain unchanged until GNOME applies the recorded package.
