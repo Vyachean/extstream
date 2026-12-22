@@ -1570,6 +1570,8 @@ if [[ "$phase" == after ]]; then
     adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
     adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
     adapter_result="$HOME/native-adapter-result.json"
+    rm -rf -- "$adapter_target"
+    trap 'rm -rf -- "$adapter_target"' EXIT
     rm -f -- "$adapter_result"
     python3 - "$fixture/metadata.json" "$adapter_target" "$sentinel" <<'PY'
 import json, pathlib, sys
