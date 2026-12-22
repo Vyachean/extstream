@@ -235,20 +235,33 @@ PY
     pending_snapshot > "$HOME/native-pending-before-update.sha256"
     live_extstream update "$local_update" --dry-run </dev/null > "$HOME/native-pending-update-preview.log" 2>&1
     grep -F 'queued' "$HOME/native-pending-update-preview.log"
-    grep -F 'newer' "$HOME/native-pending-update-preview.log"
+    python3 - "$registry" "$local_update" "$HOME/native-pending-update-preview.log" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+record = next(item for item in state["deliveries"] if item["before"]["uuid"] == sys.argv[2])
+assert record["target"]["release_tag"]
+assert f'{sys.argv[2]}: "{record["target"]["release_tag"]}" queued for GNOME' in open(sys.argv[3]).read()
+PY
     if grep -Ei 'continue\?|proceed\?|\[y/n\]' "$HOME/native-pending-update-preview.log"; then
         echo "Unexpected prompt while checking a pending delivery preview"
         exit 1
     fi
-    pending_snapshot | sha256sum --check "$HOME/native-pending-before-update.sha256"
+    pending_snapshot > "$HOME/native-pending-preview-after.sha256"
+    cmp "$HOME/native-pending-before-update.sha256" "$HOME/native-pending-preview-after.sha256"
     live_extstream update "$local_update" </dev/null > "$HOME/native-pending-update.log" 2>&1
     grep -F 'queued' "$HOME/native-pending-update.log"
-    grep -F 'newer' "$HOME/native-pending-update.log"
+    python3 - "$registry" "$local_update" "$HOME/native-pending-update.log" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+record = next(item for item in state["deliveries"] if item["before"]["uuid"] == sys.argv[2])
+assert f'{sys.argv[2]}: "{record["target"]["release_tag"]}" queued for GNOME' in open(sys.argv[3]).read()
+PY
     if grep -Ei 'continue\?|proceed\?|\[y/n\]' "$HOME/native-pending-update.log"; then
         echo "Unexpected prompt while checking a pending delivery"
         exit 1
     fi
-    pending_snapshot | sha256sum --check "$HOME/native-pending-before-update.sha256"
+    pending_snapshot > "$HOME/native-pending-real-after.sha256"
+    cmp "$HOME/native-pending-before-update.sha256" "$HOME/native-pending-real-after.sha256"
     # Repeat URL installation while the verified update is already queued
     # and the timer is paused. Offer scheduling without another delivery.
     sha256sum "$registry" > "$HOME/native-pending-repeat.sha256"

@@ -5,7 +5,9 @@ use std::path::Path;
 use crate::gnome::{self, InstallationLayout, Presence};
 use crate::prepare::{fingerprint_delivery, sync_installed};
 use crate::source::{ExtensionUuid, Sha256Digest};
-use crate::state::{BackgroundSession, InstalledIdentity, PendingDelivery, RegistryTransaction};
+use crate::state::{
+    BackgroundSession, InstalledIdentity, PendingDelivery, Registry, RegistryTransaction, Source,
+};
 use crate::transaction::{move_tree, observe_tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +240,31 @@ pub fn reconcile(
         )?;
     }
     Ok(observed)
+}
+
+/// Reconcile a completed native delivery and capture the exact persisted
+/// source while the registry transaction remains held.
+pub fn reconcile_and_capture(
+    registry: &Registry,
+    guard: &RegistryTransaction<'_>,
+    layout: &InstallationLayout,
+    record: &PendingDelivery,
+) -> Result<(DeliveryStatus, Option<Source>), Box<dyn std::error::Error>> {
+    let observed = reconcile(guard, layout, record)?;
+    let source = if observed == DeliveryStatus::Applied {
+        let current = registry
+            .list()?
+            .into_iter()
+            .find(|current| current.uuid == record.before.uuid)
+            .ok_or("Source disappeared after delivery reconciliation")?;
+        if registry.pending_delivery(&record.before.uuid)?.is_some() {
+            return Err("Applied delivery state changed; run extstream update again".into());
+        }
+        Some(current)
+    } else {
+        None
+    };
+    Ok((observed, source))
 }
 
 #[cfg(test)]

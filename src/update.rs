@@ -191,20 +191,8 @@ fn update_one(
             (delivery::status(&layout, &record)?, None)
         } else {
             let guard = registry.transaction()?;
-            let observed = delivery::reconcile(&guard, &layout, &record)?;
-            let applied_source = if observed == DeliveryStatus::Applied {
-                let current = registry
-                    .list()?
-                    .into_iter()
-                    .find(|current| current.uuid == source.uuid)
-                    .ok_or("Source disappeared after delivery reconciliation")?;
-                if registry.pending_delivery(&source.uuid)?.is_some() {
-                    return Err("Applied delivery state changed; run extstream update again".into());
-                }
-                Some(current)
-            } else {
-                None
-            };
+            let (observed, applied_source) =
+                delivery::reconcile_and_capture(registry, &guard, &layout, &record)?;
             drop(guard);
             (observed, applied_source)
         };
