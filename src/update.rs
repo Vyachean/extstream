@@ -212,18 +212,13 @@ fn update_one(
             return resume_prepared(registry, &record, major, dry_run, checker);
         }
         if observed == DeliveryStatus::Pending {
-            let queued = record.target.clone();
             println!(
                 "{}: {:?} queued for GNOME; log out and back in normally to apply. Not yet recorded as installed.",
-                source.uuid, queued.release_tag
+                source.uuid, record.target.release_tag
             );
-            let (repository, release) = checker.discover(&queued.repository.url)?;
-            let status = github::classify_check(&queued, &repository, &release);
-            if status == github::CheckStatus::NewerTag {
-                println!(
-                    "{}: newer {:?} available (package not verified); log out/in, then run extstream update again; queue unchanged",
-                    source.uuid, release.tag
-                );
+            let result = checker.check(&record.target)?;
+            if let Some(diagnostic) = pending_diagnostic(&record.target.release_tag, &result) {
+                println!("{}: {diagnostic}", source.uuid);
             }
             return Ok(());
         }
@@ -239,6 +234,20 @@ fn update_one(
         return update_ordinary(registry, &source, major, dry_run, checker);
     }
     update_ordinary(registry, source, major, dry_run, checker)
+}
+
+fn pending_diagnostic(queued_tag: &str, result: &github::CheckResult) -> Option<String> {
+    if result.status == github::CheckStatus::NewerTag {
+        return result.latest_tag.as_ref().map(|latest| {
+            format!("queued {queued_tag}; newer {latest} available (package not verified); log out/in, then run extstream update again; queue unchanged")
+        });
+    }
+    result.status.requires_review().then(|| {
+        format!(
+            "queued {queued_tag}; release check requires review: {}",
+            result.status
+        )
+    })
 }
 
 fn report_pending_status(
@@ -843,6 +852,35 @@ mod guidance_tests {
             "accepted_asset": {"release_id": 3, "asset_id": 4, "digest": format!("sha256:{}", "00".repeat(32))}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn pending_diagnostic_formats_newer_and_review_statuses() {
+        use github::CheckStatus;
+        let result = |status, latest: Option<&str>| github::CheckResult {
+            status,
+            latest_tag: latest.map(str::to_owned),
+            candidate_asset: None,
+        };
+        assert_eq!(
+            pending_diagnostic("v1.1.6", &result(CheckStatus::NewerTag, Some("v1.1.7"))).as_deref(),
+            Some(
+                "queued v1.1.6; newer v1.1.7 available (package not verified); log out/in, then run extstream update again; queue unchanged"
+            )
+        );
+        assert_eq!(
+            pending_diagnostic("v1.1.6", &result(CheckStatus::Unchanged, Some("v1.1.6"))),
+            None
+        );
+        for status in [
+            CheckStatus::OlderTag,
+            CheckStatus::DigestUnavailable,
+            CheckStatus::RepositoryChanged(extstream::source::RepositoryChange::Renamed),
+        ] {
+            let diagnostic = pending_diagnostic("v1.1.6", &result(status, Some("v1.1.5"))).unwrap();
+            assert!(diagnostic.contains("queued v1.1.6; release check requires review:"));
+            assert!(diagnostic.contains(&status.to_string()));
+        }
     }
 
     #[test]

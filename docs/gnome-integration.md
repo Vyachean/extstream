@@ -157,16 +157,7 @@ that could serialize those operations. See the pinned
 [`extensionSystem.js`](https://github.com/GNOME/gnome-shell/blob/29ce2aaacbdd3f0b9eee8418a931487ca39289d0/js/ui/extensionSystem.js)
 and [`fileUtils.js`](https://github.com/GNOME/gnome-shell/blob/29ce2aaacbdd3f0b9eee8418a931487ca39289d0/js/misc/fileUtils.js).
 
-The existing offline mutation gate can theoretically supersede a queued
-package only after the owner has established a normal local offline tty and
-confirmed Shell ingestion cannot be in progress. A useful design would also
-need a durable journal containing the original installed pin and both queued
-and replacement identities, plus recovery for interruption at every rename
-and registry transition. This is materially more complex than the current
-explicit recovery/abandon flow, while graphical `update` cannot safely know
-that the offline precondition holds. The present increment therefore keeps
-graphical pending files and registry pins unchanged; it reports a proven
-newer release for user awareness. Reconsider only if a supported GNOME API
-provides a synchronization boundary or a separately specified offline
-supersession transaction demonstrates worthwhile benefit and complete
-recovery. No runtime guarantee is inferred from source review alone.
+Queued packages are never overwritten: GNOME may be consuming the pending
+tree while Extstream runs, and its supported APIs provide no synchronization
+boundary. A newer release can be reported, but the queue and registry pin
+remain unchanged until GNOME applies the recorded package.

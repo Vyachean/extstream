@@ -1449,6 +1449,14 @@ PY
     test -d "$fixture/assets/empty"
     XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=after \
         "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
+    live_extstream update "$local_update" </dev/null > "$HOME/native-applied-then-update.log" 2>&1
+    grep -F 'observed on disk and recorded as installed' "$HOME/native-applied-then-update.log"
+    if ! grep -F 'up to date' "$HOME/native-applied-then-update.log" &&
+        ! grep -F 'queued for GNOME' "$HOME/native-applied-then-update.log"; then
+        cat "$HOME/native-applied-then-update.log"
+        echo "Applied delivery did not continue into ordinary latest-release selection"
+        exit 1
+    fi
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-enabled-after.txt"
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     ready=false
