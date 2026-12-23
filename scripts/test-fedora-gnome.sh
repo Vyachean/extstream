@@ -41,6 +41,20 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     accel=(-accel kvm -cpu host)
 fi
 printf '%s\n' "${accel[*]}" | tee "$logs/acceleration.txt"
+# Capture a small anonymous baseline on the hosted runner for comparison with
+# the guest. Do not include headers, bodies, credentials, or proxy settings.
+{
+    printf '%s\n' 'Host route:'
+    ip route get 1.1.1.1 2>&1 || true
+    printf '%s\n' 'Host DNS (api.github.com):'
+    getent ahosts api.github.com 2>&1 || true
+    for family in -4 -6; do
+        printf 'Host HTTPS %s: ' "$family"
+        curl "$family" --silent --show-error --output /dev/null --max-time 10 \
+            --write-out 'http=%{http_code} remote=%{remote_ip} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total} verify=%{ssl_verify_result}\n' \
+            https://api.github.com/rate_limit 2>&1 || true
+    done
+} | tee "$logs/network-host.txt"
 timeout --kill-after=15s 38m qemu-system-x86_64 "${accel[@]}" \
     -m 6144 -smp 4 -display none -serial stdio -monitor none -no-reboot \
     -drive "file=$root/$image,format=qcow2,if=virtio" \
