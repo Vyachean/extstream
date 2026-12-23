@@ -38,6 +38,10 @@ Add these stable machine-readable read commands. They emit one JSON object to st
 
 Sources are ordered by UUID. `mode` is `notify` or `auto`; version fields are nullable strings because upstream version labels are opaque. `state` is one of `installed`, `registered`, `pending`, `conflict`, or `unknown`. State describes local observations and must not be treated as authorization. `available_version` is populated only from a recorded, verified candidate, never by a preferences-triggered network lookup.
 
+The version-1 read commands are implemented by the real CLI dispatch. Both read one validated registry snapshot, perform filesystem-only observations, emit one compact JSON object, and fail with a nonzero exit and stderr diagnostic if the registry changes, a transaction is unresolved, a trusted path cannot be established, a competing system/pending tree exists, or an observation/output budget is exceeded. They never create the registry directory. Output is capped at 256 KiB and tree observation has a 30-second total budget; a limit is an error, never a truncated successful response.
+
+For `sources --json`, `installed_version` is the opaque accepted release tag only when the observed installed fingerprint is linked to that exact accepted asset. It is `null` for adopted files, a rollback/unmatched asset, or an unverified observation. An exact fully applied target tree is reported as `installed` with that delivery's target tag even before persisted reconciliation advances the registry pin. `available_version` is non-null only for a recorded delivery classified exactly as `Pending`, with the original installed fingerprint intact and the staged tree absent. `registered` means no recorded install and an absent or unmanaged local directory. `conflict` covers changed, missing recorded, path-mismatched, prepared, or otherwise conflicting ownership/delivery observations. `unknown` is reserved for a safe but uninspectable observation; no unknown observation grants a pending entry. A recorded registry row alone never creates an authoritative pending entry.
+
 `extstream pending --json` returns only verified native deliveries not yet confirmed installed:
 
 ```json
@@ -87,7 +91,7 @@ Rust unit tests use local fixtures to assert exact JSON format/version, stable o
 
 CI runs companion lint and build/package checks and verifies that CLI and companion versions match and that the package is present in release archives and Homebrew's staged payload. A `gnome_51` fixture check validates the extension metadata/API compatibility, preferences launch/build, fixed-path argv invocation, subprocess timeout/output bounds, and the call to `notifyExtensionUpdate` for exactly the UUIDs from a valid pending response. The fixture must also assert that malformed JSON, unknown protocol versions and CLI failures do not produce Shell update notifications. The fixture does not claim to emulate GNOME rendering or Shell lifecycle behavior.
 
-Visual review of the preferences window and native update indication in a real GNOME 51 desktop is an owner step before release. No source or fixture test substitutes for that visual check.
+Before release, real GNOME 51 isolated-desktop UI/screenshots and machine assertions are required. Source or fixture tests do not establish physical-host acceptance.
 
 ## Ordered implementation increments
 

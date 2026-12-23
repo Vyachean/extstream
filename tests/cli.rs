@@ -158,6 +158,111 @@ fn compact_list_shows_registered_source_and_accepted_release_without_writing() {
 }
 
 #[test]
+fn companion_json_dispatch_is_one_document_read_only_and_fails_without_partial_json() {
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-companion-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let data = root.join("data");
+    let state = root.join("state");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(root.join("system")).unwrap();
+    for base in [&data, &root.join("system")] {
+        fs::create_dir_all(base.join("gnome-shell/extensions")).unwrap();
+        fs::create_dir_all(base.join("gnome-shell/extension-updates")).unwrap();
+    }
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args(args)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_DATA_DIRS", root.join("system"))
+            .output()
+            .unwrap()
+    };
+
+    for (args, format, field) in [
+        (
+            &["sources", "--json"][..],
+            "extstream-companion-sources",
+            "sources",
+        ),
+        (
+            &["pending", "--json"][..],
+            "extstream-companion-pending",
+            "pending",
+        ),
+    ] {
+        let output = command(args);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["format"], format);
+        assert_eq!(value["version"], 1);
+        assert_eq!(value[field], serde_json::json!([]));
+        assert_eq!(
+            output.stdout.iter().filter(|&&byte| byte == b'\n').count(),
+            1
+        );
+    }
+    assert!(!state.exists(), "read-only JSON created state directory");
+
+    let source: extstream::state::Source = serde_json::from_value(serde_json::json!({
+        "uuid": "source@example.org",
+        "repository": {"repository_id": 1, "owner_id": 2, "url": "https://github.com/example/source"},
+        "asset_name": "source.zip",
+        "release_tag": "opaque-v1",
+        "accepted_asset": {"release_id": 3, "asset_id": 4, "digest": format!("sha256:{}", "00".repeat(32))}
+    }))
+    .unwrap();
+    extstream::state::Registry::new(state.join("extstream"))
+        .unwrap()
+        .add(source)
+        .unwrap();
+    let before = fs::read(state.join("extstream/state.json")).unwrap();
+    let output = command(&["sources", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["sources"][0]["uuid"], "source@example.org");
+    assert_eq!(
+        value["sources"][0]["url"],
+        "https://github.com/example/source"
+    );
+    assert_eq!(value["sources"][0]["mode"], "notify");
+    assert_eq!(
+        value["sources"][0]["installed_version"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        value["sources"][0]["available_version"],
+        serde_json::Value::Null
+    );
+    assert_eq!(value["sources"][0]["state"], "registered");
+    assert_eq!(
+        fs::read(state.join("extstream/state.json")).unwrap(),
+        before
+    );
+
+    fs::write(state.join("extstream/state.json"), b"not-json").unwrap();
+    for args in [&["sources", "--json"][..], &["pending", "--json"][..]] {
+        let output = command(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty(), "failure emitted partial JSON");
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
 fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
