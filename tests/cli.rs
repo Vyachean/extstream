@@ -21,6 +21,77 @@ fn inspect_source_rejects_untrusted_origin() {
 }
 
 #[test]
+fn preview_json_rejects_malformed_url_without_stdout() {
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args(["install", "https://example.com/a/b", "--preview-json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn preview_json_unsupported_session_does_not_create_registry() {
+    let state = std::env::temp_dir().join(format!("extstream-preview-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args([
+            "install",
+            "https://github.com/example/project",
+            "--preview-json",
+        ])
+        .env("XDG_STATE_HOME", &state)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!state.exists());
+}
+
+#[test]
+fn preview_json_malformed_registry_fails_without_changing_state() {
+    let state = std::env::temp_dir().join(format!(
+        "extstream-preview-malformed-{}",
+        std::process::id()
+    ));
+    let registry = state.join("extstream");
+    let _ = std::fs::remove_dir_all(&state);
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&registry)
+        .unwrap();
+    let contents = b"{ invalid state";
+    std::fs::write(registry.join("state.json"), contents).unwrap();
+    std::fs::set_permissions(
+        registry.join("state.json"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args([
+            "install",
+            "https://github.com/example/project",
+            "--preview-json",
+        ])
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        std::fs::read(registry.join("state.json")).unwrap(),
+        contents
+    );
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
 fn help_groups_common_workflows_and_retains_public_syntax() {
     let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
         .arg("--help-all")

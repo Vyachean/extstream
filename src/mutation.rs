@@ -12,7 +12,7 @@ use extstream::{github, gnome};
 use super::{format_installed_identity, parse, prompt, report_package};
 
 // A nonempty staging directory without a journal is not safe to reuse.
-fn require_empty_staging(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn require_empty_staging(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if super::staging_nonempty(path)? {
         return Err(format!(
             "Unfinished staging at {path:?}; no journal was found. Stop other Extstream operations, inspect and preserve it, then move the intact directory outside all GNOME scan roots and managed workspace before retrying. Do not delete unknown files."
@@ -285,7 +285,7 @@ fn apply_verified(
     complete_transaction(&guard, &intent, layout, major)
 }
 
-fn authorize_fresh(
+pub(super) fn authorize_fresh(
     uuid: &ExtensionUuid,
     layout: &gnome::InstallationLayout,
     major: u32,

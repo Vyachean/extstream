@@ -2,14 +2,131 @@
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use std::ffi::OsStr;
 
 use extstream::delivery::{self, DeliveryStatus};
 use extstream::gnome::{self, InstalledStatus, Presence};
 use extstream::source::ExtensionUuid;
 use extstream::state::{Registry, RegistrySnapshot, Source};
 
+use super::{mutation, tracking};
+
 const MAX_VIEW_BYTES: usize = 256 * 1024;
 const MAX_OBSERVATION_TIME: Duration = Duration::from_secs(30);
+
+#[derive(Serialize)]
+struct InstallPreview<'a> {
+    format: &'static str,
+    version: u32,
+    repository_url: &'a extstream::source::RepositoryUrl,
+    repository_id: String,
+    owner_id: String,
+    uuid: &'a ExtensionUuid,
+    display_name: &'a str,
+    release_tag: &'a str,
+    release_id: String,
+    asset_name: &'a str,
+    asset_id: String,
+    digest: String,
+    gnome_major: u32,
+    registered_only: bool,
+    existing_mode: Option<&'static str>,
+    available_modes: [&'static str; 2],
+}
+
+/// Verify and describe the exact candidate for a future companion install.
+/// This path intentionally does not acquire a mutation lock or allocate paths.
+pub(super) fn install_preview(url: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    let requested: extstream::source::RepositoryUrl = url
+        .to_str()
+        .ok_or("Invalid GitHub repository URL")?
+        .parse()?;
+    let registry = Registry::open_default()?;
+    let snapshot = registry.snapshot()?;
+    if registry.pending_intent()?.is_some() {
+        return Err("Unresolved transaction; inspect extstream recover --dry-run".into());
+    }
+    let matching: Vec<_> = snapshot
+        .sources()
+        .iter()
+        .filter(|source| source.repository.url == requested)
+        .collect();
+    if matching.len() > 1 {
+        return Err(
+            "Multiple registered sources match this repository; resolve them before previewing"
+                .into(),
+        );
+    }
+    let registered = matching.first().copied();
+    if registered.is_some_and(|source| source.installed.is_some()) {
+        return Err("Repository already has a managed installation; preview does not update managed sources".into());
+    }
+    let major = gnome::graphical_major()?;
+    let mut checker = extstream::github::Checker::new();
+    let (source, verified, _bytes) = if let Some(pin) = registered {
+        checker.require_requests(5)?;
+        let (verified, bytes) = checker.download_pin(pin, major)?;
+        (pin.clone(), verified, bytes)
+    } else {
+        let (repository, release) = checker.discover(&requested)?;
+        if release.assets.len() != 1 {
+            return Err(format!(
+                "Expected exactly one supported ZIP candidate, found {}; use extstream install {requested} to choose interactively",
+                release.assets.len()
+            ).into());
+        }
+        let asset = release.assets[0]
+            .identity(release.id)
+            .ok_or("ZIP candidate has no published SHA-256 digest")?;
+        let (source, verified, bytes) =
+            tracking::discover_selected_source(&repository, asset, major, &mut checker, true)?;
+        (source, verified, bytes)
+    };
+    if snapshot
+        .sources()
+        .iter()
+        .any(|current| current.uuid == source.uuid && registered != Some(current))
+    {
+        return Err("Candidate UUID conflicts with an existing registration".into());
+    }
+    tracking::require_catalog_absence(&source.uuid)?;
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.installation_layout(&source.uuid)?;
+    layout.check_workspace(&source.uuid)?;
+    registry.check_mutation_layout(&layout)?;
+    mutation::require_empty_staging(&layout.staging(&source.uuid))?;
+    mutation::authorize_fresh(&source.uuid, &layout, major)?;
+    let current = registry.snapshot()?;
+    if !same_snapshot(&current, &snapshot) || registry.pending_intent()?.is_some() {
+        return Err("Registry changed while preparing preview; retry".into());
+    }
+    let mode = registered.map(|source| {
+        if snapshot.automatic_updates(&source.uuid) {
+            "auto"
+        } else {
+            "notify"
+        }
+    });
+    let output = InstallPreview {
+        format: "extstream-companion-install-preview",
+        version: 1,
+        repository_url: &source.repository.url,
+        repository_id: source.repository.repository_id.to_string(),
+        owner_id: source.repository.owner_id.to_string(),
+        uuid: &source.uuid,
+        display_name: &verified.package.name,
+        release_tag: &verified.release_tag,
+        release_id: source.accepted_asset.release_id.to_string(),
+        asset_name: &verified.asset_name,
+        asset_id: source.accepted_asset.asset_id.to_string(),
+        digest: source.accepted_asset.digest.to_string(),
+        gnome_major: major,
+        registered_only: registered.is_some(),
+        existing_mode: mode,
+        available_modes: ["notify", "auto"],
+    };
+    emit(&output)
+}
 
 #[derive(Serialize)]
 struct SourcesEnvelope<'a> {
@@ -263,6 +380,46 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>, Box<dyn std::error::Error>>
         return Err("Companion view exceeds output limit".into());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::InstallPreview;
+
+    #[test]
+    fn preview_serializes_ids_as_decimal_strings_and_modes_explicitly() {
+        let url = "https://github.com/example/project".parse().unwrap();
+        let uuid = "sample@example.org".parse().unwrap();
+        let preview = InstallPreview {
+            format: "extstream-companion-install-preview",
+            version: 1,
+            repository_url: &url,
+            repository_id: "18446744073709551614".to_owned(),
+            owner_id: "42".to_owned(),
+            uuid: &uuid,
+            display_name: "Sample extension",
+            release_tag: "v1-beta",
+            release_id: "71".to_owned(),
+            asset_name: "extension.zip",
+            asset_id: "72".to_owned(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+            gnome_major: 51,
+            registered_only: true,
+            existing_mode: Some("notify"),
+            available_modes: ["notify", "auto"],
+        };
+        let value = serde_json::to_value(preview).unwrap();
+        assert_eq!(value["format"], "extstream-companion-install-preview");
+        assert_eq!(value["repository_id"], "18446744073709551614");
+        assert_eq!(value["release_id"], "71");
+        assert_eq!(value["asset_id"], "72");
+        assert_eq!(value["release_tag"], "v1-beta");
+        assert_eq!(
+            value["available_modes"],
+            serde_json::json!(["notify", "auto"])
+        );
+        assert_eq!(value["existing_mode"], "notify");
+    }
 }
 
 #[cfg(test)]
