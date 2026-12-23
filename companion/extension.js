@@ -4,65 +4,66 @@ import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {executablePath} from './config.js';
 import {readView} from './client.js';
+import {eligibleNotifications} from './poll.js';
 
 export default class ExtstreamExtension extends Extension {
     enable() {
-        this._generation = (this._generation ?? 0) + 1;
-        const generation = this._generation;
-        this._closed = false;
-        this._notified ??= new Set();
-        this._notifiedLimit = 256;
-        this._polling ??= false;
-        this._poll();
-        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
-            this._poll();
+        const session = {closed: false, timer: 0, idle: 0};
+        this._session = session;
+        this._poll(session);
+        session.timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
+            if (this._session !== session || session.closed) return GLib.SOURCE_REMOVE;
+            this._poll(session);
             return GLib.SOURCE_CONTINUE;
         });
     }
 
     disable() {
-        this._generation++;
-        this._closed = true;
-        if (this._timer) GLib.Source.remove(this._timer);
-        this._timer = 0;
-        if (this._cancellable) this._cancellable.cancel();
+        const session = this._session;
+        if (!session) return;
+        session.closed = true;
+        this._session = null;
+        if (session.timer) GLib.Source.remove(session.timer);
+        if (session.idle) GLib.Source.remove(session.idle);
+        this._cancellable?.cancel();
     }
 
-    async _poll() {
-        if (this._closed || this._polling) return;
+    async _poll(session) {
+        if (this._session !== session || session.closed || this._polling) return;
         this._polling = true;
-        const generation = this._generation;
         const cancellable = new Gio.Cancellable();
         this._cancellable = cancellable;
         try {
             const pending = await readView(executablePath, 'pending', cancellable);
-            if (this._closed || generation !== this._generation || cancellable.is_cancelled()) return;
+            if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
             const sources = await readView(executablePath, 'sources', cancellable);
-            if (this._closed || generation !== this._generation || cancellable.is_cancelled()) return;
-            const known = new Map(sources.map(row => [row.uuid, row]));
-            for (const item of pending) {
-                const source = known.get(item.uuid);
-                if (!source || source.state !== 'pending' || source.available_version !== item.version)
-                    continue;
-                const extension = Main.extensionManager.lookup(item.uuid);
-                if (!extension || extension.hasUpdate) continue;
-                const key = `${item.uuid}\u0000${item.version}`;
-                if (this._notified.has(key) || this._notified.size >= this._notifiedLimit) continue;
+            if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
+            for (const item of eligibleNotifications(pending, sources,
+                uuid => Main.extensionManager.lookup(uuid))) {
+                // Shell's native flag is authoritative and is set by the
+                // notification call. It also deduplicates across re-enable.
                 try {
+                    if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
                     Main.extensionManager.notifyExtensionUpdate(item.uuid);
-                    this._notified.add(key);
                 } catch (error) {
                     logError(error, `Extstream could not notify update for ${item.uuid}`);
                 }
             }
         } catch (error) {
-            if (!this._closed && !cancellable.is_cancelled()) logError(error, 'Extstream pending poll failed');
+            if (this._session === session && !session.closed && !cancellable.is_cancelled())
+                logError(error, 'Extstream pending poll failed');
         } finally {
-            if (this._cancellable === cancellable) {
-                this._cancellable = null;
-                this._polling = false;
-                if (!this._closed && generation !== this._generation)
-                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { this._poll(); return GLib.SOURCE_REMOVE; });
+            if (this._cancellable === cancellable) this._cancellable = null;
+            this._polling = false;
+            // A new enable may have tried to poll while the cancelled prior
+            // invocation was unwinding. Schedule exactly one immediate retry.
+            const current = this._session;
+            if (current && !current.closed && current !== session && !current.idle) {
+                current.idle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    current.idle = 0;
+                    if (this._session === current && !current.closed) this._poll(current);
+                    return GLib.SOURCE_REMOVE;
+                });
             }
         }
     }

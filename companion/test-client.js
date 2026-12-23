@@ -1,6 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {readView, validateExecutable, validateResponse} from './client.js';
+import {eligibleNotifications} from './poll.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
 function rejected(fn, fragment) {
@@ -30,6 +31,7 @@ for (const state of ['installed', 'registered', 'pending', 'conflict', 'unknown'
 }
 for (const raw of ['{', JSON.stringify({format: 'other', version: 1, sources: []}),
     JSON.stringify({format: 'extstream-companion-sources', version: 2, sources: []}),
+    JSON.stringify({format: 'extstream-companion-pending', version: 1, entries: []}),
     JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'bad uuid'}]}),
     ...['@x', 'x@', '.@x', '..@x', 'x@y@z', 'a'.repeat(256) + '@x', 'é@x'].map(uuid => JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: 'v'}]})),
     ...['https://github.com/-bad/repo', 'https://github.com/bad-/repo', 'https://github.com/a--b/repo', `https://github.com/${'a'.repeat(40)}/repo`, 'https://github.com/a/.', 'https://github.com/a/..', 'https://github.com/a/repo.git', `https://github.com/a/${'r'.repeat(101)}`, 'https://github.com/a/repo/', 'https://github.com/Owner/Repo'].map(url => JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'x@y', url, mode: 'notify', installed_version: null, available_version: null, state: 'unknown'}]})),
@@ -38,6 +40,37 @@ for (const raw of ['{', JSON.stringify({format: 'other', version: 1, sources: []
         {uuid: 'same@example.org', url: 'https://github.com/a/b', mode: 'auto', installed_version: null, available_version: null, state: 'unknown'},
         {uuid: 'same@example.org', url: 'https://github.com/a/b', mode: 'auto', installed_version: null, available_version: null, state: 'unknown'},
     ]})]) rejected(() => validateResponse(raw, 'sources'), '');
+
+const sourceRow = (uuid, version = 'v2', state = 'pending') => ({uuid,
+    url: 'https://github.com/owner/repo', mode: 'notify', installed_version: 'v1',
+    available_version: version, state});
+const pendingRow = (uuid, version = 'v2') => ({uuid, version});
+const native = new Map();
+const lookup = uuid => native.get(uuid) ?? null;
+const emit = (pending, sources) => {
+    const eligible = eligibleNotifications(pending, sources, lookup);
+    for (const item of eligible) native.set(item.uuid, {hasUpdate: true});
+    return eligible.map(item => item.uuid);
+};
+const negatives = [pendingRow('unknown@example.org'), pendingRow('mismatch@example.org'),
+    pendingRow('state@example.org')];
+assert(emit(negatives, [sourceRow('mismatch@example.org', 'v3'), sourceRow('state@example.org', 'v2', 'unknown')]).length === 0,
+    'unknown UUID, mismatched version, or unknown source state was notified');
+native.set('already@example.org', {hasUpdate: true});
+assert(emit([pendingRow('already@example.org')], [sourceRow('already@example.org')]).length === 0,
+    'existing native hasUpdate was notified again');
+const repeatPending = [pendingRow('repeat@example.org')];
+const repeatSources = [sourceRow('repeat@example.org')];
+native.set('repeat@example.org', {hasUpdate: false});
+assert(emit(repeatPending, repeatSources).length === 1 && emit(repeatPending, repeatSources).length === 0,
+    'repeated ordinary poll did not rely on native hasUpdate deduplication');
+for (let i = 0; i < 300; i++) {
+    const uuid = `old-${i}@example.org`;
+    native.set(uuid, {hasUpdate: true});
+}
+native.set('later@example.org', {hasUpdate: false});
+assert(emit([pendingRow('later@example.org')], [sourceRow('later@example.org')]).length === 1,
+    'later unseen UUID was blocked after many previous notifications');
 
 const dir = `${GLib.get_home_dir()}/.extstream-companion-test-${GLib.get_monotonic_time()}`;
 Gio.File.new_for_path(dir).make_directory(null);
