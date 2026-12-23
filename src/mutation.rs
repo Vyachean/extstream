@@ -127,6 +127,55 @@ struct ApplyContext {
     register: bool,
 }
 
+enum FreshInstallModeError {
+    Verification(Box<dyn std::error::Error>),
+    Mode(Box<dyn std::error::Error>),
+}
+
+/// Finalize a newly installed source after verified package placement. The
+/// installed identity is re-read before automatic permission can be granted.
+fn finalize_fresh_install_mode(
+    registry: &Registry,
+    source: &Source,
+    layout: &gnome::InstallationLayout,
+    automatic: bool,
+) -> Result<(), FreshInstallModeError> {
+    let installed = registry
+        .list()
+        .map_err(|error| FreshInstallModeError::Verification(Box::new(error)))?
+        .into_iter()
+        .find(|entry| entry.uuid == source.uuid)
+        .ok_or_else(|| {
+            FreshInstallModeError::Verification(
+                "Installed source disappeared; review permission".into(),
+            )
+        })?;
+    if installed.repository != source.repository
+        || installed.asset_name != source.asset_name
+        || installed.release_tag != source.release_tag
+        || installed.accepted_asset != source.accepted_asset
+        || installed.installed.as_ref().is_none_or(|entry| {
+            entry.path != layout.destination || entry.asset != Some(source.accepted_asset)
+        })
+    {
+        return Err(FreshInstallModeError::Verification(
+            "Installed source changed; review automatic permission".into(),
+        ));
+    }
+
+    // Match explicit mode changes: invalidate stale actions before writing
+    // the per-source authorization.
+    registry
+        .recheck_tracking_directory()
+        .map_err(|error| FreshInstallModeError::Mode(Box::new(error)))?;
+    let session = registry
+        .background()
+        .map_err(|error| FreshInstallModeError::Mode(Box::new(error)))?;
+    session
+        .set_automatic_updates(&installed, automatic)
+        .map_err(|error| FreshInstallModeError::Mode(Box::new(error)))
+}
+
 /// Shared verified preparation and durable placement. The graphical path is
 /// deliberately restricted to an absent UUID, never a replacement.
 fn apply_verified(
@@ -905,38 +954,20 @@ fn install_requested(
         },
         &mut checker,
     )?;
-    let installed = registry
-        .list()?
-        .into_iter()
-        .find(|entry| entry.uuid == *uuid)
-        .ok_or("Installed source disappeared; review permission")?;
-    if installed.repository != source.repository
-        || installed.asset_name != source.asset_name
-        || installed.release_tag != source.release_tag
-        || installed.accepted_asset != source.accepted_asset
-        || installed.installed.as_ref().is_none_or(|entry| {
-            entry.path != layout.destination || entry.asset != Some(source.accepted_asset)
-        })
-    {
-        return Err("Installed source changed; review automatic permission".into());
-    }
-    // Use the same background-before-registry ordering as explicit mode
-    // changes; stale notification actions must not survive the new policy.
-    let mode_result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        registry.recheck_tracking_directory()?;
-        let session = registry.background()?;
-        session.set_automatic_updates(&installed, automatic)?;
-        Ok(())
-    })();
-    if let Err(error) = mode_result {
-        eprintln!(
-            "Installation completed, but the requested update mode could not be confirmed: {error}"
-        );
-        eprintln!(
-            "Inspect extstream list before setting the desired mode with extstream mode {uuid} {}.",
-            if automatic { "auto" } else { "notify" }
-        );
-        return Err(error);
+    if let Err(error) = finalize_fresh_install_mode(&registry, source, &layout, automatic) {
+        match error {
+            FreshInstallModeError::Verification(error) => return Err(error),
+            FreshInstallModeError::Mode(error) => {
+                eprintln!(
+                    "Installation completed, but the requested update mode could not be confirmed: {error}"
+                );
+                eprintln!(
+                    "Inspect extstream list before setting the desired mode with extstream mode {uuid} {}.",
+                    if automatic { "auto" } else { "notify" }
+                );
+                return Err(error);
+            }
+        }
     }
     println!(
         "Update mode: {}.",
