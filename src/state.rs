@@ -248,6 +248,10 @@ impl RegistrySnapshot {
             .iter()
             .find(|record| &record.before.uuid == uuid)
     }
+
+    pub fn deliveries(&self) -> &[PendingDelivery] {
+        &self.0.deliveries
+    }
 }
 
 /// Portable proposals are deliberately distinct from trusted local state.
