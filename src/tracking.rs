@@ -130,9 +130,7 @@ pub(super) fn import_sources(
     Ok(())
 }
 
-pub(super) fn require_catalog_absence(
-    uuid: &ExtensionUuid,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn require_catalog_absence(uuid: &ExtensionUuid) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::catalog_status(uuid)? == gnome::CatalogStatus::Listed {
         return Err(
             "UUID is listed in the official GNOME catalog; use the official update mechanism"
