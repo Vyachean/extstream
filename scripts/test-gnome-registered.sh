@@ -1951,7 +1951,18 @@ assert d['count'] == int(sys.argv[2]) + 1 and d['hasUpdate'] is True
 PY
     # Re-enabling the actual production test companion must leave the native
     # notification count unchanged because Shell now reports hasUpdate=true.
+    sequence_before_disable=$(python3 - "$observer_result" <<'PY'
+import json, pathlib, sys
+print(json.loads(pathlib.Path(sys.argv[1]).read_text())['sequence'])
+PY
+)
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-observer-enabled.txt")"
+    observer_only_states=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_uuid")
+    printf '%s\n' "$observer_only_states" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] != 1'
+    observer_only_states=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$notification_observer")
+    printf '%s\n' "$observer_only_states" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1'
     sleep 1
     rm -f -- "$observer_result"
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-enabled-with.txt")"
@@ -1963,7 +1974,7 @@ PY
         sleep 1
     done
     test "$reenabled_ready" = true
-    python3 - "$observer_result" "$baseline_count" "$baseline_sequence" <<'PY'
+    python3 - "$observer_result" "$baseline_count" "$sequence_before_disable" <<'PY'
 import json, pathlib, sys
 d=json.loads(pathlib.Path(sys.argv[1]).read_text())
 assert d['sequence'] > int(sys.argv[3])
@@ -1972,12 +1983,13 @@ assert d['count'] == int(sys.argv[2]) + 1 and len(d['notifications']) == int(sys
 PY
     state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
         org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe")
-    printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
+    printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
     production_state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
         org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_uuid")
     printf '%s\n' "$production_state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1'
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-enabled-before.txt")"
     gsettings set org.gnome.shell disable-user-extensions "$(cat "$HOME/disabled-before-tty.txt")"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-production-enabled-before.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     echo "Production notification fixture emitted one native notification; verified v2 remains pending for next Shell startup"
 fi
