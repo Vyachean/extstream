@@ -251,7 +251,7 @@ UNIT
     local previous_trigger
     previous_trigger=$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)
     systemctl --user start extstream-check.timer
-    local captured_invocation= captured_result= captured_status= service_state timer_state jobs
+    local captured_invocation= captured_result= captured_status= captured_trigger= snapshot_ready= service_state timer_state jobs
     for ((attempt=0; attempt<60; attempt++)); do
         if grep -qF 'GitHub API authentication:' "$log" 2>/dev/null; then
             service_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
@@ -260,18 +260,23 @@ UNIT
             captured_invocation=$(systemctl --user show extstream-check.service -p InvocationID --value)
             captured_result=$(systemctl --user show extstream-check.service -p Result --value)
             captured_status=$(systemctl --user show extstream-check.service -p ExecMainStatus --value)
+            captured_trigger=$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)
             if test "$captured_invocation" != "$previous_invocation" &&
+                test -n "$captured_trigger" && test "$captured_trigger" != "$previous_trigger" &&
                 test "$timer_state" = active && test -z "$jobs" &&
                 { test "$service_state" = inactive || test "$service_state" = failed; } &&
                 { { test "$name" = authenticated && test "$captured_result" = success && test "$captured_status" = 0; } ||
                   { test "$name" = anonymous && test "$captured_result" = exit-code && test "$captured_status" = 1; }; }; then
+                snapshot_ready=1
                 break
             fi
         fi
         sleep 1
     done
     grep -qF 'GitHub API authentication:' "$log"
+    test "$snapshot_ready" = 1
     test -n "$captured_invocation" && test "$captured_invocation" != "$previous_invocation"
+    test -n "$captured_trigger" && test "$captured_trigger" != "$previous_trigger"
     systemctl --user stop extstream-check.timer
     if test "$name" = anonymous; then
         local service_state timer_state jobs
@@ -288,7 +293,6 @@ UNIT
     else
         wait_service_quiescent
     fi
-    test "$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)" != "$previous_trigger"
     cmp "$state_home/registry-before.json" "$state_home/extstream/state.json"
     case "$name" in
         authenticated)
@@ -341,10 +345,9 @@ for name in sys.argv[2:6]:
     if p.exists():
         assert token not in p.read_bytes(), f"credential leaked into {p}"
 PY
-    printf '%s: timer=%s result=%s exit=%s auth=%s failures=%s checked=%s registry=unchanged token=not-logged\n' \
-        "$name" "$(systemctl --user show extstream-check.timer -p Result --value)" \
-        "$(systemctl --user show extstream-check.service -p Result --value)" \
-        "$(systemctl --user show extstream-check.service -p ExecMainStatus --value)" \
+    printf '%s: timer-trigger=%s invocation=%s result=%s exit=%s ready=%s auth=%s failures=%s checked=%s registry=unchanged token=not-logged\n' \
+        "$name" "$captured_trigger" "$captured_invocation" "$captured_result" \
+        "$captured_status" "$snapshot_ready" \
         "$name" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["failures"])' "$state_home/extstream/background.json")" \
         "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["checked"]))' "$state_home/extstream/background.json")"
     if test "$name" = anonymous; then
