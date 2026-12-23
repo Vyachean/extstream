@@ -4,6 +4,7 @@
 set -Eeuo pipefail
 umask 077
 health_root="$HOME/background-health"
+gh_case_log=
 dump_health_failure() {
     status=$?
     trap - ERR
@@ -14,6 +15,10 @@ dump_health_failure() {
             cat "$log" >&2
         fi
     done
+    if test -n "$gh_case_log" && test -f "$gh_case_log"; then
+        printf '\n--- %s ---\n' "$gh_case_log" >&2
+        cat "$gh_case_log" >&2
+    fi
     for json in "$health_root"/health-state-baseline.json "$health_root"/state/extstream/background.json "$health_root"/state/extstream/state.json; do
         if test -f "$json"; then
             printf '\n--- %s ---\n' "$json" >&2
@@ -178,6 +183,8 @@ env -u EXTSTREAM_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN
 
 run_gh_timer_case() {
     local name="$1" config="$2" state_home="$3" log="$4" proxy="$5" attempt
+    local service_result service_status
+    gh_case_log="$log"
     systemctl --user stop extstream-check.timer extstream-check.service || true
     wait_service_quiescent
     systemctl --user reset-failed extstream-check.service
@@ -232,21 +239,39 @@ UNIT
     done
     grep -qF 'GitHub API authentication:' "$log"
     systemctl --user stop extstream-check.timer
-    wait_service_quiescent
+    if test "$name" = anonymous; then
+        local service_state timer_state jobs
+        for ((attempt=0; attempt<30; attempt++)); do
+            service_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
+            timer_state=$(systemctl --user show extstream-check.timer -p ActiveState --value)
+            jobs=$(systemctl --user list-jobs --no-legend | awk '$2 == "extstream-check.service" || $2 == "extstream-check.timer" { print }')
+            if test "$service_state" = failed && test "$timer_state" = inactive && test -z "$jobs"; then
+                break
+            fi
+            sleep 1
+        done
+        test "$service_state" = failed && test "$timer_state" = inactive && test -z "$jobs"
+    else
+        wait_service_quiescent
+    fi
     test "$(systemctl --user show extstream-check.service -p InvocationID --value)" != "$previous_invocation"
     test "$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)" != "$previous_trigger"
     cmp "$state_home/registry-before.json" "$state_home/extstream/state.json"
     case "$name" in
         authenticated)
-            test "$(systemctl --user show extstream-check.service -p Result --value)" = success
-            test "$(systemctl --user show extstream-check.service -p ExecMainStatus --value)" = 0
+            service_result=$(systemctl --user show extstream-check.service -p Result --value)
+            service_status=$(systemctl --user show extstream-check.service -p ExecMainStatus --value)
+            test "$service_result" = success
+            test "$service_status" = 0
             grep -Fx 'GitHub API authentication: GitHub CLI.' "$log"
             grep -Ex 'transcode-appsearch@vyachean\.github\.io: (Candidate: newer numeric tag \(package not verified\)|No release metadata changes)' "$log"
             grep -Fx 'Background check: 1 attempted; 0 review or blocked; 0 failed; 0 deferred.' "$log"
             ;;
         anonymous)
-            test "$(systemctl --user show extstream-check.service -p Result --value)" = exit-code
-            test "$(systemctl --user show extstream-check.service -p ExecMainStatus --value)" = 1
+            service_result=$(systemctl --user show extstream-check.service -p Result --value)
+            service_status=$(systemctl --user show extstream-check.service -p ExecMainStatus --value)
+            test "$service_result" = exit-code
+            test "$service_status" = 1
             grep -Fx 'GitHub API authentication: anonymous.' "$log"
             grep -Fx 'Background check incomplete; inspect the reported errors' "$log"
             grep -Ex 'transcode-appsearch@vyachean\.github\.io: (GitHub request failed \(network or HTTP transport error\)|GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub)' "$log"
@@ -289,6 +314,10 @@ PY
         "$(systemctl --user show extstream-check.service -p ExecMainStatus --value)" \
         "$name" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["failures"])' "$state_home/extstream/background.json")" \
         "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["checked"]))' "$state_home/extstream/background.json")"
+    if test "$name" = anonymous; then
+        systemctl --user reset-failed extstream-check.service
+    fi
+    gh_case_log=
 }
 
 run_gh_timer_case authenticated "$gh_test/auth-config" "$gh_test/auth-state" "$gh_test/auth.log" ""
