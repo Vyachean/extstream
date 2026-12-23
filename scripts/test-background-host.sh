@@ -169,13 +169,19 @@ github.com:
 GHCONFIG
 unset token
 chmod 0600 "$gh_test/auth-config/hosts.yml"
-GH_CONFIG_DIR="$gh_test/auth-config" gh auth token --hostname github.com --no-refresh >/dev/null || {
+env -u EXTSTREAM_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
+    -u GITHUB_ENTERPRISE_TOKEN -u GH_HOST GH_CONFIG_DIR="$gh_test/auth-config" \
+    gh auth token --hostname github.com --no-refresh >/dev/null || {
     echo "Fedora gh could not read the controlled CI credential config" >&2
     exit 1
 }
 
 run_gh_timer_case() {
     local name="$1" config="$2" state_home="$3" log="$4" proxy="$5" attempt
+    systemctl --user stop extstream-check.timer extstream-check.service || true
+    wait_service_quiescent
+    systemctl --user reset-failed extstream-check.service
+    rm -f "$log"
     mkdir -p "$state_home/extstream"
     chmod 0700 "$state_home" "$state_home/extstream"
     python3 - "$registry" "$state_home/extstream/state.json" <<'PY'
@@ -188,18 +194,20 @@ assert len(data["sources"]) == 1
 target.write_text(json.dumps(data))
 PY
     cp "$state_home/extstream/state.json" "$state_home/registry-before.json"
+    cat > "$gh_test/assert-clean-env" <<'CHECKENV'
+#!/usr/bin/bash
+for name in EXTSTREAM_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST; do
+    if /usr/bin/printenv "$name" >/dev/null; then exit 1; fi
+done
+CHECKENV
+    chmod 0700 "$gh_test/assert-clean-env"
     cat > "$units/extstream-check.service.d/test.conf" <<UNIT
 [Service]
 ExecStart=
 ExecStart=$HOME/extstream background-check
 Environment=XDG_STATE_HOME=$state_home
 Environment=GH_CONFIG_DIR=$config
-Environment=EXTSTREAM_GITHUB_TOKEN-
-Environment=GH_TOKEN-
-Environment=GITHUB_TOKEN-
-Environment=GH_ENTERPRISE_TOKEN-
-Environment=GITHUB_ENTERPRISE_TOKEN-
-Environment=GH_HOST-
+UnsetEnvironment=EXTSTREAM_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST
 Environment=EXTSTREAM_GITHUB_CLI=1
 Environment=HTTPS_PROXY=$proxy
 Environment=https_proxy=$proxy
@@ -209,8 +217,14 @@ Environment=NO_PROXY=
 Environment=no_proxy=
 StandardOutput=append:$log
 StandardError=append:$log
+ExecStartPre=$gh_test/assert-clean-env
 UNIT
     systemctl --user daemon-reload
+    test "$(systemctl --user show extstream-check.service -p UnsetEnvironment --value)" = 'EXTSTREAM_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST'
+    local previous_invocation
+    previous_invocation=$(systemctl --user show extstream-check.service -p InvocationID --value)
+    local previous_trigger
+    previous_trigger=$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)
     systemctl --user start extstream-check.timer
     for ((attempt=0; attempt<60; attempt++)); do
         if grep -qF 'GitHub API authentication:' "$log" 2>/dev/null; then break; fi
@@ -219,27 +233,49 @@ UNIT
     grep -qF 'GitHub API authentication:' "$log"
     systemctl --user stop extstream-check.timer
     wait_service_quiescent
-    test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+    test "$(systemctl --user show extstream-check.service -p InvocationID --value)" != "$previous_invocation"
+    test "$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)" != "$previous_trigger"
     cmp "$state_home/registry-before.json" "$state_home/extstream/state.json"
     case "$name" in
         authenticated)
+            test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+            test "$(systemctl --user show extstream-check.service -p ExecMainStatus --value)" = 0
             grep -Fx 'GitHub API authentication: GitHub CLI.' "$log"
-            grep -Fx 'transcode-appsearch@vyachean.github.io: up to date (recorded verified release "v0.1.0").' "$log"
+            grep -Ex 'transcode-appsearch@vyachean\.github\.io: (Candidate: newer numeric tag \(package not verified\)|No release metadata changes)' "$log"
+            grep -Fx 'Background check: 1 attempted; 0 review or blocked; 0 failed; 0 deferred.' "$log"
             ;;
         anonymous)
+            test "$(systemctl --user show extstream-check.service -p Result --value)" = exit-code
+            test "$(systemctl --user show extstream-check.service -p ExecMainStatus --value)" = 1
             grep -Fx 'GitHub API authentication: anonymous.' "$log"
+            grep -Fx 'Background check incomplete; inspect the reported errors' "$log"
             grep -Ex 'transcode-appsearch@vyachean\.github\.io: (GitHub request failed \(network or HTTP transport error\)|GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub)' "$log"
+            grep -Fx 'Background check: 1 attempted; 0 review or blocked; 1 failed; 0 deferred.' "$log"
             ;;
     esac
     journal="$gh_test/$name.journal"
     journalctl --user -u extstream-check.service --no-pager -o cat > "$journal"
     python3 - "$name" "$state_home/extstream/state.json" "$state_home/extstream/background.json" "$log" "$journal" "$HOME/.extstream-ci-token" <<'PY'
 import json, pathlib, sys
+import hashlib
 mode = sys.argv[1]
 assert mode in {"authenticated", "anonymous"}
-state_path = pathlib.Path(sys.argv[3])
+state_path = pathlib.Path(sys.argv[2])
 state = json.loads(state_path.read_text())
-assert [entry["uuid"] for entry in state["checked"]] == ["transcode-appsearch@vyachean.github.io"], state
+background = json.loads(pathlib.Path(sys.argv[3]).read_text())
+assert len(background["checked"]) == 1, background
+checked = background["checked"][0]
+assert checked["uuid"] == "transcode-appsearch@vyachean.github.io", checked
+assert checked["failed"] is (mode == "anonymous"), checked
+source = state["sources"][0]
+assert source["uuid"] == checked["uuid"] and source["release_tag"] == "v0.1.0", source
+baseline = json.dumps([source["repository"], source["asset_name"], source["release_tag"],
+                       source["accepted_asset"], False], separators=(",", ":"))
+assert checked["baseline"] == "sha256:" + hashlib.sha256(baseline.encode()).hexdigest(), checked
+if mode == "anonymous":
+    assert checked["outcome"] == "SharedFailure", checked
+else:
+    assert checked["outcome"] == {"Observed": "NewerTag"} or checked["outcome"] == {"Observed": "Unchanged"}, checked
 token = pathlib.Path(sys.argv[6]).read_bytes()
 assert token
 for name in sys.argv[2:6]:
@@ -247,6 +283,12 @@ for name in sys.argv[2:6]:
     if p.exists():
         assert token not in p.read_bytes(), f"credential leaked into {p}"
 PY
+    printf '%s: timer=%s result=%s exit=%s auth=%s failures=%s checked=%s registry=unchanged token=not-logged\n' \
+        "$name" "$(systemctl --user show extstream-check.timer -p Result --value)" \
+        "$(systemctl --user show extstream-check.service -p Result --value)" \
+        "$(systemctl --user show extstream-check.service -p ExecMainStatus --value)" \
+        "$name" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["failures"])' "$state_home/extstream/background.json")" \
+        "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["checked"]))' "$state_home/extstream/background.json")"
 }
 
 run_gh_timer_case authenticated "$gh_test/auth-config" "$gh_test/auth-state" "$gh_test/auth.log" ""
