@@ -198,24 +198,38 @@ pub(super) fn discover_source(
         .ok_or(
             "GitHub release asset metadata lacks a SHA-256 for this ZIP; choose an asset with a GitHub-reported digest",
         )?;
+    println!("Downloading and verifying the package...");
+    let (source, verified, bytes) =
+        discover_selected_source(&repository, asset, major, checker, details)?;
+    report_candidate(&repository, &verified, &asset, details);
+    Ok(Some((source, verified, bytes)))
+}
+
+/// Verify an already selected release asset and build its source registration.
+/// This boundary is silent so callers can preserve their own interaction order.
+pub(super) fn discover_selected_source(
+    repository: &RepositoryIdentity,
+    asset: AssetIdentity,
+    major: u32,
+    checker: &mut github::Checker,
+    details: bool,
+) -> Result<DiscoveredSource, Box<dyn std::error::Error>> {
     // Non-preview registration/installation will need a final pin check.
     // Do not download when the known quota cannot cover that minimum.
     checker.require_requests(if details { 5 } else { 8 })?;
-    println!("Downloading and verifying the package...");
-    let (verified, bytes) = checker.download_release(&repository, asset, major)?;
+    let (verified, bytes) = checker.download_release(repository, asset, major)?;
     let info = &verified.package;
     require_catalog_absence(&info.uuid)?;
-    report_candidate(&repository, &verified, &asset, details);
     let source = Source {
         uuid: info.uuid.clone(),
-        repository,
+        repository: repository.clone(),
         asset_name: verified.asset_name.clone(),
         release_tag: verified.release_tag.clone(),
         accepted_asset: asset,
         installed: None,
         previous: None,
     };
-    Ok(Some((source, verified, bytes)))
+    Ok((source, verified, bytes))
 }
 
 // Rust's string Debug escapes terminal controls and Unicode format characters.
@@ -691,12 +705,24 @@ pub(super) fn remove_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
 
     #[test]
     fn zip_selection_distinguishes_cancellation_and_invalid_input() {
         assert_eq!(parse_zip_selection("").unwrap(), None);
         assert_eq!(parse_zip_selection("2").unwrap(), Some(2));
         assert!(parse_zip_selection("invalid").is_err());
+    }
+
+    #[test]
+    fn selected_asset_without_digest_is_rejected() {
+        let candidate = github::ZipCandidate {
+            id: NonZeroU64::new(7).unwrap(),
+            name: "extension.zip".to_owned(),
+            size: 12,
+            digest: None,
+        };
+        assert!(candidate.identity(NonZeroU64::new(3).unwrap()).is_none());
     }
 
     #[test]
