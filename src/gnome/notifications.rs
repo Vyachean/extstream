@@ -23,14 +23,16 @@ pub fn notify_candidates(sources: &[&Source]) -> Result<(), DiagnosticError> {
 
 fn candidate_message(sources: &[&Source]) -> Result<String, DiagnosticError> {
     if sources.is_empty() || sources.len() > 10 {
-        return Err(DiagnosticError("Invalid notification candidate count"));
+        return Err(DiagnosticError::new("Invalid notification candidate count"));
     }
     let mut message = candidate_message_with_names(sources, true);
     if message.len() > 4096 {
         message = candidate_message_with_names(sources, false);
     }
     if message.len() > 4096 {
-        return Err(DiagnosticError("Candidate notification exceeds size limit"));
+        return Err(DiagnosticError::new(
+            "Candidate notification exceeds size limit",
+        ));
     }
     Ok(message)
 }
@@ -60,7 +62,7 @@ pub fn notify_health(
     sources: &[Source],
 ) -> Result<(), DiagnosticError> {
     if warnings.is_empty() || warnings.len() > 10 {
-        return Err(DiagnosticError("Invalid health warning count"));
+        return Err(DiagnosticError::new("Invalid health warning count"));
     }
     let mut message = String::new();
     for warning in warnings {
@@ -85,7 +87,7 @@ pub fn notify_health(
 
 pub fn notify_delivery_conflicts(count: usize) -> Result<(), DiagnosticError> {
     if count == 0 || count > 10 {
-        return Err(DiagnosticError("Invalid delivery warning count"));
+        return Err(DiagnosticError::new("Invalid delivery warning count"));
     }
     let message = format!(
         "{count} pending delivery(s) need review. Run extstream update or doctor; preserve conflicting files."
@@ -100,7 +102,7 @@ fn notify_summary(title: &str, message: &str) -> Result<(), DiagnosticError> {
         || std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
             .is_some_and(|value| value != OsStr::new(&address))
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Use the normal host user bus for notifications",
         ));
     }
@@ -126,7 +128,7 @@ fn notify_summary(title: &str, message: &str) -> Result<(), DiagnosticError> {
         .as_u64()
         .is_none_or(|id| id == 0 || id > u64::from(u32::MAX))
     {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Invalid desktop notification acknowledgement",
         ));
     }
@@ -139,7 +141,7 @@ pub fn notification_handler_available() -> Result<(), DiagnosticError> {
     if notification_handler_registered()? {
         Ok(())
     } else {
-        Err(DiagnosticError(
+        Err(DiagnosticError::new(
             "Update notification handler is not registered; run extstream setup",
         ))
     }
@@ -200,9 +202,9 @@ pub fn reload_notification_bus() -> Result<(), DiagnosticError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| DiagnosticError("Cannot refresh user D-Bus service registration"))?;
+        .map_err(|_| DiagnosticError::new("Cannot refresh user D-Bus service registration"))?;
     if !status.success() {
-        return Err(DiagnosticError("User D-Bus service reload failed"));
+        return Err(DiagnosticError::new("User D-Bus service reload failed"));
     }
     Ok(())
 }
@@ -221,7 +223,7 @@ pub fn notify_update(
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'v' | b'.'))
     {
-        return Err(DiagnosticError("Invalid notification version tag"));
+        return Err(DiagnosticError::new("Invalid notification version tag"));
     }
     let uuid = &source.uuid;
     let label =
@@ -250,9 +252,9 @@ pub fn notify_update(
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|_| DiagnosticError("Cannot send update notification"))?;
+        .map_err(|_| DiagnosticError::new("Cannot send update notification"))?;
     if !output.status.success() || output.stdout != b"()\n" {
-        return Err(DiagnosticError(
+        return Err(DiagnosticError::new(
             "Actionable GNOME notification not accepted; inspect setup",
         ));
     }

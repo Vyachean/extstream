@@ -918,6 +918,36 @@ fn resolve_authorization() -> (Option<HeaderValue>, AuthMode) {
     )
 }
 
+fn drain_authorization_stdout(
+    stdout: &mut impl std::io::Read,
+    bytes: &mut Vec<u8>,
+    eof: &mut bool,
+    oversized: &mut bool,
+) {
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => {
+                *eof = true;
+                break;
+            }
+            Ok(count) => {
+                let remaining = 4097usize.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+                if bytes.len() > 4096 || count > remaining {
+                    *oversized = true;
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *oversized = true;
+                break;
+            }
+        }
+    }
+}
+
 fn resolve_authorization_with(
     explicit: Option<Result<String, ()>>,
     cli_disabled: bool,
@@ -956,7 +986,6 @@ fn resolve_authorization_with(
         let _ = child.wait();
         return (None, AuthMode::Anonymous);
     };
-    use std::io::Read;
     use std::os::fd::AsFd;
     if nix::fcntl::fcntl(
         &stdout,
@@ -985,31 +1014,10 @@ fn resolve_authorization_with(
         )];
         let ms = (deadline - now).as_millis().clamp(1, 100) as u16;
         let _ = nix::poll::poll(&mut pollfd, ms);
-        let mut chunk = [0u8; 1024];
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(count) => {
-                    let remaining = 4097usize.saturating_sub(bytes.len());
-                    bytes.extend_from_slice(&chunk[..count.min(remaining)]);
-                    if bytes.len() > 4096 || count > remaining {
-                        oversized = true;
-                        break;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    oversized = true;
-                    break;
-                }
-            }
-        }
+        drain_authorization_stdout(&mut stdout, &mut bytes, &mut eof, &mut oversized);
         match child.try_wait() {
-            Ok(Some(status)) if eof => break Some(status),
             Ok(Some(status)) => {
+                drain_authorization_stdout(&mut stdout, &mut bytes, &mut eof, &mut oversized);
                 // Once the child exits, never wait for a descendant that inherited stdout.
                 break Some(status);
             }
@@ -1024,7 +1032,7 @@ fn resolve_authorization_with(
     let Some(_status) = status.filter(|status| status.success()) else {
         return (None, AuthMode::Anonymous);
     };
-    if bytes.len() > 4096 {
+    if oversized || bytes.len() > 4096 {
         return (None, AuthMode::Anonymous);
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -1503,6 +1511,23 @@ mod tests {
         assert!(auth.is_none());
         assert_eq!(mode, AuthMode::Anonymous);
         assert!(start.elapsed() < Duration::from_secs(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_immediate_exit_token_is_always_drained() {
+        let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
+        for iteration in 0..200 {
+            let (auth, mode) =
+                resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(2));
+            assert_eq!(mode, AuthMode::GitHubCli, "iteration {iteration}");
+            assert_eq!(
+                auth.unwrap(),
+                "Bearer gh_fixture_token",
+                "iteration {iteration}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

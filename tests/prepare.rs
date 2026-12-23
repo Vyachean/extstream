@@ -577,11 +577,11 @@ fn host_native_delivery_fingerprint() {
             assert_ne!(exact, record.candidate);
             assert_eq!(delivered, record.delivered);
             let guard = registry.transaction().unwrap();
-            assert_eq!(
-                delivery::reconcile(&guard, &layout, &record).unwrap(),
-                DeliveryStatus::Applied
-            );
-            let installed = registry.list().unwrap().pop().unwrap();
+            let (status, captured) =
+                delivery::reconcile_and_capture(&registry, &guard, &layout, &record).unwrap();
+            assert_eq!(status, DeliveryStatus::Applied);
+            let installed = captured.expect("Applied reconciliation captures its source");
+            assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             assert_eq!(installed.release_tag, expected_tag);
             let identity = installed.installed.as_ref().unwrap();
             assert_eq!(identity.fingerprint, exact);
@@ -593,7 +593,6 @@ fn host_native_delivery_fingerprint() {
                 installed.previous.as_ref().unwrap().fingerprint,
                 backup_hash
             );
-            assert!(registry.pending_delivery(&uuid).unwrap().is_none());
             assert!(installed.has_verified_baseline());
             assert!(!registry.automatic_updates(&uuid).unwrap());
             drop(guard);
