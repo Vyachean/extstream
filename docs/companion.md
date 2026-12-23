@@ -1,6 +1,6 @@
 # Companion GNOME Shell extension design
 
-Status: stage 2 is implemented and its automated native acceptance passed in the isolated Fedora 45 GNOME 51 VM fixture (CI run 2939498, raw `gnome_51` job 158420049144). The run confirmed the real empty, populated, error-retention and retry UI states, including exact comparison of all three populated/error/retry markers. This is isolated-VM evidence, not physical-host acceptance; the companion is not released or installed for users. Stages 3–5 remain future work.
+Status: stage 2 passed automated native acceptance in the isolated Fedora 45 GNOME 51 VM fixture (CI run 2939498, raw `gnome_51` job 158420049144). Stage 3 notification polling is implemented in source; production-companion native acceptance remains a required CI gate. The companion is not released or installed for users.
 
 ## Responsibilities and boundary
 
@@ -58,7 +58,7 @@ Entries are ordered by UUID. Empty state is represented by an empty array. This 
 
 Existing operations are `install URL --dry-run`, `install URL`, `add URL` (register only), `remove UUID` (stop tracking; keep extension files), `setup`, and `unsetup`. `install URL --dry-run` already performs the guided discovery, verification and preview; it is not a JSON API and its output is not parsed as a stable protocol. Add an explicit JSON preview/result mode to that flow so preferences can display the verified UUID, source, selected release/asset, digest, compatibility and CLI confirmation text without scraping human output. The final install command is still the CLI's existing guided operation and uses its existing explicit source consent. `add URL` is not used as a substitute for installing a new source from the preferences add flow. `sources --json`, `pending --json`, and the structured dry-run preview are additions; there is no current `register` command. `install`, `remove`, setup and unsetup already exist.
 
-Stage 2 performs one initial source-list read and allows an explicit Refresh action. Automatic polling is deferred to stage 3, where pending-delivery observation will be implemented and validated. A successful read replaces the last complete snapshot; a failed read retains the displayed rows and presents the CLI error. The subprocess timeout bounds each call, and the client permits one invocation at a time. Polling requires no file access from the companion and observes CLI changes made by any caller.
+The Shell companion reads `pending --json` and cross-checks each UUID/version against `sources --json` before calling GNOME's native `notifyExtensionUpdate(uuid)`. It polls immediately and every 60 seconds, serializes reads, and keeps an in-memory UUID/version set for the active session. Disable cancels the subprocess, removes the timer and ignores any late completion; later enable or Shell login starts a fresh session. Preferences reads immediately and every 30 seconds, permits only one read at a time, preserves its last complete rows on errors, and cancels and removes its timer when the window closes. Neither process accesses state files.
 
 ## Location, runtime and packaging
 

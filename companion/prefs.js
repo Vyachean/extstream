@@ -38,8 +38,14 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._busy = false;
         this._cancellable = null;
         this._refresh();
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
+            this._refresh();
+            return GLib.SOURCE_CONTINUE;
+        });
         window.connect('close-request', () => {
             this._closed = true;
+            if (this._timer) GLib.Source.remove(this._timer);
+            this._timer = 0;
             if (this._cancellable) this._cancellable.cancel();
             return false;
         });
