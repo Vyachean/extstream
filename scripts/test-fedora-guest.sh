@@ -56,15 +56,7 @@ mkdir -p "$network_logs"
 install -m 0755 "$seed/extstream" "$RUNNER_TEMP/extstream"
 install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
 cp -R "$seed/companion" "$RUNNER_TEMP/companion"
+install -m 0644 "$seed/Cargo.toml" "$RUNNER_TEMP/Cargo.toml"
 gjs -m "$RUNNER_TEMP/companion/test-client.js"
-# Render and stage the development extension before PAM starts the registered
-# Shell. The private XDG tree belongs to the disposable test account.
-install -d -o extstream-ci -g extstream-ci -m 0755 \
-    /home/extstream-ci/.local/share/gnome-shell/extensions/extstream@vyachean.github.io
-install -o extstream-ci -g extstream-ci -m 0755 "$seed/extstream" /home/extstream-ci/extstream
-bash "$RUNNER_TEMP/companion/render-dev-fixture.sh" /home/extstream-ci/extstream \
-    /home/extstream-ci/.local/share/gnome-shell/extensions/extstream@vyachean.github.io
-chown extstream-ci:extstream-ci /home/extstream-ci/.local/share/gnome-shell/extensions/extstream@vyachean.github.io/*
-chmod 0644 /home/extstream-ci/.local/share/gnome-shell/extensions/extstream@vyachean.github.io/*
 test -s "$seed/github-token"
 bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token"

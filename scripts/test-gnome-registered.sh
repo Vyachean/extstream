@@ -41,6 +41,55 @@ fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
 native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
 fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
 if [[ "$phase" == before ]]; then
+    # Render the extension inside the real test user's XDG tree before Shell
+    # starts. The companion source stays in an absolute readable location;
+    # the PAM unit does not inherit RUNNER_TEMP.
+    companion_uuid=extstream@vyachean.github.io
+    companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
+    seed_dir=/var/tmp/extstream-ci
+    test -r "$seed_dir/Cargo.toml" && test -r "$seed_dir/companion/render-dev-fixture.sh"
+    test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
+    mkdir -p "$companion_dir"
+    rm -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+    bash "$seed_dir/companion/render-dev-fixture.sh" "$HOME/extstream" "$companion_dir"
+    # Keep the production class intact and let the test-only entry point
+    # observe its actual GTK window and empty-state label.
+    mv "$companion_dir/prefs.js" "$companion_dir/prefs-production.js"
+    cat > "$companion_dir/prefs.js" <<'JS'
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import ProductionPreferences from './prefs-production.js';
+
+const marker = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-companion-prefs-visible']);
+
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        const production = new ProductionPreferences(this.metadata);
+        production.fillPreferencesWindow(window);
+        const started = GLib.get_monotonic_time();
+        const poll = () => {
+            if (window.get_visible() && window.get_mapped() &&
+                production._status?.get_label() === 'No tracked extensions.') {
+                GLib.file_set_contents(marker, 'visible-empty-state\n');
+                window.close();
+                return GLib.SOURCE_REMOVE;
+            }
+            if (GLib.get_monotonic_time() - started > 20_000_000) {
+                GLib.file_set_contents(marker + '.failed', 'preferences window/status timeout\\n');
+                window.close();
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        };
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+    }
+}
+JS
+    chown -R extstream-ci:extstream-ci "$companion_dir"
+    chmod 0755 "$companion_dir"
+    chmod 0644 "$companion_dir"/*.js "$companion_dir"/metadata.json
+    chmod 0755 "$companion_dir"/config.js
     mkdir -p "$fixture"
     printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
     probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
@@ -609,12 +658,23 @@ if [[ "$phase" == before ]]; then
     companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
     test -r "$companion_dir/metadata.json" && test -r "$companion_dir/config.js"
+    python3 - "$companion_dir/metadata.json" "$seed_dir/Cargo.toml" <<'PY'
+import json, re, sys
+metadata = json.load(open(sys.argv[1]))
+manifest = open(sys.argv[2]).read()
+match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', manifest, re.M)
+assert match
+major, minor, patch = map(int, match.groups())
+assert metadata["uuid"] == "extstream@vyachean.github.io"
+assert metadata["version-name"] == match.group(0).split('"')[1]
+assert metadata["version"] == major * 1_000_000 + minor * 1_000 + patch
+PY
     test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
     "$HOME/extstream" sources --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d == {"format":"extstream-companion-sources","version":1,"sources":[]}'
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
         if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d and d["uuid"] == "extstream@vyachean.github.io"' 2>/dev/null; then
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["version"]["data"] == int(sys.argv[1]) and d["state"]["data"] in (1,2,3,4,5,6)' "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$companion_dir/metadata.json")" 2>/dev/null; then
             ready=true
             break
         fi
@@ -624,9 +684,18 @@ if [[ "$phase" == before ]]; then
     printf '%s\n' recognized > "$HOME/companion-recognized"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-companion.txt"
     gnome-extensions prefs "$companion_uuid"
-    printf '%s\n' opened > "$HOME/companion-prefs-opened"
-    sleep 2
-    test -s "$HOME/companion-prefs-opened"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"; then
+            ready=true
+            break
+        fi
+        test ! -e "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    grep -Fx visible-empty-state "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
