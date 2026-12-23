@@ -89,7 +89,9 @@ pub(super) fn install_preview(url: &OsStr) -> Result<(), Box<dyn std::error::Err
     {
         return Err("Candidate UUID conflicts with an existing registration".into());
     }
-    tracking::require_catalog_absence(&source.uuid)?;
+    if snapshot.pending_delivery(&source.uuid).is_some() {
+        return Err("UUID has a pending delivery; resolve it before previewing".into());
+    }
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
     let layout = paths.installation_layout(&source.uuid)?;
     layout.check_workspace(&source.uuid)?;

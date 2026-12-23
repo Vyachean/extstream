@@ -8,7 +8,7 @@ The Rust `extstream` CLI remains the only component that owns source state and p
 
 The companion has exactly two responsibilities:
 
-1. Read the CLI's pending-delivery view and call GNOME Shell's `notifyExtensionUpdate(uuid)` for each verified delivery awaiting native ingestion. This sets GNOME's native update indication; it does not install, enable, activate or restart an extension. GNOME applies queued delivery at a later supported Shell startup. The behavior is grounded in the test-only #126/#127 proof, where `GetExtensionInfo` reported `state=1 hasUpdate=true`.
+1. Read the CLI's pending-delivery view and call GNOME Shell's `notifyExtensionUpdate(uuid)` for each verified delivery awaiting native ingestion. This sets GNOME's native update indication; it does not install, enable, activate or restart an extension. GNOME applies queued delivery at a later supported Shell startup. In the test-only #126/#127 fixture, `GetExtensionInfo` reported `hasUpdate=true` and a state value of 1; that observation is fixture evidence, not a promised numeric state contract.
 2. Present preferences for adding, listing and removing tracked sources. All changes run fixed `extstream` command paths with an argv array and no shell. The companion never reads, writes or watches registry/state files directly.
 
 The Shell process already has the API needed to publish the native update indication; duplicating release and verification logic in JavaScript would cross the trust boundary and is prohibited.

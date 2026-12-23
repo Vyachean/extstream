@@ -1144,6 +1144,37 @@ PY
     grep -F 'Repository ID: ' "$HOME/native-install-preview.log"
     grep -F 'Release ID: ' "$HOME/native-install-preview.log"
     grep -F 'SHA-256: ' "$HOME/native-install-preview.log"
+    preview_registry_before=$(sha256sum "$registry")
+    preview_enabled_before=$(gsettings get org.gnome.shell enabled-extensions)
+    preview_disabled_before=$(gsettings get org.gnome.shell disabled-extensions)
+    preview_token=$(cat "$HOME/.extstream-ci-token")
+    EXTSTREAM_GITHUB_TOKEN="$preview_token" "$HOME/extstream" install "$url" --preview-json \
+        > "$HOME/native-install-preview.json" 2> "$HOME/native-install-preview.stderr"
+    preview_uuid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["uuid"])' "$HOME/native-install-preview.json")
+    python3 - "$HOME/native-install-preview.json" "$HOME/native-install-preview.log" "$normalized_url" <<'PY'
+import json, re, sys
+raw, human, url = sys.argv[1:]
+with open(raw, encoding='utf-8') as stream: data=json.load(stream)
+assert set(data) == {'format','version','repository_url','repository_id','owner_id','uuid','display_name','release_tag','release_id','asset_name','asset_id','digest','gnome_major','registered_only','existing_mode','available_modes'}
+assert data['format'] == 'extstream-companion-install-preview' and data['version'] == 1
+assert data['repository_url'] == url and data['gnome_major'] == 51
+assert data['registered_only'] is False and data['existing_mode'] is None
+assert data['available_modes'] == ['notify','auto']
+for key in ('repository_id','owner_id','release_id','asset_id'):
+    assert isinstance(data[key], str) and data[key].isdecimal(), (key, data[key])
+text=open(human, encoding='utf-8').read()
+for label, key in (('UUID','uuid'),('Release ID','release_id'),('Package','asset_name'),('SHA-256','digest')):
+    match=re.search(r'^'+re.escape(label)+r': (.+)$', text, re.M)
+    assert match and match.group(1) == data[key], (label, match.group(1) if match else None, data[key])
+PY
+    test ! -s "$HOME/native-install-preview.stderr"
+    test "$(sha256sum "$registry")" = "$preview_registry_before"
+    test "$(gsettings get org.gnome.shell enabled-extensions)" = "$preview_enabled_before"
+    test "$(gsettings get org.gnome.shell disabled-extensions)" = "$preview_disabled_before"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    test ! -e "$XDG_STATE_HOME/extstream/state.lock"
+    test ! -e "$XDG_DATA_HOME/extstream/$preview_uuid/staging"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     printf 'n\n' | live_extstream install "$url" > "$HOME/native-install-cancel.log"
     grep -F 'Extension: ' "$HOME/native-install-cancel.log"
     grep -Fx "Source: $normalized_url" "$HOME/native-install-cancel.log"
@@ -1686,6 +1717,27 @@ PY
     cp "$HOME/native-guided-adoption-source.json" "$registry"
     rm -rf -- "$installed"
     sha256sum "$registry" > "$HOME/native-registered-only.sha256"
+    registered_preview_token=$(cat "$HOME/.extstream-ci-token")
+    EXTSTREAM_GITHUB_TOKEN="$registered_preview_token" "$HOME/extstream" install "$url" --preview-json \
+        > "$HOME/native-registered-preview.json" 2> "$HOME/native-registered-preview.stderr"
+    python3 - "$HOME/native-registered-preview.json" "$HOME/native-install-preview.json" <<'PY'
+import json, sys
+d=json.load(open(sys.argv[1], encoding='utf-8')); fresh=json.load(open(sys.argv[2], encoding='utf-8'))
+assert d['format'] == 'extstream-companion-install-preview' and d['version'] == 1
+assert d['repository_url'] == fresh['repository_url'] and d['uuid'] == fresh['uuid']
+assert d['registered_only'] is True and d['existing_mode'] == 'notify'
+assert d['gnome_major'] == 51 and d['available_modes'] == ['notify','auto']
+for key in ('repository_id','owner_id','release_id','asset_id'):
+    assert isinstance(d[key], str) and d[key].isdecimal()
+for key in ('release_tag','release_id','asset_name','asset_id','digest'):
+    assert d[key] == fresh[key], key
+PY
+    test ! -s "$HOME/native-registered-preview.stderr"
+    sha256sum -c "$HOME/native-registered-only.sha256"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    test ! -e "$XDG_STATE_HOME/extstream/state.lock"
+    test ! -e "$XDG_DATA_HOME/extstream/$local_update/staging"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     preview_log="$HOME/registered-preview.log"
     env -u EXTSTREAM_GITHUB_TOKEN \
         HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
