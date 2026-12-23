@@ -62,9 +62,14 @@ if [[ "$phase" == before ]]; then
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
-test "$#" = 2 && test "$1" = sources && test "$2" = --json
+test "$#" = 2 && test "$2" = --json
 case "$(cat "$HOME/extstream-companion-fixture-state")" in
   populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
+  native) case "$1" in
+    sources) cat "$HOME/extstream-companion-native-sources.json" ;;
+    pending) cat "$HOME/extstream-companion-native-pending.json" ;;
+    *) exit 8 ;;
+  esac ;;
   failed) printf 'fixture command failed\n' >&2; exit 7 ;;
   changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
   *) exit 9 ;;
@@ -791,6 +796,83 @@ PY
         sleep 1
     done
     test "$ready" = true
+
+    # Run the exact staged production companion against controlled, valid
+    # CLI views. The probe UUID is a real Shell-discovered fixture extension.
+    cat > "$HOME/extstream-companion-native-sources.json" <<'JSON'
+{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"extstream-update-probe@example.org","url":"https://github.com/test/native","mode":"notify","installed_version":"1","available_version":"2","state":"pending"}]}
+JSON
+    cat > "$HOME/extstream-companion-native-pending.json" <<'JSON'
+{"format":"extstream-companion-pending","version":1,"pending":[{"uuid":"extstream-update-probe@example.org","version":"2"}]}
+JSON
+    printf 'native\n' > "$HOME/extstream-companion-fixture-state"
+    python3 - "$companion_dir/config.js" "$test_binary" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
+PY
+    gnome-extensions enable "$companion_uuid"
+    update_ready=false
+    for ((attempt=0; attempt<20; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["hasUpdate"]["data"] is True'; then update_ready=true; break; fi
+        sleep 1
+    done
+    test "$update_ready" = true
+    # Reuse the #157 native observer. Its two calls see hasUpdate already set
+    # and must leave the one production-created notification in place.
+    rm -f -- "$HOME/native-adapter-result-1.json" "$HOME/native-adapter-invocation-count"
+    observer_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$adapter_probe"
+    mkdir -p "$observer_pending"
+    cp "$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe/metadata.json" "$observer_pending/metadata.json"
+    python3 - "$observer_pending/metadata.json" "$observer_pending/extstream-verified.sha256" <<'PY'
+import hashlib, pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+pathlib.Path(sys.argv[2]).write_text(hashlib.sha256(data).hexdigest() + '\n')
+PY
+    gnome-extensions enable "$adapter_uuid"
+    observer_ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if test -s "$HOME/native-adapter-result-1.json"; then observer_ready=true; break; fi
+        sleep 1
+    done
+    test "$observer_ready" = true
+    python3 - "$HOME/native-adapter-result-1.json" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d['before'] == 1 and d['sourceCount'] == 1
+assert len(d['notifications']) == 1
+assert d['notifications'][0]['title'] == 'Extension Updates Available'
+assert d['notifications'][0]['body'] == 'Extension updates are ready to be installed'
+PY
+    gnome-extensions disable "$adapter_uuid"
+    rm -rf -- "$observer_pending"
+    # Re-enabling the companion sees Shell's persistent hasUpdate flag and
+    # must not create another update notification or disturb its state.
+    gnome-extensions disable "$companion_uuid"
+    gnome-extensions enable "$companion_uuid"
+    sleep 2
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" |
+        python3 -c 'import json,sys; assert json.load(sys.stdin)["data"][0]["hasUpdate"]["data"] is True'
+    gnome-extensions disable "$companion_uuid"
+    rm -f -- "$HOME/native-adapter-result-2.json"
+    gnome-extensions enable "$adapter_uuid"
+    observer_ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if test -s "$HOME/native-adapter-result-2.json"; then observer_ready=true; break; fi
+        sleep 1
+    done
+    test "$observer_ready" = true
+    python3 - "$HOME/native-adapter-result-2.json" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d['before'] == 1 and d['sourceCount'] == 1 and len(d['notifications']) == 1
+PY
+    gnome-extensions disable "$adapter_uuid"
+    python3 - "$companion_dir/config.js" "$HOME/extstream" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
+PY
+    printf 'populated\n' > "$HOME/extstream-companion-fixture-state"
     printf '%s\n' recognized > "$HOME/companion-recognized"
     fixture_ready=false
     for ((attempt=0; attempt<30; attempt++)); do
