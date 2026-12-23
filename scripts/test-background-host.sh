@@ -156,6 +156,24 @@ wait_service_quiescent() {
     return 1
 }
 
+# A completed oneshot may be garbage-collected as soon as its timer is
+# stopped. Reset only a loaded failed unit; an absent or inactive unit is
+# already clean and needs no reset.
+reset_failed_service_if_needed() {
+    local load_state active_state
+    load_state=$(systemctl --user show extstream-check.service -p LoadState --value)
+    if test "$load_state" = not-found; then
+        return 0
+    fi
+    test "$load_state" = loaded
+    active_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
+    if test "$active_state" = failed; then
+        systemctl --user reset-failed extstream-check.service
+    else
+        test "$active_state" = inactive
+    fi
+}
+
 # Exercise CLI credential discovery from the real user timer in isolated
 # state/HOME-independent configs. The token is the same scoped CI token used
 # by the later fixture; it is never passed on argv or written to a transcript.
@@ -187,7 +205,7 @@ run_gh_timer_case() {
     gh_case_log="$log"
     systemctl --user stop extstream-check.timer extstream-check.service || true
     wait_service_quiescent
-    systemctl --user reset-failed extstream-check.service
+    reset_failed_service_if_needed
     rm -f "$log"
     mkdir -p "$state_home/extstream"
     chmod 0700 "$state_home" "$state_home/extstream"
@@ -233,11 +251,27 @@ UNIT
     local previous_trigger
     previous_trigger=$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)
     systemctl --user start extstream-check.timer
+    local captured_invocation= captured_result= captured_status= service_state timer_state jobs
     for ((attempt=0; attempt<60; attempt++)); do
-        if grep -qF 'GitHub API authentication:' "$log" 2>/dev/null; then break; fi
+        if grep -qF 'GitHub API authentication:' "$log" 2>/dev/null; then
+            service_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
+            timer_state=$(systemctl --user show extstream-check.timer -p ActiveState --value)
+            jobs=$(systemctl --user list-jobs --no-legend | awk '$2 == "extstream-check.service" || $2 == "extstream-check.timer" { print }')
+            captured_invocation=$(systemctl --user show extstream-check.service -p InvocationID --value)
+            captured_result=$(systemctl --user show extstream-check.service -p Result --value)
+            captured_status=$(systemctl --user show extstream-check.service -p ExecMainStatus --value)
+            if test "$captured_invocation" != "$previous_invocation" &&
+                test "$timer_state" = active && test -z "$jobs" &&
+                { test "$service_state" = inactive || test "$service_state" = failed; } &&
+                { { test "$name" = authenticated && test "$captured_result" = success && test "$captured_status" = 0; } ||
+                  { test "$name" = anonymous && test "$captured_result" = exit-code && test "$captured_status" = 1; }; }; then
+                break
+            fi
+        fi
         sleep 1
     done
     grep -qF 'GitHub API authentication:' "$log"
+    test -n "$captured_invocation" && test "$captured_invocation" != "$previous_invocation"
     systemctl --user stop extstream-check.timer
     if test "$name" = anonymous; then
         local service_state timer_state jobs
@@ -254,13 +288,12 @@ UNIT
     else
         wait_service_quiescent
     fi
-    test "$(systemctl --user show extstream-check.service -p InvocationID --value)" != "$previous_invocation"
     test "$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)" != "$previous_trigger"
     cmp "$state_home/registry-before.json" "$state_home/extstream/state.json"
     case "$name" in
         authenticated)
-            service_result=$(systemctl --user show extstream-check.service -p Result --value)
-            service_status=$(systemctl --user show extstream-check.service -p ExecMainStatus --value)
+            service_result=$captured_result
+            service_status=$captured_status
             test "$service_result" = success
             test "$service_status" = 0
             grep -Fx 'GitHub API authentication: GitHub CLI.' "$log"
@@ -268,8 +301,8 @@ UNIT
             grep -Fx 'Background check: 1 attempted; 0 review or blocked; 0 failed; 0 deferred.' "$log"
             ;;
         anonymous)
-            service_result=$(systemctl --user show extstream-check.service -p Result --value)
-            service_status=$(systemctl --user show extstream-check.service -p ExecMainStatus --value)
+            service_result=$captured_result
+            service_status=$captured_status
             test "$service_result" = exit-code
             test "$service_status" = 1
             grep -Fx 'GitHub API authentication: anonymous.' "$log"
@@ -315,7 +348,7 @@ PY
         "$name" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["failures"])' "$state_home/extstream/background.json")" \
         "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["checked"]))' "$state_home/extstream/background.json")"
     if test "$name" = anonymous; then
-        systemctl --user reset-failed extstream-check.service
+        reset_failed_service_if_needed
     fi
     gh_case_log=
 }
