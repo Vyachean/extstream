@@ -37,8 +37,9 @@ native_fresh=extstream-native-fresh@example.org
 native_invalid=extstream-native-invalid@example.org
 adapter_uuid=extstream-update-adapter@example.org
 adapter_probe=extstream-update-probe@example.org
+production_uuid=extstream-notification-test@example.org
 production_probe=extstream-production-probe@example.org
-production_observer=extstream-production-observer@example.org
+notification_observer=extstream-notification-observer@example.org
 fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
 native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
 fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
@@ -64,14 +65,9 @@ if [[ "$phase" == before ]]; then
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
-test "$#" = 2 && test "$2" = --json
+test "$#" = 2 && test "$1" = sources && test "$2" = --json
 case "$(cat "$HOME/extstream-companion-fixture-state")" in
   populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
-  native) case "$1" in
-    sources) cat "$HOME/extstream-companion-native-sources.json" ;;
-    pending) cat "$HOME/extstream-companion-native-pending.json" ;;
-    *) exit 8 ;;
-  esac ;;
   failed) printf 'fixture command failed\n' >&2; exit 7 ;;
   changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
   *) exit 9 ;;
@@ -84,6 +80,70 @@ SH
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
 PYMETA
+    # Render an independent copy of the real production extension while the
+    # fixture executable path is fixed, before GNOME Shell scans extensions.
+    production_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_uuid"
+    production_binary="$HOME/extstream-notification-fixture"
+    production_state="$HOME/extstream-notification-fixture-state"
+    cat > "$production_binary" <<'SH'
+#!/usr/bin/env bash
+set -eu
+test "$#" = 2 && test "$2" = --json
+case "$1:$(cat "$HOME/extstream-notification-fixture-state")" in
+  pending:sources) cat "$HOME/extstream-notification-sources.json" ;;
+  pending:pending) cat "$HOME/extstream-notification-pending.json" ;;
+  empty:sources) printf '%s\n' '{"format":"extstream-companion-sources","version":1,"sources":[]}' ;;
+  empty:pending) printf '%s\n' '{"format":"extstream-companion-pending","version":1,"pending":[]}' ;;
+  *) exit 9 ;;
+esac
+SH
+    chmod 0755 "$production_binary"
+    test "$(realpath -e "$production_binary")" = "$production_binary"
+    bash "$seed_dir/companion/render-dev-fixture.sh" "$production_binary" "$production_dir"
+    python3 - "$production_dir/metadata.json" "$production_uuid" <<'PYMETA'
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
+PYMETA
+    printf 'empty\n' > "$production_state"
+    probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_probe"
+    mkdir -p "$probe_dir"
+    printf '{"uuid":"%s","name":"Production notification probe","description":"CI fixture","shell-version":["51"],"version":1}\n' "$production_probe" > "$probe_dir/metadata.json"
+    printf '// Inactive update probe; never enabled.\n' > "$probe_dir/extension.js"
+    observer_dir="$XDG_DATA_HOME/gnome-shell/extensions/$notification_observer"
+    mkdir -p "$observer_dir"
+    printf '{"uuid":"%s","name":"Passive notification observer","description":"CI fixture","shell-version":["51"],"version":1}\n' "$notification_observer" > "$observer_dir/metadata.json"
+    cat > "$observer_dir/extension.js" <<'JS'
+import GLib from 'gi://GLib';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+export default class Observer extends Extension {
+    enable() {
+        const home = GLib.get_home_dir();
+        const result = home + '/native-production-notification-observer.json';
+        let previous = -1;
+        this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            const sources = [...Main.messageTray._sources].filter(source =>
+                source._app?.get_id() === 'org.gnome.Extensions.desktop' ||
+                source._app?.get_id() === 'com.mattjakeman.ExtensionManager.desktop');
+            const notifications = sources.flatMap(source => source.notifications.map(notification => ({
+                title: notification.title, body: notification.body,
+                appId: source._app.get_id(), appName: source.title,
+            })));
+            const extension = Main.extensionManager.lookup('extstream-production-probe@example.org');
+            const value = {count: notifications.length, notifications,
+                version: extension?.metadata?.version ?? null, hasUpdate: extension?.hasUpdate ?? null};
+            const encoded = JSON.stringify(value);
+            if (encoded !== previous) {
+                GLib.file_set_contents(result, encoded + '\n');
+                previous = encoded;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+    disable() { if (this._timer) GLib.Source.remove(this._timer); this._timer = 0; }
+}
+JS
     mv "$fixture_dir/prefs.js" "$fixture_dir/prefs-production.js"
     cat > "$HOME/extstream-companion-fixture-populated.json" <<'JSON'
 {"format":"extstream-companion-sources","version":1,"sources":[
@@ -222,47 +282,6 @@ JS
     mkdir -p "$probe_dir"
     printf '{"uuid":"%s","name":"Extstream adapter probe","description":"Disposable CI fixture","shell-version":["51"],"version":1}\n' "$adapter_probe" > "$probe_dir/metadata.json"
     printf '// Minimal inactive adapter probe fixture.\n' > "$probe_dir/extension.js"
-    production_probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_probe"
-    mkdir -p "$production_probe_dir"
-    printf '{"uuid":"%s","name":"Production polling probe","description":"Disposable CI fixture","shell-version":["51"],"version":1}\n' "$production_probe" > "$production_probe_dir/metadata.json"
-    printf '// Installed v1 for the production polling probe.\n' > "$production_probe_dir/extension.js"
-    production_observer_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_observer"
-    mkdir -p "$production_observer_dir"
-    printf '{"uuid":"%s","name":"Production polling observer","description":"Disposable CI fixture","shell-version":["51"],"version":1}\n' "$production_observer" > "$production_observer_dir/metadata.json"
-    cat > "$production_observer_dir/extension.js" <<'JS'
-import GLib from 'gi://GLib';
-import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-export default class ProductionObserver extends Extension {
-    enable() {
-        const home = GLib.get_home_dir();
-        const uuid = 'extstream-production-probe@example.org';
-        const pending = home + '/.local/share/gnome-shell/extension-updates/' + uuid;
-        const [ok, bytes] = GLib.file_get_contents(pending + '/metadata.json');
-        if (!ok) throw new Error('Production pending metadata unavailable');
-        const version = JSON.parse(new TextDecoder().decode(bytes)).version;
-        const sources = [...Main.messageTray._sources].filter(source =>
-            source._app?.get_id() === 'org.gnome.Extensions.desktop' ||
-            source._app?.get_id() === 'com.mattjakeman.ExtensionManager.desktop');
-        const notifications = sources.flatMap(source => source.notifications.map(notification => ({
-            title: notification.title, body: notification.body, appId: source._app.get_id(), appName: source.title,
-        })));
-        const countPath = home + '/native-production-observer-count';
-        let count = 0;
-        if (GLib.file_test(countPath, GLib.FileTest.IS_REGULAR)) {
-            const [countOk, countBytes] = GLib.file_get_contents(countPath);
-            if (countOk) count = Number(new TextDecoder().decode(countBytes).trim());
-        }
-        count++;
-        GLib.file_set_contents(countPath, String(count));
-        GLib.file_set_contents(home + '/native-adapter-result-' + count + '.json',
-            JSON.stringify({uuid, version, pending: true,
-                hasUpdate: Main.extensionManager.lookup(uuid)?.hasUpdate ?? false,
-                invocation: count, before: notifications.length, sourceCount: sources.length, notifications}) + '\n');
-    }
-    disable() {}
-}
-JS
     # Install the disabled adapter before Shell starts so GNOME discovers it
     # during its normal extension scan; enable it only in the later probe.
     adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
@@ -839,79 +858,6 @@ PY
         sleep 1
     done
     test "$ready" = true
-
-    # Run the exact staged production companion against controlled, valid
-    # CLI views. The probe UUID is a real Shell-discovered fixture extension.
-    cat > "$HOME/extstream-companion-native-sources.json" <<'JSON'
-{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"extstream-update-probe@example.org","url":"https://github.com/test/native","mode":"notify","installed_version":"1","available_version":"2","state":"pending"}]}
-JSON
-    cat > "$HOME/extstream-companion-native-pending.json" <<'JSON'
-{"format":"extstream-companion-pending","version":1,"pending":[{"uuid":"extstream-update-probe@example.org","version":"2"}]}
-JSON
-    printf 'native\n' > "$HOME/extstream-companion-fixture-state"
-    python3 - "$companion_dir/config.js" "$test_binary" <<'PY'
-import json, pathlib, sys
-pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
-PY
-    gnome-extensions enable "$companion_uuid"
-    update_ready=false
-    for ((attempt=0; attempt<20; attempt++)); do
-        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["hasUpdate"]["data"] is True'; then update_ready=true; break; fi
-        sleep 1
-    done
-    test "$update_ready" = true
-    # Reuse the #157 native observer. Its two calls see hasUpdate already set
-    # and must leave the one production-created notification in place.
-    rm -f -- "$HOME/native-adapter-result-1.json" "$HOME/native-adapter-invocation-count"
-    observer_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$adapter_probe"
-    mkdir -p "$observer_pending"
-    cp "$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe/metadata.json" "$observer_pending/metadata.json"
-    python3 - "$observer_pending/metadata.json" "$observer_pending/extstream-verified.sha256" <<'PY'
-import hashlib, pathlib, sys
-data = pathlib.Path(sys.argv[1]).read_bytes()
-pathlib.Path(sys.argv[2]).write_text(hashlib.sha256(data).hexdigest() + '\n')
-PY
-    gnome-extensions enable "$adapter_uuid"
-    observer_ready=false
-    for ((attempt=0; attempt<15; attempt++)); do
-        if test -s "$HOME/native-adapter-result-1.json"; then observer_ready=true; break; fi
-        sleep 1
-    done
-    test "$observer_ready" = true
-    python3 - "$HOME/native-adapter-result-1.json" <<'PY'
-import json, pathlib, sys
-d = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert d['before'] == 1 and d['sourceCount'] == 1
-assert len(d['notifications']) == 1
-assert d['notifications'][0]['title'] == 'Extension Updates Available'
-assert d['notifications'][0]['body'] == 'Extension updates are ready to be installed'
-PY
-    gnome-extensions disable "$adapter_uuid"
-    rm -rf -- "$observer_pending"
-    # Re-enabling the companion sees Shell's persistent hasUpdate flag and
-    # must not create another update notification or disturb its state.
-    gnome-extensions disable "$companion_uuid"
-    gnome-extensions enable "$companion_uuid"
-    sleep 2
-    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" |
-        python3 -c 'import json,sys; assert json.load(sys.stdin)["data"][0]["hasUpdate"]["data"] is True'
-    gnome-extensions disable "$companion_uuid"
-    rm -f -- "$HOME/native-adapter-result-2.json"
-    gnome-extensions enable "$adapter_uuid"
-    observer_ready=false
-    for ((attempt=0; attempt<15; attempt++)); do
-        if test -s "$HOME/native-adapter-result-2.json"; then observer_ready=true; break; fi
-        sleep 1
-    done
-    test "$observer_ready" = true
-    python3 - "$HOME/native-adapter-result-2.json" <<'PY'
-import json, pathlib, sys
-d = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert d['before'] == 1 and d['sourceCount'] == 1 and len(d['notifications']) == 1
-PY
-    gnome-extensions disable "$adapter_uuid"
-    printf 'populated\n' > "$HOME/extstream-companion-fixture-state"
     printf '%s\n' recognized > "$HOME/companion-recognized"
     fixture_ready=false
     for ((attempt=0; attempt<30; attempt++)); do
@@ -2002,6 +1948,16 @@ PY
     busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" |
         python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 2 and d["hasUpdate"]["data"] is False'
     echo "Adapter probe after next Shell startup: uuid=$adapter_probe installed-version=2 pending-absent hasUpdate=False"
+    production_probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_probe"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$production_probe"
+    python3 - "$production_probe_dir/metadata.json" "$production_probe" <<'PY'
+import json, pathlib, sys
+d=json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d['uuid'] == sys.argv[2] and d['version'] == 2
+PY
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 2 and d["hasUpdate"]["data"] is False'
+    echo "Production probe after ordinary Shell startup: uuid=$production_probe installed-version=2 pending-absent hasUpdate=False"
     XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=again \
         "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-enabled-after.txt" -
@@ -2012,12 +1968,10 @@ PY
         "$HOME/host-test" --ignored --exact host_native_mover_failure --nocapture
 fi
 if [[ "$phase" == after ]]; then
-    # Exercise production polling against a real installed v1 and a staged
-    # v2 tree created only after Shell startup. The passive adapter observes
-    # native state and notifications; it never invokes the notification API.
-    companion_uuid=extstream@vyachean.github.io
-    adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_observer"
-    adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$production_probe"
+    # Isolated prototype: the temporary Shell extension marks a synthetic,
+    # locally validated pending tree as ready through GNOME's native API.
+    adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
+    adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$adapter_probe"
     adapter_first_result="$HOME/native-adapter-result-1.json"
     adapter_second_result="$HOME/native-adapter-result-2.json"
     python3 - "$native_pending" > "$HOME/native-pending-before.sha256" <<'PY'
@@ -2027,12 +1981,12 @@ assert root.is_dir(), f'real native pending tree missing: {root}'
 items = [(p.relative_to(root).as_posix(), p.stat().st_mode & 0o777, hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(x for x in root.rglob('*') if x.is_file())]
 print(hashlib.sha256(repr(items).encode()).hexdigest())
 PY
-    rm -f -- "$adapter_first_result" "$adapter_second_result" "$HOME/native-production-observer-count"
+    rm -f -- "$adapter_first_result" "$adapter_second_result" "$HOME/native-adapter-invocation-count"
     test ! -e "$adapter_target" || { echo "Adapter probe pending path already exists: $adapter_target" >&2; exit 1; }
-    probe_installed="$XDG_DATA_HOME/gnome-shell/extensions/$production_probe"
-    probe_state=$(busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe")
-    printf '%s\n' "$probe_state" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is False; print("Production probe before polling: version=1 hasUpdate=False")'
-    python3 - "$probe_installed/metadata.json" "$adapter_target" "$production_probe" <<'PY'
+    probe_installed="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
+    probe_state=$(busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe")
+    printf '%s\n' "$probe_state" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is False; print("Adapter probe before notify: uuid=extstream-update-probe@example.org version=1 hasUpdate=False")' || { echo 'Adapter probe must be installed, recognized, and have no update before experiment' >&2; exit 1; }
+    python3 - "$probe_installed/metadata.json" "$adapter_target" "$adapter_probe" <<'PY'
 import json, pathlib, sys
 metadata = json.loads(pathlib.Path(sys.argv[1]).read_text())
 metadata['version'] += 1
@@ -2043,8 +1997,9 @@ target.mkdir(parents=True, exist_ok=False)
 assert metadata['uuid'] == sys.argv[3]
 PY
     trap 'adapter_status=$?; if test -s "$HOME/native-adapter-enabled-before.txt"; then gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")" || true; fi; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
-    # Bind the staged tree to the installed UUID and next version.
-    python3 - "$probe_installed/metadata.json" "$adapter_target/metadata.json" "$production_probe" <<'PY'
+    # Bind this test entry to the current fixture identity and exact pending
+    # metadata before the adapter is enabled or run.
+    python3 - "$probe_installed/metadata.json" "$adapter_target/metadata.json" "$adapter_probe" <<'PY'
 import hashlib, json, pathlib, sys
 installed, pending = (json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:3])
 assert installed['uuid'] == pending['uuid'] == sys.argv[3]
@@ -2052,29 +2007,14 @@ assert int(pending['version']) == int(installed['version']) + 1
 digest = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()
 pathlib.Path(sys.argv[2]).with_name('extstream-verified.sha256').write_text(digest + '\n')
 PY
-    cat > "$HOME/extstream-companion-native-sources.json" <<JSON
-{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"$production_probe","url":"https://github.com/test/native-production","mode":"notify","installed_version":"1","available_version":"2","state":"pending"}]}
-JSON
-    cat > "$HOME/extstream-companion-native-pending.json" <<JSON
-{"format":"extstream-companion-pending","version":1,"pending":[{"uuid":"$production_probe","version":"2"}]}
-JSON
-    printf 'native\n' > "$HOME/extstream-companion-fixture-state"
     gsettings get org.gnome.shell enabled-extensions > "$HOME/native-adapter-enabled-before.txt"
-    python3 - "$HOME/native-adapter-enabled-before.txt" "$production_observer" > "$HOME/native-adapter-enabled-with.txt" <<'PY'
+    python3 - "$HOME/native-adapter-enabled-before.txt" "$adapter_uuid" > "$HOME/native-adapter-enabled-with.txt" <<'PY'
 import ast, sys
 enabled = ast.literal_eval(open(sys.argv[1]).read())
 if sys.argv[2] not in enabled:
     enabled.append(sys.argv[2])
 print(repr(enabled))
 PY
-    gnome-extensions enable "$companion_uuid"
-    production_ready=false
-    for ((attempt=0; attempt<15; attempt++)); do
-        state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe" 2>/dev/null) || state_json='{}'
-        if printf '%s\n' "$state_json" | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"][0]["hasUpdate"]["data"] is True' 2>/dev/null; then production_ready=true; break; fi
-        sleep 1
-    done
-    test "$production_ready" = true
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-with.txt")"
     adapter_loaded=false
     for ((attempt=0; attempt<15; attempt++)); do
@@ -2085,12 +2025,12 @@ PY
         sleep 1
     done
     test "$adapter_loaded" = true
-    python3 - "$adapter_first_result" "$production_probe" <<'PY'
+    python3 - "$adapter_first_result" "$adapter_probe" <<'PY'
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text())
 assert d['uuid'] == sys.argv[2] and d['version'] == 2 and d['invocation'] == 1
-assert d['pending'] is True and d['hasUpdate'] is True
-assert d['before'] == 1 and d['sourceCount'] == 1
+assert d['pending'] is True and d['invoked'] is True
+assert d['before'] == 0 and d['sourceCount'] == 1
 assert len(d['notifications']) == 1
 n = d['notifications'][0]
 assert n['title'] == 'Extension Updates Available'
@@ -2099,12 +2039,12 @@ assert n['appId'] in ('org.gnome.Extensions.desktop', 'com.mattjakeman.Extension
 assert n['appName']
 PY
     state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
-        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe")
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe")
     printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
     state_ready=false
     for ((attempt=0; attempt<15; attempt++)); do
         state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
-            org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe" 2>/dev/null) || state_json='{}'
+            org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" 2>/dev/null) || state_json='{}'
         if printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True' 2>/dev/null; then
             state_ready=true
         fi
@@ -2115,7 +2055,7 @@ PY
         sleep 1
     done
     test "$state_ready" = true
-    # Disable and re-enable the passive observer. The native
+    # Disable and re-enable the adapter in this Shell session. The native
     # update source is session-deduplicated by GNOME and must remain singular.
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")"
     sleep 1
@@ -2127,11 +2067,11 @@ PY
         fi
         sleep 1
     done
-    python3 - "$adapter_second_result" "$production_probe" <<'PY'
+    python3 - "$adapter_second_result" "$adapter_probe" <<'PY'
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text())
 assert d['uuid'] == sys.argv[2] and d['version'] == 2 and d['invocation'] == 2
-assert d['pending'] is True and d['hasUpdate'] is True
+assert d['pending'] is True and d['invoked'] is True
 assert d['before'] == 1 and d['sourceCount'] == 1
 assert len(d['notifications']) == 1
 n = d['notifications'][0]
@@ -2141,9 +2081,9 @@ assert n['appId'] in ('org.gnome.Extensions.desktop', 'com.mattjakeman.Extension
 assert n['appName']
 PY
     state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
-        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe")
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe")
     printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
-    echo "Production probe after polling: uuid=$production_probe installed-version=1 pending-version=2 hasUpdate=True"
+    echo "Adapter probe after notify: uuid=$adapter_probe installed-version=1 pending-version=2 hasUpdate=True"
     python3 - "$native_pending" "$HOME/native-pending-before.sha256" <<'PY'
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -2154,6 +2094,116 @@ PY
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")"
     rm -rf -- "$adapter_dir"
     echo "Test-only native notification evidence recorded; pending probe version 2 retained for next Shell startup"
+
+    # Exercise the real production companion in a separate fixture. Its
+    # executable path was rendered before Shell startup; only its controlled
+    # response files and the verified pending package are staged now.
+    production_probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_probe"
+    production_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$production_probe"
+    observer_result="$HOME/native-production-notification-observer.json"
+    test ! -e "$production_target"
+    probe_state=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe")
+    printf '%s\n' "$probe_state" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is False; print("Production probe baseline: version=1 hasUpdate=False")'
+    python3 - "$production_probe_dir/metadata.json" "$production_target" "$production_probe" <<'PY'
+import hashlib, json, pathlib, sys
+installed = pathlib.Path(sys.argv[1]).parent / sys.argv[3] / 'metadata.json'
+metadata = json.loads(installed.read_text())
+assert metadata['uuid'] == sys.argv[3] and metadata['version'] == 1
+metadata['version'] = 2
+target = pathlib.Path(sys.argv[2])
+target.mkdir(parents=True, exist_ok=False)
+metadata_path = target / 'metadata.json'
+metadata_path.write_text(json.dumps(metadata) + '\n')
+(target / 'extension.js').write_text('// Verified pending v2; Shell consumes it at next startup.\n')
+(target / 'extstream-verified.sha256').write_text(hashlib.sha256(metadata_path.read_bytes()).hexdigest() + '\n')
+assert metadata['uuid'] == sys.argv[3]
+PY
+    cat > "$HOME/extstream-notification-sources.json" <<JSON
+{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"$production_probe","url":"https://github.com/test/production-probe","mode":"notify","installed_version":"1","available_version":"2","state":"pending"}]}
+JSON
+    cat > "$HOME/extstream-notification-pending.json" <<JSON
+{"format":"extstream-companion-pending","version":1,"pending":[{"uuid":"$production_probe","version":"2"}]}
+JSON
+    printf 'pending\n' > "$HOME/extstream-notification-fixture-state"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/native-production-enabled-before.txt"
+    python3 - "$HOME/native-production-enabled-before.txt" "$production_uuid" "$notification_observer" > "$HOME/native-production-enabled-with.txt" <<'PY'
+import ast, sys
+enabled = ast.literal_eval(open(sys.argv[1]).read())
+for uuid in sys.argv[2:]:
+    if uuid not in enabled:
+        enabled.append(uuid)
+print(repr(enabled))
+PY
+    python3 - "$HOME/native-production-enabled-before.txt" "$notification_observer" > "$HOME/native-production-observer-enabled.txt" <<'PY'
+import ast, sys
+enabled = ast.literal_eval(open(sys.argv[1]).read())
+if sys.argv[2] not in enabled:
+    enabled.append(sys.argv[2])
+print(repr(enabled))
+PY
+    trap 'production_status=$?; if test -s "$HOME/native-production-enabled-before.txt"; then gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-enabled-before.txt")" || true; fi; if (( production_status != 0 )); then (exit "$production_status"); fi; cleanup' EXIT
+    rm -f -- "$observer_result"
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-observer-enabled.txt")"
+    observer_ready=false
+    for ((attempt=0; attempt<15; attempt++)); do
+        if test -s "$observer_result"; then observer_ready=true; break; fi
+        sleep 1
+    done
+    test "$observer_ready" = true
+    baseline_count=$(python3 - "$observer_result" <<'PY'
+import json, pathlib, sys
+d=json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d['version'] == 1 and d['hasUpdate'] is False
+print(d['count'])
+PY
+)
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-enabled-with.txt")"
+    production_notified=false
+    for ((attempt=0; attempt<20; attempt++)); do
+        state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+            org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe" 2>/dev/null) || state_json='{}'
+        if printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True' 2>/dev/null && test -s "$observer_result" && python3 - "$observer_result" "$baseline_count" <<'PY'
+import json, pathlib, sys
+d=json.loads(pathlib.Path(sys.argv[1]).read_text())
+baseline=int(sys.argv[2])
+assert d['version'] == 1 and d['hasUpdate'] is True
+assert d['count'] == baseline + 1 and len(d['notifications']) == baseline + 1
+assert any(n['title'] == 'Extension Updates Available' and
+           n['body'] == 'Extension updates are ready to be installed' and
+           n['appId'] in ('org.gnome.Extensions.desktop', 'com.mattjakeman.ExtensionManager.desktop') and n['appName']
+           for n in d['notifications'])
+PY
+        then
+            production_notified=true
+            break
+        fi
+        sleep 1
+    done
+    test "$production_notified" = true
+    python3 - "$observer_result" "$baseline_count" <<'PY'
+import json, pathlib, sys
+d=json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d['count'] == int(sys.argv[2]) + 1 and d['hasUpdate'] is True
+PY
+    # Re-enabling the actual production test companion must leave the native
+    # notification count unchanged because Shell now reports hasUpdate=true.
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-enabled-before.txt")"
+    sleep 1
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-enabled-with.txt")"
+    sleep 2
+    python3 - "$observer_result" "$baseline_count" <<'PY'
+import json, pathlib, sys
+d=json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d['version'] == 1 and d['hasUpdate'] is True
+assert d['count'] == int(sys.argv[2]) + 1 and len(d['notifications']) == int(sys.argv[2]) + 1
+PY
+    state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$production_probe")
+    printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-production-enabled-before.txt")"
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
+    echo "Production notification fixture emitted one native notification; verified v2 remains pending for next Shell startup"
 fi
 touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"
