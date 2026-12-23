@@ -55,5 +55,7 @@ mkdir -p "$network_logs"
 } > "$network_logs/network-guest.txt" 2>&1
 install -m 0755 "$seed/extstream" "$RUNNER_TEMP/extstream"
 install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
+cp -R "$seed/companion" "$RUNNER_TEMP/companion"
+gjs -m "$RUNNER_TEMP/companion/test-client.js"
 test -s "$seed/github-token"
 bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token"

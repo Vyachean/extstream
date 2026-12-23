@@ -603,6 +603,20 @@ if [[ "$phase" == before ]]; then
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 
+    # Launch the real stage-2 preferences package in this GNOME 51 session.
+    # The CLI is the real binary and the isolated registry is empty.
+    companion_uuid=extstream@vyachean.github.io
+    companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
+    test ! -e "$XDG_STATE_HOME/extstream/state.json"
+    bash "$RUNNER_TEMP/companion/render-dev-fixture.sh" "$HOME/extstream" "$HOME/companion-rendered"
+    mkdir -p "$companion_dir"
+    cp "$HOME/companion-rendered/"* "$companion_dir/"
+    chmod 0644 "$companion_dir/"*
+    "$HOME/extstream" sources --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d == {"format":"extstream-companion-sources","version":1,"sources":[]}'
+    gnome-extensions enable "$companion_uuid"
+    gnome-extensions prefs "$companion_uuid"
+    test ! -e "$XDG_STATE_HOME/extstream/state.json"
+
     # Observe GNOME accepting a real actionable GTK notification, with
     # the target application initially absent from the bus. Then exercise
     # the exact standard application activation endpoint used by Shell.

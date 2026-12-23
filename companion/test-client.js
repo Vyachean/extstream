@@ -13,6 +13,10 @@ const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1,
 ]});
 const rows = validateResponse(valid, 'sources');
 assert(rows.length === 1 && rows[0].installed_version === null, 'nullable version did not survive');
+for (const uuid of ['_.-@.-_', 'a'.repeat(127) + '@' + 'b'.repeat(127)]) {
+    const raw = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: '<b>v1</b>'}]});
+    assert(validateResponse(raw, 'pending').length === 1, `valid UUID edge case rejected: ${uuid.length}`);
+}
 assert(validateResponse(JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid: 'sample@example.org', version: 'v2'}]}), 'pending').length === 1, 'pending view rejected');
 for (const state of ['installed', 'registered', 'pending', 'conflict', 'unknown']) {
     const value = {format: 'extstream-companion-sources', version: 1, sources: [
@@ -23,6 +27,8 @@ for (const state of ['installed', 'registered', 'pending', 'conflict', 'unknown'
 for (const raw of ['{', JSON.stringify({format: 'other', version: 1, sources: []}),
     JSON.stringify({format: 'extstream-companion-sources', version: 2, sources: []}),
     JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'bad uuid'}]}),
+    ...['@x', 'x@', '.@x', '..@x', 'x@y@z', 'a'.repeat(256) + '@x', 'é@x'].map(uuid => JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: 'v'}]})),
+    ...['https://github.com/-bad/repo', 'https://github.com/bad-/repo', 'https://github.com/a--b/repo', `https://github.com/${'a'.repeat(40)}/repo`, 'https://github.com/a/.', 'https://github.com/a/..', 'https://github.com/a/repo.git', `https://github.com/a/${'r'.repeat(101)}`, 'https://github.com/a/repo/'].map(url => JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'x@y', url, mode: 'notify', installed_version: null, available_version: null, state: 'unknown'}]})),
     JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'bad@example.org', url: 'https://github.com/o/r', mode: 'unknown', installed_version: 5, available_version: null, state: 'installed'}]}),
     JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
         {uuid: 'same@example.org', url: 'https://github.com/a/b', mode: 'auto', installed_version: null, available_version: null, state: 'unknown'},
@@ -37,6 +43,7 @@ const script = `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvLog}'\nprintf '%s' '${va
 GLib.file_set_contents(executable, script);
 Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
 try {
+    rejected(() => validateExecutable('/'), 'not a regular executable');
     validateExecutable(executable);
     const result = await readView(executable, 'sources');
     assert(result.length === 1, 'subprocess result missing source');
@@ -50,6 +57,10 @@ try {
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('oversized stdout was accepted'); }
     catch (error) { assert(String(error).includes('256 KiB'), 'stdout limit did not fail closed'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys\nsys.stderr.write('x' * (257 * 1024))\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('oversized stderr was accepted'); }
+    catch (error) { assert(String(error).includes('256 KiB'), 'stderr limit did not fail closed'); }
     GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport time\ntime.sleep(30)\n');
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     const cancellation = new Gio.Cancellable();
@@ -59,11 +70,27 @@ try {
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { cancellation.cancel(); return GLib.SOURCE_REMOVE; });
     try { await pending; throw new Error('cancelled process was accepted'); }
     catch (error) { assert(String(error).includes('cancelled'), 'cancellation failed'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os\nos.write(1, b'\\xff')\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('invalid UTF-8 was accepted'); }
+    catch (error) { assert(String(error).includes('encoded data') || String(error).includes('UTF-8'), 'invalid UTF-8 did not fail closed'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os,time\nos.close(1); os.close(2); time.sleep(60)\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('hanging child was accepted'); }
+    catch (error) { assert(String(error).includes('timed out'), 'deadline did not include child wait'); }
+    GLib.file_set_contents(executable, `#!/bin/sh\nprintf '%s' '${valid}'\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    assert((await readView(executable, 'sources')).length === 1, 'fresh retry after timeout failed');
     const symlink = `${dir}/link`;
     Gio.File.new_for_path(symlink).make_symbolic_link(executable, null);
     rejected(() => validateExecutable(symlink), 'unsafe ownership');
+    rejected(() => validateExecutable(dir), 'not a regular executable');
+    const noexec = `${dir}/not-executable`;
+    GLib.file_set_contents(noexec, '#!/bin/sh\nexit 0\n');
+    Gio.File.new_for_path(noexec).set_attribute_uint32('unix::mode', 0o100600, Gio.FileQueryInfoFlags.NONE, null);
+    rejected(() => validateExecutable(noexec), 'not a regular executable');
 } finally {
-    for (const name of ['link', 'argv', 'extstream-fixture']) GLib.unlink(`${dir}/${name}`);
+    for (const name of ['link', 'argv', 'extstream-fixture', 'not-executable']) GLib.unlink(`${dir}/${name}`);
     GLib.rmdir(dir);
 }
 print('companion client fixture passed');
