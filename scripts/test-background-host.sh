@@ -4,6 +4,7 @@
 set -Eeuo pipefail
 umask 077
 health_root="$HOME/background-health"
+gh_case_log=
 dump_health_failure() {
     status=$?
     trap - ERR
@@ -14,6 +15,10 @@ dump_health_failure() {
             cat "$log" >&2
         fi
     done
+    if test -n "$gh_case_log" && test -f "$gh_case_log"; then
+        printf '\n--- %s ---\n' "$gh_case_log" >&2
+        cat "$gh_case_log" >&2
+    fi
     for json in "$health_root"/health-state-baseline.json "$health_root"/state/extstream/background.json "$health_root"/state/extstream/state.json; do
         if test -f "$json"; then
             printf '\n--- %s ---\n' "$json" >&2
@@ -105,6 +110,7 @@ cleanup_background() {
     systemctl --user stop extstream-check.timer extstream-check.service || true
     cat "$root/service.log" 2>/dev/null || true
     rm -f "$root/credential"
+    rm -rf "$root/gh-auth-test"
     rm -f "$units/extstream-check.service" "$units/extstream-check.timer" \
         "$units/extstream-check.service.d/test.conf" "$units/extstream-check.timer.d/test.conf"
     rmdir "$units/extstream-check.service.d" "$units/extstream-check.timer.d"
@@ -149,6 +155,219 @@ wait_service_quiescent() {
     systemctl --user list-jobs >&2 || true
     return 1
 }
+
+# A completed oneshot may be garbage-collected as soon as its timer is
+# stopped. Reset only a loaded failed unit; an absent or inactive unit is
+# already clean and needs no reset.
+reset_failed_service_if_needed() {
+    local load_state active_state
+    load_state=$(systemctl --user show extstream-check.service -p LoadState --value)
+    if test "$load_state" = not-found; then
+        return 0
+    fi
+    test "$load_state" = loaded
+    active_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
+    if test "$active_state" = failed; then
+        systemctl --user reset-failed extstream-check.service
+    else
+        test "$active_state" = inactive
+    fi
+}
+
+# Exercise CLI credential discovery from the real user timer in isolated
+# state/HOME-independent configs. The token is the same scoped CI token used
+# by the later fixture; it is never passed on argv or written to a transcript.
+gh_test="$root/gh-auth-test"
+mkdir -m 0700 "$gh_test" "$gh_test/auth-config" "$gh_test/anonymous-config"
+chmod 0700 "$gh_test/auth-config" "$gh_test/anonymous-config"
+gh auth token --help | grep -q -- '--hostname' && gh auth token --help | grep -q -- '--no-refresh' || {
+    echo "Fedora gh does not support gh auth token --hostname github.com --no-refresh" >&2
+    exit 1
+}
+token=$(cat "$HOME/.extstream-ci-token")
+cat > "$gh_test/auth-config/hosts.yml" <<GHCONFIG
+github.com:
+    oauth_token: $token
+    git_protocol: https
+GHCONFIG
+unset token
+chmod 0600 "$gh_test/auth-config/hosts.yml"
+env -u EXTSTREAM_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
+    -u GITHUB_ENTERPRISE_TOKEN -u GH_HOST GH_CONFIG_DIR="$gh_test/auth-config" \
+    gh auth token --hostname github.com --no-refresh >/dev/null || {
+    echo "Fedora gh could not read the controlled CI credential config" >&2
+    exit 1
+}
+
+run_gh_timer_case() {
+    local name="$1" config="$2" state_home="$3" log="$4" proxy="$5" attempt
+    local service_result service_status
+    gh_case_log="$log"
+    systemctl --user stop extstream-check.timer extstream-check.service || true
+    wait_service_quiescent
+    reset_failed_service_if_needed
+    rm -f "$log"
+    mkdir -p "$state_home/extstream"
+    chmod 0700 "$state_home" "$state_home/extstream"
+    python3 - "$root/historical.json" "$state_home/extstream/state.json" <<'PY'
+import json, pathlib, sys
+source = pathlib.Path(sys.argv[1])
+target = pathlib.Path(sys.argv[2])
+data = json.loads(source.read_text())
+data["sources"] = [item for item in data["sources"] if item["uuid"] == "transcode-appsearch@vyachean.github.io"]
+assert len(data["sources"]) == 1
+target.write_text(json.dumps(data))
+PY
+    cp "$state_home/extstream/state.json" "$state_home/registry-before.json"
+    cat > "$gh_test/assert-clean-env" <<'CHECKENV'
+#!/usr/bin/bash
+for name in EXTSTREAM_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST; do
+    if /usr/bin/printenv "$name" >/dev/null; then exit 1; fi
+done
+CHECKENV
+    chmod 0700 "$gh_test/assert-clean-env"
+    cat > "$units/extstream-check.service.d/test.conf" <<UNIT
+[Service]
+ExecStart=
+ExecStart=$HOME/extstream background-check
+Environment=XDG_STATE_HOME=$state_home
+Environment=GH_CONFIG_DIR=$config
+UnsetEnvironment=EXTSTREAM_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST
+Environment=EXTSTREAM_GITHUB_CLI=1
+Environment=HTTPS_PROXY=$proxy
+Environment=https_proxy=$proxy
+Environment=ALL_PROXY=$proxy
+Environment=all_proxy=$proxy
+Environment=NO_PROXY=
+Environment=no_proxy=
+StandardOutput=append:$log
+StandardError=append:$log
+ExecStartPre=$gh_test/assert-clean-env
+UNIT
+    systemctl --user daemon-reload
+    test "$(systemctl --user show extstream-check.service -p UnsetEnvironment --value)" = 'EXTSTREAM_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST'
+    local previous_invocation
+    previous_invocation=$(systemctl --user show extstream-check.service -p InvocationID --value)
+    local previous_trigger
+    previous_trigger=$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)
+    systemctl --user start extstream-check.timer
+    local captured_invocation= captured_result= captured_status= captured_trigger= snapshot_ready= service_state timer_state jobs
+    for ((attempt=0; attempt<60; attempt++)); do
+        if grep -qF 'GitHub API authentication:' "$log" 2>/dev/null; then
+            service_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
+            timer_state=$(systemctl --user show extstream-check.timer -p ActiveState --value)
+            jobs=$(systemctl --user list-jobs --no-legend | awk '$2 == "extstream-check.service" || $2 == "extstream-check.timer" { print }')
+            captured_invocation=$(systemctl --user show extstream-check.service -p InvocationID --value)
+            captured_result=$(systemctl --user show extstream-check.service -p Result --value)
+            captured_status=$(systemctl --user show extstream-check.service -p ExecMainStatus --value)
+            captured_trigger=$(systemctl --user show extstream-check.timer -p LastTriggerUSec --value)
+            if test "$captured_invocation" != "$previous_invocation" &&
+                test -n "$captured_trigger" && test "$captured_trigger" != "$previous_trigger" &&
+                test "$timer_state" = active && test -z "$jobs" &&
+                { test "$service_state" = inactive || test "$service_state" = failed; } &&
+                { { test "$name" = authenticated && test "$captured_result" = success && test "$captured_status" = 0; } ||
+                  { test "$name" = anonymous && test "$captured_result" = exit-code && test "$captured_status" = 1; }; }; then
+                snapshot_ready=1
+                break
+            fi
+        fi
+        sleep 1
+    done
+    grep -qF 'GitHub API authentication:' "$log"
+    test "$snapshot_ready" = 1
+    test -n "$captured_invocation" && test "$captured_invocation" != "$previous_invocation"
+    test -n "$captured_trigger" && test "$captured_trigger" != "$previous_trigger"
+    systemctl --user stop extstream-check.timer
+    if test "$name" = anonymous; then
+        local service_state timer_state jobs
+        for ((attempt=0; attempt<30; attempt++)); do
+            service_state=$(systemctl --user show extstream-check.service -p ActiveState --value)
+            timer_state=$(systemctl --user show extstream-check.timer -p ActiveState --value)
+            jobs=$(systemctl --user list-jobs --no-legend | awk '$2 == "extstream-check.service" || $2 == "extstream-check.timer" { print }')
+            if test "$service_state" = failed && test "$timer_state" = inactive && test -z "$jobs"; then
+                break
+            fi
+            sleep 1
+        done
+        test "$service_state" = failed && test "$timer_state" = inactive && test -z "$jobs"
+    else
+        wait_service_quiescent
+    fi
+    cmp "$state_home/registry-before.json" "$state_home/extstream/state.json"
+    case "$name" in
+        authenticated)
+            service_result=$captured_result
+            service_status=$captured_status
+            test "$service_result" = success
+            test "$service_status" = 0
+            grep -Fx 'GitHub API authentication: GitHub CLI.' "$log"
+            grep -Ex 'transcode-appsearch@vyachean\.github\.io: (Candidate: newer numeric tag \(package not verified\)|No release metadata changes)' "$log"
+            grep -Fx 'Background check: 1 attempted; 0 review or blocked; 0 failed; 0 deferred.' "$log"
+            ;;
+        anonymous)
+            service_result=$captured_result
+            service_status=$captured_status
+            test "$service_result" = exit-code
+            test "$service_status" = 1
+            grep -Fx 'GitHub API authentication: anonymous.' "$log"
+            grep -Fx 'Background check incomplete; inspect the reported errors' "$log"
+            grep -Ex 'transcode-appsearch@vyachean\.github\.io: (GitHub request failed \(network or HTTP transport error\)|GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub)' "$log"
+            grep -Fx 'Background check: 1 attempted; 0 review or blocked; 1 failed; 0 deferred.' "$log"
+            ;;
+    esac
+    journal="$gh_test/$name.journal"
+    journalctl --user -u extstream-check.service --no-pager -o cat > "$journal"
+    python3 - "$name" "$state_home/extstream/state.json" "$state_home/extstream/background.json" "$log" "$journal" "$HOME/.extstream-ci-token" <<'PY'
+import json, pathlib, sys
+import hashlib
+mode = sys.argv[1]
+assert mode in {"authenticated", "anonymous"}
+state_path = pathlib.Path(sys.argv[2])
+state = json.loads(state_path.read_text())
+background = json.loads(pathlib.Path(sys.argv[3]).read_text())
+assert len(background["checked"]) == 1, background
+checked = background["checked"][0]
+assert checked["uuid"] == "transcode-appsearch@vyachean.github.io", checked
+assert checked["failed"] is (mode == "anonymous"), checked
+source = state["sources"][0]
+assert source["uuid"] == checked["uuid"] and source["release_tag"] == "v0.1.0", source
+baseline = json.dumps([source["repository"], source["asset_name"], source["release_tag"],
+                       source["accepted_asset"], False], separators=(",", ":"))
+assert checked["baseline"] == "sha256:" + hashlib.sha256(baseline.encode()).hexdigest(), checked
+if mode == "anonymous":
+    assert checked["outcome"] == "SharedFailure", checked
+else:
+    assert checked["outcome"] == {"Observed": "NewerTag"} or checked["outcome"] == {"Observed": "Unchanged"}, checked
+token = pathlib.Path(sys.argv[6]).read_bytes()
+assert token
+for name in sys.argv[2:6]:
+    p = pathlib.Path(name)
+    if p.exists():
+        assert token not in p.read_bytes(), f"credential leaked into {p}"
+PY
+    printf '%s: timer-trigger=%s invocation=%s result=%s exit=%s ready=%s auth=%s failures=%s checked=%s registry=unchanged token=not-logged\n' \
+        "$name" "$captured_trigger" "$captured_invocation" "$captured_result" \
+        "$captured_status" "$snapshot_ready" \
+        "$name" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["failures"])' "$state_home/extstream/background.json")" \
+        "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["checked"]))' "$state_home/extstream/background.json")"
+    if test "$name" = anonymous; then
+        reset_failed_service_if_needed
+    fi
+    gh_case_log=
+}
+
+# Restore the fixture's original scoped explicit-token drop-in before its
+# notification and background health scenarios.
+cat > "$units/extstream-check.service.d/test.conf" <<UNIT
+[Service]
+ExecStart=
+ExecStart=$HOME/extstream background-check
+Environment=XDG_STATE_HOME=$XDG_STATE_HOME
+EnvironmentFile=$root/credential
+StandardOutput=append:$root/service.log
+StandardError=append:$root/service.log
+UNIT
+systemctl --user daemon-reload
 
 systemctl --user start extstream-check.timer
 ready=false
@@ -437,6 +656,23 @@ with open(sys.argv[1]) as f:
     data = json.load(f)
 assert not data["notified"] and not data["checked"] and data["cursor"] is None
 PY
+cmp "$source_registry" "$root/registry-before.json"
+snapshot | cmp "$root/files-before" -
+# Run the independent CLI-authentication timer cases after every original
+# notification, health, deduplication and registry-restoration assertion.
+run_gh_timer_case authenticated "$gh_test/auth-config" "$gh_test/auth-state" "$gh_test/auth.log" ""
+run_gh_timer_case anonymous "$gh_test/anonymous-config" "$gh_test/anonymous-state" "$gh_test/anonymous.log" http://127.0.0.1:1
+# Restore the fixture's original scoped explicit-token drop-in before cleanup.
+cat > "$units/extstream-check.service.d/test.conf" <<UNIT
+[Service]
+ExecStart=
+ExecStart=$HOME/extstream background-check
+Environment=XDG_STATE_HOME=$XDG_STATE_HOME
+EnvironmentFile=$root/credential
+StandardOutput=append:$root/service.log
+StandardError=append:$root/service.log
+UNIT
+systemctl --user daemon-reload
 cmp "$source_registry" "$root/registry-before.json"
 snapshot | cmp "$root/files-before" -
 echo "Background host timer, offline backoff, real notification, due and dedup checks passed"

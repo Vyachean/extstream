@@ -123,9 +123,32 @@ export default class ExtstreamUpdateAdapter extends Extension {
                 GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes))
             throw new Error('Extstream pending entry verification failed');
         const pendingVersion = JSON.parse(new TextDecoder().decode(bytes)).version;
+        const sequencePath = home + '/native-adapter-invocation-count';
+        let invocation = 0;
+        if (GLib.file_test(sequencePath, GLib.FileTest.IS_REGULAR)) {
+            const [countOk, countBytes] = GLib.file_get_contents(sequencePath);
+            if (!countOk)
+                throw new Error('Cannot read adapter invocation count');
+            invocation = Number(new TextDecoder().decode(countBytes).trim());
+        }
+        invocation++;
+        GLib.file_set_contents(sequencePath, String(invocation) + '\n');
+        const nativeSources = () => [...Main.messageTray._sources]
+            .filter(source => source._app?.get_id() === 'org.gnome.Extensions.desktop' ||
+                source._app?.get_id() === 'com.mattjakeman.ExtensionManager.desktop');
+        const before = nativeSources().reduce((count, source) => count + source.notifications.length, 0);
         Main.extensionManager.notifyExtensionUpdate(uuid);
-        GLib.file_set_contents(home + '/native-adapter-result.json',
-            JSON.stringify({uuid, version: pendingVersion, pending: true, invoked: true}) + '\n');
+        Main.extensionManager.notifyExtensionUpdate(uuid);
+        const sources = nativeSources();
+        const notifications = sources.flatMap(source => source.notifications.map(notification => ({
+            title: notification.title,
+            body: notification.body,
+            appId: source._app.get_id(),
+            appName: source.title,
+        })));
+        GLib.file_set_contents(home + '/native-adapter-result-' + invocation + '.json',
+            JSON.stringify({uuid, version: pendingVersion, pending: true, invoked: true,
+                invocation, before, sourceCount: sources.length, notifications}) + '\n');
     }
     disable() {}
 }
@@ -1658,6 +1681,17 @@ assert json.load(open(sys.argv[1]))["version"] == 3
 PY
     busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" |
         python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] == 1 and d["version"]["data"] == 3'
+    adapter_probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
+    test -f "$adapter_probe_dir/metadata.json"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$adapter_probe"
+    python3 - "$adapter_probe_dir/metadata.json" "$adapter_probe" <<'PY'
+import json, sys
+metadata = json.load(open(sys.argv[1]))
+assert metadata['uuid'] == sys.argv[2] and metadata['version'] == 2
+PY
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 2 and d["hasUpdate"]["data"] is False'
+    echo "Adapter probe after next Shell startup: uuid=$adapter_probe installed-version=2 pending-absent hasUpdate=False"
     XDG_STATE_HOME="$HOME/native-delivery-state" EXTSTREAM_NATIVE_DELIVERY_PHASE=again \
         "$HOME/host-test" --ignored --exact host_native_delivery_fingerprint --nocapture
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/native-enabled-after.txt" -
@@ -1672,7 +1706,8 @@ if [[ "$phase" == after ]]; then
     # locally validated pending tree as ready through GNOME's native API.
     adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
     adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$adapter_probe"
-    adapter_result="$HOME/native-adapter-result.json"
+    adapter_first_result="$HOME/native-adapter-result-1.json"
+    adapter_second_result="$HOME/native-adapter-result-2.json"
     python3 - "$native_pending" > "$HOME/native-pending-before.sha256" <<'PY'
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -1680,7 +1715,7 @@ assert root.is_dir(), f'real native pending tree missing: {root}'
 items = [(p.relative_to(root).as_posix(), p.stat().st_mode & 0o777, hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(x for x in root.rglob('*') if x.is_file())]
 print(hashlib.sha256(repr(items).encode()).hexdigest())
 PY
-    rm -f -- "$adapter_result"
+    rm -f -- "$adapter_first_result" "$adapter_second_result" "$HOME/native-adapter-invocation-count"
     test ! -e "$adapter_target" || { echo "Adapter probe pending path already exists: $adapter_target" >&2; exit 1; }
     probe_installed="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
     probe_state=$(busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe")
@@ -1695,7 +1730,7 @@ target.mkdir(parents=True, exist_ok=False)
 (target / 'extension.js').write_text('// Synthetic pending update; never executed in this session.\n')
 assert metadata['uuid'] == sys.argv[3]
 PY
-    trap 'adapter_status=$?; rm -rf -- "$adapter_target" || true; if test -s "$HOME/native-adapter-enabled-before.txt"; then gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")" || true; fi; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
+    trap 'adapter_status=$?; if test -s "$HOME/native-adapter-enabled-before.txt"; then gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")" || true; fi; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
     # Bind this test entry to the current fixture identity and exact pending
     # metadata before the adapter is enabled or run.
     python3 - "$probe_installed/metadata.json" "$adapter_target/metadata.json" "$adapter_probe" <<'PY'
@@ -1717,13 +1752,29 @@ PY
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-with.txt")"
     adapter_loaded=false
     for ((attempt=0; attempt<15; attempt++)); do
-        if test -s "$adapter_result"; then
+        if test -s "$adapter_first_result"; then
             adapter_loaded=true
             break
         fi
         sleep 1
     done
     test "$adapter_loaded" = true
+    python3 - "$adapter_first_result" "$adapter_probe" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d['uuid'] == sys.argv[2] and d['version'] == 2 and d['invocation'] == 1
+assert d['pending'] is True and d['invoked'] is True
+assert d['before'] == 0 and d['sourceCount'] == 1
+assert len(d['notifications']) == 1
+n = d['notifications'][0]
+assert n['title'] == 'Extension Updates Available'
+assert n['body'] == 'Extension updates are ready to be installed'
+assert n['appId'] in ('org.gnome.Extensions.desktop', 'com.mattjakeman.ExtensionManager.desktop')
+assert n['appName']
+PY
+    state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe")
+    printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
     state_ready=false
     for ((attempt=0; attempt<15; attempt++)); do
         state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
@@ -1738,11 +1789,33 @@ PY
         sleep 1
     done
     test "$state_ready" = true
-    python3 - "$adapter_result" "$adapter_probe" <<'PY'
+    # Disable and re-enable the adapter in this Shell session. The native
+    # update source is session-deduplicated by GNOME and must remain singular.
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")"
+    sleep 1
+    rm -f -- "$adapter_second_result"
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-with.txt")"
+    for ((attempt=0; attempt<15; attempt++)); do
+        if test -s "$adapter_second_result"; then
+            break
+        fi
+        sleep 1
+    done
+    python3 - "$adapter_second_result" "$adapter_probe" <<'PY'
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert d == {'uuid': sys.argv[2], 'version': 2, 'pending': True, 'invoked': True}
+assert d['uuid'] == sys.argv[2] and d['version'] == 2 and d['invocation'] == 2
+assert d['pending'] is True and d['invoked'] is True
+assert d['before'] == 1 and d['sourceCount'] == 1
+assert len(d['notifications']) == 1
+n = d['notifications'][0]
+assert n['title'] == 'Extension Updates Available'
+assert n['body'] == 'Extension updates are ready to be installed'
+assert n['appId'] in ('org.gnome.Extensions.desktop', 'com.mattjakeman.ExtensionManager.desktop')
+assert n['appName']
 PY
+    state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
+        org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe")
     printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
     echo "Adapter probe after notify: uuid=$adapter_probe installed-version=1 pending-version=2 hasUpdate=True"
     python3 - "$native_pending" "$HOME/native-pending-before.sha256" <<'PY'
@@ -1753,10 +1826,8 @@ actual = hashlib.sha256(repr(items).encode()).hexdigest()
 assert actual == pathlib.Path(sys.argv[2]).read_text().strip(), 'real native pending tree changed during adapter probe'
 PY
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")"
-    rm -rf -- "$adapter_target"
-    test ! -e "$adapter_target"
     rm -rf -- "$adapter_dir"
-    echo "Test-only native update adapter evidence recorded in $HOME/registered-$phase-test.log"
+    echo "Test-only native notification evidence recorded; pending probe version 2 retained for next Shell startup"
 fi
 touch "$HOME/registered-$phase-passed"
 echo "Registered Wayland phase $phase passed"
