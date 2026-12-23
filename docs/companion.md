@@ -1,6 +1,6 @@
 # Companion GNOME Shell extension design
 
-Status: approved architecture contract for the companion implementation. This document makes no claim that the companion is implemented or shipped yet. The supported target is GNOME Shell 51.
+Status: stage 2 is implemented in the source tree for GNOME Shell 51. This does not claim the companion is installed, available in a release, or accepted on a real GNOME 51 desktop. Stages 3–5 remain future work.
 
 ## Responsibilities and boundary
 
@@ -96,7 +96,7 @@ Before release, real GNOME 51 isolated-desktop UI/screenshots and machine assert
 ## Ordered implementation increments
 
 1. **Add stable companion JSON reads.** Add `sources --json` and `pending --json` with versioned schemas and fixture-backed Rust tests. Acceptance: deterministic ordering and output; all documented states/nulls; pending contains verified unconfirmed deliveries only; malformed or unsafe local state fails closed; existing human command output and exit behavior remain unchanged.
-2. **Build the GNOME 51 companion shell and preferences.** Add `companion/` ESM metadata, Adw/Gtk4 preferences, lint/build checks and fixture harness. Acceptance: GNOME 51 fixture accepts the package; preferences list all required fields; CLI subprocesses use fixed absolute argv with timeout/output bounds; no shell, Eval, token handling, file access or Shell patch appears.
+2. **Build the GNOME 51 companion shell and preferences.** Implemented in `companion/`: minimal ESM enable/disable, GTK4/libadwaita read-only source rows, fixed `sources --json` subprocess client with trust, schema, output and deadline bounds, and a local GJS fixture. `render-dev-fixture.sh` renders Cargo-derived metadata and a canonical absolute executable into a disposable development package. This source renderer is not release packaging. Real Fedora 45 GNOME 51 launch, widget-tree and screenshot acceptance remains to be run in the existing VM fixture.
 3. **Connect pending delivery notification and guided add/remove.** Implement bounded polling and supported `notifyExtensionUpdate`, plus a structured `install URL --dry-run` preview consumable by preferences and CLI-delegated install/remove. Acceptance: only verified pending UUIDs are notified; invalid/failing CLI responses do not notify; preview mirrors CLI confirmation; cancellation and errors cause no unintended mutation; removal preserves extension files.
 4. **Bundle and install the companion through setup.** Add verified companion install/update and safe uninstall to `setup`/`unsetup`; include the package in native archives and Homebrew. Acceptance: setup installs/updates only the exact trusted bundled package; conflicts and tampering fail closed; unsetup removes only recognized companion files; one version source is enforced; archive and formula payloads match.
 5. **Complete release-facing validation.** Wire companion lint/build and GNOME 51 fixture checks into CI and update user documentation to describe availability accurately. Acceptance: Rust JSON contract, companion checks and packaging/version checks pass on the release candidate; CI evidence covers the final revision; owner completes real GNOME 51 visual checks before release.
