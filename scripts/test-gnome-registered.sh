@@ -1157,9 +1157,25 @@ PY
     fi
     preview_enabled_before=$(gsettings get org.gnome.shell enabled-extensions)
     preview_disabled_before=$(gsettings get org.gnome.shell disabled-extensions)
+    preview_staging="$XDG_DATA_HOME/extstream/$local_update/staging"
+    preview_staging_state() {
+        local path="$1"
+        if [[ -e "$path" ]]; then
+            test -d "$path"
+            test -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit)"
+            printf 'present:%s\n' "$(stat -c '%d:%i:%a' -- "$path")"
+        else
+            printf 'absent\n'
+        fi
+    }
+    preview_staging_before=$(preview_staging_state "$preview_staging")
     preview_token=$(cat "$HOME/.extstream-ci-token")
-    EXTSTREAM_GITHUB_TOKEN="$preview_token" "$HOME/extstream" install "$url" --preview-json \
-        > "$HOME/native-install-preview.json" 2> "$HOME/native-install-preview.stderr"
+    if ! EXTSTREAM_GITHUB_TOKEN="$preview_token" "$HOME/extstream" install "$url" --preview-json \
+        > "$HOME/native-install-preview.json" 2> "$HOME/native-install-preview.stderr"; then
+        echo 'Fresh preview CLI failed; bounded stderr follows:' >&2
+        head -c 4096 "$HOME/native-install-preview.stderr" >&2
+        exit 1
+    fi
     preview_uuid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["uuid"])' "$HOME/native-install-preview.json")
 python3 - "$HOME/native-install-preview.json" "$HOME/native-install-preview.log" "$normalized_url" <<'PY'
 import json, re, sys
@@ -1194,7 +1210,7 @@ PY
     test "$(gsettings get org.gnome.shell enabled-extensions)" = "$preview_enabled_before"
     test "$(gsettings get org.gnome.shell disabled-extensions)" = "$preview_disabled_before"
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"
-    test ! -e "$XDG_DATA_HOME/extstream/$preview_uuid/staging"
+    test "$(preview_staging_state "$preview_staging")" = "$preview_staging_before"
     test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     echo 'native fresh preview JSON assertions passed'
     printf 'n\n' | live_extstream install "$url" > "$HOME/native-install-cancel.log"
@@ -1748,9 +1764,15 @@ PY
     fi
     registered_preview_enabled_before=$(gsettings get org.gnome.shell enabled-extensions)
     registered_preview_disabled_before=$(gsettings get org.gnome.shell disabled-extensions)
+    registered_preview_staging="$XDG_DATA_HOME/extstream/$local_update/staging"
+    registered_preview_staging_before=$(preview_staging_state "$registered_preview_staging")
     registered_preview_token=$(cat "$HOME/.extstream-ci-token")
-    EXTSTREAM_GITHUB_TOKEN="$registered_preview_token" "$HOME/extstream" install "$url" --preview-json \
-        > "$HOME/native-registered-preview.json" 2> "$HOME/native-registered-preview.stderr"
+    if ! EXTSTREAM_GITHUB_TOKEN="$registered_preview_token" "$HOME/extstream" install "$url" --preview-json \
+        > "$HOME/native-registered-preview.json" 2> "$HOME/native-registered-preview.stderr"; then
+        echo 'Registered-only preview CLI failed; bounded stderr follows:' >&2
+        head -c 4096 "$HOME/native-registered-preview.stderr" >&2
+        exit 1
+    fi
     python3 - "$HOME/native-registered-preview.json" "$registry" "$local_update" <<'PY'
 import json, sys
 d=json.load(open(sys.argv[1], encoding='utf-8'))
@@ -1779,7 +1801,7 @@ PY
     test "$(gsettings get org.gnome.shell disabled-extensions)" = "$registered_preview_disabled_before"
     test ! -e "$installed"
     test ! -e "$XDG_STATE_HOME/extstream/intent.json"
-    test ! -e "$XDG_DATA_HOME/extstream/$local_update/staging"
+    test "$(preview_staging_state "$registered_preview_staging")" = "$registered_preview_staging_before"
     test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     echo 'native registered-only preview JSON assertions passed'
     preview_log="$HOME/registered-preview.log"
