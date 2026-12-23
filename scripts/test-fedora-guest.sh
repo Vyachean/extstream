@@ -24,7 +24,7 @@ test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
 # Fedora splits util-linux into subpackages. Ask DNF for the actual
 # required executables rather than assuming a package name provides them.
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux python3 gh \
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux python3 gh curl iproute \
     /usr/bin/prlimit /usr/bin/glib-compile-schemas /usr/bin/dbus-update-activation-environment \
     /usr/share/applications/org.gnome.Extensions.desktop
 # Native pending updates require a recognized extensions application.
@@ -38,6 +38,20 @@ gnome-shell --version | grep -E '^GNOME Shell 51([.]|$)'
 export GITHUB_ACTIONS=true RUNNER_TEMP=/var/tmp/extstream-ci
 mkdir -p "$RUNNER_TEMP"
 chmod 0755 "$RUNNER_TEMP"
+network_logs="$RUNNER_TEMP/extstream-gnome-logs"
+mkdir -p "$network_logs"
+{
+    printf '%s\n' 'Guest route:'
+    ip route get 1.1.1.1 2>&1 || true
+    printf '%s\n' 'Guest DNS (api.github.com):'
+    getent ahosts api.github.com 2>&1 || true
+    for family in -4 -6; do
+        printf 'Guest HTTPS %s: ' "$family"
+        curl "$family" --silent --show-error --output /dev/null --max-time 10 \
+            --write-out 'http=%{http_code} remote=%{remote_ip} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total} verify=%{ssl_verify_result}\n' \
+            https://api.github.com/rate_limit 2>&1 || true
+    done
+} > "$network_logs/network-guest.txt" 2>&1
 install -m 0755 "$seed/extstream" "$RUNNER_TEMP/extstream"
 install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
 test -s "$seed/github-token"
