@@ -1583,7 +1583,6 @@ assert root.is_dir(), f'real native pending tree missing: {root}'
 items = [(p.relative_to(root).as_posix(), p.stat().st_mode & 0o777, hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(x for x in root.rglob('*') if x.is_file())]
 print(hashlib.sha256(repr(items).encode()).hexdigest())
 PY
-    trap 'adapter_status=$?; rm -rf -- "$adapter_target" || true; if test -s "$HOME/native-adapter-enabled-before.txt"; then gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")" || true; fi; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
     rm -f -- "$adapter_result"
     test ! -e "$adapter_target" || { echo "Adapter probe pending path already exists: $adapter_target" >&2; exit 1; }
     probe_installed="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
@@ -1599,6 +1598,7 @@ target.mkdir(parents=True, exist_ok=False)
 (target / 'extension.js').write_text('// Synthetic pending update; never executed in this session.\n')
 assert metadata['uuid'] == sys.argv[3]
 PY
+    trap 'adapter_status=$?; rm -rf -- "$adapter_target" || true; if test -s "$HOME/native-adapter-enabled-before.txt"; then gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")" || true; fi; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
     # Bind this test entry to the current fixture identity and exact pending
     # metadata before the adapter is enabled or run.
     python3 - "$probe_installed/metadata.json" "$adapter_target/metadata.json" "$adapter_probe" <<'PY'
