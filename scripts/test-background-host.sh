@@ -105,6 +105,7 @@ cleanup_background() {
     systemctl --user stop extstream-check.timer extstream-check.service || true
     cat "$root/service.log" 2>/dev/null || true
     rm -f "$root/credential"
+    rm -rf "$root/gh-auth-test"
     rm -f "$units/extstream-check.service" "$units/extstream-check.timer" \
         "$units/extstream-check.service.d/test.conf" "$units/extstream-check.timer.d/test.conf"
     rmdir "$units/extstream-check.service.d" "$units/extstream-check.timer.d"
@@ -149,6 +150,119 @@ wait_service_quiescent() {
     systemctl --user list-jobs >&2 || true
     return 1
 }
+
+# Exercise CLI credential discovery from the real user timer in isolated
+# state/HOME-independent configs. The token is the same scoped CI token used
+# by the later fixture; it is never passed on argv or written to a transcript.
+gh_test="$root/gh-auth-test"
+mkdir -m 0700 "$gh_test" "$gh_test/auth-config" "$gh_test/anonymous-config"
+chmod 0700 "$gh_test/auth-config" "$gh_test/anonymous-config"
+gh auth token --help | grep -q -- '--hostname' && gh auth token --help | grep -q -- '--no-refresh' || {
+    echo "Fedora gh does not support gh auth token --hostname github.com --no-refresh" >&2
+    exit 1
+}
+token=$(cat "$HOME/.extstream-ci-token")
+cat > "$gh_test/auth-config/hosts.yml" <<GHCONFIG
+github.com:
+    oauth_token: $token
+    git_protocol: https
+GHCONFIG
+unset token
+chmod 0600 "$gh_test/auth-config/hosts.yml"
+GH_CONFIG_DIR="$gh_test/auth-config" gh auth token --hostname github.com --no-refresh >/dev/null || {
+    echo "Fedora gh could not read the controlled CI credential config" >&2
+    exit 1
+}
+
+run_gh_timer_case() {
+    local name="$1" config="$2" state_home="$3" log="$4" proxy="$5" attempt
+    mkdir -p "$state_home/extstream"
+    chmod 0700 "$state_home" "$state_home/extstream"
+    python3 - "$registry" "$state_home/extstream/state.json" <<'PY'
+import json, pathlib, sys
+source = pathlib.Path(sys.argv[1])
+target = pathlib.Path(sys.argv[2])
+data = json.loads(source.read_text())
+data["sources"] = [item for item in data["sources"] if item["uuid"] == "transcode-appsearch@vyachean.github.io"]
+assert len(data["sources"]) == 1
+target.write_text(json.dumps(data))
+PY
+    cp "$state_home/extstream/state.json" "$state_home/registry-before.json"
+    cat > "$units/extstream-check.service.d/test.conf" <<UNIT
+[Service]
+ExecStart=
+ExecStart=$HOME/extstream background-check
+Environment=XDG_STATE_HOME=$state_home
+Environment=GH_CONFIG_DIR=$config
+Environment=EXTSTREAM_GITHUB_TOKEN-
+Environment=GH_TOKEN-
+Environment=GITHUB_TOKEN-
+Environment=GH_ENTERPRISE_TOKEN-
+Environment=GITHUB_ENTERPRISE_TOKEN-
+Environment=GH_HOST-
+Environment=EXTSTREAM_GITHUB_CLI=1
+Environment=HTTPS_PROXY=$proxy
+Environment=https_proxy=$proxy
+Environment=ALL_PROXY=$proxy
+Environment=all_proxy=$proxy
+Environment=NO_PROXY=
+Environment=no_proxy=
+StandardOutput=append:$log
+StandardError=append:$log
+UNIT
+    systemctl --user daemon-reload
+    systemctl --user start extstream-check.timer
+    for ((attempt=0; attempt<60; attempt++)); do
+        if grep -qF 'GitHub API authentication:' "$log" 2>/dev/null; then break; fi
+        sleep 1
+    done
+    grep -qF 'GitHub API authentication:' "$log"
+    systemctl --user stop extstream-check.timer
+    wait_service_quiescent
+    test "$(systemctl --user show extstream-check.service -p Result --value)" = success
+    cmp "$state_home/registry-before.json" "$state_home/extstream/state.json"
+    case "$name" in
+        authenticated)
+            grep -Fx 'GitHub API authentication: GitHub CLI.' "$log"
+            grep -Fx 'transcode-appsearch@vyachean.github.io: up to date (recorded verified release "v0.1.0").' "$log"
+            ;;
+        anonymous)
+            grep -Fx 'GitHub API authentication: anonymous.' "$log"
+            grep -Ex 'transcode-appsearch@vyachean\.github\.io: (GitHub request failed \(network or HTTP transport error\)|GitHub request timed out|GitHub hostname could not be resolved \(DNS\)|GitHub TLS connection failed; check the network and certificate trust|Could not connect to GitHub)' "$log"
+            ;;
+    esac
+    journal="$gh_test/$name.journal"
+    journalctl --user -u extstream-check.service --no-pager -o cat > "$journal"
+    python3 - "$name" "$state_home/extstream/state.json" "$state_home/extstream/background.json" "$log" "$journal" "$HOME/.extstream-ci-token" <<'PY'
+import json, pathlib, sys
+mode = sys.argv[1]
+assert mode in {"authenticated", "anonymous"}
+state_path = pathlib.Path(sys.argv[3])
+state = json.loads(state_path.read_text())
+assert [entry["uuid"] for entry in state["checked"]] == ["transcode-appsearch@vyachean.github.io"], state
+token = pathlib.Path(sys.argv[6]).read_bytes()
+assert token
+for name in sys.argv[2:6]:
+    p = pathlib.Path(name)
+    if p.exists():
+        assert token not in p.read_bytes(), f"credential leaked into {p}"
+PY
+}
+
+run_gh_timer_case authenticated "$gh_test/auth-config" "$gh_test/auth-state" "$gh_test/auth.log" ""
+run_gh_timer_case anonymous "$gh_test/anonymous-config" "$gh_test/anonymous-state" "$gh_test/anonymous.log" http://127.0.0.1:1
+# Restore the fixture's original scoped explicit-token drop-in before its
+# notification and background health scenarios.
+cat > "$units/extstream-check.service.d/test.conf" <<UNIT
+[Service]
+ExecStart=
+ExecStart=$HOME/extstream background-check
+Environment=XDG_STATE_HOME=$XDG_STATE_HOME
+EnvironmentFile=$root/credential
+StandardOutput=append:$root/service.log
+StandardError=append:$root/service.log
+UNIT
+systemctl --user daemon-reload
 
 systemctl --user start extstream-check.timer
 ready=false

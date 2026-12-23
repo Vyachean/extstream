@@ -24,7 +24,7 @@ test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
 # Fedora splits util-linux into subpackages. Ask DNF for the actual
 # required executables rather than assuming a package name provides them.
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux python3 \
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux python3 gh \
     /usr/bin/prlimit /usr/bin/glib-compile-schemas /usr/bin/dbus-update-activation-environment \
     /usr/share/applications/org.gnome.Extensions.desktop
 # Native pending updates require a recognized extensions application.
