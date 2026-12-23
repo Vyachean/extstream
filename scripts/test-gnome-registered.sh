@@ -643,38 +643,6 @@ for command in install update rollback; do
 done
 if [[ "$phase" == before ]]; then
     test ! -e "$XDG_STATE_HOME/extstream"
-    # A disabled extension in a running Shell is still not safe to replace.
-    gnome-extensions disable "$sentinel"
-    ready=false
-    for ((attempt=0; attempt<30; attempt++)); do
-        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] in (2,6)' 2>/dev/null; then
-            ready=true
-            break
-        fi
-        sleep 2
-    done
-    test "$ready" = true
-    refuse_write update
-    gnome-extensions enable "$sentinel"
-    gnome-extensions prefs "$sentinel"
-    ready=false
-    for ((attempt=0; attempt<30; attempt++)); do
-        if test -f "$XDG_CONFIG_HOME/extstream-prefs-opened" &&
-            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.gnome.Shell.Extensions |
-            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [True]'; then
-            ready=true
-            break
-        fi
-        sleep 2
-    done
-    test "$ready" = true
-    grep -Fx opened "$XDG_CONFIG_HOME/extstream-prefs-opened"
-    refuse_write update
-    test ! -e "$XDG_STATE_HOME/extstream"
-    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
-    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
-
     # Launch the real stage-2 preferences package in this GNOME 51 session.
     # It was staged before Shell startup so the current process can recognize it.
     companion_uuid=extstream@vyachean.github.io
@@ -722,6 +690,38 @@ PY
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
+
+    # A disabled extension in a running Shell is still not safe to replace.
+    gnome-extensions disable "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["state"]["data"] in (2,6)' 2>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+    refuse_write update
+    gnome-extensions enable "$sentinel"
+    gnome-extensions prefs "$sentinel"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-prefs-opened" &&
+            busctl --user --json=short call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.gnome.Shell.Extensions |
+            python3 -c 'import json,sys; assert json.load(sys.stdin)["data"] == [True]'; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    test "$ready" = true
+    grep -Fx opened "$XDG_CONFIG_HOME/extstream-prefs-opened"
+    refuse_write update
+    test ! -e "$XDG_STATE_HOME/extstream"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-tty.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 
     # Observe GNOME accepting a real actionable GTK notification, with
     # the target application initially absent from the bus. Then exercise

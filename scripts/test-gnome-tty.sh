@@ -12,6 +12,10 @@ if id extstream-ci >/dev/null 2>&1; then
 fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
+for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
+    companion/extension.js companion/prefs.js companion/client.js companion/test-client.js; do
+    runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
+done
 cleanup() {
     loginctl terminate-user extstream-ci || true
     for attempt in {1..20}; do
