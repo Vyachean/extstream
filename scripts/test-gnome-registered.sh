@@ -604,17 +604,31 @@ if [[ "$phase" == before ]]; then
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
 
     # Launch the real stage-2 preferences package in this GNOME 51 session.
-    # The CLI is the real binary and the isolated registry is empty.
+    # It was staged before Shell startup so the current process can recognize it.
     companion_uuid=extstream@vyachean.github.io
     companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
-    bash "$RUNNER_TEMP/companion/render-dev-fixture.sh" "$HOME/extstream" "$HOME/companion-rendered"
-    mkdir -p "$companion_dir"
-    cp "$HOME/companion-rendered/"* "$companion_dir/"
-    chmod 0644 "$companion_dir/"*
+    test -r "$companion_dir/metadata.json" && test -r "$companion_dir/config.js"
+    test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
     "$HOME/extstream" sources --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d == {"format":"extstream-companion-sources","version":1,"sources":[]}'
-    gnome-extensions enable "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d and d["uuid"] == "extstream@vyachean.github.io"' 2>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    printf '%s\n' recognized > "$HOME/companion-recognized"
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-companion.txt"
     gnome-extensions prefs "$companion_uuid"
+    printf '%s\n' opened > "$HOME/companion-prefs-opened"
+    sleep 2
+    test -s "$HOME/companion-prefs-opened"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
 
     # Observe GNOME accepting a real actionable GTK notification, with

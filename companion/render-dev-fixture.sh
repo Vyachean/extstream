@@ -14,7 +14,8 @@ mkdir -p -- "$out"
 for file in metadata.json extension.js prefs.js client.js; do
     install -m 0644 "$(dirname "$0")/$file" "$out/$file"
 done
-version=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)"$/\1.\2.\3/p' Cargo.toml | head -n1)
+manifest="$(dirname "$0")/../Cargo.toml"
+version=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)"$/\1.\2.\3/p' "$manifest" | head -n1)
 [[ -n "$version" ]] || { echo 'Could not read Cargo version.' >&2; exit 1; }
 IFS=. read -r major minor patch <<<"$version"
 (( major <= 999 && minor < 1000 && patch < 1000 )) || { echo 'Version exceeds deterministic metadata bounds.' >&2; exit 1; }
