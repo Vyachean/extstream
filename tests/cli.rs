@@ -281,6 +281,311 @@ fn companion_json_dispatch_is_one_document_read_only_and_fails_without_partial_j
 }
 
 #[test]
+fn companion_pending_and_applied_views_track_exact_native_delivery() {
+    use extstream::gnome::ExtensionPaths;
+    use extstream::prepare::{fingerprint_delivery, fingerprint_installed};
+    use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
+    use extstream::state::{InstalledIdentity, PendingDelivery, Source};
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(
+        ".extstream-companion-delivery-{}",
+        std::process::id()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let data = root.join("data");
+    let system = root.join("system");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&system).unwrap();
+    let state = root.join("state");
+    let uuid: extstream::source::ExtensionUuid =
+        format!("fixture-{}@example.org", std::process::id())
+            .parse()
+            .unwrap();
+    let paths = ExtensionPaths {
+        user: data.join("gnome-shell/extensions").join(uuid.as_str()),
+        system: vec![system.join("gnome-shell/extensions").join(uuid.as_str())],
+        pending: vec![
+            data.join("gnome-shell/extension-updates")
+                .join(uuid.as_str()),
+            system
+                .join("gnome-shell/extension-updates")
+                .join(uuid.as_str()),
+        ],
+    };
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args(args)
+            .env("HOME", &root)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_DATA_DIRS", &system)
+            .output()
+            .unwrap()
+    };
+    let layout = paths.bookkeeping_layout(&uuid).unwrap();
+    struct TreeCleanup(PathBuf, PathBuf);
+    impl Drop for TreeCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+    let _tree_cleanup = TreeCleanup(
+        layout.destination.clone(),
+        layout.pending_path(&uuid).unwrap(),
+    );
+    let tree = |version: u32| {
+        let path = layout.destination.clone();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("metadata.json"), format!(r#"{{"uuid":"{uuid}","name":"Fixture","description":"Local test","shell-version":["51"],"version":{version}}}"#)).unwrap();
+        fs::write(path.join("extension.js"), format!("// fixture {version}\n")).unwrap();
+        path
+    };
+    let old_path = tree(1);
+    let old_asset = AssetIdentity {
+        release_id: 1u64.try_into().unwrap(),
+        asset_id: 2u64.try_into().unwrap(),
+        digest: Sha256Digest::from_bytes([1; 32]),
+    };
+    let before = Source {
+        uuid: uuid.clone(),
+        repository: RepositoryIdentity {
+            repository_id: 3u64.try_into().unwrap(),
+            owner_id: 4u64.try_into().unwrap(),
+            url: "https://github.com/example/fixture".parse().unwrap(),
+        },
+        asset_name: "fixture.zip".into(),
+        release_tag: "v1".into(),
+        accepted_asset: old_asset,
+        installed: Some(InstalledIdentity {
+            path: old_path.clone(),
+            fingerprint: Sha256Digest::from_bytes(fingerprint_installed(&old_path).unwrap()),
+            asset: Some(old_asset),
+        }),
+        previous: None,
+    };
+    let mut target = before.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset = AssetIdentity {
+        release_id: 5u64.try_into().unwrap(),
+        asset_id: 6u64.try_into().unwrap(),
+        digest: Sha256Digest::from_bytes([2; 32]),
+    };
+    let candidate = layout.staging(&uuid).join("candidate");
+    fs::create_dir_all(&candidate).unwrap();
+    fs::write(candidate.join("metadata.json"), format!(r#"{{"uuid":"{uuid}","name":"Fixture","description":"Local test","shell-version":["51"],"version":2}}"#)).unwrap();
+    fs::write(candidate.join("extension.js"), b"// fixture 2\n").unwrap();
+    let record = PendingDelivery {
+        before: before.clone(),
+        target: target.clone(),
+        candidate: Sha256Digest::from_bytes(fingerprint_installed(&candidate).unwrap()),
+        delivered: Sha256Digest::from_bytes(fingerprint_delivery(&candidate).unwrap()),
+    };
+    let registry_dir = state.join("extstream");
+    fs::create_dir_all(&registry_dir).unwrap();
+    fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let registry_file = registry_dir.join("state.json");
+    let write_registry = |source: &Source, deliveries: &[PendingDelivery]| {
+        fs::write(&registry_file, serde_json::to_vec(&serde_json::json!({"version":1,"sources":[source],"deliveries":deliveries,"automatic":[]})).unwrap()).unwrap();
+        fs::set_permissions(&registry_file, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let read_views = || {
+        let sources = command(&["sources", "--json"]);
+        let pending = command(&["pending", "--json"]);
+        assert!(sources.status.success(), "{sources:?}");
+        assert!(pending.status.success(), "{pending:?}");
+        (
+            serde_json::from_slice::<serde_json::Value>(&sources.stdout).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&pending.stdout).unwrap(),
+        )
+    };
+    write_registry(&before, std::slice::from_ref(&record));
+    let record_bytes = fs::read(&registry_file).unwrap();
+    let pending_path = layout.pending_path(&uuid).unwrap();
+    fs::create_dir_all(pending_path.parent().unwrap()).unwrap();
+    fs::rename(&candidate, &pending_path).unwrap();
+    let (sources, pending) = read_views();
+    assert_eq!(sources["sources"][0]["state"], "pending");
+    assert_eq!(sources["sources"][0]["installed_version"], "v1");
+    assert_eq!(sources["sources"][0]["available_version"], "v2");
+    assert_eq!(
+        pending["pending"],
+        serde_json::json!([{"uuid":uuid.as_str(),"version":"v2"}])
+    );
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+        before.installed.as_ref().unwrap().fingerprint
+    );
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&pending_path).unwrap()),
+        record.candidate
+    );
+    assert_eq!(fs::read(&registry_file).unwrap(), record_bytes);
+
+    // Model GNOME ingestion: remove the old tree and move the complete pending tree into place.
+    fs::remove_dir_all(&layout.destination).unwrap();
+    fs::rename(&pending_path, &layout.destination).unwrap();
+    let (sources, pending) = read_views();
+    assert_eq!(sources["sources"][0]["state"], "installed");
+    assert_eq!(sources["sources"][0]["installed_version"], "v2");
+    assert_eq!(
+        sources["sources"][0]["available_version"],
+        serde_json::Value::Null
+    );
+    assert_eq!(pending["pending"], serde_json::json!([]));
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination).unwrap()),
+        record.delivered
+    );
+    assert_eq!(fs::read(&registry_file).unwrap(), record_bytes);
+
+    // A modified user pending tree is a conflict and is never advertised.
+    fs::remove_dir_all(&layout.destination).unwrap();
+    tree(1);
+    fs::create_dir_all(&candidate).unwrap();
+    fs::write(candidate.join("metadata.json"), format!(r#"{{"uuid":"{uuid}","name":"Fixture","description":"Local test","shell-version":["51"],"version":2}}"#)).unwrap();
+    fs::write(candidate.join("extension.js"), b"// fixture 2\n").unwrap();
+    fs::rename(&candidate, &pending_path).unwrap();
+    fs::write(pending_path.join("extension.js"), b"// tampered\n").unwrap();
+    let (sources, pending) = read_views();
+    assert_eq!(sources["sources"][0]["state"], "conflict");
+    assert_eq!(pending["pending"], serde_json::json!([]));
+    assert_eq!(fs::read(&registry_file).unwrap(), record_bytes);
+
+    // A system pending tree makes both views fail closed without touching it.
+    fs::remove_dir_all(&pending_path).unwrap();
+    let competing = paths
+        .pending
+        .iter()
+        .find(|path| **path != pending_path)
+        .unwrap();
+    fs::create_dir_all(competing).unwrap();
+    fs::write(competing.join("sentinel"), b"preserve").unwrap();
+    for args in [&["sources", "--json"][..], &["pending", "--json"][..]] {
+        let output = command(args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(fs::read(competing.join("sentinel")).unwrap(), b"preserve");
+    fs::remove_dir_all(competing).unwrap();
+
+    // A staged candidate is Prepared and must never be exposed as pending.
+    fs::remove_dir_all(&layout.destination).unwrap();
+    tree(1);
+    fs::create_dir_all(layout.staging(&uuid)).unwrap();
+    fs::create_dir_all(&candidate).unwrap();
+    fs::write(candidate.join("metadata.json"), format!(r#"{{"uuid":"{uuid}","name":"Fixture","description":"Local test","shell-version":["51"],"version":2}}"#)).unwrap();
+    fs::write(candidate.join("extension.js"), b"// fixture 2\n").unwrap();
+    let (sources, pending) = read_views();
+    assert_eq!(sources["sources"][0]["state"], "conflict");
+    assert_eq!(pending["pending"], serde_json::json!([]));
+}
+
+#[test]
+fn companion_sources_orders_registered_and_adopted_sources_with_modes() {
+    use extstream::source::{AssetIdentity, ExtensionUuid, RepositoryIdentity, Sha256Digest};
+    use extstream::state::{InstalledIdentity, Source};
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.join(format!(".extstream-companion-order-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let data = root.join("data");
+    let system = root.join("system");
+    let state = root.join("state");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&system).unwrap();
+    let registry_dir = state.join("extstream");
+    fs::create_dir_all(&registry_dir).unwrap();
+    fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args(args)
+            .env("HOME", &root)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_DATA_DIRS", &system)
+            .output()
+            .unwrap()
+    };
+    let asset = AssetIdentity {
+        release_id: 1u64.try_into().unwrap(),
+        asset_id: 2u64.try_into().unwrap(),
+        digest: Sha256Digest::from_bytes([1; 32]),
+    };
+    let source = |name: &str| Source {
+        uuid: format!("{name}@example.org")
+            .parse::<ExtensionUuid>()
+            .unwrap(),
+        repository: RepositoryIdentity {
+            repository_id: 3u64.try_into().unwrap(),
+            owner_id: 4u64.try_into().unwrap(),
+            url: "https://github.com/example/fixture".parse().unwrap(),
+        },
+        asset_name: "fixture.zip".into(),
+        release_tag: "v1".into(),
+        accepted_asset: asset,
+        installed: None,
+        previous: None,
+    };
+    let registered = source("z-registered");
+    let mut adopted = source("a-adopted");
+    let installed_path = data
+        .join("gnome-shell/extensions")
+        .join(adopted.uuid.as_str());
+    fs::create_dir_all(&installed_path).unwrap();
+    fs::write(installed_path.join("metadata.json"), format!(r#"{{"uuid":"{}","name":"Adopted","description":"Fixture","shell-version":["51"],"version":1}}"#, adopted.uuid)).unwrap();
+    fs::write(installed_path.join("extension.js"), b"// adopted\n").unwrap();
+    adopted.installed = Some(InstalledIdentity {
+        path: installed_path.clone(),
+        fingerprint: Sha256Digest::from_bytes(
+            extstream::prepare::fingerprint_installed(&installed_path).unwrap(),
+        ),
+        asset: None,
+    });
+    adopted.previous = Some(adopted.installed.clone().unwrap());
+    fs::write(registry_dir.join("state.json"), serde_json::to_vec(&serde_json::json!({"version":1,"sources":[registered, adopted],"deliveries":[],"automatic":["z-registered@example.org"]})).unwrap()).unwrap();
+    fs::set_permissions(
+        registry_dir.join("state.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let output = run(&["sources", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["sources"][0]["uuid"], "a-adopted@example.org");
+    assert_eq!(view["sources"][0]["state"], "installed");
+    assert_eq!(
+        view["sources"][0]["installed_version"],
+        serde_json::Value::Null
+    );
+    assert_eq!(view["sources"][0]["mode"], "notify");
+    assert_eq!(view["sources"][1]["uuid"], "z-registered@example.org");
+    assert_eq!(view["sources"][1]["state"], "registered");
+    assert_eq!(view["sources"][1]["mode"], "auto");
+}
+
+#[test]
 fn list_uses_no_github_http_while_discover_has_a_counted_network_attempt() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

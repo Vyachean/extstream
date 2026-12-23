@@ -122,35 +122,8 @@ fn observe_pending<'a>(
     snapshot: &'a RegistrySnapshot,
     source: &'a Source,
 ) -> Result<Observation<'a>, Box<dyn std::error::Error>> {
-    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
-    let layout = paths.bookkeeping_layout(&source.uuid)?;
+    let layout = trusted_layout(&source.uuid)?;
     let own_pending = layout.pending_path(&source.uuid)?;
-    let mut own_seen = false;
-    for path in &paths.pending {
-        if *path == own_pending {
-            own_seen = true;
-            continue;
-        }
-        if gnome::presence(path)? != Presence::Missing {
-            return Err(format!(
-                "Competing GNOME pending tree for {}; view is unsafe",
-                source.uuid
-            )
-            .into());
-        }
-    }
-    if !own_seen {
-        return Err(format!(
-            "Could not identify user pending path for {}; view is unsafe",
-            source.uuid
-        )
-        .into());
-    }
-    for path in &paths.system {
-        if gnome::presence(path)? != Presence::Missing {
-            return Err(format!("Competing GNOME tree for {}; view is unsafe", source.uuid).into());
-        }
-    }
     let Some(record) = snapshot.pending_delivery(&source.uuid) else {
         if gnome::presence(&own_pending)? != Presence::Missing {
             return Err(
@@ -186,36 +159,8 @@ fn observe<'a>(
     snapshot: &'a RegistrySnapshot,
     source: &'a Source,
 ) -> Result<Observation<'a>, Box<dyn std::error::Error>> {
-    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
-    let layout = paths.bookkeeping_layout(&source.uuid)?;
-    // A system extension or system pending update makes ownership ambiguous.
+    let layout = trusted_layout(&source.uuid)?;
     let own_pending = layout.pending_path(&source.uuid)?;
-    let mut own_seen = false;
-    for path in &paths.pending {
-        if *path == own_pending {
-            own_seen = true;
-            continue;
-        }
-        if gnome::presence(path)? != Presence::Missing {
-            return Err(format!(
-                "Competing GNOME pending tree for {}; view is unsafe",
-                source.uuid
-            )
-            .into());
-        }
-    }
-    if !own_seen {
-        return Err(format!(
-            "Could not identify user pending path for {}; view is unsafe",
-            source.uuid
-        )
-        .into());
-    }
-    for path in &paths.system {
-        if gnome::presence(path)? != Presence::Missing {
-            return Err(format!("Competing GNOME tree for {}; view is unsafe", source.uuid).into());
-        }
-    }
     let local =
         gnome::installed_status(&layout.destination, &source.uuid, source.installed.as_ref())?;
     let record = snapshot.pending_delivery(&source.uuid);
@@ -270,6 +215,32 @@ fn observe<'a>(
     })
 }
 
+/// Resolve the bookkeeping paths and reject every competing pending or system
+/// tree. The exact computed user pending path is the sole allowed pending path.
+fn trusted_layout(
+    uuid: &ExtensionUuid,
+) -> Result<gnome::InstallationLayout, Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(uuid)?;
+    let layout = paths.bookkeeping_layout(uuid)?;
+    let own_pending = layout.pending_path(uuid)?;
+    if !paths.pending.iter().any(|path| path == &own_pending) {
+        return Err(
+            format!("Could not identify user pending path for {uuid}; view is unsafe").into(),
+        );
+    }
+    for path in &paths.pending {
+        if path != &own_pending && gnome::presence(path)? != Presence::Missing {
+            return Err(format!("Competing GNOME pending tree for {uuid}; view is unsafe").into());
+        }
+    }
+    for path in &paths.system {
+        if gnome::presence(path)? != Presence::Missing {
+            return Err(format!("Competing GNOME tree for {uuid}; view is unsafe").into());
+        }
+    }
+    Ok(layout)
+}
+
 fn budget(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
     if started.elapsed() >= MAX_OBSERVATION_TIME {
         Err("Companion view observation budget exhausted; retry".into())
@@ -279,12 +250,41 @@ fn budget(started: Instant) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = encode(value)?;
+    use std::io::Write;
+    std::io::stdout().lock().write_all(&bytes)?;
+    Ok(())
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_VIEW_BYTES {
         return Err("Companion view exceeds output limit".into());
     }
-    use std::io::Write;
-    std::io::stdout().lock().write_all(&bytes)?;
-    Ok(())
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode;
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LargeView {
+        value: String,
+    }
+
+    #[test]
+    fn output_budget_rejects_oversized_document_before_emission() {
+        let view = LargeView {
+            value: "x".repeat(256 * 1024),
+        };
+        assert!(
+            encode(&view)
+                .unwrap_err()
+                .to_string()
+                .contains("output limit")
+        );
+    }
 }
