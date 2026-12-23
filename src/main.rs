@@ -32,7 +32,7 @@ const USAGE: &str = "\
 Usage:
 
 Install and manage extensions:
-  extstream install <GITHUB_URL> [--dry-run]
+  extstream install <GITHUB_URL> [--dry-run | --preview-json]
   extstream install <UUID> [--dry-run]       (register its source first; outside GNOME uses offline flow)
   extstream add <GITHUB_URL> [GNOME_MAJOR]   (register source only)
   extstream adopt <UUID>
@@ -281,6 +281,15 @@ fn main() -> ExitCode {
         [command, uuid] if command == "update" => run(update_uuid(uuid, false, false)),
         [command, uuid, option] if command == "install" && option == "--dry-run" => {
             run(install_uuid(uuid, true))
+        }
+        [command, url, option]
+            if command == "install"
+                && option == "--preview-json"
+                && url
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("https://")) =>
+        {
+            run(companion::install_preview(url))
         }
         [command, uuid] if command == "install" => run(install_uuid(uuid, false)),
         [command, uuid, option] if command == "rollback" && option == "--dry-run" => {
