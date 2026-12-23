@@ -66,10 +66,7 @@ pub(super) fn sources_json() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let current = registry.snapshot()?;
-    if current.sources() != snapshot.sources()
-        || current.deliveries() != snapshot.deliveries()
-        || registry.pending_intent()?.is_some()
-    {
+    if !same_snapshot(&current, &snapshot) || registry.pending_intent()?.is_some() {
         return Err("Registry changed while reading companion view; retry".into());
     }
     emit(&SourcesEnvelope {
@@ -91,7 +88,7 @@ pub(super) fn pending_json() -> Result<(), Box<dyn std::error::Error>> {
     sources.sort_by(|a, b| a.uuid.as_str().cmp(b.uuid.as_str()));
     for source in sources {
         budget(started)?;
-        let observation = observe(&snapshot, source)?;
+        let observation = observe_pending(&snapshot, source)?;
         budget(started)?;
         if observation.state == "pending" {
             rows.push(PendingRow {
@@ -103,16 +100,79 @@ pub(super) fn pending_json() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let current = registry.snapshot()?;
-    if current.sources() != snapshot.sources()
-        || current.deliveries() != snapshot.deliveries()
-        || registry.pending_intent()?.is_some()
-    {
+    if !same_snapshot(&current, &snapshot) || registry.pending_intent()?.is_some() {
         return Err("Registry changed while reading companion view; retry".into());
     }
     emit(&PendingEnvelope {
         format: "extstream-companion-pending",
         version: 1,
         pending: rows,
+    })
+}
+
+fn same_snapshot(a: &RegistrySnapshot, b: &RegistrySnapshot) -> bool {
+    a.sources() == b.sources()
+        && a.deliveries() == b.deliveries()
+        && a.sources()
+            .iter()
+            .all(|source| a.automatic_updates(&source.uuid) == b.automatic_updates(&source.uuid))
+}
+
+fn observe_pending<'a>(
+    snapshot: &'a RegistrySnapshot,
+    source: &'a Source,
+) -> Result<Observation<'a>, Box<dyn std::error::Error>> {
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.bookkeeping_layout(&source.uuid)?;
+    let own_pending = layout.pending_path(&source.uuid)?;
+    let mut own_seen = false;
+    for path in &paths.pending {
+        if *path == own_pending {
+            own_seen = true;
+            continue;
+        }
+        if gnome::presence(path)? != Presence::Missing {
+            return Err(format!(
+                "Competing GNOME pending tree for {}; view is unsafe",
+                source.uuid
+            )
+            .into());
+        }
+    }
+    if !own_seen {
+        return Err(format!(
+            "Could not identify user pending path for {}; view is unsafe",
+            source.uuid
+        )
+        .into());
+    }
+    for path in &paths.system {
+        if gnome::presence(path)? != Presence::Missing {
+            return Err(format!("Competing GNOME tree for {}; view is unsafe", source.uuid).into());
+        }
+    }
+    let Some(record) = snapshot.pending_delivery(&source.uuid) else {
+        if gnome::presence(&own_pending)? != Presence::Missing {
+            return Err(
+                format!("Untracked pending tree for {}; view is unsafe", source.uuid).into(),
+            );
+        }
+        return Ok(Observation {
+            state: "not-pending",
+            installed_version: None,
+            available_version: None,
+        });
+    };
+    let status = delivery::status(&layout, record)?;
+    Ok(Observation {
+        state: if status == DeliveryStatus::Pending {
+            "pending"
+        } else {
+            "not-pending"
+        },
+        installed_version: None,
+        available_version: (status == DeliveryStatus::Pending)
+            .then_some(record.target.release_tag.as_str()),
     })
 }
 
@@ -129,7 +189,29 @@ fn observe<'a>(
     let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
     let layout = paths.bookkeeping_layout(&source.uuid)?;
     // A system extension or system pending update makes ownership ambiguous.
-    for path in paths.system.iter().chain(paths.pending.iter().skip(1)) {
+    let own_pending = layout.pending_path(&source.uuid)?;
+    let mut own_seen = false;
+    for path in &paths.pending {
+        if *path == own_pending {
+            own_seen = true;
+            continue;
+        }
+        if gnome::presence(path)? != Presence::Missing {
+            return Err(format!(
+                "Competing GNOME pending tree for {}; view is unsafe",
+                source.uuid
+            )
+            .into());
+        }
+    }
+    if !own_seen {
+        return Err(format!(
+            "Could not identify user pending path for {}; view is unsafe",
+            source.uuid
+        )
+        .into());
+    }
+    for path in &paths.system {
         if gnome::presence(path)? != Presence::Missing {
             return Err(format!("Competing GNOME tree for {}; view is unsafe", source.uuid).into());
         }
@@ -149,6 +231,9 @@ fn observe<'a>(
     } else {
         None
     };
+    if record.is_none() && gnome::presence(&own_pending)? != Presence::Missing {
+        return Err(format!("Untracked pending tree for {}; view is unsafe", source.uuid).into());
+    }
     let installed_version = if local == InstalledStatus::Matches {
         source.installed.as_ref().and_then(|installed| {
             (installed.asset == Some(source.accepted_asset)).then_some(source.release_tag.as_str())

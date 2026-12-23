@@ -253,6 +253,24 @@ fn companion_json_dispatch_is_one_document_read_only_and_fails_without_partial_j
         before
     );
 
+    // An unrecorded user pending tree is a conflict, never a registered or
+    // pending success. Both real CLI entry points fail closed and preserve it.
+    let pending = data.join("gnome-shell/extension-updates/source@example.org");
+    fs::create_dir(&pending).unwrap();
+    fs::write(pending.join("external-marker"), b"leave intact").unwrap();
+    for args in [&["sources", "--json"][..], &["pending", "--json"][..]] {
+        for _ in 0..2 {
+            let output = command(args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty(), "unsafe state emitted JSON");
+        }
+    }
+    assert_eq!(
+        fs::read(pending.join("external-marker")).unwrap(),
+        b"leave intact"
+    );
+    fs::remove_dir_all(&pending).unwrap();
+
     fs::write(state.join("extstream/state.json"), b"not-json").unwrap();
     for args in [&["sources", "--json"][..], &["pending", "--json"][..]] {
         let output = command(args);
