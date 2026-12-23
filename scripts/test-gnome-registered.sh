@@ -691,6 +691,128 @@ PY
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
 
+    # A second native preferences invocation uses a disposable canonical
+    # executable controlled only by files in this test user's HOME.
+    test_binary="$HOME/extstream-companion-fixture"
+    test_state="$HOME/extstream-companion-fixture-state"
+    cat > "$test_binary" <<'SH'
+#!/usr/bin/env bash
+set -eu
+test "$#" = 2 && test "$1" = sources && test "$2" = --json
+case "$(cat "$HOME/extstream-companion-fixture-state")" in
+  populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
+  malformed) printf '{not-json\n'; exit 0 ;;
+  failed) printf 'fixture command failed\n' >&2; exit 7 ;;
+  changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
+  *) exit 9 ;;
+esac
+SH
+    chmod 0755 "$test_binary"
+    test "$(realpath -e "$test_binary")" = "$test_binary"
+    cat > "$HOME/extstream-companion-fixture-populated.json" <<'JSON'
+{"format":"extstream-companion-sources","version":1,"sources":[
+{"uuid":"registered@example.org","url":"https://github.com/test/registered","mode":"notify","installed_version":null,"available_version":"v1","state":"registered"},
+{"uuid":"installed@example.org","url":"https://github.com/test/installed","mode":"auto","installed_version":"1.0","available_version":"1.1","state":"installed"},
+{"uuid":"pending@example.org","url":"https://github.com/test/pending","mode":"notify","installed_version":"2.0","available_version":null,"state":"pending"},
+{"uuid":"conflict@example.org","url":"https://github.com/test/conflict","mode":"auto","installed_version":null,"available_version":null,"state":"conflict"},
+{"uuid":"unknown@example.org","url":"https://github.com/test/unknown","mode":"notify","installed_version":"3.0","available_version":"<b>&opaque</b>","state":"unknown"}]}
+JSON
+    cat > "$HOME/extstream-companion-fixture-changed.json" <<'JSON'
+{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"replacement@example.org","url":"https://github.com/test/replacement","mode":"auto","installed_version":"4.0","available_version":"4.1","state":"installed"}]}
+JSON
+    printf 'populated\n' > "$test_state"
+    python3 - "$companion_dir/config.js" "$test_binary" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
+PY
+    rm -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"{,.failed}
+    cat > "$companion_dir/prefs.js" <<'JS'
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import ProductionPreferences from './prefs-production.js';
+
+const config = GLib.get_user_config_dir();
+const marker = GLib.build_filenamev([config, 'extstream-companion-prefs-visible']);
+const home = GLib.get_home_dir();
+const state = GLib.build_filenamev([home, 'extstream-companion-fixture-state']);
+function writeState(value) { GLib.file_set_contents(state, value + '\n'); }
+function contains(row, text) { return row.get_subtitle().includes(text); }
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        const production = new ProductionPreferences(this.metadata);
+        production.fillPreferencesWindow(window);
+        const started = GLib.get_monotonic_time();
+        let phase = 0;
+        const fail = error => {
+            GLib.file_set_contents(marker + '.failed', String(error) + '\n');
+            window.close();
+            return GLib.SOURCE_REMOVE;
+        };
+        const poll = () => {
+            try {
+                if (!window.get_visible() || !window.get_mapped()) throw new Error('window not visible');
+                if (phase === 0 && production._rows.length === 5 &&
+                    production._status.get_label() === '5 tracked extensions') {
+                    const rows = production._rows;
+                    const titles = rows.map(row => row.get_title());
+                    if (titles.join('|') !== 'registered@example.org|installed@example.org|pending@example.org|conflict@example.org|unknown@example.org')
+                        throw new Error('populated UUIDs/order mismatch: ' + titles.join('|'));
+                    if (!contains(rows[0], 'Mode: notify') || !contains(rows[0], 'Installed version: Unknown') ||
+                        !contains(rows[0], 'Available version: v1') || !contains(rows[0], 'State: registered') ||
+                        !contains(rows[1], 'Mode: auto') || !contains(rows[1], 'State: installed') ||
+                        !contains(rows[2], 'Installed version: 2.0') || !contains(rows[2], 'Available version: Unknown') || !contains(rows[2], 'State: pending') ||
+                        !contains(rows[3], 'State: conflict') || !contains(rows[4], 'State: unknown'))
+                        throw new Error('row details mismatch');
+                    if (!rows[4].get_subtitle().includes('&lt;b&gt;&amp;opaque&lt;/b&gt;') ||
+                        !rows[4].get_tooltip_text().includes('<b>&opaque</b>'))
+                        throw new Error('opaque tag escaped tooltip or interpreted as markup');
+                    GLib.file_set_contents(marker, 'populated-rows\n');
+                    writeState('malformed');
+                    phase = 1;
+                    production._retry.emit('clicked');
+                } else if (phase === 1 && !production._busy && production._retry.get_sensitive() &&
+                    production._status.get_label().includes('malformed JSON.')) {
+                    if (production._rows.length !== 5 || production._rows[0].get_title() !== 'registered@example.org')
+                        throw new Error('failed refresh did not retain previous snapshot');
+                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\n');
+                    writeState('changed');
+                    phase = 2;
+                    production._retry.emit('clicked');
+                } else if (phase === 2 && production._rows.length === 1 &&
+                    production._rows[0].get_title() === 'replacement@example.org' &&
+                    production._status.get_label() === '1 tracked extension' && production._retry.get_sensitive()) {
+                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\n');
+                    window.close();
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (GLib.get_monotonic_time() - started > 25_000_000)
+                    return fail('preferences scenario timeout at phase ' + phase);
+            } catch (error) { return fail(error); }
+            return GLib.SOURCE_CONTINUE;
+        };
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+    }
+}
+JS
+    chmod 0644 "$companion_dir/prefs.js" "$companion_dir/config.js"
+    gnome-extensions prefs "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"; then ready=true; break; fi
+        test ! -e "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    grep -Fx populated-rows "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"
+    grep -Fx refresh-error-retained "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"
+    grep -Fx retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"
+    sleep 1
+    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\n' |
+        cmp - "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"
+    test ! -e "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion.txt" -
+
     # A disabled extension in a running Shell is still not safe to replace.
     gnome-extensions disable "$sentinel"
     ready=false
