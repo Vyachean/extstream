@@ -209,7 +209,7 @@ run_gh_timer_case() {
     rm -f "$log"
     mkdir -p "$state_home/extstream"
     chmod 0700 "$state_home" "$state_home/extstream"
-    python3 - "$registry" "$state_home/extstream/state.json" <<'PY'
+    python3 - "$root/historical.json" "$state_home/extstream/state.json" <<'PY'
 import json, pathlib, sys
 source = pathlib.Path(sys.argv[1])
 target = pathlib.Path(sys.argv[2])
@@ -356,8 +356,6 @@ PY
     gh_case_log=
 }
 
-run_gh_timer_case authenticated "$gh_test/auth-config" "$gh_test/auth-state" "$gh_test/auth.log" ""
-run_gh_timer_case anonymous "$gh_test/anonymous-config" "$gh_test/anonymous-state" "$gh_test/anonymous.log" http://127.0.0.1:1
 # Restore the fixture's original scoped explicit-token drop-in before its
 # notification and background health scenarios.
 cat > "$units/extstream-check.service.d/test.conf" <<UNIT
@@ -658,6 +656,23 @@ with open(sys.argv[1]) as f:
     data = json.load(f)
 assert not data["notified"] and not data["checked"] and data["cursor"] is None
 PY
+cmp "$source_registry" "$root/registry-before.json"
+snapshot | cmp "$root/files-before" -
+# Run the independent CLI-authentication timer cases after every original
+# notification, health, deduplication and registry-restoration assertion.
+run_gh_timer_case authenticated "$gh_test/auth-config" "$gh_test/auth-state" "$gh_test/auth.log" ""
+run_gh_timer_case anonymous "$gh_test/anonymous-config" "$gh_test/anonymous-state" "$gh_test/anonymous.log" http://127.0.0.1:1
+# Restore the fixture's original scoped explicit-token drop-in before cleanup.
+cat > "$units/extstream-check.service.d/test.conf" <<UNIT
+[Service]
+ExecStart=
+ExecStart=$HOME/extstream background-check
+Environment=XDG_STATE_HOME=$XDG_STATE_HOME
+EnvironmentFile=$root/credential
+StandardOutput=append:$root/service.log
+StandardError=append:$root/service.log
+UNIT
+systemctl --user daemon-reload
 cmp "$source_registry" "$root/registry-before.json"
 snapshot | cmp "$root/files-before" -
 echo "Background host timer, offline backoff, real notification, due and dedup checks passed"
