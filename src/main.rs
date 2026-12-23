@@ -13,6 +13,7 @@ use extstream::source::{
 use extstream::{background, github, package};
 
 mod checks;
+mod companion;
 mod diagnostics;
 mod mutation;
 mod notification;
@@ -135,6 +136,12 @@ fn main() -> ExitCode {
         }
         [arg] if arg == "list" => run(list_sources(false)),
         [command, option] if command == "list" && option == "--details" => run(list_sources(true)),
+        [command, option] if command == "sources" && option == "--json" => {
+            run(companion::sources_json())
+        }
+        [command, option] if command == "pending" && option == "--json" => {
+            run(companion::pending_json())
+        }
         [arg] if arg == "export" => run(export_sources()),
         [command, path] if command == "import" => run(import_sources(Path::new(path), None, None)),
         [command, path, major] if command == "import" => {
