@@ -36,12 +36,17 @@ local_update=transcode-appsearch@vyachean.github.io
 native_fresh=extstream-native-fresh@example.org
 native_invalid=extstream-native-invalid@example.org
 adapter_uuid=extstream-update-adapter@example.org
+adapter_probe=extstream-update-probe@example.org
 fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
 native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
 fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
 if [[ "$phase" == before ]]; then
     mkdir -p "$fixture"
     printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
+    probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
+    mkdir -p "$probe_dir"
+    printf '{"uuid":"%s","name":"Extstream adapter probe","description":"Disposable CI fixture","shell-version":["51"],"version":1}\n' "$adapter_probe" > "$probe_dir/metadata.json"
+    printf '// Minimal inactive adapter probe fixture.\n' > "$probe_dir/extension.js"
     # Install the disabled adapter before Shell starts so GNOME discovers it
     # during its normal extension scan; enable it only in the later probe.
     adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
@@ -55,7 +60,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 export default class ExtstreamUpdateAdapter extends Extension {
     enable() {
         const home = GLib.get_home_dir();
-        const uuid = 'extstream-test@example.org';
+        const uuid = 'extstream-update-probe@example.org';
         const pending = home + '/.local/share/gnome-shell/extension-updates/' + uuid;
         const metadata = pending + '/metadata.json';
         const marker = pending + '/extstream-verified.sha256';
@@ -68,9 +73,10 @@ export default class ExtstreamUpdateAdapter extends Extension {
             new TextDecoder().decode(markerBytes).trim() !==
                 GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes))
             throw new Error('Extstream pending entry verification failed');
+        const pendingVersion = JSON.parse(new TextDecoder().decode(bytes)).version;
         Main.extensionManager.notifyExtensionUpdate(uuid);
         GLib.file_set_contents(home + '/native-adapter-result.json',
-            JSON.stringify({uuid, pending: true, invoked: true}) + '\n');
+            JSON.stringify({uuid, version: pendingVersion, pending: true, invoked: true}) + '\n');
     }
     disable() {}
 }
@@ -1568,12 +1574,22 @@ if [[ "$phase" == after ]]; then
     # Isolated prototype: the temporary Shell extension marks a synthetic,
     # locally validated pending tree as ready through GNOME's native API.
     adapter_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_uuid"
-    adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
+    adapter_target="$XDG_DATA_HOME/gnome-shell/extension-updates/$adapter_probe"
     adapter_result="$HOME/native-adapter-result.json"
-    rm -rf -- "$adapter_target"
-    trap 'adapter_status=$?; rm -rf -- "$adapter_target" || true; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
+    python3 - "$native_pending" > "$HOME/native-pending-before.sha256" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+assert root.is_dir(), f'real native pending tree missing: {root}'
+items = [(p.relative_to(root).as_posix(), p.stat().st_mode & 0o777, hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(x for x in root.rglob('*') if x.is_file())]
+print(hashlib.sha256(repr(items).encode()).hexdigest())
+PY
+    trap 'adapter_status=$?; rm -rf -- "$adapter_target" || true; if test -s "$HOME/native-adapter-enabled-before.txt"; then gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")" || true; fi; if (( adapter_status != 0 )); then (exit "$adapter_status"); fi; cleanup' EXIT
     rm -f -- "$adapter_result"
-    python3 - "$fixture/metadata.json" "$adapter_target" "$sentinel" <<'PY'
+    test ! -e "$adapter_target" || { echo "Adapter probe pending path already exists: $adapter_target" >&2; exit 1; }
+    probe_installed="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
+    probe_state=$(busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe")
+    printf '%s\n' "$probe_state" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is False; print("Adapter probe before notify: uuid=extstream-update-probe@example.org version=1 hasUpdate=False")' || { echo 'Adapter probe must be installed, recognized, and have no update before experiment' >&2; exit 1; }
+    python3 - "$probe_installed/metadata.json" "$adapter_target" "$adapter_probe" <<'PY'
 import json, pathlib, sys
 metadata = json.loads(pathlib.Path(sys.argv[1]).read_text())
 metadata['version'] += 1
@@ -1585,7 +1601,7 @@ assert metadata['uuid'] == sys.argv[3]
 PY
     # Bind this test entry to the current fixture identity and exact pending
     # metadata before the adapter is enabled or run.
-    python3 - "$fixture/metadata.json" "$adapter_target/metadata.json" "$sentinel" <<'PY'
+    python3 - "$probe_installed/metadata.json" "$adapter_target/metadata.json" "$adapter_probe" <<'PY'
 import hashlib, json, pathlib, sys
 installed, pending = (json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:3])
 assert installed['uuid'] == pending['uuid'] == sys.argv[3]
@@ -1614,8 +1630,8 @@ PY
     state_ready=false
     for ((attempt=0; attempt<15; attempt++)); do
         state_json=$(busctl --user --timeout=3s --auto-start=no --json=short call \
-            org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$sentinel" 2>/dev/null) || state_json='{}'
-        if printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; state=int(d["state"]["data"]); assert state == 1 and d["hasUpdate"]["data"] is True' 2>/dev/null; then
+            org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$adapter_probe" 2>/dev/null) || state_json='{}'
+        if printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True' 2>/dev/null; then
             state_ready=true
         fi
         printf 'Adapter observed Shell extension state: state=%s hasUpdate=%s\n' \
@@ -1625,10 +1641,24 @@ PY
         sleep 1
     done
     test "$state_ready" = true
-    grep -F '"invoked":true' "$adapter_result"
+    python3 - "$adapter_result" "$adapter_probe" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert d == {'uuid': sys.argv[2], 'version': 2, 'pending': True, 'invoked': True}
+PY
+    printf '%s\n' "$state_json" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["version"]["data"] == 1 and d["hasUpdate"]["data"] is True'
+    echo "Adapter probe after notify: uuid=$adapter_probe installed-version=1 pending-version=2 hasUpdate=True"
+    python3 - "$native_pending" "$HOME/native-pending-before.sha256" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+items = [(p.relative_to(root).as_posix(), p.stat().st_mode & 0o777, hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(x for x in root.rglob('*') if x.is_file())]
+actual = hashlib.sha256(repr(items).encode()).hexdigest()
+assert actual == pathlib.Path(sys.argv[2]).read_text().strip(), 'real native pending tree changed during adapter probe'
+PY
     gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/native-adapter-enabled-before.txt")"
+    rm -rf -- "$adapter_target"
+    test ! -e "$adapter_target"
     rm -rf -- "$adapter_dir"
-    rm -rf -- "$adapter_target" || true
     echo "Test-only native update adapter evidence recorded in $HOME/registered-$phase-test.log"
 fi
 touch "$HOME/registered-$phase-passed"
