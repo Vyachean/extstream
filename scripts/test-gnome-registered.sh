@@ -51,6 +51,8 @@ if [[ "$phase" == before ]]; then
     test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
     mkdir -p "$companion_dir"
     rm -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2" \
         "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
     bash "$seed_dir/companion/render-dev-fixture.sh" "$HOME/extstream" "$companion_dir"
     fixture_uuid=extstream-companion-fixture@example.org
@@ -172,17 +174,23 @@ import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import ProductionPreferences from './prefs-production.js';
 
-const marker = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-companion-prefs-visible']);
+const config = GLib.get_user_config_dir();
+const marker = GLib.build_filenamev([config, 'extstream-companion-prefs-visible']);
+const countPath = GLib.build_filenamev([config, 'extstream-companion-prefs-launch-count']);
 
 export default class FixturePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
+        let count = 0;
+        try { count = Number(new TextDecoder().decode(GLib.file_get_contents(countPath)[1])); } catch (_) {}
+        count++;
+        GLib.file_set_contents(countPath, String(count));
         const production = new ProductionPreferences(this.metadata);
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
         const poll = () => {
             if (window.get_visible() && window.get_mapped() &&
                 production._status?.get_label() === 'No tracked extensions.') {
-                GLib.file_set_contents(marker, 'visible-empty-state\n');
+                GLib.file_set_contents(marker + '-' + count, 'visible-empty-state-' + count + '\n');
                 window.close();
                 return GLib.SOURCE_REMOVE;
             }
@@ -795,7 +803,7 @@ PY
     gnome-extensions prefs "$companion_uuid"
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
-        if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"; then
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1"; then
             ready=true
             break
         fi
@@ -804,10 +812,56 @@ PY
         sleep 1
     done
     test "$ready" = true
-    grep -Fx visible-empty-state "$XDG_CONFIG_HOME/extstream-companion-prefs-visible"
+    grep -Fx visible-empty-state-1 "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion.txt" -
     gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
+
+    # Exercise the real companion lifecycle through GNOME's CLI and D-Bus
+    # state. Preserve and compare both Shell settings arrays around it.
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-companion-lifecycle.txt"
+    gsettings get org.gnome.shell disabled-extensions > "$HOME/disabled-before-companion-lifecycle.txt"
+    gnome-extensions enable "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["state"]["data"] == 1'; then
+            ready=true; break
+        fi
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    gnome-extensions disable "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["state"]["data"] in (2,6)'; then
+            ready=true; break
+        fi
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/enabled-before-companion-lifecycle.txt")"
+    gsettings set org.gnome.shell disabled-extensions "$(cat "$HOME/disabled-before-companion-lifecycle.txt")"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion-lifecycle.txt" -
+    gsettings get org.gnome.shell disabled-extensions | cmp "$HOME/disabled-before-companion-lifecycle.txt" -
+    if grep -Ei '(error|exception|failed).{0,160}extstream@vyachean\.github\.io|extstream@vyachean\.github\.io.{0,160}(error|exception|failed)' "$HOME/registered-shell.log"; then
+        echo 'Shell logged an error attributable to the companion' >&2
+        exit 1
+    fi
+    test ! -e "$XDG_STATE_HOME/extstream" && test ! -e "$XDG_STATE_HOME/extstream/state.json"
+    gnome-extensions prefs "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"; then ready=true; break; fi
+        test ! -e "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    grep -Fx visible-empty-state-2 "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"
 
     gnome-extensions prefs "$fixture_uuid"
     ready=false

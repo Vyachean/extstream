@@ -17,6 +17,10 @@ for (const uuid of ['_.-@.-_', 'a'.repeat(127) + '@' + 'b'.repeat(127)]) {
     const raw = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: '<b>v1</b>'}]});
     assert(validateResponse(raw, 'pending').length === 1, `valid UUID edge case rejected: ${uuid.length}`);
 }
+for (const uuid of ['sample@example.org\n', 'sample@example.org\r', 'sample@example.org\u0000', 'sample@exam\u007fple.org']) {
+    const raw = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: 'v'}]});
+    rejected(() => validateResponse(raw, 'pending'), 'UUID');
+}
 assert(validateResponse(JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid: 'sample@example.org', version: 'v2'}]}), 'pending').length === 1, 'pending view rejected');
 for (const state of ['installed', 'registered', 'pending', 'conflict', 'unknown']) {
     const value = {format: 'extstream-companion-sources', version: 1, sources: [
@@ -28,7 +32,7 @@ for (const raw of ['{', JSON.stringify({format: 'other', version: 1, sources: []
     JSON.stringify({format: 'extstream-companion-sources', version: 2, sources: []}),
     JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'bad uuid'}]}),
     ...['@x', 'x@', '.@x', '..@x', 'x@y@z', 'a'.repeat(256) + '@x', 'é@x'].map(uuid => JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: 'v'}]})),
-    ...['https://github.com/-bad/repo', 'https://github.com/bad-/repo', 'https://github.com/a--b/repo', `https://github.com/${'a'.repeat(40)}/repo`, 'https://github.com/a/.', 'https://github.com/a/..', 'https://github.com/a/repo.git', `https://github.com/a/${'r'.repeat(101)}`, 'https://github.com/a/repo/'].map(url => JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'x@y', url, mode: 'notify', installed_version: null, available_version: null, state: 'unknown'}]})),
+    ...['https://github.com/-bad/repo', 'https://github.com/bad-/repo', 'https://github.com/a--b/repo', `https://github.com/${'a'.repeat(40)}/repo`, 'https://github.com/a/.', 'https://github.com/a/..', 'https://github.com/a/repo.git', `https://github.com/a/${'r'.repeat(101)}`, 'https://github.com/a/repo/', 'https://github.com/Owner/Repo'].map(url => JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'x@y', url, mode: 'notify', installed_version: null, available_version: null, state: 'unknown'}]})),
     JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'bad@example.org', url: 'https://github.com/o/r', mode: 'unknown', installed_version: 5, available_version: null, state: 'installed'}]}),
     JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
         {uuid: 'same@example.org', url: 'https://github.com/a/b', mode: 'auto', installed_version: null, available_version: null, state: 'unknown'},
@@ -39,16 +43,21 @@ const dir = `${GLib.get_home_dir()}/.extstream-companion-test-${GLib.get_monoton
 Gio.File.new_for_path(dir).make_directory(null);
 const executable = `${dir}/extstream-fixture`;
 const argvLog = `${dir}/argv`;
-const script = `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvLog}'\nprintf '%s' '${valid}'\n`;
+const pendingValid = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: []});
+const script = `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvLog}'\nif [ "$1" = pending ] && [ "$2" = --json ]; then printf '%s' '${pendingValid}'; else printf '%s' '${valid}'; fi\n`;
 GLib.file_set_contents(executable, script);
 Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
 try {
     rejected(() => validateExecutable('/'), 'not a regular executable');
+    rejected(() => validateExecutable(`${dir}/absent`), 'missing or inaccessible');
     validateExecutable(executable);
     const result = await readView(executable, 'sources');
     assert(result.length === 1, 'subprocess result missing source');
     const [ok, args] = GLib.file_get_contents(argvLog);
     assert(ok && new TextDecoder().decode(args) === 'sources\n--json\n', 'argv was not fixed');
+    await readView(executable, 'pending');
+    const [pendingOk, pendingArgs] = GLib.file_get_contents(argvLog);
+    assert(pendingOk && new TextDecoder().decode(pendingArgs) === 'pending\n--json\n', 'pending argv was not fixed');
     GLib.file_set_contents(executable, '#!/bin/sh\nprintf hostile-error >&2\nexit 7\n');
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('nonzero child was accepted'); }
@@ -89,8 +98,12 @@ try {
     GLib.file_set_contents(noexec, '#!/bin/sh\nexit 0\n');
     Gio.File.new_for_path(noexec).set_attribute_uint32('unix::mode', 0o100600, Gio.FileQueryInfoFlags.NONE, null);
     rejected(() => validateExecutable(noexec), 'not a regular executable');
+    const writable = `${dir}/writable-executable`;
+    GLib.file_set_contents(writable, '#!/bin/sh\nexit 0\n');
+    Gio.File.new_for_path(writable).set_attribute_uint32('unix::mode', 0o100777, Gio.FileQueryInfoFlags.NONE, null);
+    rejected(() => validateExecutable(writable), 'unsafe ownership or permissions');
 } finally {
-    for (const name of ['link', 'argv', 'extstream-fixture', 'not-executable']) GLib.unlink(`${dir}/${name}`);
+    for (const name of ['link', 'argv', 'extstream-fixture', 'not-executable', 'writable-executable']) GLib.unlink(`${dir}/${name}`);
     GLib.rmdir(dir);
 }
 print('companion client fixture passed');

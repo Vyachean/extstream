@@ -3,13 +3,12 @@ import GLib from 'gi://GLib';
 
 const MAX_BYTES = 256 * 1024;
 const DEADLINE_MS = 30_000;
-const UUID_PART = /^[A-Za-z0-9._-]+$/;
 const URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/;
 let active = false;
 
 function validUuid(value) {
     if (typeof value !== 'string' || value.length > 255 || value.split('@').length !== 2) return false;
-    return value.split('@').every(part => part !== '' && part !== '.' && part !== '..' && UUID_PART.test(part));
+    return value.split('@').every(part => part !== '' && part !== '.' && part !== '..' && !/[^A-Za-z0-9._-]/.test(part));
 }
 
 function validUrl(value) {
