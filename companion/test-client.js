@@ -1,0 +1,109 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import {readView, validateExecutable, validateResponse} from './client.js';
+
+function assert(condition, message) { if (!condition) throw new Error(message); }
+function rejected(fn, fragment) {
+    try { fn(); } catch (error) { assert(String(error).includes(fragment), `Unexpected error: ${error}`); return; }
+    throw new Error(`Expected rejection containing ${fragment}`);
+}
+
+const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
+    {uuid: 'sample@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: null, available_version: 'v2', state: 'pending'},
+]});
+const rows = validateResponse(valid, 'sources');
+assert(rows.length === 1 && rows[0].installed_version === null, 'nullable version did not survive');
+for (const uuid of ['_.-@.-_', 'a'.repeat(127) + '@' + 'b'.repeat(127)]) {
+    const raw = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: '<b>v1</b>'}]});
+    assert(validateResponse(raw, 'pending').length === 1, `valid UUID edge case rejected: ${uuid.length}`);
+}
+for (const uuid of ['sample@example.org\n', 'sample@example.org\r', 'sample@example.org\u0000', 'sample@exam\u007fple.org']) {
+    const raw = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: 'v'}]});
+    rejected(() => validateResponse(raw, 'pending'), 'UUID');
+}
+assert(validateResponse(JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid: 'sample@example.org', version: 'v2'}]}), 'pending').length === 1, 'pending view rejected');
+for (const state of ['installed', 'registered', 'pending', 'conflict', 'unknown']) {
+    const value = {format: 'extstream-companion-sources', version: 1, sources: [
+        {uuid: `${state}@example.org`, url: 'https://github.com/owner/repo', mode: 'auto', installed_version: null, available_version: null, state},
+    ]};
+    assert(validateResponse(JSON.stringify(value), 'sources')[0].state === state, `state ${state} rejected`);
+}
+for (const raw of ['{', JSON.stringify({format: 'other', version: 1, sources: []}),
+    JSON.stringify({format: 'extstream-companion-sources', version: 2, sources: []}),
+    JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'bad uuid'}]}),
+    ...['@x', 'x@', '.@x', '..@x', 'x@y@z', 'a'.repeat(256) + '@x', 'é@x'].map(uuid => JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: 'v'}]})),
+    ...['https://github.com/-bad/repo', 'https://github.com/bad-/repo', 'https://github.com/a--b/repo', `https://github.com/${'a'.repeat(40)}/repo`, 'https://github.com/a/.', 'https://github.com/a/..', 'https://github.com/a/repo.git', `https://github.com/a/${'r'.repeat(101)}`, 'https://github.com/a/repo/', 'https://github.com/Owner/Repo'].map(url => JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'x@y', url, mode: 'notify', installed_version: null, available_version: null, state: 'unknown'}]})),
+    JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [{uuid: 'bad@example.org', url: 'https://github.com/o/r', mode: 'unknown', installed_version: 5, available_version: null, state: 'installed'}]}),
+    JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
+        {uuid: 'same@example.org', url: 'https://github.com/a/b', mode: 'auto', installed_version: null, available_version: null, state: 'unknown'},
+        {uuid: 'same@example.org', url: 'https://github.com/a/b', mode: 'auto', installed_version: null, available_version: null, state: 'unknown'},
+    ]})]) rejected(() => validateResponse(raw, 'sources'), '');
+
+const dir = `${GLib.get_home_dir()}/.extstream-companion-test-${GLib.get_monotonic_time()}`;
+Gio.File.new_for_path(dir).make_directory(null);
+const executable = `${dir}/extstream-fixture`;
+const argvLog = `${dir}/argv`;
+const pendingValid = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: []});
+const script = `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvLog}'\nif [ "$1" = pending ] && [ "$2" = --json ]; then printf '%s' '${pendingValid}'; else printf '%s' '${valid}'; fi\n`;
+GLib.file_set_contents(executable, script);
+Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+try {
+    rejected(() => validateExecutable('/'), 'not a regular executable');
+    rejected(() => validateExecutable(`${dir}/absent`), 'missing or inaccessible');
+    validateExecutable(executable);
+    const result = await readView(executable, 'sources');
+    assert(result.length === 1, 'subprocess result missing source');
+    const [ok, args] = GLib.file_get_contents(argvLog);
+    assert(ok && new TextDecoder().decode(args) === 'sources\n--json\n', 'argv was not fixed');
+    await readView(executable, 'pending');
+    const [pendingOk, pendingArgs] = GLib.file_get_contents(argvLog);
+    assert(pendingOk && new TextDecoder().decode(pendingArgs) === 'pending\n--json\n', 'pending argv was not fixed');
+    GLib.file_set_contents(executable, '#!/bin/sh\nprintf hostile-error >&2\nexit 7\n');
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('nonzero child was accepted'); }
+    catch (error) { assert(String(error).includes('hostile-error'), 'stderr was not reported as plain text'); }
+    GLib.file_set_contents(executable, `#!/bin/sh\nprintf '%s' '${'x'.repeat(257 * 1024)}'\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('oversized stdout was accepted'); }
+    catch (error) { assert(String(error).includes('256 KiB'), 'stdout limit did not fail closed'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys\nsys.stderr.write('x' * (257 * 1024))\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('oversized stderr was accepted'); }
+    catch (error) { assert(String(error).includes('256 KiB'), 'stderr limit did not fail closed'); }
+    GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport time\ntime.sleep(30)\n');
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    const cancellation = new Gio.Cancellable();
+    const pending = readView(executable, 'sources', cancellation);
+    try { await readView(executable, 'pending'); throw new Error('overlapping invocation was accepted'); }
+    catch (error) { assert(String(error).includes('already in progress'), 'overlap rejection failed'); }
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { cancellation.cancel(); return GLib.SOURCE_REMOVE; });
+    try { await pending; throw new Error('cancelled process was accepted'); }
+    catch (error) { assert(String(error).includes('cancelled'), 'cancellation failed'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os\nos.write(1, b'\\xff')\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('invalid UTF-8 was accepted'); }
+    catch (error) { assert(String(error).includes('encoded data') || String(error).includes('UTF-8'), 'invalid UTF-8 did not fail closed'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os,time\nos.close(1); os.close(2); time.sleep(60)\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await readView(executable, 'sources'); throw new Error('hanging child was accepted'); }
+    catch (error) { assert(String(error).includes('timed out'), 'deadline did not include child wait'); }
+    GLib.file_set_contents(executable, `#!/bin/sh\nprintf '%s' '${valid}'\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    assert((await readView(executable, 'sources')).length === 1, 'fresh retry after timeout failed');
+    const symlink = `${dir}/link`;
+    Gio.File.new_for_path(symlink).make_symbolic_link(executable, null);
+    rejected(() => validateExecutable(symlink), 'unsafe ownership');
+    rejected(() => validateExecutable(dir), 'not a regular executable');
+    const noexec = `${dir}/not-executable`;
+    GLib.file_set_contents(noexec, '#!/bin/sh\nexit 0\n');
+    Gio.File.new_for_path(noexec).set_attribute_uint32('unix::mode', 0o100600, Gio.FileQueryInfoFlags.NONE, null);
+    rejected(() => validateExecutable(noexec), 'not a regular executable');
+    const writable = `${dir}/writable-executable`;
+    GLib.file_set_contents(writable, '#!/bin/sh\nexit 0\n');
+    Gio.File.new_for_path(writable).set_attribute_uint32('unix::mode', 0o100777, Gio.FileQueryInfoFlags.NONE, null);
+    rejected(() => validateExecutable(writable), 'unsafe ownership or permissions');
+} finally {
+    for (const name of ['link', 'argv', 'extstream-fixture', 'not-executable', 'writable-executable']) GLib.unlink(`${dir}/${name}`);
+    GLib.rmdir(dir);
+}
+print('companion client fixture passed');

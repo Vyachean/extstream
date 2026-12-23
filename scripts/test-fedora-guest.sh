@@ -54,5 +54,12 @@ mkdir -p "$network_logs"
 } > "$network_logs/network-guest.txt" 2>&1
 install -m 0755 "$seed/extstream" "$RUNNER_TEMP/extstream"
 install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
+install -d -m 0755 "$RUNNER_TEMP/companion"
+install -m 0644 "$seed/companion/render-dev-fixture.sh" \
+    "$seed/companion/metadata.json" "$seed/companion/extension.js" \
+    "$seed/companion/prefs.js" "$seed/companion/client.js" \
+    "$seed/companion/test-client.js" "$RUNNER_TEMP/companion/"
+install -m 0644 "$seed/Cargo.toml" "$RUNNER_TEMP/Cargo.toml"
+gjs -m "$RUNNER_TEMP/companion/test-client.js"
 test -s "$seed/github-token"
 bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token"

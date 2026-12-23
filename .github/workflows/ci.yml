@@ -50,6 +50,18 @@ jobs:
       - run: cargo +stable test --locked
         if: success() || failure()
       - run: cargo +stable build --locked
+      - name: Validate companion client and rendered package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gjs nodejs
+          bash companion/test-client.sh
+          package="$RUNNER_TEMP/extstream-companion-fixture"
+          bash companion/render-dev-fixture.sh "$PWD/target/debug/extstream" "$package"
+          for file in extension.js prefs.js client.js config.js; do
+            cp "$package/$file" "$RUNNER_TEMP/check.mjs"
+            node --check "$RUNNER_TEMP/check.mjs"
+          done
+          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["uuid"])' "$package/metadata.json")" = extstream@vyachean.github.io
       # Reuse the already tested CLI and prepare harness. They are debug
       # artifacts from this run only, never release candidates.
       - name: Package host-test binaries

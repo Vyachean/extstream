@@ -41,6 +41,174 @@ fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
 native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
 fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
 if [[ "$phase" == before ]]; then
+    # Render the extension inside the real test user's XDG tree before Shell
+    # starts. The companion source stays in an absolute readable location;
+    # the PAM unit does not inherit RUNNER_TEMP.
+    companion_uuid=extstream@vyachean.github.io
+    companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
+    seed_dir=/var/tmp/extstream-ci
+    test -r "$seed_dir/Cargo.toml" && test -r "$seed_dir/companion/render-dev-fixture.sh"
+    test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
+    mkdir -p "$companion_dir"
+    rm -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+    bash "$seed_dir/companion/render-dev-fixture.sh" "$HOME/extstream" "$companion_dir"
+    fixture_uuid=extstream-companion-fixture@example.org
+    fixture_dir="$XDG_DATA_HOME/gnome-shell/extensions/$fixture_uuid"
+    test_binary="$HOME/extstream-companion-fixture"
+    test_state="$HOME/extstream-companion-fixture-state"
+    cat > "$test_binary" <<'SH'
+#!/usr/bin/env bash
+set -eu
+test "$#" = 2 && test "$1" = sources && test "$2" = --json
+case "$(cat "$HOME/extstream-companion-fixture-state")" in
+  populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
+  failed) printf 'fixture command failed\n' >&2; exit 7 ;;
+  changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
+  *) exit 9 ;;
+esac
+SH
+    chmod 0755 "$test_binary"
+    test "$(realpath -e "$test_binary")" = "$test_binary"
+    bash "$seed_dir/companion/render-dev-fixture.sh" "$test_binary" "$fixture_dir"
+    python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
+PYMETA
+    mv "$fixture_dir/prefs.js" "$fixture_dir/prefs-production.js"
+    cat > "$HOME/extstream-companion-fixture-populated.json" <<'JSON'
+{"format":"extstream-companion-sources","version":1,"sources":[
+{"uuid":"registered@example.org","url":"https://github.com/test/registered","mode":"notify","installed_version":null,"available_version":null,"state":"registered"},
+{"uuid":"installed@example.org","url":"https://github.com/test/installed","mode":"auto","installed_version":"1.0","available_version":null,"state":"installed"},
+{"uuid":"pending@example.org","url":"https://github.com/test/pending","mode":"notify","installed_version":"2.0","available_version":"<b>&opaque</b>","state":"pending"},
+{"uuid":"conflict@example.org","url":"https://github.com/test/conflict","mode":"auto","installed_version":null,"available_version":null,"state":"conflict"},
+{"uuid":"unknown@example.org","url":"https://github.com/test/unknown","mode":"notify","installed_version":"3.0","available_version":null,"state":"unknown"}]}
+JSON
+    cat > "$HOME/extstream-companion-fixture-changed.json" <<'JSON'
+{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"replacement@example.org","url":"https://github.com/test/replacement","mode":"auto","installed_version":"4.0","available_version":"4.1","state":"installed"}]}
+JSON
+    printf 'populated\n' > "$test_state"
+    python3 - "$fixture_dir/config.js" "$test_binary" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
+PY
+    rm -f "$XDG_CONFIG_HOME/extstream-companion-populated"{,.failed}
+    cat > "$fixture_dir/prefs.js" <<'JS'
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import ProductionPreferences from './prefs-production.js';
+
+const config = GLib.get_user_config_dir();
+const marker = GLib.build_filenamev([config, 'extstream-companion-populated']);
+const home = GLib.get_home_dir();
+const state = GLib.build_filenamev([home, 'extstream-companion-fixture-state']);
+function writeState(value) { GLib.file_set_contents(state, value + '\n'); }
+function contains(row, text) { return row.get_subtitle().includes(text); }
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        const production = new ProductionPreferences(this.metadata);
+        production.fillPreferencesWindow(window);
+        const started = GLib.get_monotonic_time();
+        let phase = 0;
+        const fail = error => {
+            GLib.file_set_contents(marker + '.failed', String(error) + '\n');
+            window.close();
+            return GLib.SOURCE_REMOVE;
+        };
+        const poll = () => {
+            try {
+                if ((!window.get_visible() || !window.get_mapped()) &&
+                    GLib.get_monotonic_time() - started <= 25_000_000) return GLib.SOURCE_CONTINUE;
+                if (phase === 0 && production._rows.length === 5 &&
+                    production._status.get_label() === '5 tracked extensions') {
+                    const rows = production._rows;
+                    const titles = rows.map(row => row.get_title());
+                    if (titles.join('|') !== 'registered@example.org|installed@example.org|pending@example.org|conflict@example.org|unknown@example.org')
+                        throw new Error('populated UUIDs/order mismatch: ' + titles.join('|'));
+                    if (!contains(rows[0], 'Mode: notify') || !contains(rows[0], 'Installed version: Unknown') ||
+                        !contains(rows[0], 'Available version: Unknown') || !contains(rows[0], 'URL: https://github.com/test/registered') || !contains(rows[0], 'State: registered') ||
+                        !contains(rows[1], 'URL: https://github.com/test/installed') || !contains(rows[1], 'Mode: auto') || !contains(rows[1], 'Installed version: 1.0') || !contains(rows[1], 'Available version: Unknown') || !contains(rows[1], 'State: installed') ||
+                        !contains(rows[2], 'Installed version: 2.0') || !contains(rows[2], 'Available version: &lt;b&gt;&amp;opaque&lt;/b&gt;') || !contains(rows[2], 'URL: https://github.com/test/pending') || !contains(rows[2], 'Mode: notify') || !contains(rows[2], 'State: pending') ||
+                        !contains(rows[3], 'URL: https://github.com/test/conflict') || !contains(rows[3], 'Mode: auto') || !contains(rows[3], 'Installed version: Unknown') || !contains(rows[3], 'Available version: Unknown') || !contains(rows[3], 'State: conflict') || !contains(rows[4], 'URL: https://github.com/test/unknown') || !contains(rows[4], 'Mode: notify') || !contains(rows[4], 'Installed version: 3.0') || !contains(rows[4], 'Available version: Unknown') || !contains(rows[4], 'State: unknown'))
+                        throw new Error('row details mismatch');
+                    if (!rows[2].get_subtitle().includes('&lt;b&gt;&amp;opaque&lt;/b&gt;') ||
+                        !rows[2].get_tooltip_text().includes('<b>&opaque</b>'))
+                        throw new Error('opaque tag escaped tooltip or interpreted as markup');
+                    GLib.file_set_contents(marker, 'populated-rows\n');
+                    writeState('failed');
+                    phase = 1;
+                    production._retry.emit('clicked');
+                } else if (phase === 1 && !production._busy && production._retry.get_sensitive() &&
+                    production._status.get_label().includes('command failed')) {
+                    if (production._rows.length !== 5 || production._rows[0].get_title() !== 'registered@example.org')
+                        throw new Error('failed refresh did not retain previous snapshot');
+                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\n');
+                    writeState('changed');
+                    phase = 2;
+                    production._retry.emit('clicked');
+                } else if (phase === 2 && production._rows.length === 1 &&
+                    production._rows[0].get_title() === 'replacement@example.org' &&
+                    production._status.get_label() === '1 tracked extension' && production._retry.get_sensitive()) {
+                    window.close();
+                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\n');
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (GLib.get_monotonic_time() - started > 25_000_000)
+                    return fail('preferences scenario timeout at phase ' + phase);
+            } catch (error) { return fail(error); }
+            return GLib.SOURCE_CONTINUE;
+        };
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+    }
+}
+JS
+    chmod 0644 "$fixture_dir/prefs.js" "$fixture_dir/config.js"
+    chmod 0755 "$test_binary"
+    # Keep the production class intact and let the test-only entry point
+    # observe its actual GTK window and empty-state label.
+    mv "$companion_dir/prefs.js" "$companion_dir/prefs-production.js"
+    cat > "$companion_dir/prefs.js" <<'JS'
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import ProductionPreferences from './prefs-production.js';
+
+const config = GLib.get_user_config_dir();
+const marker = GLib.build_filenamev([config, 'extstream-companion-prefs-visible']);
+const countPath = GLib.build_filenamev([config, 'extstream-companion-prefs-launch-count']);
+
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        let count = 0;
+        try { count = Number(new TextDecoder().decode(GLib.file_get_contents(countPath)[1])); } catch (_) {}
+        count++;
+        GLib.file_set_contents(countPath, String(count));
+        const production = new ProductionPreferences(this.metadata);
+        production.fillPreferencesWindow(window);
+        const started = GLib.get_monotonic_time();
+        const poll = () => {
+            if (window.get_visible() && window.get_mapped() &&
+                production._status?.get_label() === 'No tracked extensions.') {
+                GLib.file_set_contents(marker + '-' + count, 'visible-empty-state-' + count + '\n');
+                window.close();
+                return GLib.SOURCE_REMOVE;
+            }
+            if (GLib.get_monotonic_time() - started > 20_000_000) {
+                GLib.file_set_contents(marker + '.failed', 'preferences window/status timeout\\n');
+                window.close();
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        };
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+    }
+}
+JS
+    chown -R extstream-ci:extstream-ci "$companion_dir"
+    chmod 0755 "$companion_dir"
+    chmod 0644 "$companion_dir"/*.js "$companion_dir"/metadata.json
+    chmod 0755 "$companion_dir"/config.js
     mkdir -p "$fixture"
     printf '{"uuid":"%s","name":"CI sentinel","description":"Local fixture","shell-version":["51"],"version":1}\n' "$sentinel" > "$fixture/metadata.json"
     probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$adapter_probe"
@@ -594,6 +762,124 @@ for command in install update rollback; do
 done
 if [[ "$phase" == before ]]; then
     test ! -e "$XDG_STATE_HOME/extstream"
+    # Launch the real stage-2 preferences package in this GNOME 51 session.
+    # It was staged before Shell startup so the current process can recognize it.
+    companion_uuid=extstream@vyachean.github.io
+    companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
+    test ! -e "$XDG_STATE_HOME/extstream/state.json"
+    test -r "$companion_dir/metadata.json" && test -r "$companion_dir/config.js"
+    python3 - "$companion_dir/metadata.json" "$seed_dir/Cargo.toml" <<'PY'
+import json, re, sys
+metadata = json.load(open(sys.argv[1]))
+manifest = open(sys.argv[2]).read()
+match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', manifest, re.M)
+assert match
+major, minor, patch = map(int, match.groups())
+assert metadata["uuid"] == "extstream@vyachean.github.io"
+assert metadata["version-name"] == match.group(0).split('"')[1]
+assert metadata["version"] == major * 1_000_000 + minor * 1_000 + patch
+PY
+    test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
+    "$HOME/extstream" sources --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d == {"format":"extstream-companion-sources","version":1,"sources":[]}'
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["version"]["data"] == int(sys.argv[1]) and d["state"]["data"] in (1,2,3,4,5,6)' "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$companion_dir/metadata.json")" 2>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    test "$ready" = true
+    printf '%s\n' recognized > "$HOME/companion-recognized"
+    fixture_ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$fixture_uuid" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream-companion-fixture@example.org" and d["state"]["data"] in (1,2,3,4,5,6)' 2>/dev/null; then fixture_ready=true; break; fi
+        sleep 1
+    done
+    test "$fixture_ready" = true
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-companion.txt"
+    gnome-extensions prefs "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1"; then
+            ready=true
+            break
+        fi
+        test ! -e "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    grep -Fx visible-empty-state-1 "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion.txt" -
+    gsettings get org.gnome.shell disable-user-extensions | cmp "$HOME/disabled-before-tty.txt" -
+    test ! -e "$XDG_STATE_HOME/extstream/state.json"
+
+    # Exercise the real companion lifecycle through GNOME's CLI and D-Bus
+    # state. Preserve and compare both Shell settings arrays around it.
+    gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-companion-lifecycle.txt"
+    gsettings get org.gnome.shell disabled-extensions > "$HOME/disabled-before-companion-lifecycle.txt"
+    gnome-extensions enable "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["state"]["data"] == 1'; then
+            ready=true; break
+        fi
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    gnome-extensions disable "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["state"]["data"] in (2,6)'; then
+            ready=true; break
+        fi
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    gsettings set org.gnome.shell enabled-extensions "$(cat "$HOME/enabled-before-companion-lifecycle.txt")"
+    gsettings set org.gnome.shell disabled-extensions "$(cat "$HOME/disabled-before-companion-lifecycle.txt")"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion-lifecycle.txt" -
+    gsettings get org.gnome.shell disabled-extensions | cmp "$HOME/disabled-before-companion-lifecycle.txt" -
+    if grep -Ei '(error|exception|failed).{0,160}extstream@vyachean\.github\.io|extstream@vyachean\.github\.io.{0,160}(error|exception|failed)' "$HOME/registered-shell.log"; then
+        echo 'Shell logged an error attributable to the companion' >&2
+        exit 1
+    fi
+    test ! -e "$XDG_STATE_HOME/extstream" && test ! -e "$XDG_STATE_HOME/extstream/state.json"
+    gnome-extensions prefs "$companion_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"; then ready=true; break; fi
+        test ! -e "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    grep -Fx visible-empty-state-2 "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"
+
+    gnome-extensions prefs "$fixture_uuid"
+    ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-populated" && grep -Fxq retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-populated"; then ready=true; break; fi
+        if test -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"; then cat "$XDG_CONFIG_HOME/extstream-companion-populated.failed" >&2; exit 1; fi
+        kill -0 "$shell_pid"
+        sleep 1
+    done
+    test "$ready" = true
+    grep -Fx retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-populated"
+    sleep 1
+    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\n' |
+        cmp - "$XDG_CONFIG_HOME/extstream-companion-populated"
+    test ! -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"
+    ! pgrep -u "$(id -u)" -f "bash $test_binary"
+    gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion.txt" -
+
     # A disabled extension in a running Shell is still not safe to replace.
     gnome-extensions disable "$sentinel"
     ready=false
