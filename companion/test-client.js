@@ -1,6 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {applyInstall, previewInstall, readView, validateExecutable, validatePreview, validateResponse} from './client.js';
+import {applyInstall, previewInstall, readView, validateExecutable, validatePreview, validateResponse, _setDeadlineForTests} from './client.js';
 import {eligibleNotifications} from './poll.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
@@ -99,6 +99,11 @@ try {
     const previewJson = JSON.stringify(previewValue);
     const preview = validatePreview(previewJson, previewValue.repository_url);
     assert(Object.isFrozen(preview) && Object.isFrozen(preview.available_modes), 'preview was not deeply immutable');
+    try { await applyInstall(executable, Object.freeze({...preview}), 'notify'); throw new Error('copied frozen preview was accepted'); }
+    catch (error) { assert(String(error).includes('immutable validated preview'), 'copied preview did not fail token check'); }
+    const preCancelled = new Gio.Cancellable(); preCancelled.cancel();
+    try { await applyInstall(executable, preview, 'notify', preCancelled); throw new Error('pre-cancelled apply was accepted'); }
+    catch (error) { assert(String(error).includes('cancelled'), 'pre-cancelled apply error was unclear'); }
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport json,sys\nwith open('${argvLog}', 'w') as f: json.dump(sys.argv[1:], f)\nsys.stdout.write(${JSON.stringify(previewJson)})\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     const previewFromChild = await previewInstall(executable, previewValue.repository_url);
@@ -141,10 +146,37 @@ try {
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await applyInstall(executable, preview, 'notify'); throw new Error('mismatched apply result was accepted'); }
     catch (error) { assert(String(error).includes('uncertain'), 'mismatched result lacked recovery guidance'); }
-    GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport os,sys,time\nsys.stdin.read(); os.close(1); os.close(2); time.sleep(60)\n');
+    _setDeadlineForTests(150);
+    const completionMarker = `${dir}/completed`;
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys,time\nsys.stdin.read(); time.sleep(0.8); open('${completionMarker}','w').write('done'); sys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await applyInstall(executable, preview, 'notify'); throw new Error('timed out apply was accepted'); }
     catch (error) { assert(String(error).includes('outcome is uncertain'), 'apply timeout did not report uncertain outcome'); }
+    assert(!GLib.file_test(completionMarker, GLib.FileTest.EXISTS), 'timed out apply child was killed or completed before deadline assertion');
+    try { await readView(executable, 'pending'); throw new Error('operation slot was released while timed out mutation was alive'); }
+    catch (error) { assert(String(error).includes('already in progress'), 'busy slot was not retained after apply timeout'); }
+    await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 900, () => { resolve(); return GLib.SOURCE_REMOVE; }));
+    assert(GLib.file_test(completionMarker, GLib.FileTest.EXISTS), 'timed out mutation did not finish naturally');
+    GLib.unlink(completionMarker);
+    _setDeadlineForTests(1_000);
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys,time\nsys.stdin.read(); sys.stdout.write('x' * (257 * 1024)); sys.stdout.flush(); time.sleep(0.4); open('${completionMarker}','w').write('done')\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    const overflowApply = applyInstall(executable, preview, 'notify');
+    try { await readView(executable, 'pending'); throw new Error('overflowing apply released the operation slot early'); }
+    catch (error) { assert(String(error).includes('already in progress'), 'overflowing apply did not retain busy slot'); }
+    try { await overflowApply; throw new Error('oversized mutation output was accepted'); }
+    catch (error) { assert(String(error).includes('256 KiB'), 'oversized mutation output did not fail closed'); }
+    assert(GLib.file_test(completionMarker, GLib.FileTest.EXISTS), 'oversized mutation was terminated instead of drained');
+    GLib.unlink(completionMarker);
+    GLib.file_set_contents(executable, "#!/usr/bin/python3\nimport os,sys,time\nsys.stdin.read(); os.write(1,b'\\xff'); time.sleep(0.4); open('" + completionMarker + "','w').write('done')\n");
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    const invalidApply = applyInstall(executable, preview, 'notify');
+    try { await readView(executable, 'pending'); throw new Error('invalid-result apply released the operation slot early'); }
+    catch (error) { assert(String(error).includes('already in progress'), 'invalid-result apply did not retain busy slot'); }
+    try { await invalidApply; throw new Error('invalid UTF-8 mutation output was accepted'); }
+    catch (error) { assert(String(error).includes('encoded data') || String(error).includes('UTF-8'), 'invalid mutation output did not fail closed'); }
+    assert(GLib.file_test(completionMarker, GLib.FileTest.EXISTS), 'invalid-result mutation was terminated');
+    GLib.unlink(completionMarker);
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     assert((await applyInstall(executable, preview, 'notify')).mode === 'notify', 'operation slot remained busy after timed out child settled');
@@ -160,15 +192,24 @@ try {
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('oversized stderr was accepted'); }
     catch (error) { assert(String(error).includes('256 KiB'), 'stderr limit did not fail closed'); }
-    GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport time\ntime.sleep(30)\n');
+    const spawnMarker = `${dir}/pre-cancelled-spawn`;
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nopen('${spawnMarker}','w').write('spawned')\nprint(${JSON.stringify(valid)})\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    const alreadyCancelled = new Gio.Cancellable(); alreadyCancelled.cancel();
+    try { await readView(executable, 'sources', alreadyCancelled); throw new Error('pre-cancelled read was accepted'); }
+    catch (error) { assert(String(error).includes('cancelled'), 'pre-cancelled read did not report cancellation'); }
+    assert(!GLib.file_test(spawnMarker, GLib.FileTest.EXISTS), 'pre-cancelled read spawned the executable');
     const cancellation = new Gio.Cancellable();
+    GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport subprocess,time\nsubprocess.Popen(["/bin/sleep","2"])\ntime.sleep(30)\n');
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     const pending = readView(executable, 'sources', cancellation);
     try { await readView(executable, 'pending'); throw new Error('overlapping invocation was accepted'); }
     catch (error) { assert(String(error).includes('already in progress'), 'overlap rejection failed'); }
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { cancellation.cancel(); return GLib.SOURCE_REMOVE; });
+    const cancelStart = GLib.get_monotonic_time();
     try { await pending; throw new Error('cancelled process was accepted'); }
     catch (error) { assert(String(error).includes('cancelled'), 'cancellation failed'); }
+    assert(GLib.get_monotonic_time() - cancelStart < 1_000_000, 'cancelled read waited for descendant-held output pipes');
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os\nos.write(1, b'\\xff')\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('invalid UTF-8 was accepted'); }
@@ -180,6 +221,7 @@ try {
     GLib.file_set_contents(executable, `#!/bin/sh\nprintf '%s' '${valid}'\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     assert((await readView(executable, 'sources')).length === 1, 'fresh retry after timeout failed');
+    _setDeadlineForTests(30_000);
     const symlink = `${dir}/link`;
     Gio.File.new_for_path(symlink).make_symbolic_link(executable, null);
     rejected(() => validateExecutable(symlink), 'unsafe ownership');
@@ -193,7 +235,7 @@ try {
     Gio.File.new_for_path(writable).set_attribute_uint32('unix::mode', 0o100777, Gio.FileQueryInfoFlags.NONE, null);
     rejected(() => validateExecutable(writable), 'unsafe ownership or permissions');
 } finally {
-    for (const name of ['link', 'argv', 'extstream-fixture', 'not-executable', 'writable-executable']) GLib.unlink(`${dir}/${name}`);
+    for (const name of ['link', 'argv', 'pre-cancelled-spawn', 'completed', 'extstream-fixture', 'not-executable', 'writable-executable']) GLib.unlink(`${dir}/${name}`);
     GLib.rmdir(dir);
 }
 print('companion client fixture passed');

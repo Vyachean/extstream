@@ -8,6 +8,8 @@ const PREVIEW_FORMAT = 'extstream-companion-install-preview';
 const RESULT_FORMAT = 'extstream-companion-install-result';
 const PREVIEW_FIELDS = ['format', 'version', 'repository_url', 'repository_id', 'owner_id', 'uuid', 'display_name', 'release_tag', 'release_id', 'asset_name', 'asset_id', 'digest', 'gnome_major', 'registered_only', 'existing_mode', 'available_modes'];
 let active = false;
+const reviewedPreviews = new WeakSet();
+let deadlineMs = DEADLINE_MS;
 
 function validUuid(value) {
     if (typeof value !== 'string' || value.length > 255 || value.split('@').length !== 2) return false;
@@ -48,18 +50,19 @@ export function validateExecutable(path) {
     return path;
 }
 
-async function readBounded(stream) {
-    const chunks = []; let size = 0;
+async function readBounded(stream, cancellable = null) {
+    const chunks = []; let size = 0; let overflow = false;
     while (true) {
-        const bytes = await new Promise((resolve, rejectPromise) => stream.read_bytes_async(8192, GLib.PRIORITY_DEFAULT, null, (s, result) => {
+        const bytes = await new Promise((resolve, rejectPromise) => stream.read_bytes_async(8192, GLib.PRIORITY_DEFAULT, cancellable, (s, result) => {
             try { resolve(s.read_bytes_finish(result)); } catch (error) { rejectPromise(error); }
         }));
         const data = bytes.get_data();
         if (data.length === 0) break;
         size += data.length;
-        if (size > MAX_BYTES) reject('Extstream output exceeded the 256 KiB limit.');
-        chunks.push(new Uint8Array(data));
+        if (size > MAX_BYTES) overflow = true;
+        else if (!overflow) chunks.push(new Uint8Array(data));
     }
+    if (overflow) reject('Extstream output exceeded the 256 KiB limit.');
     const merged = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.length; }
     return new TextDecoder('utf-8', {fatal: true}).decode(merged);
@@ -118,7 +121,9 @@ export function validatePreview(raw, expectedUrl) {
         typeof data.registered_only !== 'boolean' || !(data.existing_mode === null || mode(data.existing_mode)) ||
         data.registered_only !== (data.existing_mode !== null) || !Array.isArray(data.available_modes) || data.available_modes.length !== 2 ||
         data.available_modes[0] !== 'notify' || data.available_modes[1] !== 'auto') reject('Extstream returned an invalid install preview.');
-    return freezeDeep(data);
+    const reviewed = freezeDeep(data);
+    reviewedPreviews.add(reviewed);
+    return reviewed;
 }
 export function validateInstallResult(raw, preview, requestedMode) {
     const data = parseJson(raw);
@@ -131,56 +136,60 @@ export function validateInstallResult(raw, preview, requestedMode) {
 }
 
 async function writeInput(stream, input) {
-    await new Promise((resolve, rejectPromise) => stream.write_all_async(input, GLib.PRIORITY_DEFAULT, null, (s, result) => {
-        try { s.write_all_finish(result); resolve(); } catch (error) { rejectPromise(error); }
-    }));
-    await new Promise((resolve, rejectPromise) => stream.close_async(GLib.PRIORITY_DEFAULT, null, (s, result) => {
-        try { s.close_finish(result); resolve(); } catch (error) { rejectPromise(error); }
-    }));
+    try {
+        await new Promise((resolve, rejectPromise) => stream.write_all_async(input, GLib.PRIORITY_DEFAULT, null, (s, result) => {
+            try { s.write_all_finish(result); resolve(); } catch (error) { rejectPromise(error); }
+        }));
+    } finally { try { stream.close(null); } catch (_) {} }
 }
 async function run(executablePath, argv, externalCancellable, input = null, mutation = false) {
     if (active) reject('An Extstream operation is already in progress.');
+    if (!mutation && externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
     active = true;
-    let child; let timeoutId = 0; let timedOut = false; let cancelled = false; let cancelHandler = 0;
-    let waitPromise; let stdoutPromise; let stderrPromise;
+    let child; let timeoutId = 0; let cancelled = false; let cancelHandler = 0;
+    const ioCancellable = mutation ? null : new Gio.Cancellable();
     try {
         const executable = validateExecutable(executablePath);
         const flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE | (input ? Gio.SubprocessFlags.STDIN_PIPE : Gio.SubprocessFlags.NONE);
         child = Gio.Subprocess.new([executable, ...argv], flags);
-        if (externalCancellable) cancelHandler = externalCancellable.connect(() => {
+        if (!mutation && externalCancellable) cancelHandler = externalCancellable.connect(() => {
             cancelled = true;
-            if (!mutation && child) child.force_exit();
+            child.force_exit(); ioCancellable.cancel();
         });
-        if (externalCancellable?.is_cancelled()) { cancelled = true; if (!mutation) child.force_exit(); }
-        waitPromise = new Promise((resolve, rejectPromise) => child.wait_async(null, (proc, result) => { try { proc.wait_finish(result); resolve(); } catch (error) { rejectPromise(error); } }));
-        stdoutPromise = readBounded(child.get_stdout_pipe()); stderrPromise = readBounded(child.get_stderr_pipe());
+        const stdoutPromise = readBounded(child.get_stdout_pipe(), ioCancellable);
+        const stderrPromise = readBounded(child.get_stderr_pipe(), ioCancellable);
+        const waitPromise = new Promise((resolve, rejectPromise) => child.wait_async(null, (proc, result) => { try { proc.wait_finish(result); resolve(); } catch (error) { rejectPromise(error); } }));
         const writes = input ? writeInput(child.get_stdin_pipe(), input) : Promise.resolve();
-        const timed = new Promise(resolve => { timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DEADLINE_MS, () => { timedOut = true; timeoutId = 0; if (child) child.force_exit(); resolve(); return GLib.SOURCE_REMOVE; }); });
-        const settled = Promise.all([writes, stdoutPromise, stderrPromise, waitPromise]);
-        const outcome = await Promise.race([settled.then(value => ({value})), timed.then(() => ({timeout: true}))]);
+        const operation = (async () => {
+            const results = await Promise.allSettled([writes, stdoutPromise, stderrPromise, waitPromise]);
+            for (const result of results) if (result.status === 'rejected') throw result.reason;
+            const [, stdout, stderr] = results.map(result => result.value);
+            if (!child.get_successful()) reject(cleanError(stderr) || 'Extstream command failed.');
+            return stdout;
+        })();
+        // The slot belongs to the process and all its pipes, even after the caller's deadline.
+        operation.then(() => { active = false; }, () => { active = false; });
+        const deadline = new Promise(resolve => { timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, deadlineMs, () => {
+            timeoutId = 0;
+            if (!mutation) { child.force_exit(); ioCancellable.cancel(); }
+            else if (input) { try { child.get_stdin_pipe().close(null); } catch (_) {} }
+            resolve(true); return GLib.SOURCE_REMOVE;
+        }); });
+        const outcome = await Promise.race([operation.then(value => ({value}), error => ({error})), deadline.then(() => ({timeout: true}))]);
         if (outcome.timeout) {
-            await Promise.allSettled([waitPromise]);
-            for (const stream of [child.get_stdout_pipe(), child.get_stderr_pipe(), input ? child.get_stdin_pipe() : null]) {
-                if (stream) { try { stream.close(null); } catch (_) {} }
-            }
-            await Promise.allSettled([writes, stdoutPromise, stderrPromise, waitPromise]);
             if (mutation) reject('Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list and extstream doctor.');
             reject('Extstream command timed out after 30 seconds.');
         }
-        const [, stdout, stderr] = outcome.value;
-        if (!child.get_successful()) reject(cleanError(stderr) || 'Extstream command failed.');
+        if (outcome.error) throw outcome.error;
         if (cancelled && !mutation) reject('Extstream command was cancelled.');
-        return stdout;
+        return outcome.value;
     } catch (error) {
-        if (child && !mutation) child.force_exit();
-        if (child && waitPromise) await Promise.allSettled([waitPromise, stdoutPromise, stderrPromise]);
-        if (timedOut && mutation) reject('Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list and extstream doctor.');
         if (cancelled && !mutation) reject('Extstream command was cancelled.');
         reject(cleanError(error.message ?? error));
     } finally {
         if (timeoutId) GLib.Source.remove(timeoutId);
         if (cancelHandler) externalCancellable.disconnect(cancelHandler);
-        active = false;
+        if (!mutation || !child) active = false;
     }
 }
 export async function readView(executablePath, kind, externalCancellable = null) {
@@ -193,11 +202,17 @@ export async function previewInstall(executablePath, canonicalUrl, externalCance
 }
 export async function applyInstall(executablePath, preview, requestedMode, externalCancellable = null) {
     if (!mode(requestedMode)) reject('Choose notify or auto explicitly before installing.');
-    if (!preview || !Object.isFrozen(preview) || !Object.isFrozen(preview.available_modes) || !PREVIEW_FIELDS.every(key => Object.hasOwn(preview, key))) reject('Install preview must be the immutable validated preview returned by previewInstall.');
+    if (externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
+    if (!preview || !reviewedPreviews.has(preview) || !Object.isFrozen(preview) || !Object.isFrozen(preview.available_modes) || !PREVIEW_FIELDS.every(key => Object.hasOwn(preview, key))) reject('Install preview must be the immutable validated preview returned by previewInstall.');
     const validated = validatePreview(JSON.stringify(preview), preview.repository_url);
     if (!validated.available_modes.includes(requestedMode)) reject('Requested install mode is not available in the preview.');
     const input = new TextEncoder().encode(`${JSON.stringify(validated)}\n`);
     if (input.length > MAX_BYTES) reject('Install preview exceeds the 256 KiB limit.');
     const stdout = await run(executablePath, ['install', validated.repository_url, '--apply-json', requestedMode], externalCancellable, input, true);
     return validateInstallResult(stdout, validated, requestedMode);
+}
+
+export function _setDeadlineForTests(value) {
+    if (!Number.isInteger(value) || value < 1) reject('Invalid test deadline.');
+    deadlineMs = value;
 }
