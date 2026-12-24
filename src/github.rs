@@ -1556,8 +1556,27 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(unix)]
+    fn github_cli_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(unix)]
+    fn publish_executable(path: &std::path::Path, content: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("umask 077\nprintf '%s' \"$1\" > \"$2\"\nchmod 700 \"$2\"")
+            .arg("extstream-fixture-publisher")
+            .arg(content)
+            .arg(path)
+            .status()
+            .expect("start fixture publisher");
+        assert!(status.success(), "fixture publisher failed: {status}");
+    }
+
+    #[cfg(unix)]
     fn fake_gh(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "extstream-fake-gh-{}-{}",
@@ -1566,22 +1585,20 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("gh");
-        let temporary = dir.join("gh.tmp");
-        std::fs::write(&temporary, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::rename(temporary, &path).unwrap();
+        publish_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         (dir, path)
     }
 
     #[cfg(unix)]
     #[test]
     fn fake_gh_resolution_is_bounded_and_fails_closed() {
+        let _guard = github_cli_test_guard();
         let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
         let (auth, mode, reason) = resolve_authorization_with_reason(
             None,
             false,
             path.as_os_str(),
-            Duration::from_secs(5),
+            Duration::from_secs(1),
         );
         assert_eq!(
             reason,
@@ -1602,7 +1619,7 @@ mod tests {
             None,
             false,
             path.as_os_str(),
-            Duration::from_secs(8),
+            Duration::from_secs(5),
         );
         assert_eq!(
             reason,
@@ -1631,7 +1648,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn parallel_fake_gh_creation_and_spawn_reports_safe_failure_categories() {
+    fn parallel_fake_gh_creation_and_spawn_always_succeeds() {
+        let _guard = github_cli_test_guard();
         let workers = 12;
         let iterations = 20;
         let threads = (0..workers)
@@ -1645,28 +1663,13 @@ mod tests {
                             path.as_os_str(),
                             Duration::from_secs(5),
                         );
-                        match reason {
-                            AuthResolutionReason::GitHubCli => {
-                                assert_eq!(
-                                    mode,
-                                    AuthMode::GitHubCli,
-                                    "failure category: {reason:?}"
-                                );
-                                assert!(auth.is_some(), "failure category: {reason:?}");
-                            }
-                            AuthResolutionReason::Spawn(
-                                std::io::ErrorKind::ExecutableFileBusy,
-                                Some(26),
-                            ) => {
-                                assert_eq!(
-                                    mode,
-                                    AuthMode::Anonymous,
-                                    "failure category: {reason:?}"
-                                );
-                                assert!(auth.is_none(), "failure category: {reason:?}");
-                            }
-                            other => panic!("unexpected fake gh failure category: {other:?}"),
-                        }
+                        assert_eq!(reason, AuthResolutionReason::GitHubCli, "iteration failed");
+                        assert_eq!(mode, AuthMode::GitHubCli, "reason: {reason:?}");
+                        assert!(
+                            auth.as_ref()
+                                .is_some_and(|value| value == "Bearer gh_fixture_token"),
+                            "reason: {reason:?}"
+                        );
                         std::fs::remove_dir_all(dir).unwrap();
                     }
                 })
@@ -1679,7 +1682,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn writable_executable_descriptor_reports_etxtbsy_then_succeeds_after_close() {
+        let _guard = github_cli_test_guard();
+        let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let (auth, mode, reason) = resolve_authorization_with_reason(
+            None,
+            false,
+            path.as_os_str(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(mode, AuthMode::Anonymous, "reason: {reason:?}");
+        assert!(auth.is_none(), "reason: {reason:?}");
+        assert_eq!(
+            reason,
+            AuthResolutionReason::Spawn(std::io::ErrorKind::ExecutableFileBusy, Some(26))
+        );
+        drop(writable);
+        let (auth, mode, reason) = resolve_authorization_with_reason(
+            None,
+            false,
+            path.as_os_str(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            reason,
+            AuthResolutionReason::GitHubCli,
+            "reason: {reason:?}"
+        );
+        assert_eq!(mode, AuthMode::GitHubCli, "reason: {reason:?}");
+        assert!(auth.is_some_and(|value| value == "Bearer gh_fixture_token"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fake_gh_immediate_exit_token_is_always_drained() {
+        let _guard = github_cli_test_guard();
         let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
         for iteration in 0..200 {
             let (auth, mode, reason) = resolve_authorization_with_reason(
@@ -1700,6 +1739,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fake_gh_missing_executable_and_malformed_output_are_anonymous() {
+        let _guard = github_cli_test_guard();
         let missing =
             std::env::temp_dir().join(format!("extstream-missing-gh-{}", std::process::id()));
         let (auth, mode, reason) = resolve_authorization_with_reason(
@@ -1745,7 +1785,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn background_auth_lookup_is_noninteractive_and_falls_back_anonymously() {
-        use std::os::unix::fs::PermissionsExt;
+        let _guard = github_cli_test_guard();
         let missing =
             std::env::temp_dir().join(format!("extstream-no-gh-on-path-{}", std::process::id()));
         let (auth, mode) =
@@ -1762,15 +1802,13 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("gh");
         let calls = dir.join("calls");
-        std::fs::write(
+        publish_executable(
             &path,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*|$GH_PROMPT_DISABLED\" >> '{}'\n\nif read input; then exit 9; fi\nexit 1\n",
                 calls.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            ).as_str(),
+        );
         let (auth, mode) =
             resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
         assert!(auth.is_none());
