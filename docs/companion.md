@@ -99,6 +99,8 @@ Rust unit tests use local fixtures to assert exact JSON format/version, stable o
 
 CI runs companion lint and build/package checks and verifies that CLI and companion versions match and that the package is present in release archives and Homebrew's staged payload. Companion fixtures cover malformed schemas and CLI errors, unknown and mismatched sources, already-set native `hasUpdate`, repeated polls, and a later unseen UUID after many prior notifications. The `gnome_51` native fixture exercises the production companion with real GNOME notification state, disable/re-enable, and next-startup ingestion. This remains isolated Fedora VM evidence and does not establish physical host acceptance.
 
+The current add-source acceptance is composed coverage: the registered GNOME 51 fixture drives the actual GTK preferences controls against a strict fake CLI protocol, while separate checks exercise the actual native Rust CLI and backend acceptance paths. It does not yet prove an end-to-end flow from the packaged GTK preferences UI through the real CLI. Defer that isolated packaged GTK-to-real-CLI gap to final packaged acceptance #179; no owner manual test is required.
+
 Before release, automated real-GNOME 51 isolated-desktop UI and machine assertions must pass on the final candidate. The current stage 2 evidence is from the isolated VM, not a physical host; source-only tests do not establish GNOME rendering or Shell lifecycle behavior.
 
 ## Ordered implementation increments
