@@ -7,7 +7,7 @@ const URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/;
 const PREVIEW_FORMAT = 'extstream-companion-install-preview';
 const RESULT_FORMAT = 'extstream-companion-install-result';
 const PREVIEW_FIELDS = ['format', 'version', 'repository_url', 'repository_id', 'owner_id', 'uuid', 'display_name', 'release_tag', 'release_id', 'asset_name', 'asset_id', 'digest', 'gnome_major', 'registered_only', 'existing_mode', 'available_modes'];
-let active = false;
+let activeOwner = null;
 const reviewedPreviews = new WeakSet();
 let deadlineMs = DEADLINE_MS;
 
@@ -26,6 +26,7 @@ function validUrl(value) {
         repository !== '..' && !repository.toLowerCase().endsWith('.git') && /^[A-Za-z0-9_.-]+$/.test(repository);
 }
 function reject(message) { throw new Error(message); }
+function releaseOwner(owner) { if (activeOwner === owner) activeOwner = null; }
 function mode(value) { return value === 'notify' || value === 'auto'; }
 function validId(value) { return typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) > 0n && BigInt(value) <= 18446744073709551615n; }
 
@@ -143,53 +144,88 @@ async function writeInput(stream, input) {
     } finally { try { stream.close(null); } catch (_) {} }
 }
 async function run(executablePath, argv, externalCancellable, input = null, mutation = false) {
-    if (active) reject('An Extstream operation is already in progress.');
+    if (activeOwner !== null) reject('An Extstream operation is already in progress.');
     if (!mutation && externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
-    active = true;
-    let child; let timeoutId = 0; let cancelled = false; let cancelHandler = 0;
+    const owner = {};
+    activeOwner = owner;
+    let child; let timeoutId = 0; let cancelled = false; let timedOut = false; let cancelHandler = 0;
+    let operationStarted = false;
+    let operation;
+    let stdoutPipe; let stderrPipe; let stdinPipe;
+    const release = () => releaseOwner(owner);
     const ioCancellable = mutation ? null : new Gio.Cancellable();
     try {
         const executable = validateExecutable(executablePath);
         const flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE | (input ? Gio.SubprocessFlags.STDIN_PIPE : Gio.SubprocessFlags.NONE);
         child = Gio.Subprocess.new([executable, ...argv], flags);
+        stdoutPipe = child.get_stdout_pipe();
+        stderrPipe = child.get_stderr_pipe();
+        if (input) stdinPipe = child.get_stdin_pipe();
         if (!mutation && externalCancellable) cancelHandler = externalCancellable.connect(() => {
             cancelled = true;
             child.force_exit(); ioCancellable.cancel();
         });
-        const stdoutPromise = readBounded(child.get_stdout_pipe(), ioCancellable);
-        const stderrPromise = readBounded(child.get_stderr_pipe(), ioCancellable);
+        const stdoutPromise = readBounded(stdoutPipe, ioCancellable);
+        const stderrPromise = readBounded(stderrPipe, ioCancellable);
         const waitPromise = new Promise((resolve, rejectPromise) => child.wait_async(null, (proc, result) => { try { proc.wait_finish(result); resolve(); } catch (error) { rejectPromise(error); } }));
-        const writes = input ? writeInput(child.get_stdin_pipe(), input) : Promise.resolve();
-        const operation = (async () => {
+        const writes = input ? writeInput(stdinPipe, input) : Promise.resolve();
+        operation = (async () => {
             const results = await Promise.allSettled([writes, stdoutPromise, stderrPromise, waitPromise]);
+            const stderr = results[2].status === 'fulfilled' ? results[2].value : '';
+            if (results[3].status === 'fulfilled' && !child.get_successful()) {
+                const diagnosis = cleanError(stderr);
+                const error = new Error(diagnosis || 'Extstream command failed.');
+                error.definitiveCliDiagnosis = diagnosis.length > 0;
+                throw error;
+            }
             for (const result of results) if (result.status === 'rejected') throw result.reason;
-            const [, stdout, stderr] = results.map(result => result.value);
-            if (!child.get_successful()) reject(cleanError(stderr) || 'Extstream command failed.');
+            const stdout = results[1].value;
             return stdout;
         })();
+        operationStarted = true;
         // The slot belongs to the process and all its pipes, even after the caller's deadline.
-        operation.then(() => { active = false; }, () => { active = false; });
+        operation.then(release, release);
         const deadline = new Promise(resolve => { timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, deadlineMs, () => {
             timeoutId = 0;
+            timedOut = true;
             if (!mutation) { child.force_exit(); ioCancellable.cancel(); }
             else if (input) { try { child.get_stdin_pipe().close(null); } catch (_) {} }
             resolve(true); return GLib.SOURCE_REMOVE;
         }); });
         const outcome = await Promise.race([operation.then(value => ({value}), error => ({error})), deadline.then(() => ({timeout: true}))]);
         if (outcome.timeout) {
-            if (mutation) reject('Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list and extstream doctor.');
+            if (mutation) reject('Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.');
             reject('Extstream command timed out after 30 seconds.');
         }
         if (outcome.error) throw outcome.error;
         if (cancelled && !mutation) reject('Extstream command was cancelled.');
         return outcome.value;
     } catch (error) {
+        if (child && !operationStarted) {
+            if (mutation && stdinPipe) { try { stdinPipe.close(null); } catch (_) {} }
+            if (!mutation) { try { child.force_exit(); } catch (_) {} }
+            const cleanup = [
+                stdoutPipe ? readBounded(stdoutPipe, ioCancellable) : Promise.resolve(''),
+                stderrPipe ? readBounded(stderrPipe, ioCancellable) : Promise.resolve(''),
+                new Promise((resolve, rejectPromise) => child.wait_async(null, (proc, result) => { try { proc.wait_finish(result); resolve(); } catch (waitError) { rejectPromise(waitError); } })),
+            ];
+            operationStarted = true;
+            operation = Promise.allSettled(cleanup);
+            operation.then(release, release);
+        }
         if (cancelled && !mutation) reject('Extstream command was cancelled.');
-        reject(cleanError(error.message ?? error));
+        const cleaned = new Error(cleanError(error.message ?? error));
+        if (error.definitiveCliDiagnosis) cleaned.definitiveCliDiagnosis = true;
+        throw cleaned;
     } finally {
         if (timeoutId) GLib.Source.remove(timeoutId);
         if (cancelHandler) externalCancellable.disconnect(cancelHandler);
-        if (!mutation || !child) active = false;
+        if (!operationStarted) release();
+        else if (!mutation && (cancelled || timedOut)) {
+            // Reads are terminated on timeout/cancel. Give wait and both cancelled
+            // pipe reads a short chance to settle before returning to the caller.
+            await Promise.race([operation.catch(() => {}), new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { resolve(); return GLib.SOURCE_REMOVE; }))]);
+        }
     }
 }
 export async function readView(executablePath, kind, externalCancellable = null) {
@@ -208,11 +244,28 @@ export async function applyInstall(executablePath, preview, requestedMode, exter
     if (!validated.available_modes.includes(requestedMode)) reject('Requested install mode is not available in the preview.');
     const input = new TextEncoder().encode(`${JSON.stringify(validated)}\n`);
     if (input.length > MAX_BYTES) reject('Install preview exceeds the 256 KiB limit.');
-    const stdout = await run(executablePath, ['install', validated.repository_url, '--apply-json', requestedMode], externalCancellable, input, true);
-    return validateInstallResult(stdout, validated, requestedMode);
+    try {
+        const stdout = await run(executablePath, ['install', validated.repository_url, '--apply-json', requestedMode], externalCancellable, input, true);
+        return validateInstallResult(stdout, validated, requestedMode);
+    } catch (error) {
+        if (error.definitiveCliDiagnosis) throw error;
+        throw new Error(`${cleanError(error.message ?? error)} Installation outcome may be uncertain; do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.`);
+    }
 }
 
 export function _setDeadlineForTests(value) {
     if (!Number.isInteger(value) || value < 1) reject('Invalid test deadline.');
     deadlineMs = value;
+}
+
+export function _testStaleOwnerRelease() {
+    if (activeOwner !== null) reject('Cannot run owner regression while an operation is active.');
+    const oldOwner = {};
+    const currentOwner = {};
+    activeOwner = oldOwner;
+    activeOwner = currentOwner;
+    releaseOwner(oldOwner);
+    const preserved = activeOwner === currentOwner;
+    releaseOwner(currentOwner);
+    return preserved && activeOwner === null;
 }

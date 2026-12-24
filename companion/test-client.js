@@ -1,6 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {applyInstall, previewInstall, readView, validateExecutable, validatePreview, validateResponse, _setDeadlineForTests} from './client.js';
+import {applyInstall, previewInstall, readView, validateExecutable, validatePreview, validateResponse, _setDeadlineForTests, _testStaleOwnerRelease} from './client.js';
 import {eligibleNotifications} from './poll.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
@@ -8,6 +8,7 @@ function rejected(fn, fragment) {
     try { fn(); } catch (error) { assert(String(error).includes(fragment), `Unexpected error: ${error}`); return; }
     throw new Error(`Expected rejection containing ${fragment}`);
 }
+assert(_testStaleOwnerRelease(), 'stale operation owner cleared a newer owner');
 
 const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
     {uuid: 'sample@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: null, available_version: 'v2', state: 'pending'},
@@ -146,6 +147,14 @@ try {
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await applyInstall(executable, preview, 'notify'); throw new Error('mismatched apply result was accepted'); }
     catch (error) { assert(String(error).includes('uncertain'), 'mismatched result lacked recovery guidance'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys\nsys.stdin.read(); sys.stdout.write('{')\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await applyInstall(executable, preview, 'notify'); throw new Error('malformed apply result was accepted'); }
+    catch (error) { assert(String(error).includes('uncertain') && String(error).includes('recover --dry-run'), 'malformed apply result lacked inspection guidance'); }
+    GLib.file_set_contents(executable, '#!/bin/sh\ncat >/dev/null\nprintf "repository is already installed\\n" >&2\nexit 3\n');
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await applyInstall(executable, preview, 'notify'); throw new Error('CLI apply failure was accepted'); }
+    catch (error) { assert(String(error).includes('repository is already installed') && !String(error).includes('outcome may be uncertain'), 'CLI diagnosis was not preserved as plain stderr'); }
     _setDeadlineForTests(150);
     const completionMarker = `${dir}/completed`;
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys,time\nsys.stdin.read(); time.sleep(0.8); open('${completionMarker}','w').write('done'); sys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`);
