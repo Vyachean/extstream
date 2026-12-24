@@ -116,25 +116,31 @@ pub(super) fn install_source(
             major,
             graphical: false,
             register: false,
+            machine: false,
+            reviewed_registered_only: false,
+            reviewed_mode: None,
         },
         &mut checker,
     )
 }
 
-struct ApplyContext {
-    major: u32,
-    graphical: bool,
-    register: bool,
+pub(super) struct ApplyContext {
+    pub(super) major: u32,
+    pub(super) graphical: bool,
+    pub(super) register: bool,
+    pub(super) machine: bool,
+    pub(super) reviewed_registered_only: bool,
+    pub(super) reviewed_mode: Option<bool>,
 }
 
-enum FreshInstallModeError {
+pub(super) enum FreshInstallModeError {
     Verification(Box<dyn std::error::Error>),
     Mode(Box<dyn std::error::Error>),
 }
 
 /// Finalize a newly installed source after verified package placement. The
 /// installed identity is re-read before automatic permission can be granted.
-fn finalize_fresh_install_mode(
+pub(super) fn finalize_fresh_install_mode(
     registry: &Registry,
     source: &Source,
     layout: &gnome::InstallationLayout,
@@ -178,7 +184,7 @@ fn finalize_fresh_install_mode(
 
 /// Shared verified preparation and durable placement. The graphical path is
 /// deliberately restricted to an absent UUID, never a replacement.
-fn apply_verified(
+pub(super) fn apply_verified(
     registry: &Registry,
     pins: (&Source, &Source),
     package: (&github::VerifiedRelease, &[u8]),
@@ -190,6 +196,9 @@ fn apply_verified(
         major,
         graphical,
         register,
+        machine,
+        reviewed_registered_only,
+        reviewed_mode,
     } = context;
     let (source, target) = pins;
     let (verified, bytes) = package;
@@ -197,15 +206,27 @@ fn apply_verified(
     registry.check_mutation_layout(layout)?;
     let guard = registry.transaction()?;
     guard.check_layout(layout)?;
+    if machine {
+        let snapshot = registry.snapshot()?;
+        let current = snapshot.sources().iter().find(|entry| entry.uuid == *uuid);
+        let current_mode = current.map(|_| snapshot.automatic_updates(uuid));
+        if current.is_some() != reviewed_registered_only || current_mode != reviewed_mode {
+            return Err("Registered state or update mode changed; review the preview again".into());
+        }
+    }
     if register {
         if source != target
             || guard.pending()?.is_some()
+            || registry.pending_delivery(uuid)?.is_some()
             || registry.list()?.iter().any(|current| &current.uuid == uuid)
         {
             return Err("Source or transaction changed; review installation again".into());
         }
     } else {
         ensure_current(registry, &guard, source)?;
+        if registry.pending_delivery(uuid)?.is_some() {
+            return Err("Native delivery pending; resolve it before installation".into());
+        }
     }
     layout.check_workspace(uuid)?;
     require_empty_staging(&layout.staging(uuid))?;
@@ -265,12 +286,16 @@ fn apply_verified(
             match transaction::advance(&guard, false)? {
                 Recovery::CommitRegistry => {}
                 Recovery::Finish => {
-                    println!(
-                        "Installed: {} {}. Settings unchanged.",
-                        super::tracking::terminal_text(&verified.package.name),
-                        super::tracking::terminal_text(&source.release_tag)
-                    );
-                    println!("Log out and back in, then enable the extension in GNOME Extensions.");
+                    if !machine {
+                        println!(
+                            "Installed: {} {}. Settings unchanged.",
+                            super::tracking::terminal_text(&verified.package.name),
+                            super::tracking::terminal_text(&source.release_tag)
+                        );
+                        println!(
+                            "Log out and back in, then enable the extension in GNOME Extensions."
+                        );
+                    }
                     return Ok(());
                 }
                 _ => {
@@ -951,6 +976,9 @@ fn install_requested(
             major,
             graphical,
             register: current.is_none(),
+            machine: false,
+            reviewed_registered_only: false,
+            reviewed_mode: None,
         },
         &mut checker,
     )?;
