@@ -207,10 +207,18 @@ pub(super) fn apply_verified(
     let guard = registry.transaction()?;
     guard.check_layout(layout)?;
     if machine {
+        if guard.pending()?.is_some() {
+            return Err("Pending transaction appeared; inspect extstream recover --dry-run".into());
+        }
         let snapshot = registry.snapshot()?;
         let current = snapshot.sources().iter().find(|entry| entry.uuid == *uuid);
         let current_mode = current.map(|_| snapshot.automatic_updates(uuid));
-        if current.is_some() != reviewed_registered_only || current_mode != reviewed_mode {
+        let repository_matches =
+            reviewed_repository_matches(snapshot.sources(), source, reviewed_registered_only);
+        if !repository_matches
+            || current.is_some() != reviewed_registered_only
+            || current_mode != reviewed_mode
+        {
             return Err("Registered state or update mode changed; review the preview again".into());
         }
     }
@@ -308,6 +316,22 @@ pub(super) fn apply_verified(
         return Err("Installation incomplete; inspect recover --dry-run".into());
     }
     complete_transaction(&guard, &intent, layout, major)
+}
+
+fn reviewed_repository_matches(
+    sources: &[Source],
+    reviewed: &Source,
+    registered_only: bool,
+) -> bool {
+    let matching: Vec<_> = sources
+        .iter()
+        .filter(|entry| entry.repository.url == reviewed.repository.url)
+        .collect();
+    if registered_only {
+        matching.len() == 1 && matching[0] == reviewed
+    } else {
+        matching.is_empty()
+    }
 }
 
 pub(super) fn authorize_fresh(
@@ -1644,6 +1668,38 @@ fn complete_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reviewed_source(uuid: &str) -> Source {
+        serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "repository": {"repository_id": 41, "owner_id": 42, "url": "https://github.com/example/project"},
+            "asset_name": "sample.zip",
+            "release_tag": "v1",
+            "accepted_asset": {"release_id": 43, "asset_id": 44, "digest": format!("sha256:{}", "a".repeat(64))}
+        })).unwrap()
+    }
+
+    #[test]
+    fn machine_review_rejects_repository_registration_races() {
+        let reviewed = reviewed_source("one@example.org");
+        let same_repository_other_uuid = reviewed_source("two@example.org");
+        assert!(!reviewed_repository_matches(
+            std::slice::from_ref(&same_repository_other_uuid),
+            &reviewed,
+            false
+        ));
+        assert!(!reviewed_repository_matches(
+            &[reviewed.clone(), same_repository_other_uuid],
+            &reviewed,
+            true
+        ));
+        assert!(reviewed_repository_matches(
+            std::slice::from_ref(&reviewed),
+            &reviewed,
+            true
+        ));
+        assert!(reviewed_repository_matches(&[], &reviewed, false));
+    }
 
     #[test]
     fn install_notes_are_bounded_and_literal() {

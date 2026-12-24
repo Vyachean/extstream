@@ -36,6 +36,13 @@ struct InstallPreview {
     available_modes: [String; 2],
 }
 
+fn deserialize_required_nullable_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstallRequest {
@@ -53,6 +60,7 @@ struct InstallRequest {
     digest: String,
     gnome_major: u32,
     registered_only: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable_string")]
     existing_mode: Option<String>,
     available_modes: [String; 2],
 }
@@ -273,7 +281,7 @@ pub(super) fn apply_install(url: &OsStr, mode: &OsStr) -> Result<(), Box<dyn std
     if source != &prepared.source {
         return Err("Registered source changed; review the preview again".into());
     }
-    super::mutation::apply_verified(
+    if let Err(error) = super::mutation::apply_verified(
         &registry,
         (source, source),
         (&prepared.verified, &prepared.bytes),
@@ -291,7 +299,18 @@ pub(super) fn apply_install(url: &OsStr, mode: &OsStr) -> Result<(), Box<dyn std
                 .map(|value| value == "auto"),
         },
         &mut prepared.checker,
-    )?;
+    ) {
+        if register {
+            eprintln!(
+                "Apply did not complete; registration, transaction intent or files may remain. No success result was emitted."
+            );
+            eprintln!(
+                "Inspect `extstream list`, `extstream doctor {}` and `extstream recover --dry-run` before retrying; preserve unknown files.",
+                source.uuid
+            );
+        }
+        return Err(error);
+    }
     if let Err(error) = super::mutation::finalize_fresh_install_mode(
         &registry,
         source,
@@ -661,12 +680,16 @@ mod preview_tests {
                 1,
             ),
             format!("{} trailing", String::from_utf8(bytes.clone()).unwrap()),
+            String::from_utf8(bytes.clone())
+                .unwrap()
+                .replace(",\"existing_mode\":null", ""),
         ] {
             assert!(
                 serde_json::from_slice::<InstallRequest>(invalid.as_bytes())
                     .ok()
                     .and_then(|request| request.preview().ok())
-                    .is_none()
+                    .is_none(),
+                "unexpectedly accepted invalid request: {invalid}"
             );
         }
     }
