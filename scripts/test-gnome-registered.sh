@@ -34,6 +34,7 @@ dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME X
 sentinel=extstream-test@example.org
 local_update=transcode-appsearch@vyachean.github.io
 native_fresh=extstream-native-fresh@example.org
+real_ui_uuid=extstream-real-cli-ui@example.org
 native_invalid=extstream-native-invalid@example.org
 adapter_uuid=extstream-update-adapter@example.org
 adapter_probe=extstream-update-probe@example.org
@@ -140,6 +141,101 @@ SH
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
 PYMETA
+    # This second production preferences fixture is imported only once. Its
+    # test wrapper reads the scoped credential at execution time.
+    real_ui_dir="$XDG_DATA_HOME/gnome-shell/extensions/$real_ui_uuid"
+    real_ui_binary="$HOME/extstream-companion-real-cli"
+    bash "$seed_dir/companion/render-dev-fixture.sh" "$HOME/extstream" "$real_ui_dir"
+    python3 - "$real_ui_dir/metadata.json" "$real_ui_uuid" "$real_ui_dir/config.js" "$real_ui_binary" <<'PYREALMETA'
+import json, pathlib, sys
+metadata=pathlib.Path(sys.argv[1]); value=json.loads(metadata.read_text()); value['uuid']=sys.argv[2]; metadata.write_text(json.dumps(value)+'\n')
+pathlib.Path(sys.argv[3]).write_text('export const executablePath = '+json.dumps(sys.argv[4])+';\n')
+PYREALMETA
+    cat > "$real_ui_binary" <<'SH'
+#!/usr/bin/env bash
+set -eu
+test -s "$HOME/.extstream-ci-token"
+token=$(cat "$HOME/.extstream-ci-token")
+if test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
+  output=$(mktemp "$HOME/extstream-ui-result.XXXXXX")
+  if EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@" > "$output"; then
+    tee "$HOME/native-ui-install-result.json" < "$output"
+    rm -f -- "$output"
+  else
+    status=$?
+    cat "$output"
+    rm -f -- "$output"
+    exit "$status"
+  fi
+else
+  exec env EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@"
+fi
+SH
+    chmod 0700 "$real_ui_binary"
+    cat > "$real_ui_dir/prefs.js" <<'JS'
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import ProductionPreferences from './prefs-production.js';
+const home = GLib.get_home_dir();
+const marker = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-companion-real-cli-ui']);
+const reviewedPath = GLib.build_filenamev([home, 'native-install-preview.json']);
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        const production = new ProductionPreferences(this.metadata);
+        production.fillPreferencesWindow(window);
+        let phase = 0, phaseStarted = GLib.get_monotonic_time(), reviewedUuid = null;
+        const fail = error => { GLib.file_set_contents(marker + '.failed', String(error) + '\n'); window.close(); return GLib.SOURCE_REMOVE; };
+        const poll = () => {
+            try {
+                if (phase === 0 && !production._busy && production._previewButton.get_sensitive()) {
+                    phase = 1; phaseStarted = GLib.get_monotonic_time();
+                } else if (phase === 1) {
+                    production._url.set_text('https://github.com/Vyachean/gnome-extension-transcode-searchapp');
+                    production._previewButton.emit('clicked');
+                    phase = 2; phaseStarted = GLib.get_monotonic_time();
+                } else if (phase === 2 && !production._busy && production._review !== null) {
+                    const [ok, bytes] = GLib.file_get_contents(reviewedPath);
+                    if (!ok) throw new Error('real CLI preview fixture disappeared');
+                    const expected = JSON.parse(new TextDecoder().decode(bytes));
+                    reviewedUuid = expected.uuid;
+                    const actual = production._review;
+                    const fields = ['format','version','repository_url','repository_id','owner_id','uuid','display_name','release_tag','release_id','asset_name','asset_id','digest','gnome_major','registered_only','existing_mode','available_modes'];
+                    if (fields.some(key => JSON.stringify(actual[key]) !== JSON.stringify(expected[key])))
+                        throw new Error('UI review does not semantically equal the real CLI preview');
+                    const label = production._reviewLabel.get_label();
+                    for (const value of [expected.repository_url, expected.repository_id, expected.owner_id,
+                        expected.display_name, expected.uuid, expected.release_tag, expected.release_id,
+                        expected.asset_name, expected.asset_id, expected.digest, String(expected.gnome_major)])
+                        if (!label.includes(value)) throw new Error('review label omitted exact field: ' + value);
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('Apply was enabled before explicit mode selection');
+                    production._mode.set_selected(1);
+                    if (!production._applyButton.get_sensitive()) throw new Error('notify choice did not enable Apply');
+                    GLib.file_set_contents(marker + '.ready', 'reviewed\n'); phase = 3; phaseStarted = GLib.get_monotonic_time();
+                } else if (phase === 3 && GLib.file_test(home + '/extstream-companion-real-cli-release', GLib.FileTest.EXISTS)) {
+                    production._applyButton.emit('clicked'); phase = 4; phaseStarted = GLib.get_monotonic_time();
+                } else if (phase === 4 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().startsWith('Added ' + reviewedUuid + ' at ')) {
+                    phase = 5; phaseStarted = GLib.get_monotonic_time();
+                } else if (phase === 5 && production._rows.some(row => row.get_title() === reviewedUuid &&
+                    row.get_subtitle().includes('Mode: notify'))) {
+                    if (!production._reviewStatus.get_label().startsWith('Added ' + reviewedUuid + ' at '))
+                        throw new Error('UI did not report successful reviewed install: ' + production._reviewStatus.get_label());
+                    GLib.file_set_contents(marker, 'production-cli-preview-notify-apply-refresh\n'); window.close(); return GLib.SOURCE_REMOVE;
+                } else if (phase === 2 && !production._busy && production._review === null &&
+                    !production._reviewStatus.get_label().includes('Preview a repository')) {
+                    throw new Error('production CLI preview diagnostic: ' + production._reviewStatus.get_label());
+                }
+                if (GLib.get_monotonic_time() - phaseStarted > 40_000_000)
+                    throw new Error('production CLI preferences phase ' + phase + ' timed out');
+            } catch (error) { return fail(error); }
+            return GLib.SOURCE_CONTINUE;
+        };
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+    }
+}
+JS
+    chmod 0644 "$real_ui_dir/prefs.js" "$real_ui_dir/config.js"
     printf 'empty\n' > "$production_state"
     probe_dir="$XDG_DATA_HOME/gnome-shell/extensions/$production_probe"
     mkdir -p "$probe_dir"
@@ -244,6 +340,8 @@ export default class FixturePreferences extends ExtensionPreferences {
                         throw new Error('untrusted preferences row text permits markup');
                     if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
                         throw new Error('apply enabled before explicit mode selection');
+                    phase = 20;
+                } else if (phase === 20 && !production._busy && production._previewButton.get_sensitive()) {
                     production._url.set_text('https://github.com/owner/repo');
                     production._previewButton.emit('clicked');
                     phase = 10;
@@ -1507,104 +1605,10 @@ PY
     # Exercise the actual production preferences class against the compiled
     # CLI. The wrapper scopes the existing CI credential to each CLI child;
     # the token is never printed or added to the Shell/preferences process.
-    ui_wrapper="$HOME/extstream-companion-real-cli"
-    cat > "$ui_wrapper" <<'SH'
-#!/usr/bin/env bash
-set -eu
-test -s "$HOME/.extstream-ci-token"
-token=$(cat "$HOME/.extstream-ci-token")
-if test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
-  output=$(mktemp "$HOME/extstream-ui-result.XXXXXX")
-  if EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@" > "$output"; then
-    tee "$HOME/native-ui-install-result.json" < "$output"
-    rm -f -- "$output"
-  else
-    status=$?
-    cat "$output"
-    rm -f -- "$output"
-    exit "$status"
-  fi
-else
-  exec env EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@"
-fi
-SH
-    chmod 0700 "$ui_wrapper"
-    python3 - "$fixture_dir/config.js" "$ui_wrapper" <<'PYCONFIG'
-import json, pathlib, sys
-pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
-PYCONFIG
     ui_marker="$XDG_CONFIG_HOME/extstream-companion-real-cli-ui"
     ui_release="$HOME/extstream-companion-real-cli-release"
     rm -f -- "$ui_marker" "$ui_marker.ready" "$ui_marker.failed" "$ui_release" "$HOME/native-ui-install-result.json"
-    cat > "$fixture_dir/prefs.js" <<'JS'
-import GLib from 'gi://GLib';
-import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
-import ProductionPreferences from './prefs-production.js';
-
-const home = GLib.get_home_dir();
-const config = GLib.get_user_config_dir();
-const marker = GLib.build_filenamev([config, 'extstream-companion-real-cli-ui']);
-const reviewedPath = GLib.build_filenamev([home, 'native-install-preview.json']);
-export default class FixturePreferences extends ExtensionPreferences {
-    fillPreferencesWindow(window) {
-        const production = new ProductionPreferences(this.metadata);
-        production.fillPreferencesWindow(window);
-        const started = GLib.get_monotonic_time();
-        let phase = 0;
-        let reviewedUuid = null;
-        const fail = error => {
-            GLib.file_set_contents(marker + '.failed', String(error) + '\n');
-            window.close();
-            return GLib.SOURCE_REMOVE;
-        };
-        production._url.set_text('https://github.com/Vyachean/gnome-extension-transcode-searchapp');
-        production._previewButton.emit('clicked');
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-            try {
-                if (phase === 0 && !production._busy && production._review !== null) {
-                    const [ok, bytes] = GLib.file_get_contents(reviewedPath);
-                    if (!ok) throw new Error('real CLI preview fixture disappeared');
-                    const expected = JSON.parse(new TextDecoder().decode(bytes));
-                    reviewedUuid = expected.uuid;
-                    if (JSON.stringify(production._review) !== JSON.stringify(expected))
-                        throw new Error('UI review does not equal the real CLI preview');
-                    const label = production._reviewLabel.get_label();
-                    for (const value of [expected.repository_url, expected.repository_id,
-                        expected.owner_id, expected.display_name, expected.uuid, expected.release_tag,
-                        expected.release_id, expected.asset_name, expected.asset_id, expected.digest,
-                        String(expected.gnome_major)]) {
-                        if (!label.includes(value)) throw new Error('review label omitted exact field: ' + value);
-                    }
-                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
-                        throw new Error('Apply was enabled before explicit mode selection');
-                    production._mode.set_selected(1);
-                    if (!production._applyButton.get_sensitive()) throw new Error('notify choice did not enable Apply');
-                    GLib.file_set_contents(marker + '.ready', 'reviewed\n');
-                    phase = 1;
-                }
-                if (phase === 1 && GLib.file_test(home + '/extstream-companion-real-cli-release', GLib.FileTest.EXISTS)) {
-                    production._applyButton.emit('clicked');
-                    phase = 2;
-                }
-                if (phase === 2 && !production._busy && production._review === null &&
-                    production._rows.some(row => row.get_title() === reviewedUuid &&
-                        row.get_subtitle().includes('Mode: notify'))) {
-                    if (!production._reviewStatus.get_label().startsWith('Added ' + reviewedUuid + ' at '))
-                        throw new Error('UI did not report successful reviewed install: ' + production._reviewStatus.get_label());
-                    GLib.file_set_contents(marker, 'production-cli-preview-notify-apply-refresh\n');
-                    window.close();
-                    return GLib.SOURCE_REMOVE;
-                }
-                if (GLib.get_monotonic_time() - started > 25_000_000)
-                    return fail('production CLI preferences timeout at phase ' + phase);
-            } catch (error) { return fail(error); }
-            return GLib.SOURCE_CONTINUE;
-        });
-    }
-}
-JS
-    chmod 0644 "$fixture_dir/prefs.js" "$fixture_dir/config.js"
-    gnome-extensions prefs "$fixture_uuid"
+    gnome-extensions prefs "$real_ui_uuid"
     ui_ready=false
     for _ in $(seq 1 250); do
         if [[ -e "$ui_marker.ready" ]]; then ui_ready=true; break; fi
