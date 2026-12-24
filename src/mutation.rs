@@ -116,25 +116,31 @@ pub(super) fn install_source(
             major,
             graphical: false,
             register: false,
+            machine: false,
+            reviewed_registered_only: false,
+            reviewed_mode: None,
         },
         &mut checker,
     )
 }
 
-struct ApplyContext {
-    major: u32,
-    graphical: bool,
-    register: bool,
+pub(super) struct ApplyContext {
+    pub(super) major: u32,
+    pub(super) graphical: bool,
+    pub(super) register: bool,
+    pub(super) machine: bool,
+    pub(super) reviewed_registered_only: bool,
+    pub(super) reviewed_mode: Option<bool>,
 }
 
-enum FreshInstallModeError {
+pub(super) enum FreshInstallModeError {
     Verification(Box<dyn std::error::Error>),
     Mode(Box<dyn std::error::Error>),
 }
 
 /// Finalize a newly installed source after verified package placement. The
 /// installed identity is re-read before automatic permission can be granted.
-fn finalize_fresh_install_mode(
+pub(super) fn finalize_fresh_install_mode(
     registry: &Registry,
     source: &Source,
     layout: &gnome::InstallationLayout,
@@ -178,7 +184,7 @@ fn finalize_fresh_install_mode(
 
 /// Shared verified preparation and durable placement. The graphical path is
 /// deliberately restricted to an absent UUID, never a replacement.
-fn apply_verified(
+pub(super) fn apply_verified(
     registry: &Registry,
     pins: (&Source, &Source),
     package: (&github::VerifiedRelease, &[u8]),
@@ -190,6 +196,9 @@ fn apply_verified(
         major,
         graphical,
         register,
+        machine,
+        reviewed_registered_only,
+        reviewed_mode,
     } = context;
     let (source, target) = pins;
     let (verified, bytes) = package;
@@ -197,15 +206,35 @@ fn apply_verified(
     registry.check_mutation_layout(layout)?;
     let guard = registry.transaction()?;
     guard.check_layout(layout)?;
+    if machine {
+        if guard.pending()?.is_some() {
+            return Err("Pending transaction appeared; inspect extstream recover --dry-run".into());
+        }
+        let snapshot = registry.snapshot()?;
+        let current = snapshot.sources().iter().find(|entry| entry.uuid == *uuid);
+        let current_mode = current.map(|_| snapshot.automatic_updates(uuid));
+        let repository_matches =
+            reviewed_repository_matches(snapshot.sources(), source, reviewed_registered_only);
+        if !repository_matches
+            || current.is_some() != reviewed_registered_only
+            || current_mode != reviewed_mode
+        {
+            return Err("Registered state or update mode changed; review the preview again".into());
+        }
+    }
     if register {
         if source != target
             || guard.pending()?.is_some()
+            || registry.pending_delivery(uuid)?.is_some()
             || registry.list()?.iter().any(|current| &current.uuid == uuid)
         {
             return Err("Source or transaction changed; review installation again".into());
         }
     } else {
         ensure_current(registry, &guard, source)?;
+        if registry.pending_delivery(uuid)?.is_some() {
+            return Err("Native delivery pending; resolve it before installation".into());
+        }
     }
     layout.check_workspace(uuid)?;
     require_empty_staging(&layout.staging(uuid))?;
@@ -265,12 +294,16 @@ fn apply_verified(
             match transaction::advance(&guard, false)? {
                 Recovery::CommitRegistry => {}
                 Recovery::Finish => {
-                    println!(
-                        "Installed: {} {}. Settings unchanged.",
-                        super::tracking::terminal_text(&verified.package.name),
-                        super::tracking::terminal_text(&source.release_tag)
-                    );
-                    println!("Log out and back in, then enable the extension in GNOME Extensions.");
+                    if !machine {
+                        println!(
+                            "Installed: {} {}. Settings unchanged.",
+                            super::tracking::terminal_text(&verified.package.name),
+                            super::tracking::terminal_text(&source.release_tag)
+                        );
+                        println!(
+                            "Log out and back in, then enable the extension in GNOME Extensions."
+                        );
+                    }
                     return Ok(());
                 }
                 _ => {
@@ -283,6 +316,22 @@ fn apply_verified(
         return Err("Installation incomplete; inspect recover --dry-run".into());
     }
     complete_transaction(&guard, &intent, layout, major)
+}
+
+fn reviewed_repository_matches(
+    sources: &[Source],
+    reviewed: &Source,
+    registered_only: bool,
+) -> bool {
+    let matching: Vec<_> = sources
+        .iter()
+        .filter(|entry| entry.repository.url == reviewed.repository.url)
+        .collect();
+    if registered_only {
+        matching.len() == 1 && matching[0] == reviewed
+    } else {
+        matching.is_empty()
+    }
 }
 
 pub(super) fn authorize_fresh(
@@ -951,6 +1000,9 @@ fn install_requested(
             major,
             graphical,
             register: current.is_none(),
+            machine: false,
+            reviewed_registered_only: false,
+            reviewed_mode: None,
         },
         &mut checker,
     )?;
@@ -1616,6 +1668,38 @@ fn complete_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reviewed_source(uuid: &str) -> Source {
+        serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "repository": {"repository_id": 41, "owner_id": 42, "url": "https://github.com/example/project"},
+            "asset_name": "sample.zip",
+            "release_tag": "v1",
+            "accepted_asset": {"release_id": 43, "asset_id": 44, "digest": format!("sha256:{}", "a".repeat(64))}
+        })).unwrap()
+    }
+
+    #[test]
+    fn machine_review_rejects_repository_registration_races() {
+        let reviewed = reviewed_source("one@example.org");
+        let same_repository_other_uuid = reviewed_source("two@example.org");
+        assert!(!reviewed_repository_matches(
+            std::slice::from_ref(&same_repository_other_uuid),
+            &reviewed,
+            false
+        ));
+        assert!(!reviewed_repository_matches(
+            &[reviewed.clone(), same_repository_other_uuid],
+            &reviewed,
+            true
+        ));
+        assert!(reviewed_repository_matches(
+            std::slice::from_ref(&reviewed),
+            &reviewed,
+            true
+        ));
+        assert!(reviewed_repository_matches(&[], &reviewed, false));
+    }
 
     #[test]
     fn install_notes_are_bounded_and_literal() {

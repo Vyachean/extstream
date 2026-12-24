@@ -1,6 +1,91 @@
 use std::process::Command;
 
 #[test]
+fn apply_json_cli_rejects_bad_input_and_mode_before_any_state_change() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let state = std::env::temp_dir().join(format!("extstream-apply-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    for (mode, input) in [
+        ("notify", b"".to_vec()),
+        ("notify", b"{} trailing".to_vec()),
+        ("other", b"{}".to_vec()),
+        ("notify", vec![b'x'; 256 * 1024 + 1]),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args([
+                "install",
+                "https://github.com/example/project",
+                "--apply-json",
+                mode,
+            ])
+            .env("XDG_STATE_HOME", &state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&input);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    assert!(!state.exists());
+}
+
+#[test]
+fn apply_json_cli_rejects_reviewed_url_mismatch_without_state_change() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let state =
+        std::env::temp_dir().join(format!("extstream-apply-mismatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    let reviewed = serde_json::json!({
+        "format": "extstream-companion-install-preview",
+        "version": 1,
+        "repository_url": "https://github.com/example/project",
+        "repository_id": "41",
+        "owner_id": "42",
+        "uuid": "sample@example.org",
+        "display_name": "Sample",
+        "release_tag": "v1",
+        "release_id": "43",
+        "asset_name": "sample.zip",
+        "asset_id": "44",
+        "digest": format!("sha256:{}", "a".repeat(64)),
+        "gnome_major": 51,
+        "registered_only": false,
+        "existing_mode": null,
+        "available_modes": ["notify", "auto"]
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .args([
+            "install",
+            "https://github.com/example/other",
+            "--apply-json",
+            "notify",
+        ])
+        .env("XDG_STATE_HOME", &state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&reviewed).unwrap())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!state.exists());
+}
+
+#[test]
 fn inspect_source_normalizes_url_without_network() {
     let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
         .args(["inspect-source", "https://github.com/Example/Repo"])

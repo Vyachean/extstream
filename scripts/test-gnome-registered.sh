@@ -1161,12 +1161,35 @@ PY
     preview_staging_state() {
         local path="$1"
         if [[ -e "$path" ]]; then
-            test -d "$path"
-            test -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit)"
+            test -d "$path" || return 1
+            test -z "$(find "$path" -mindepth 1 -maxdepth 1 -print -quit)" || return 1
             printf 'present:%s\n' "$(stat -c '%d:%i:%a' -- "$path")"
         else
             printf 'absent\n'
         fi
+    }
+    preview_state_snapshot() {
+        python3 - "$XDG_STATE_HOME/extstream" <<'PY'
+import hashlib, pathlib, sys
+root=pathlib.Path(sys.argv[1])
+if not root.exists():
+    print('absent')
+    raise SystemExit
+assert root.is_dir(), root
+parts=['present']
+for path in sorted(root.rglob('*')):
+    rel=path.relative_to(root).as_posix()
+    if path.is_symlink():
+        value='symlink:'+str(path.readlink())
+    elif path.is_dir():
+        value='dir'
+    elif path.is_file():
+        value='file:'+hashlib.sha256(path.read_bytes()).hexdigest()
+    else:
+        value='other'
+    parts.append(rel+'='+value)
+print('\n'.join(parts))
+PY
     }
     preview_staging_before=$(preview_staging_state "$preview_staging")
     preview_token=$(cat "$HOME/.extstream-ci-token")
@@ -1213,6 +1236,76 @@ PY
     test "$(preview_staging_state "$preview_staging")" = "$preview_staging_before"
     test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     echo 'native fresh preview JSON assertions passed'
+    cp "$HOME/native-install-preview.json" "$HOME/native-install-preview-mutated.json"
+    python3 - "$HOME/native-install-preview-mutated.json" <<'PY'
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d['digest']='sha256:'+'0'*64; p.write_text(json.dumps(d)+'\n')
+PY
+    if [[ -e "$registry" ]]; then preview_apply_registry_before="present:$(sha256sum "$registry")"; else preview_apply_registry_before=absent; fi
+    preview_apply_state_before=$(preview_state_snapshot)
+    preview_apply_settings_enabled=$(gsettings get org.gnome.shell enabled-extensions)
+    preview_apply_settings_disabled=$(gsettings get org.gnome.shell disabled-extensions)
+    preview_apply_timer=$(systemctl --user is-active extstream-check.timer 2>/dev/null || true)
+    preview_apply_timer_enabled=$(systemctl --user is-enabled extstream-check.timer 2>/dev/null || true)
+    if EXTSTREAM_GITHUB_TOKEN="$preview_token" "$HOME/extstream" install "$url" --apply-json notify \
+        < "$HOME/native-install-preview-mutated.json" > "$HOME/native-apply-mutated.stdout" 2> "$HOME/native-apply-mutated.stderr"; then
+        echo 'Mutated fresh preview unexpectedly applied' >&2; exit 1
+    fi
+    test ! -s "$HOME/native-apply-mutated.stdout"
+    grep -Fx 'Verified install identity changed; review the preview again' "$HOME/native-apply-mutated.stderr"
+    if [[ -e "$registry" ]]; then preview_apply_registry_after="present:$(sha256sum "$registry")"; else preview_apply_registry_after=absent; fi
+    test "$preview_apply_registry_after" = "$preview_apply_registry_before"
+    test "$(preview_state_snapshot)" = "$preview_apply_state_before"
+    test ! -e "$installed"
+    test ! -e "$XDG_STATE_HOME/extstream/intent.json"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    test "$(preview_staging_state "$preview_staging")" = "$preview_staging_before"
+    test "$(gsettings get org.gnome.shell enabled-extensions)" = "$preview_apply_settings_enabled"
+    test "$(gsettings get org.gnome.shell disabled-extensions)" = "$preview_apply_settings_disabled"
+    test "$(systemctl --user is-active extstream-check.timer 2>/dev/null || true)" = "$preview_apply_timer"
+    test "$(systemctl --user is-enabled extstream-check.timer 2>/dev/null || true)" = "$preview_apply_timer_enabled"
+    echo 'native changed-identity refusal assertions passed'
+    cp "$registry" "$HOME/native-fresh-before-apply.json" 2>/dev/null || :
+    if [[ -e "$XDG_STATE_HOME/extstream/background.json" ]]; then
+        cp "$XDG_STATE_HOME/extstream/background.json" "$HOME/native-fresh-background-before-apply.json"
+        touch "$HOME/native-fresh-background-was-present"
+    else
+        rm -f -- "$HOME/native-fresh-background-was-present"
+    fi
+    if ! EXTSTREAM_GITHUB_TOKEN="$preview_token" "$HOME/extstream" install "$url" --apply-json notify \
+        < "$HOME/native-install-preview.json" > "$HOME/native-apply-fresh.stdout" 2> "$HOME/native-apply-fresh.stderr"; then
+        echo 'Exact fresh preview apply failed; bounded stderr follows:' >&2
+        head -c 4096 "$HOME/native-apply-fresh.stderr" >&2
+        exit 1
+    fi
+    python3 - "$HOME/native-apply-fresh.stdout" "$registry" "$installed" "$local_update" "$HOME/native-install-preview.json" <<'PY'
+import json, pathlib, sys
+result=json.loads(pathlib.Path(sys.argv[1]).read_text()); state=json.loads(pathlib.Path(sys.argv[2]).read_text()); root=pathlib.Path(sys.argv[3]); uuid=sys.argv[4]; reviewed=json.loads(pathlib.Path(sys.argv[5]).read_text())
+assert result == {'format':'extstream-companion-install-result','version':1,'uuid':uuid,'installed_tag':reviewed['release_tag'],'mode':'notify'}
+source,=state['sources']; installed=source['installed']; assert installed['asset']==source['accepted_asset']
+assert source['release_tag'] == reviewed['release_tag']
+assert str(source['accepted_asset']['release_id']) == reviewed['release_id']
+assert str(source['accepted_asset']['asset_id']) == reviewed['asset_id']
+assert source['accepted_asset']['digest'] == reviewed['digest']
+assert installed['path'] == str(root)
+assert (root/'metadata.json').is_file() and (root/'extension.js').is_file()
+assert not state.get('automatic') and not state.get('deliveries')
+PY
+    test "$(gsettings get org.gnome.shell enabled-extensions)" = "$preview_apply_settings_enabled"
+    test "$(gsettings get org.gnome.shell disabled-extensions)" = "$preview_apply_settings_disabled"
+    test "$(systemctl --user is-active extstream-check.timer 2>/dev/null || true)" = "$preview_apply_timer"
+    test "$(systemctl --user is-enabled extstream-check.timer 2>/dev/null || true)" = "$preview_apply_timer_enabled"
+    live_extstream doctor "$local_update" > "$HOME/native-apply-fresh-doctor.log"
+    grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/native-apply-fresh-doctor.log"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    echo 'native fresh notify apply assertions passed'
+    cp "$HOME/native-fresh-before-apply.json" "$registry" 2>/dev/null || rm -f -- "$registry"
+    if [[ -e "$HOME/native-fresh-background-was-present" ]]; then
+        cp "$HOME/native-fresh-background-before-apply.json" "$XDG_STATE_HOME/extstream/background.json"
+    else
+        rm -f -- "$XDG_STATE_HOME/extstream/background.json"
+    fi
+    rm -rf -- "$installed" "$XDG_DATA_HOME/extstream/$local_update/staging" "$XDG_STATE_HOME/extstream/intent.json"
     printf 'n\n' | live_extstream install "$url" > "$HOME/native-install-cancel.log"
     grep -F 'Extension: ' "$HOME/native-install-cancel.log"
     grep -Fx "Source: $normalized_url" "$HOME/native-install-cancel.log"
@@ -1804,6 +1897,53 @@ PY
     test "$(preview_staging_state "$registered_preview_staging")" = "$registered_preview_staging_before"
     test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
     echo 'native registered-only preview JSON assertions passed'
+    cp "$registry" "$HOME/native-registered-before-apply.json"
+    if [[ -e "$XDG_STATE_HOME/extstream/background.json" ]]; then
+        cp "$XDG_STATE_HOME/extstream/background.json" "$HOME/native-registered-background-before-apply.json"
+        touch "$HOME/native-registered-background-was-present"
+    else
+        rm -f -- "$HOME/native-registered-background-was-present"
+    fi
+    registered_apply_enabled=$(gsettings get org.gnome.shell enabled-extensions)
+    registered_apply_disabled=$(gsettings get org.gnome.shell disabled-extensions)
+    registered_apply_timer=$(systemctl --user is-active extstream-check.timer 2>/dev/null || true)
+    registered_apply_timer_enabled=$(systemctl --user is-enabled extstream-check.timer 2>/dev/null || true)
+    if ! EXTSTREAM_GITHUB_TOKEN="$registered_preview_token" "$HOME/extstream" install "$url" --apply-json auto \
+        < "$HOME/native-registered-preview.json" > "$HOME/native-apply-registered.stdout" 2> "$HOME/native-apply-registered.stderr"; then
+        echo 'Exact registered-only preview apply failed; bounded stderr follows:' >&2
+        head -c 4096 "$HOME/native-apply-registered.stderr" >&2
+        exit 1
+    fi
+    python3 - "$HOME/native-apply-registered.stdout" "$registry" "$installed" "$local_update" "$HOME/native-registered-preview.json" <<'PY'
+import json, pathlib, sys
+result=json.loads(pathlib.Path(sys.argv[1]).read_text()); state=json.loads(pathlib.Path(sys.argv[2]).read_text()); root=pathlib.Path(sys.argv[3]); uuid=sys.argv[4]; reviewed=json.loads(pathlib.Path(sys.argv[5]).read_text())
+source,=state['sources']; assert result == {'format':'extstream-companion-install-result','version':1,'uuid':uuid,'installed_tag':reviewed['release_tag'],'mode':'auto'}
+assert source['release_tag'] == reviewed['release_tag']
+assert str(source['accepted_asset']['release_id']) == reviewed['release_id']
+assert str(source['accepted_asset']['asset_id']) == reviewed['asset_id']
+assert source['accepted_asset']['digest'] == reviewed['digest']
+assert source['asset_name'] == reviewed['asset_name'] and source['accepted_asset']['digest'] == reviewed['digest']
+assert state.get('automatic') == [uuid]
+assert source['installed']['asset'] == source['accepted_asset']
+assert source['installed']['path'] == str(root)
+metadata=json.loads((root/'metadata.json').read_text()); assert metadata['uuid']==uuid
+assert (root/'extension.js').is_file()
+PY
+    test "$(gsettings get org.gnome.shell enabled-extensions)" = "$registered_apply_enabled"
+    test "$(gsettings get org.gnome.shell disabled-extensions)" = "$registered_apply_disabled"
+    test "$(systemctl --user is-active extstream-check.timer 2>/dev/null || true)" = "$registered_apply_timer"
+    test "$(systemctl --user is-enabled extstream-check.timer 2>/dev/null || true)" = "$registered_apply_timer_enabled"
+    live_extstream doctor "$local_update" > "$HOME/native-apply-registered-doctor.log"
+    grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/native-apply-registered-doctor.log"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    echo 'native registered-only auto apply assertions passed'
+    cp "$HOME/native-registered-before-apply.json" "$registry"
+    if [[ -e "$HOME/native-registered-background-was-present" ]]; then
+        cp "$HOME/native-registered-background-before-apply.json" "$XDG_STATE_HOME/extstream/background.json"
+    else
+        rm -f -- "$XDG_STATE_HOME/extstream/background.json"
+    fi
+    rm -rf -- "$installed" "$XDG_DATA_HOME/extstream/$local_update/staging" "$XDG_STATE_HOME/extstream/intent.json"
     preview_log="$HOME/registered-preview.log"
     env -u EXTSTREAM_GITHUB_TOKEN \
         HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
