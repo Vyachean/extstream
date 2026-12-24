@@ -200,6 +200,7 @@ export default class FixturePreferences extends ExtensionPreferences {
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
         let phase = 0;
+        let phase6Started = 0;
         const fail = error => {
             GLib.file_set_contents(marker + '.failed', String(error) + '\n');
             window.close();
@@ -224,7 +225,7 @@ export default class FixturePreferences extends ExtensionPreferences {
                     if (!rows[2].get_subtitle().includes('<b>&opaque</b>') ||
                         !rows[2].get_tooltip_text().includes('<b>&opaque</b>'))
                         throw new Error('opaque tag was altered in visible text or tooltip');
-                    if (rows[2].get_property('use-markup') !== false || production._modeRow.get_property('use-markup') !== false)
+                    if (rows[2].use_markup !== false || production._modeRow.use_markup !== false)
                         throw new Error('untrusted preferences row text permits markup');
                     if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
                         throw new Error('apply enabled before explicit mode selection');
@@ -241,9 +242,20 @@ export default class FixturePreferences extends ExtensionPreferences {
                     production._applyButton.emit('clicked');
                     if (GLib.file_test(home + '/extstream-companion-apply-count', GLib.FileTest.EXISTS))
                         throw new Error('cancelled review invoked apply');
+                    production._previewButton.emit('clicked');
+                    phase = 11;
+                } else if (phase === 11 && !production._busy && production._review !== null) {
+                    if (production._review.release_tag !== '<v1>&' || production._mode.get_selected() !== 0 ||
+                        production._applyButton.get_sensitive())
+                        throw new Error('second preview did not review expected release with no selected mode');
+                    production._mode.set_selected(2);
+                    if (!production._applyButton.get_sensitive())
+                        throw new Error('second review mode selection did not enable apply');
                     production._url.set_text('https://github.com/changed/repository');
                     if (production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
                         throw new Error('URL edit retained reviewed identity or mode');
+                    if (GLib.file_test(home + '/extstream-companion-apply-count', GLib.FileTest.EXISTS))
+                        throw new Error('cancel/edit review invoked apply');
                     GLib.file_set_contents(marker, 'populated-rows\n');
                     writeState('failed');
                     phase = 1;
@@ -292,17 +304,22 @@ export default class FixturePreferences extends ExtensionPreferences {
                     production._mode.set_selected(2);
                     if (!production._applyButton.get_sensitive()) throw new Error('automatic mode did not enable apply');
                     production._applyButton.emit('clicked');
+                    phase6Started = GLib.get_monotonic_time();
                     phase = 6;
                 } else if (phase === 6 && !production._busy && production._rows.length === 1 &&
                     production._rows[0].get_title() === 'literal@example.org' && production._status.get_label() === '1 tracked extension') {
+                    if (!production._rows[0].get_subtitle().includes('Mode: auto')) {
+                        if (GLib.get_monotonic_time() - phase6Started > 5_000_000)
+                            throw new Error('timed out waiting for refreshed automatic-mode row; current subtitle: ' + production._rows[0].get_subtitle());
+                        return GLib.SOURCE_CONTINUE;
+                    }
                     const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
                     const [stdinOk, stdin] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
                     const [previewOk, preview] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
                     const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
                     if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--apply-json\nauto\n' ||
                         !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
-                        !countOk || new TextDecoder().decode(count).trim() !== '2' ||
-                        !production._rows[0].get_subtitle().includes('Mode: auto'))
+                        !countOk || new TextDecoder().decode(count).trim() !== '2')
                         throw new Error('automatic apply argv or exact preview stdin mismatch');
                     window.close();
                     GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\n');
@@ -1027,7 +1044,7 @@ PY
     test "$ready" = true
     grep -Fx retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-populated"
     sleep 1
-    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-preview-canonical\nui-notify-exact\nui-auto-exact\n' |
+    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\n' |
         cmp - "$XDG_CONFIG_HOME/extstream-companion-populated"
     test ! -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"
     ! pgrep -u "$(id -u)" -f "bash $test_binary"
