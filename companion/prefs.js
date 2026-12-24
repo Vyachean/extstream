@@ -139,6 +139,15 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             return;
         }
         this._applying = kind === 'apply';
+        // Disable the ordinary native close affordance before a mutation starts.
+        // This is not a host-lifetime guarantee: forced or programmatic close can
+        // still reach the host, so Rust state and doctor/list recovery remain authoritative.
+        let restoreDeletable = null;
+        if (this._applying) {
+            restoreDeletable = this._window.get_deletable();
+            this._window.set_deletable(false);
+            this._reviewStatus.set_label('Installation in progress. Waiting for the result; do not close this window until it finishes.');
+        }
         this._setBusy(true);
         const cancellable = new Gio.Cancellable();
         this._cancellable = cancellable;
@@ -147,6 +156,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         finally {
             this._applying = false;
             this._operationKind = null;
+            if (restoreDeletable !== null) this._window.set_deletable(restoreDeletable);
             if (this._cancellable === cancellable) this._cancellable = null;
             if (!this._closed) {
                 this._setBusy(false);

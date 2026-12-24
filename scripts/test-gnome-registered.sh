@@ -77,6 +77,56 @@ launch_empty_preferences() {
         return 1
     fi
 }
+launch_populated_preferences() {
+    local uuid="$1" started="$XDG_CONFIG_HOME/extstream-companion-populated-started"
+    local mapped="$XDG_CONFIG_HOME/extstream-companion-populated-mapped"
+    local complete="$XDG_CONFIG_HOME/extstream-companion-populated"
+    local closed="$XDG_CONFIG_HOME/extstream-companion-populated-closed"
+    local failed="$XDG_CONFIG_HOME/extstream-companion-populated.failed"
+    local status_file="$XDG_CONFIG_HOME/extstream-companion-populated-command-status"
+    local stdout_file="$HOME/gnome-populated-prefs.stdout.log" stderr_file="$HOME/gnome-populated-prefs.stderr.log"
+    local attempt retry=0 command_status
+    while :; do
+        rm -f "$status_file"
+        (command_status=0; gnome-extensions prefs "$uuid" >"$stdout_file" 2>"$stderr_file" || command_status=$?; printf '%s\n' "$command_status" > "$status_file") &
+        for ((attempt=0; attempt<45; attempt++)); do
+            if [[ -e "$failed" ]]; then break; fi
+            if [[ -e "$started" && -e "$mapped" && -e "$closed" && -e "$status_file" ]] &&
+                grep -Fxq ui-slow-apply-single-invocation "$complete" 2>/dev/null; then break; fi
+            if [[ -s "$status_file" && "$(cat "$status_file" 2>/dev/null || true)" != 0 ]]; then break; fi
+            kill -0 "$shell_pid" 2>/dev/null || break
+            sleep 1
+        done
+        command_status="$(cat "$status_file" 2>/dev/null || true)"
+        if [[ "$retry" = 0 && -e "$status_file" && "$command_status" != 0 ]] &&
+            grep -Eiq 'already[[:space:]]+open|preferences.*open' "$stdout_file" "$stderr_file" &&
+            [[ ! -e "$started" && -e "$XDG_CONFIG_HOME/extstream-companion-prefs-closed-2" ]]; then
+            wait_preferences_closed 2 || return 1
+            retry=1
+            continue
+        fi
+        break
+    done
+    if [[ ! -e "$started" || ! -e "$mapped" || ! -e "$closed" || ! -e "$status_file" || -e "$failed" || "$command_status" != 0 ]] ||
+        ! grep -Fxq ui-slow-apply-single-invocation "$complete" 2>/dev/null; then
+        printf 'Populated preferences launch failed: phase=%s uuid=%s started=%s mapped=%s closed=%s final_marker=%s failed=%s command_status=%s retry=%s\n' \
+            "$phase" "$uuid" "$(test -e "$started" && echo yes || echo no)" \
+            "$(test -e "$mapped" && echo yes || echo no)" "$(test -e "$closed" && echo yes || echo no)" \
+            "$(grep -Fxq ui-slow-apply-single-invocation "$complete" 2>/dev/null && echo yes || echo no)" \
+            "$(test -e "$failed" && echo yes || echo no)" "$command_status" "$retry" >&2
+        printf 'Populated marker contents (partial or final):\n' >&2
+        cat "$complete" >&2 2>/dev/null || true
+        cat "$stdout_file" "$stderr_file" >&2 2>/dev/null || true
+        journalctl --user -b --since '-3 minutes' -n 160 --no-pager -o cat >&2 || true
+        tail -n 160 "$HOME/registered-shell.log" >&2 || true
+        test ! -e "$failed" || cat "$failed" >&2
+        test ! -e "$XDG_CONFIG_HOME/extstream-companion-populated-phase" || cat "$XDG_CONFIG_HOME/extstream-companion-populated-phase" >&2
+        if [[ -e "$started" && ! -e "$closed" && -s "$status_file" ]]; then
+            printf 'Fixture command exited before actual window unmap; inspect phase marker and GNOME Extensions service journal above.\n' >&2
+        fi
+        return 1
+    fi
+}
 wait_preferences_closed() {
     local count="$1" marker="$XDG_CONFIG_HOME/extstream-companion-prefs-closed-$1" attempt
     for ((attempt=0; attempt<20; attempt++)); do
@@ -253,7 +303,12 @@ JSON
 import json, pathlib, sys
 pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
 PY
-    rm -f "$XDG_CONFIG_HOME/extstream-companion-populated"{,.failed}
+    rm -f "$XDG_CONFIG_HOME/extstream-companion-populated"{,.failed} \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-started" \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-mapped" \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-closed" \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-phase" \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-command-status"
     cat > "$fixture_dir/prefs.js" <<'JS'
 import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -261,6 +316,10 @@ import ProductionPreferences from './prefs-production.js';
 
 const config = GLib.get_user_config_dir();
 const marker = GLib.build_filenamev([config, 'extstream-companion-populated']);
+const startedMarker = GLib.build_filenamev([config, 'extstream-companion-populated-started']);
+const mappedMarker = GLib.build_filenamev([config, 'extstream-companion-populated-mapped']);
+const closedMarker = GLib.build_filenamev([config, 'extstream-companion-populated-closed']);
+const phaseMarker = GLib.build_filenamev([config, 'extstream-companion-populated-phase']);
 const home = GLib.get_home_dir();
 const state = GLib.build_filenamev([home, 'extstream-companion-fixture-state']);
 function writeState(value) { GLib.file_set_contents(state, value + '\n'); }
@@ -269,17 +328,31 @@ export default class FixturePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         const production = new ProductionPreferences(this.metadata);
         production.fillPreferencesWindow(window);
+        GLib.file_set_contents(startedMarker, 'populated-fixture-started\n');
+        window.connect('map', () => GLib.file_set_contents(mappedMarker, 'populated-fixture-mapped\n'));
         const started = GLib.get_monotonic_time();
         let phase = 0;
+        let markedPhase = -1;
         let phase6Started = 0;
         let negativeStarted = 0;
         const fail = error => {
-            GLib.file_set_contents(marker + '.failed', String(error) + '\n');
-            window.close();
+            GLib.file_set_contents(marker + '.failed', 'phase ' + phase + ': ' + String(error) + '\n');
+            // Never programmatically close during an active mutation; the failure marker is already durable.
+            if (!production._applying) window.close();
             return GLib.SOURCE_REMOVE;
         };
+        window.connect('unmap', () => {
+            if (GLib.file_test(marker, GLib.FileTest.EXISTS) && phase === 19)
+                GLib.file_set_contents(closedMarker, 'populated-fixture-unmapped-after-completion\n');
+            else
+                GLib.file_set_contents(marker + '.failed', 'phase ' + phase + ': preferences window unmapped before successful completion\n');
+        });
         const poll = () => {
             try {
+                if (markedPhase !== phase) {
+                    markedPhase = phase;
+                    GLib.file_set_contents(phaseMarker, 'phase ' + phase + '\n');
+                }
                 if ((!window.get_visible() || !window.get_mapped()) &&
                     GLib.get_monotonic_time() - started <= 25_000_000) return GLib.SOURCE_CONTINUE;
                 if (phase === 0 && production._rows.length === 5 &&
@@ -490,11 +563,16 @@ export default class FixturePreferences extends ExtensionPreferences {
                 } else if (phase === 18 && !production._busy && production._review !== null) {
                     production._mode.set_selected(2);
                     production._applyButton.emit('clicked');
-                    if (production._cancelButton.get_sensitive() || production._applyButton.get_sensitive())
+                    if (production._busy !== true || production._cancelButton.get_sensitive() || production._applyButton.get_sensitive())
                         throw new Error('slow apply remained cancellable or clickable');
-                    window.close();
-                    if (!window.get_visible()) throw new Error('window close was not prevented during slow apply');
+                    if (window.get_deletable() !== false)
+                        throw new Error('slow apply left the native close affordance enabled');
+                    if (!production._reviewStatus.get_label().startsWith('Installation in progress'))
+                        throw new Error('slow apply waiting status missing');
+                    const activeOperation = production._cancellable;
                     production._applyButton.emit('clicked');
+                    if (production._cancellable !== activeOperation || production._busy !== true)
+                        throw new Error('duplicate apply replaced the active operation');
                     phase = 19;
                     negativeStarted = GLib.get_monotonic_time();
                 } else if (phase === 19 && !production._busy && production._rows[0]?.get_title() === 'literal@example.org' &&
@@ -503,8 +581,10 @@ export default class FixturePreferences extends ExtensionPreferences {
                     if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
                     if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
                         throw new Error('slow apply generated duplicate invocation');
-                    window.close();
+                    if (window.get_deletable() !== true)
+                        throw new Error('prior deletable value was not restored after apply settled');
                     GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
+                    window.close();
                     return GLib.SOURCE_REMOVE;
                 }
                 if (GLib.get_monotonic_time() - started > 25_000_000)
@@ -1223,16 +1303,10 @@ PY
     grep -Fx visible-empty-state-2 "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"
 
     wait_preferences_closed 2
-    gnome-extensions prefs "$fixture_uuid"
-    ready=false
-    for ((attempt=0; attempt<30; attempt++)); do
-        if test -f "$XDG_CONFIG_HOME/extstream-companion-populated" && grep -Fxq ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"; then ready=true; break; fi
-        if test -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"; then cat "$XDG_CONFIG_HOME/extstream-companion-populated.failed" >&2; exit 1; fi
-        kill -0 "$shell_pid"
-        sleep 1
-    done
-    test "$ready" = true
+    launch_populated_preferences "$fixture_uuid"
     grep -Fx ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"
+    grep -Fx populated-fixture-unmapped-after-completion "$XDG_CONFIG_HOME/extstream-companion-populated-closed"
+    grep -Fx 'phase 19' "$XDG_CONFIG_HOME/extstream-companion-populated-phase"
     sleep 1
     printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n' |
         cmp - "$XDG_CONFIG_HOME/extstream-companion-populated"

@@ -7,13 +7,261 @@ use std::ffi::OsStr;
 
 use extstream::delivery::{self, DeliveryStatus};
 use extstream::gnome::{self, InstalledStatus, Presence};
-use extstream::source::ExtensionUuid;
+use extstream::source::{ExtensionUuid, Sha256Digest};
+use extstream::state::PendingDelivery;
 use extstream::state::{Registry, RegistrySnapshot, Source};
+use sha2::{Digest, Sha256};
 
 use super::{mutation, tracking};
 
 const MAX_VIEW_BYTES: usize = 256 * 1024;
 const MAX_OBSERVATION_TIME: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SourceActionPreview {
+    format: &'static str,
+    version: u32,
+    uuid: ExtensionUuid,
+    action: String,
+    repository_url: extstream::source::RepositoryUrl,
+    repository_id: String,
+    owner_id: String,
+    release_tag: String,
+    release_id: String,
+    asset_id: String,
+    digest: String,
+    current_mode: String,
+    verified_baseline: bool,
+    pending: bool,
+    has_previous: bool,
+    restrictions: Vec<String>,
+    warning: String,
+    state_binding: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceActionRequest {
+    format: String,
+    version: u32,
+    uuid: ExtensionUuid,
+    action: String,
+    repository_url: String,
+    repository_id: String,
+    owner_id: String,
+    release_tag: String,
+    release_id: String,
+    asset_id: String,
+    digest: String,
+    current_mode: String,
+    verified_baseline: bool,
+    pending: bool,
+    has_previous: bool,
+    restrictions: Vec<String>,
+    warning: String,
+    state_binding: String,
+}
+
+impl SourceActionRequest {
+    fn validate(self) -> Result<SourceActionPreview, Box<dyn std::error::Error>> {
+        if self.format != "extstream-companion-source-action-preview"
+            || self.version != 1
+            || !matches!(self.action.as_str(), "notify" | "auto" | "remove")
+            || !matches!(self.current_mode.as_str(), "notify" | "auto")
+            || self.repository_id.parse::<std::num::NonZeroU64>().is_err()
+            || self.owner_id.parse::<std::num::NonZeroU64>().is_err()
+            || self.release_id.parse::<std::num::NonZeroU64>().is_err()
+            || self.asset_id.parse::<std::num::NonZeroU64>().is_err()
+            || self.release_tag.is_empty()
+        {
+            return Err("Invalid source action preview request".into());
+        }
+        let url: extstream::source::RepositoryUrl = self.repository_url.parse()?;
+        let digest: extstream::source::Sha256Digest = self.digest.parse()?;
+        let state_binding: Sha256Digest = self.state_binding.parse()?;
+        if url.to_string() != self.repository_url
+            || digest.to_string() != self.digest
+            || state_binding.to_string() != self.state_binding
+        {
+            return Err("Non-canonical source action preview request".into());
+        }
+        Ok(SourceActionPreview {
+            format: "extstream-companion-source-action-preview",
+            version: 1,
+            uuid: self.uuid,
+            action: self.action,
+            repository_url: url,
+            repository_id: self.repository_id,
+            owner_id: self.owner_id,
+            release_tag: self.release_tag,
+            release_id: self.release_id,
+            asset_id: self.asset_id,
+            digest: digest.to_string(),
+            current_mode: self.current_mode,
+            verified_baseline: self.verified_baseline,
+            pending: self.pending,
+            has_previous: self.has_previous,
+            restrictions: self.restrictions,
+            warning: self.warning,
+            state_binding: self.state_binding,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct ActionBinding<'a> {
+    source: &'a Source,
+    automatic: bool,
+    pending: Option<&'a PendingDelivery>,
+}
+
+fn action_preview(
+    snapshot: &RegistrySnapshot,
+    source: &Source,
+    action: &str,
+) -> Result<SourceActionPreview, Box<dyn std::error::Error>> {
+    let automatic = snapshot.automatic_updates(&source.uuid);
+    let pending = snapshot.pending_delivery(&source.uuid);
+    let binding = Sha256Digest::from_bytes(
+        Sha256::digest(serde_json::to_vec(&ActionBinding {
+            source,
+            automatic,
+            pending,
+        })?)
+        .into(),
+    );
+    Ok(SourceActionPreview {
+        format: "extstream-companion-source-action-preview",
+        version: 1,
+        uuid: source.uuid.clone(),
+        action: action.to_owned(),
+        repository_url: source.repository.url.clone(),
+        repository_id: source.repository.repository_id.to_string(),
+        owner_id: source.repository.owner_id.to_string(),
+        release_tag: source.release_tag.clone(),
+        release_id: source.accepted_asset.release_id.to_string(),
+        asset_id: source.accepted_asset.asset_id.to_string(),
+        digest: source.accepted_asset.digest.to_string(),
+        current_mode: if automatic { "auto" } else { "notify" }.into(),
+        verified_baseline: source.has_verified_baseline(),
+        pending: pending.is_some(),
+        has_previous: source.previous.is_some(),
+        restrictions: [
+            (action == "auto" && pending.is_some())
+                .then_some("pending delivery blocks automatic mode"),
+            (action == "auto" && !source.has_verified_baseline())
+                .then_some("automatic mode requires a verified installed baseline"),
+            (action == "remove" && pending.is_some())
+                .then_some("pending delivery blocks source removal"),
+            (action == "remove" && source.previous.is_some())
+                .then_some("recorded previous tree blocks source removal"),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect(),
+        warning: if action == "auto" {
+            "Future compatible verified stable updates may be delivered without prompts. Extensions run user code. GNOME delivery is nontransactional and creates no new rollback backup.".into()
+        } else if action == "remove" {
+            "Removing this source stops tracking and keeps installed extension files. Revoking automatic permission affects future updates only.".into()
+        } else {
+            String::new()
+        },
+        state_binding: binding.to_string(),
+    })
+}
+
+pub(super) fn source_action_preview(
+    uuid: &OsStr,
+    action: &OsStr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = uuid.to_str().ok_or("Invalid extension UUID")?.parse()?;
+    let action = action
+        .to_str()
+        .filter(|v| matches!(*v, "notify" | "auto" | "remove"))
+        .ok_or("Invalid source action")?;
+    let registry = Registry::open_default()?;
+    if registry.pending_intent()?.is_some() {
+        return Err("Unresolved transaction; inspect extstream recover --dry-run".into());
+    }
+    let snapshot = registry.snapshot()?;
+    let source = snapshot
+        .sources()
+        .iter()
+        .find(|s| s.uuid == uuid)
+        .ok_or("UUID is not registered")?;
+    emit(&action_preview(&snapshot, source, action)?)
+}
+
+pub(super) fn apply_source_action(
+    uuid: &OsStr,
+    action: &OsStr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uuid: ExtensionUuid = uuid.to_str().ok_or("Invalid extension UUID")?.parse()?;
+    let action = action
+        .to_str()
+        .filter(|v| matches!(*v, "notify" | "auto" | "remove"))
+        .ok_or("Invalid source action")?;
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take((MAX_VIEW_BYTES + 1) as u64)
+        .read_to_end(&mut input)?;
+    if input.is_empty() || input.len() > MAX_VIEW_BYTES {
+        return Err("Source action preview request must be between 1 and 256 KiB".into());
+    }
+    let request = serde_json::from_slice::<SourceActionRequest>(&input)?.validate()?;
+    if request.uuid != uuid || request.action != action {
+        return Err("Preview UUID or action does not match command; review again".into());
+    }
+    let registry = Registry::open_default()?;
+    let snapshot = registry.snapshot()?;
+    if registry.pending_intent()?.is_some() {
+        return Err("Unresolved transaction; inspect extstream recover --dry-run".into());
+    }
+    let source = snapshot
+        .sources()
+        .iter()
+        .find(|s| s.uuid == uuid)
+        .ok_or("UUID is not registered")?;
+    if action_preview(&snapshot, source, action)? != request {
+        return Err("Source state changed; review the action again".into());
+    }
+    if action == "auto" {
+        if !source.has_verified_baseline() {
+            return Err("Automatic updates require a verified installed baseline".into());
+        }
+        if snapshot.pending_delivery(&uuid).is_some() {
+            return Err("Pending delivery prevents automatic updates".into());
+        }
+        tracking::verify_automatic_baseline(source)?;
+    }
+    if action == "remove"
+        && (snapshot.pending_delivery(&uuid).is_some() || source.previous.is_some())
+    {
+        return Err("Pending delivery or recorded previous tree prevents source removal".into());
+    }
+    registry.recheck_tracking_directory()?;
+    let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    if action == "remove" {
+        session.remove_source_if(
+            source,
+            snapshot.automatic_updates(&uuid),
+            snapshot.pending_delivery(&uuid),
+        )?;
+    } else {
+        session.set_automatic_updates_if(
+            source,
+            snapshot.automatic_updates(&uuid),
+            snapshot.pending_delivery(&uuid),
+            action == "auto",
+        )?;
+    }
+    emit(
+        &serde_json::json!({"format":"extstream-companion-source-action-result","version":1,"uuid":uuid,"action":action}),
+    )
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -593,7 +841,57 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>, Box<dyn std::error::Error>>
 
 #[cfg(test)]
 mod preview_tests {
-    use super::{InstallPreview, InstallRequest};
+    use super::{InstallPreview, InstallRequest, SourceActionRequest};
+
+    #[test]
+    fn source_action_request_is_strict_and_requires_typed_fields() {
+        let preview = serde_json::json!({
+            "format":"extstream-companion-source-action-preview", "version":1,
+            "uuid":"sample@example.org", "action":"notify",
+            "repository_url":"https://github.com/example/project", "repository_id":"41", "owner_id":"42",
+            "release_tag":"opaque-tag", "release_id":"43", "asset_id":"44",
+            "digest":format!("sha256:{}", "a".repeat(64)), "current_mode":"auto",
+            "verified_baseline":false, "pending":false, "has_previous":false,
+            "restrictions":[], "warning":"auto warning",
+            "state_binding":format!("sha256:{}", "b".repeat(64))
+        });
+        let request: SourceActionRequest = serde_json::from_value(preview.clone()).unwrap();
+        let checked = request.validate().unwrap();
+        assert_eq!(checked.action, "notify");
+        assert_eq!(checked.current_mode, "auto");
+        for invalid in [
+            serde_json::json!({"format":"extstream-companion-source-action-preview","version":2}),
+            {
+                let mut value = preview.clone();
+                value["pending"] = serde_json::Value::Null;
+                value
+            },
+            {
+                let mut value = preview.clone();
+                value.as_object_mut().unwrap().remove("has_previous");
+                value
+            },
+            {
+                let mut value = preview.clone();
+                value["action"] = serde_json::json!("unknown");
+                value
+            },
+            {
+                let mut value = preview.clone();
+                value["state_binding"] = serde_json::json!("sha256:zz");
+                value
+            },
+            {
+                let mut value = preview.clone();
+                value["extra"] = serde_json::json!(true);
+                value
+            },
+        ] {
+            if let Ok(request) = serde_json::from_value::<SourceActionRequest>(invalid) {
+                assert!(request.validate().is_err());
+            }
+        }
+    }
 
     #[test]
     fn preview_serializes_ids_as_decimal_strings_and_modes_explicitly() {

@@ -130,12 +130,29 @@ pub(super) fn import_sources(
     Ok(())
 }
 
-fn require_catalog_absence(uuid: &ExtensionUuid) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn require_catalog_absence(
+    uuid: &ExtensionUuid,
+) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::catalog_status(uuid)? == gnome::CatalogStatus::Listed {
         return Err(
             "UUID is listed in the official GNOME catalog; use the official update mechanism"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+/// Recheck the same remote pin, catalog and installed identity used when the
+/// existing mode command grants automatic updates.
+pub(super) fn verify_automatic_baseline(source: &Source) -> Result<(), Box<dyn std::error::Error>> {
+    github::recheck_registered_identity(source)?;
+    require_catalog_absence(&source.uuid)?;
+    let paths = gnome::ExtensionPaths::resolve(&source.uuid)?;
+    let layout = paths.bookkeeping_layout(&source.uuid)?;
+    if gnome::installed_status(&layout.destination, &source.uuid, source.installed.as_ref())?
+        != gnome::InstalledStatus::Matches
+    {
+        return Err("Installed files do not match the recorded source; inspect doctor".into());
     }
     Ok(())
 }
@@ -670,15 +687,7 @@ pub(super) fn automatic_updates(
             println!("Cancelled; permission unchanged.");
             return Ok(());
         }
-        github::recheck_registered_identity(&source)?;
-        require_catalog_absence(&source.uuid)?;
-        let paths = gnome::ExtensionPaths::resolve(&uuid)?;
-        let layout = paths.bookkeeping_layout(&uuid)?;
-        if gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?
-            != gnome::InstalledStatus::Matches
-        {
-            return Err("Installed files do not match the recorded source; inspect doctor".into());
-        }
+        verify_automatic_baseline(&source)?;
     }
     registry.recheck_tracking_directory()?;
     let session = registry.background()?;
