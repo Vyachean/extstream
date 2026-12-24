@@ -39,6 +39,7 @@ Install and manage extensions:
   extstream remove <UUID> [--backup-moved]   (stop tracking; keep files)
   extstream list [--details]
   extstream mode <UUID> <notify | auto>
+  extstream source-action <UUID> <notify | auto | remove> <--preview-json | --apply-json>
   extstream retrust <UUID> [--dry-run]
 
 Check and update:
@@ -173,6 +174,16 @@ fn main() -> ExitCode {
         }
         [command, uuid, value] if command == "mode" && (value == "notify" || value == "auto") => {
             run(tracking::automatic_updates(uuid, value == "auto"))
+        }
+        [command, uuid, action, option]
+            if command == "source-action" && option == "--preview-json" =>
+        {
+            run(companion::source_action_preview(uuid, action))
+        }
+        [command, uuid, action, option]
+            if command == "source-action" && option == "--apply-json" =>
+        {
+            run(companion::apply_source_action(uuid, action))
         }
         [arg] if arg == "background-check" => {
             run(background_check(background::DEFAULT_INTERVAL_HOURS))
