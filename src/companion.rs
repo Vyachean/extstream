@@ -148,13 +148,14 @@ fn action_preview(
         pending: pending.is_some(),
         has_previous: source.previous.is_some(),
         restrictions: [
-            pending
-                .is_some()
-                .then_some("pending delivery blocks automatic mode and removal"),
-            source
-                .previous
-                .is_some()
-                .then_some("recorded previous tree blocks automatic mode and removal"),
+            (action == "auto" && pending.is_some())
+                .then_some("pending delivery blocks automatic mode"),
+            (action == "auto" && !source.has_verified_baseline())
+                .then_some("automatic mode requires a verified installed baseline"),
+            (action == "remove" && pending.is_some())
+                .then_some("pending delivery blocks source removal"),
+            (action == "remove" && source.previous.is_some())
+                .then_some("recorded previous tree blocks source removal"),
         ]
         .into_iter()
         .flatten()
@@ -162,6 +163,8 @@ fn action_preview(
         .collect(),
         warning: if action == "auto" {
             "Future compatible verified stable updates may be delivered without prompts. Extensions run user code. GNOME delivery is nontransactional and creates no new rollback backup.".into()
+        } else if action == "remove" {
+            "Removing this source stops tracking and keeps installed extension files. Revoking automatic permission affects future updates only.".into()
         } else {
             String::new()
         },
@@ -211,7 +214,7 @@ pub(super) fn apply_source_action(
     if request.uuid != uuid || request.action != action {
         return Err("Preview UUID or action does not match command; review again".into());
     }
-    let registry = Registry::open_default_write()?;
+    let registry = Registry::open_default()?;
     let snapshot = registry.snapshot()?;
     if registry.pending_intent()?.is_some() {
         return Err("Unresolved transaction; inspect extstream recover --dry-run".into());
@@ -228,19 +231,18 @@ pub(super) fn apply_source_action(
         if !source.has_verified_baseline() {
             return Err("Automatic updates require a verified installed baseline".into());
         }
-        if source.previous.is_some() || snapshot.pending_delivery(&uuid).is_some() {
-            return Err("Previous tree or pending delivery prevents automatic updates".into());
+        if snapshot.pending_delivery(&uuid).is_some() {
+            return Err("Pending delivery prevents automatic updates".into());
         }
-        extstream::github::recheck_registered_identity(source)?;
-        tracking::require_catalog_absence(&uuid)?;
-        let layout = gnome::ExtensionPaths::resolve(&uuid)?.bookkeeping_layout(&uuid)?;
-        if gnome::installed_status(&layout.destination, &uuid, source.installed.as_ref())?
-            != InstalledStatus::Matches
-        {
-            return Err("Installed files do not match the recorded source; inspect doctor".into());
-        }
+        tracking::verify_automatic_baseline(source)?;
+    }
+    if action == "remove"
+        && (snapshot.pending_delivery(&uuid).is_some() || source.previous.is_some())
+    {
+        return Err("Pending delivery or recorded previous tree prevents source removal".into());
     }
     registry.recheck_tracking_directory()?;
+    let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     if action == "remove" {
         session.remove_source_if(

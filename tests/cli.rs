@@ -1,6 +1,135 @@
 use std::process::Command;
 
 #[test]
+fn source_action_refusals_do_not_create_registry_or_emit_stdout() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = std::env::temp_dir().join(format!(
+        "extstream-source-action-refusal-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let valid = serde_json::json!({
+        "format":"extstream-companion-source-action-preview", "version":1,
+        "uuid":"sample@example.org", "action":"notify",
+        "repository_url":"https://github.com/example/project", "repository_id":"41", "owner_id":"42",
+        "release_tag":"v1", "release_id":"43", "asset_id":"44",
+        "digest":format!("sha256:{}", "a".repeat(64)), "current_mode":"notify",
+        "verified_baseline":false, "pending":false, "has_previous":false,
+        "restrictions":[], "warning":"", "state_binding":format!("sha256:{}", "b".repeat(64))
+    });
+    let cases = [
+        ("sample@example.org", "notify", b"{".to_vec()),
+        (
+            "other@example.org",
+            "notify",
+            serde_json::to_vec(&valid).unwrap(),
+        ),
+        (
+            "sample@example.org",
+            "auto",
+            serde_json::to_vec(&valid).unwrap(),
+        ),
+        ("sample@example.org", "notify", vec![b'x'; 256 * 1024 + 1]),
+    ];
+    for (uuid, action, input) in cases {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args(["source-action", uuid, action, "--apply-json"])
+            .env("XDG_STATE_HOME", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&input);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!root.exists());
+    }
+}
+
+#[test]
+fn source_action_cli_applies_notify_and_remove_without_touching_extension_files() {
+    use extstream::state::{Registry, Source};
+    use std::io::Write;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::Stdio;
+
+    let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(format!(
+        "extstream-source-action-success-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = root.join("state");
+    let source: Source = serde_json::from_value(serde_json::json!({
+        "uuid":"sample@example.org",
+        "repository":{"repository_id":41,"owner_id":42,"url":"https://github.com/example/project"},
+        "asset_name":"sample.zip", "release_tag":"v1",
+        "accepted_asset":{"release_id":43,"asset_id":44,"digest":format!("sha256:{}", "a".repeat(64))}
+    })).unwrap();
+    Registry::new(state.join("extstream"))
+        .unwrap()
+        .add(source)
+        .unwrap();
+    let data = root.join("data");
+    let sentinel = data.join("gnome-shell/extensions/sample@example.org/extension.js");
+    std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    std::fs::write(&sentinel, b"sentinel").unwrap();
+    let run = |action: &str, preview: Option<&[u8]>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_extstream"));
+        command
+            .args([
+                "source-action",
+                "sample@example.org",
+                action,
+                if preview.is_some() {
+                    "--apply-json"
+                } else {
+                    "--preview-json"
+                },
+            ])
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_DATA_DIRS", root.join("system-data"));
+        if preview.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(input) = preview {
+            child.stdin.take().unwrap().write_all(input).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    let preview = run("notify", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let notified = run("notify", Some(&preview.stdout));
+    assert!(notified.status.success(), "{notified:?}");
+    let removal = run("remove", None);
+    assert!(removal.status.success(), "{removal:?}");
+    let removed = run("remove", Some(&removal.stdout));
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel");
+    assert!(
+        Registry::new(state.join("extstream"))
+            .unwrap()
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn apply_json_cli_rejects_bad_input_and_mode_before_any_state_change() {
     use std::io::Write;
     use std::process::Stdio;
