@@ -4,7 +4,7 @@ Status: source-reviewed design; runtime behavior and transaction guarantees rema
 
 ## Purpose and scope
 
-Extstream tracks releases of user-installed GNOME Shell extensions at explicitly selected upstream sources. It complements GNOME's extension tools: it is not a catalog, a source build system, a package manager for system extensions, or a replacement for the official update service. The planned companion GNOME Shell extension provides only a source-management preferences window and native pending-update indication; the Rust CLI retains all trust, verification, delivery and registry responsibilities. See the [companion design contract](companion.md).
+Extstream tracks releases of user-installed GNOME Shell extensions at explicitly selected upstream sources. It complements GNOME's extension tools: it is not a catalog, a source build system, a package manager for system extensions, or a replacement for the official update service. The companion GNOME Shell extension provides a source-management preferences window and native pending-update indication; the Rust CLI retains all trust, verification, delivery and registry responsibilities. See the [companion design contract](companion.md).
 
 ## User experience
 
@@ -43,7 +43,7 @@ Use a small Rust project, with a shared library for domain logic and a CLI as th
 
 ## Current scope and maintenance
 
-The core CLI, background checking, portable configuration, stable packaging and native delivery are implemented in the 1.x series. Version 1.1.1 also provides guided URL installation, local-first status, lifecycle commands and bounded background health reporting. The CLI and native GNOME delivery remain the product scope; additional providers, a GUI or a daemon are not active roadmap items. Track remaining validation and concrete problems in the [issue tracker](https://github.com/Vyachean/extstream/issues?q=is%3Aissue+is%3Aopen), and consult [compatibility](compatibility.md) for actual supported environments. The historical 0.x/1.0 roadmap remains in Git history.
+The core CLI, background checking, portable configuration, stable packaging and native delivery are implemented in the 1.x series. Version 1.1.1 also provides guided URL installation, local-first status, lifecycle commands and bounded background health reporting. The companion GNOME Shell extension and its source-add preferences flow are implemented on unreleased `main`, pending native GUI acceptance and packaging in a published release; they are not part of the published 1.x product. Additional providers and a resident daemon are not active roadmap items. Track remaining validation and concrete problems in the [issue tracker](https://github.com/Vyachean/extstream/issues?q=is%3Aissue+is%3Aopen), and consult [compatibility](compatibility.md) for actual supported environments. The historical 0.x/1.0 roadmap remains in Git history.
 
 ## Supported versions
 

@@ -62,16 +62,52 @@ if [[ "$phase" == before ]]; then
     fixture_dir="$XDG_DATA_HOME/gnome-shell/extensions/$fixture_uuid"
     test_binary="$HOME/extstream-companion-fixture"
     test_state="$HOME/extstream-companion-fixture-state"
+    rm -f "$HOME/extstream-companion-ui-argv" "$HOME/extstream-companion-ui-stdin" \
+        "$HOME/extstream-companion-apply-count" "$HOME/extstream-companion-fixture-scenario" \
+        "$HOME/extstream-companion-slow-preview-reached"
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
-test "$#" = 2 && test "$1" = sources && test "$2" = --json
-case "$(cat "$HOME/extstream-companion-fixture-state")" in
-  populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
-  failed) printf 'fixture command failed\n' >&2; exit 7 ;;
-  changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
-  *) exit 9 ;;
-esac
+if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
+  state=$(cat "$HOME/extstream-companion-fixture-state")
+  case "$state" in
+    populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
+    failed) printf 'fixture command failed\n' >&2; exit 7 ;;
+    changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
+    applied:*) mode=${state#applied:}; printf '{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"literal@example.org","url":"https://github.com/owner/repo","mode":"%s","installed_version":"<v1>&","available_version":null,"state":"installed"}]}' "$mode" ;;
+    *) exit 9 ;;
+  esac
+elif test "$#" = 3 && test "$1" = install && test "$3" = --preview-json; then
+  printf '%s\n' "$@" > "$HOME/extstream-companion-ui-argv"
+  scenario=success; test ! -f "$HOME/extstream-companion-fixture-scenario" || scenario=$(cat "$HOME/extstream-companion-fixture-scenario")
+  case "$scenario" in
+    preview-refused) printf 'fixture preview refused\n' >&2; exit 7 ;;
+    preview-malformed) printf '{not-json}\n'; exit 0 ;;
+    slow-preview) : > "$HOME/extstream-companion-slow-preview-reached"; sleep 2 ;;
+  esac
+  cat "$HOME/extstream-companion-preview.json"
+elif test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
+  printf '%s\n' "$@" > "$HOME/extstream-companion-ui-argv"
+  cat > "$HOME/extstream-companion-ui-stdin"
+  count=0; test ! -f "$HOME/extstream-companion-apply-count" || count=$(cat "$HOME/extstream-companion-apply-count")
+  printf '%s\n' "$((count + 1))" > "$HOME/extstream-companion-apply-count"
+  python3 - "$HOME/extstream-companion-preview.json" "$HOME/extstream-companion-ui-stdin" <<'PYAPPLY' || { printf 'fixture apply preview mismatch\n' >&2; exit 8; }
+import json, pathlib, sys
+preview=json.loads(pathlib.Path(sys.argv[1]).read_text())
+expected=json.dumps(preview, separators=(",", ":")) + "\n"
+if pathlib.Path(sys.argv[2]).read_text() != expected:
+    raise SystemExit(1)
+PYAPPLY
+  scenario=success; test ! -f "$HOME/extstream-companion-fixture-scenario" || scenario=$(cat "$HOME/extstream-companion-fixture-scenario")
+  case "$scenario" in
+    identity-refused) printf 'fixture changed identity refusal\n' >&2; exit 8 ;;
+    partial-failed) printf 'fixture partial install diagnostic\n' >&2; exit 8 ;;
+    mismatch-result) printf '{"format":"extstream-companion-install-result","version":1,"uuid":"other@example.org","installed_tag":"<v1>&","mode":"%s"}' "$4"; exit 0 ;;
+    slow-apply) sleep 2 ;;
+  esac
+  printf 'applied:%s\n' "$4" > "$HOME/extstream-companion-fixture-state"
+  printf '{"format":"extstream-companion-install-result","version":1,"uuid":"literal@example.org","installed_tag":"<v1>&","mode":"%s"}' "$4"
+else exit 9; fi
 SH
     chmod 0755 "$test_binary"
     test "$(realpath -e "$test_binary")" = "$test_binary"
@@ -152,6 +188,9 @@ JSON
     cat > "$HOME/extstream-companion-fixture-changed.json" <<'JSON'
 {"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"replacement@example.org","url":"https://github.com/test/replacement","mode":"auto","installed_version":"4.0","available_version":"4.1","state":"installed"}]}
 JSON
+    cat > "$HOME/extstream-companion-preview.json" <<'JSON'
+{"format":"extstream-companion-install-preview","version":1,"repository_url":"https://github.com/owner/repo","repository_id":"123","owner_id":"456","uuid":"literal@example.org","display_name":"<name>&","release_tag":"<v1>&","release_id":"789","asset_name":"asset.zip","asset_id":"790","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","gnome_major":51,"registered_only":false,"existing_mode":null,"available_modes":["notify","auto"]}
+JSON
     printf 'populated\n' > "$test_state"
     python3 - "$fixture_dir/config.js" "$test_binary" <<'PY'
 import json, pathlib, sys
@@ -175,6 +214,8 @@ export default class FixturePreferences extends ExtensionPreferences {
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
         let phase = 0;
+        let phase6Started = 0;
+        let negativeStarted = 0;
         const fail = error => {
             GLib.file_set_contents(marker + '.failed', String(error) + '\n');
             window.close();
@@ -193,12 +234,43 @@ export default class FixturePreferences extends ExtensionPreferences {
                     if (!contains(rows[0], 'Mode: notify') || !contains(rows[0], 'Installed version: Unknown') ||
                         !contains(rows[0], 'Available version: Unknown') || !contains(rows[0], 'URL: https://github.com/test/registered') || !contains(rows[0], 'State: registered') ||
                         !contains(rows[1], 'URL: https://github.com/test/installed') || !contains(rows[1], 'Mode: auto') || !contains(rows[1], 'Installed version: 1.0') || !contains(rows[1], 'Available version: Unknown') || !contains(rows[1], 'State: installed') ||
-                        !contains(rows[2], 'Installed version: 2.0') || !contains(rows[2], 'Available version: &lt;b&gt;&amp;opaque&lt;/b&gt;') || !contains(rows[2], 'URL: https://github.com/test/pending') || !contains(rows[2], 'Mode: notify') || !contains(rows[2], 'State: pending') ||
+                        !contains(rows[2], 'Installed version: 2.0') || !contains(rows[2], 'Available version: <b>&opaque</b>') || !contains(rows[2], 'URL: https://github.com/test/pending') || !contains(rows[2], 'Mode: notify') || !contains(rows[2], 'State: pending') ||
                         !contains(rows[3], 'URL: https://github.com/test/conflict') || !contains(rows[3], 'Mode: auto') || !contains(rows[3], 'Installed version: Unknown') || !contains(rows[3], 'Available version: Unknown') || !contains(rows[3], 'State: conflict') || !contains(rows[4], 'URL: https://github.com/test/unknown') || !contains(rows[4], 'Mode: notify') || !contains(rows[4], 'Installed version: 3.0') || !contains(rows[4], 'Available version: Unknown') || !contains(rows[4], 'State: unknown'))
                         throw new Error('row details mismatch');
-                    if (!rows[2].get_subtitle().includes('&lt;b&gt;&amp;opaque&lt;/b&gt;') ||
+                    if (!rows[2].get_subtitle().includes('<b>&opaque</b>') ||
                         !rows[2].get_tooltip_text().includes('<b>&opaque</b>'))
-                        throw new Error('opaque tag escaped tooltip or interpreted as markup');
+                        throw new Error('opaque tag was altered in visible text or tooltip');
+                    if (rows[2].use_markup !== false || production._modeRow.use_markup !== false)
+                        throw new Error('untrusted preferences row text permits markup');
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('apply enabled before explicit mode selection');
+                    production._url.set_text('https://github.com/owner/repo');
+                    production._previewButton.emit('clicked');
+                    phase = 10;
+                } else if (phase === 10 && !production._busy && production._review !== null) {
+                    if (production._applyButton.get_sensitive() || !production._reviewLabel.get_label().includes('Release: <v1>&'))
+                        throw new Error('literal release text or explicit mode gating failed');
+                    production._mode.set_selected(1);
+                    production._cancelReviewButton.emit('clicked');
+                    if (production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
+                        throw new Error('cancel review retained identity or mode');
+                    production._applyButton.emit('clicked');
+                    if (GLib.file_test(home + '/extstream-companion-apply-count', GLib.FileTest.EXISTS))
+                        throw new Error('cancelled review invoked apply');
+                    production._previewButton.emit('clicked');
+                    phase = 11;
+                } else if (phase === 11 && !production._busy && production._review !== null) {
+                    if (production._review.release_tag !== '<v1>&' || production._mode.get_selected() !== 0 ||
+                        production._applyButton.get_sensitive())
+                        throw new Error('second preview did not review expected release with no selected mode');
+                    production._mode.set_selected(2);
+                    if (!production._applyButton.get_sensitive())
+                        throw new Error('second review mode selection did not enable apply');
+                    production._url.set_text('https://github.com/changed/repository');
+                    if (production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
+                        throw new Error('URL edit retained reviewed identity or mode');
+                    if (GLib.file_test(home + '/extstream-companion-apply-count', GLib.FileTest.EXISTS))
+                        throw new Error('cancel/edit review invoked apply');
                     GLib.file_set_contents(marker, 'populated-rows\n');
                     writeState('failed');
                     phase = 1;
@@ -214,8 +286,168 @@ export default class FixturePreferences extends ExtensionPreferences {
                 } else if (phase === 2 && production._rows.length === 1 &&
                     production._rows[0].get_title() === 'replacement@example.org' &&
                     production._status.get_label() === '1 tracked extension' && production._retry.get_sensitive()) {
+                    production._url.set_text(' HTTPS://GITHUB.COM/Owner/Repo/ ');
+                    production._previewButton.emit('clicked');
+                    phase = 3;
+                } else if (phase === 3 && !production._busy && production._review !== null) {
+                    if (production._url.get_text() !== 'https://github.com/owner/repo' ||
+                        !production._reviewLabel.get_label().includes('Release: <v1>& (ID 789)') ||
+                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('canonical preview, literal release text, or initial apply gate failed');
+                    const [ok, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
+                    if (!ok || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--preview-json\n')
+                        throw new Error('preview argv did not contain canonical repository URL');
+                    production._mode.set_selected(1);
+                    if (!production._applyButton.get_sensitive()) throw new Error('explicit mode did not enable apply');
+                    production._applyButton.emit('clicked');
+                    phase = 4;
+                } else if (phase === 4 && !production._busy && production._rows.length === 1 &&
+                    production._rows[0].get_title() === 'literal@example.org' && production._status.get_label() === '1 tracked extension') {
+                    const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
+                    const [stdinOk, stdin] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
+                    const [previewOk, preview] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
+                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
+                    if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--apply-json\nnotify\n' ||
+                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
+                        !countOk || new TextDecoder().decode(count).trim() !== '1' ||
+                        !production._rows[0].get_subtitle().includes('Mode: notify') ||
+                        production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
+                        throw new Error('apply argv/stdin, review clearing, or source refresh failed');
+                    production._previewButton.emit('clicked');
+                    phase = 5;
+                } else if (phase === 5 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(2);
+                    if (!production._applyButton.get_sensitive()) throw new Error('automatic mode did not enable apply');
+                    production._applyButton.emit('clicked');
+                    phase6Started = GLib.get_monotonic_time();
+                    phase = 6;
+                } else if (phase === 6 && !production._busy && production._rows.length === 1 &&
+                    production._rows[0].get_title() === 'literal@example.org' && production._status.get_label() === '1 tracked extension') {
+                    if (!production._rows[0].get_subtitle().includes('Mode: auto')) {
+                        if (GLib.get_monotonic_time() - phase6Started > 5_000_000)
+                            throw new Error('timed out waiting for refreshed automatic-mode row; current subtitle: ' + production._rows[0].get_subtitle());
+                        return GLib.SOURCE_CONTINUE;
+                    }
+                    const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
+                    const [stdinOk, stdin] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
+                    const [previewOk, preview] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
+                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
+                    if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--apply-json\nauto\n' ||
+                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
+                        !countOk || new TextDecoder().decode(count).trim() !== '2')
+                        throw new Error('automatic apply argv or exact preview stdin mismatch');
+                    writeState('applied:auto');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'preview-refused');
+                    production._url.set_text('https://github.com/owner/repo');
+                    production._previewButton.emit('clicked');
+                    phase = 7;
+                } else if (phase === 7 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('fixture preview refused')) {
+                    if (production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('refused preview changed rows or retained review/mode');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'preview-malformed');
+                    production._previewButton.emit('clicked');
+                    phase = 8;
+                } else if (phase === 8 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('malformed JSON')) {
+                    if (production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('malformed preview changed rows or retained review/mode');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'identity-refused');
+                    production._previewButton.emit('clicked');
+                    phase = 9;
+                } else if (phase === 9 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(1);
+                    production._applyButton.emit('clicked');
+                    phase = 12;
+                } else if (phase === 12 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('fixture changed identity refusal')) {
+                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org')
+                        throw new Error('identity refusal retained review/mode or lost prior row');
+                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
+                    if (!countOk || new TextDecoder().decode(count).trim() !== '3') throw new Error('identity refusal apply count mismatch');
+                    production._applyButton.emit('clicked');
+                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '3')
+                        throw new Error('cleared identity allowed a retry without new preview');
+                    negativeStarted = 0;
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'partial-failed');
+                    production._previewButton.emit('clicked');
+                    phase = 13;
+                } else if (phase === 13 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(2);
+                    production._applyButton.emit('clicked');
+                    phase = 14;
+                } else if (phase === 14 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('fixture partial install diagnostic')) {
+                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        !production._reviewStatus.get_label().includes('Do not retry automatically'))
+                        throw new Error('partial failure state or diagnostic mismatch');
+                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '4')
+                        throw new Error('partial failure did not make exactly one apply attempt');
+                    negativeStarted = 0;
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'mismatch-result');
+                    production._previewButton.emit('clicked');
+                    phase = 15;
+                } else if (phase === 15 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(1);
+                    production._applyButton.emit('clicked');
+                    phase = 16;
+                } else if (phase === 16 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('mismatched install result')) {
+                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '5')
+                        throw new Error('mismatched result did not clear review and retain prior row');
+                    negativeStarted = 0;
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-preview');
+                    production._previewButton.emit('clicked');
+                    phase = 17;
+                    negativeStarted = GLib.get_monotonic_time();
+                } else if (phase === 17 && !production._reviewLabel.get_label().includes('Preview cancelled')) {
+                    if (GLib.get_monotonic_time() - negativeStarted > 25_000_000)
+                        throw new Error('slow preview did not reach cancellable state within 25 seconds');
+                    if (!production._busy || !production._cancelButton.get_sensitive() ||
+                        !GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS))
+                        return GLib.SOURCE_CONTINUE;
+                    production._cancelButton.emit('clicked');
+                    negativeStarted = GLib.get_monotonic_time();
+                } else if (phase === 17 && !production._busy) {
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (production._review !== null || production._applyButton.get_sensitive() ||
+                        !production._reviewLabel.get_label().includes('Preview cancelled') ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '5')
+                        throw new Error('cancelled slow preview produced stale review or changed rows');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-apply');
+                    production._previewButton.emit('clicked');
+                    phase = 18;
+                } else if (phase === 18 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(2);
+                    production._applyButton.emit('clicked');
+                    if (production._cancelButton.get_sensitive() || production._applyButton.get_sensitive())
+                        throw new Error('slow apply remained cancellable or clickable');
                     window.close();
-                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\n');
+                    if (!window.get_visible()) throw new Error('window close was not prevented during slow apply');
+                    production._applyButton.emit('clicked');
+                    phase = 19;
+                    negativeStarted = GLib.get_monotonic_time();
+                } else if (phase === 19 && !production._busy && production._rows[0]?.get_title() === 'literal@example.org' &&
+                    contains(production._rows[0], 'Mode: auto') &&
+                    production._reviewStatus.get_label().startsWith('Added literal@example.org at <v1>& with auto mode.')) {
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
+                        throw new Error('slow apply generated duplicate invocation');
+                    window.close();
+                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
                     return GLib.SOURCE_REMOVE;
                 }
                 if (GLib.get_monotonic_time() - started > 25_000_000)
@@ -929,15 +1161,15 @@ PY
     gnome-extensions prefs "$fixture_uuid"
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
-        if test -f "$XDG_CONFIG_HOME/extstream-companion-populated" && grep -Fxq retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-populated"; then ready=true; break; fi
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-populated" && grep -Fxq ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"; then ready=true; break; fi
         if test -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"; then cat "$XDG_CONFIG_HOME/extstream-companion-populated.failed" >&2; exit 1; fi
         kill -0 "$shell_pid"
         sleep 1
     done
     test "$ready" = true
-    grep -Fx retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-populated"
+    grep -Fx ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"
     sleep 1
-    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\n' |
+    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n' |
         cmp - "$XDG_CONFIG_HOME/extstream-companion-populated"
     test ! -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"
     ! pgrep -u "$(id -u)" -f "bash $test_binary"
