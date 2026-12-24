@@ -337,7 +337,8 @@ export default class FixturePreferences extends ExtensionPreferences {
         let negativeStarted = 0;
         const fail = error => {
             GLib.file_set_contents(marker + '.failed', 'phase ' + phase + ': ' + String(error) + '\n');
-            window.close();
+            // Never programmatically close during an active mutation; the failure marker is already durable.
+            if (!production._applying) window.close();
             return GLib.SOURCE_REMOVE;
         };
         window.connect('unmap', () => {
@@ -562,11 +563,16 @@ export default class FixturePreferences extends ExtensionPreferences {
                 } else if (phase === 18 && !production._busy && production._review !== null) {
                     production._mode.set_selected(2);
                     production._applyButton.emit('clicked');
-                    if (production._cancelButton.get_sensitive() || production._applyButton.get_sensitive())
+                    if (production._busy !== true || production._cancelButton.get_sensitive() || production._applyButton.get_sensitive())
                         throw new Error('slow apply remained cancellable or clickable');
-                    window.close();
-                    if (!window.get_visible()) throw new Error('window close was not prevented during slow apply');
+                    if (window.get_deletable() !== false)
+                        throw new Error('slow apply left the native close affordance enabled');
+                    if (!production._reviewStatus.get_label().startsWith('Installation in progress'))
+                        throw new Error('slow apply waiting status missing');
+                    const activeOperation = production._cancellable;
                     production._applyButton.emit('clicked');
+                    if (production._cancellable !== activeOperation || production._busy !== true)
+                        throw new Error('duplicate apply replaced the active operation');
                     phase = 19;
                     negativeStarted = GLib.get_monotonic_time();
                 } else if (phase === 19 && !production._busy && production._rows[0]?.get_title() === 'literal@example.org' &&
@@ -575,6 +581,8 @@ export default class FixturePreferences extends ExtensionPreferences {
                     if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
                     if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
                         throw new Error('slow apply generated duplicate invocation');
+                    if (window.get_deletable() !== true)
+                        throw new Error('prior deletable value was not restored after apply settled');
                     GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
                     window.close();
                     return GLib.SOURCE_REMOVE;
