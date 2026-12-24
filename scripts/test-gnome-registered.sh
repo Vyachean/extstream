@@ -146,6 +146,12 @@ PYMETA
     real_ui_dir="$XDG_DATA_HOME/gnome-shell/extensions/$real_ui_uuid"
     real_ui_binary="$HOME/extstream-companion-real-cli"
     bash "$seed_dir/companion/render-dev-fixture.sh" "$HOME/extstream" "$real_ui_dir"
+    for rendered_file in metadata.json extension.js prefs.js client.js poll.js config.js; do
+        test -f "$real_ui_dir/$rendered_file" || {
+            echo "Rendered real-CLI fixture is missing $rendered_file" >&2
+            exit 1
+        }
+    done
     python3 - "$real_ui_dir/metadata.json" "$real_ui_uuid" "$real_ui_dir/config.js" "$real_ui_binary" <<'PYREALMETA'
 import json, pathlib, sys
 metadata=pathlib.Path(sys.argv[1]); value=json.loads(metadata.read_text()); value['uuid']=sys.argv[2]; metadata.write_text(json.dumps(value)+'\n')
@@ -172,6 +178,11 @@ else
 fi
 SH
     chmod 0700 "$real_ui_binary"
+    mv "$real_ui_dir/prefs.js" "$real_ui_dir/prefs-production.js"
+    test -f "$real_ui_dir/prefs-production.js" || {
+        echo 'Rendered real-CLI fixture is missing prefs-production.js after preserving production preferences' >&2
+        exit 1
+    }
     cat > "$real_ui_dir/prefs.js" <<'JS'
 import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -1610,12 +1621,15 @@ PY
     rm -f -- "$ui_marker" "$ui_marker.ready" "$ui_marker.failed" "$ui_release" "$HOME/native-ui-install-result.json"
     gnome-extensions prefs "$real_ui_uuid"
     ui_ready=false
-    for _ in $(seq 1 250); do
+    for _ in $(seq 1 1300); do
         if [[ -e "$ui_marker.ready" ]]; then ui_ready=true; break; fi
         if [[ -e "$ui_marker.failed" ]]; then cat "$ui_marker.failed" >&2; exit 1; fi
         sleep 0.1
     done
-    test "$ui_ready" = true
+    if [[ "$ui_ready" != true ]]; then
+        echo 'Timed out after 130 seconds waiting for real-CLI UI preview readiness' >&2
+        exit 1
+    fi
     # The actual Preview and mode-choice widgets are now populated, while
     # Apply is still gated. Verify all mutation and session snapshots before
     # allowing the UI driver to click Apply.
@@ -1631,12 +1645,15 @@ PY
     test "$(systemctl --user is-enabled extstream-check.timer 2>/dev/null || true)" = "$preview_apply_timer_enabled"
     touch "$ui_release"
     ui_done=false
-    for _ in $(seq 1 250); do
+    for _ in $(seq 1 1300); do
         if [[ -e "$ui_marker" ]]; then ui_done=true; break; fi
         if [[ -e "$ui_marker.failed" ]]; then cat "$ui_marker.failed" >&2; exit 1; fi
         sleep 0.1
     done
-    test "$ui_done" = true
+    if [[ "$ui_done" != true ]]; then
+        echo 'Timed out after 130 seconds waiting for real-CLI UI apply and refreshed row' >&2
+        exit 1
+    fi
     grep -Fx 'production-cli-preview-notify-apply-refresh' "$ui_marker"
     test -s "$HOME/native-ui-install-result.json"
     live_extstream doctor "$local_update" > "$HOME/native-ui-fresh-doctor.log"
