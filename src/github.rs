@@ -1566,13 +1566,77 @@ mod tests {
     fn publish_executable(path: &std::path::Path, content: &str) {
         let status = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg("umask 077\nprintf '%s' \"$1\" > \"$2\"\nchmod 700 \"$2\"")
+            .arg("set -e\numask 077\nprintf '%s' \"$1\" > \"$2\"\nchmod 700 \"$2\"")
             .arg("extstream-fixture-publisher")
             .arg(content)
             .arg(path)
             .status()
             .expect("start fixture publisher");
         assert!(status.success(), "fixture publisher failed: {status}");
+    }
+
+    #[cfg(unix)]
+    struct WritableExecutableHolder {
+        child: std::process::Child,
+        stdin: Option<std::process::ChildStdin>,
+    }
+
+    #[cfg(unix)]
+    impl WritableExecutableHolder {
+        fn start(path: &std::path::Path) -> Self {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exec 3>>\"$1\"\nprintf 'ready\\n'\ncat >/dev/null")
+                .arg("extstream-writable-holder")
+                .arg(path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start writable executable holder");
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take().expect("holder stdout");
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let mut line = String::new();
+                let result = std::io::BufReader::new(stdout).read_line(&mut line);
+                let _ = ready_tx.send(result.is_ok() && line == "ready\n");
+            });
+            let holder = Self { child, stdin };
+            match ready_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(true) => holder,
+                Ok(false) => panic!("writable executable holder exited before readiness"),
+                Err(error) => panic!("writable executable holder readiness failed: {error}"),
+            }
+        }
+
+        fn close_and_wait(&mut self) {
+            self.stdin.take();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(status) = self.child.try_wait().expect("wait for holder") {
+                    assert!(status.success(), "writable holder failed: {status}");
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "holder did not exit after EOF"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for WritableExecutableHolder {
+        fn drop(&mut self) {
+            self.stdin.take();
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1685,7 +1749,7 @@ mod tests {
     fn writable_executable_descriptor_reports_etxtbsy_then_succeeds_after_close() {
         let _guard = github_cli_test_guard();
         let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
-        let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut writable = WritableExecutableHolder::start(&path);
         let (auth, mode, reason) = resolve_authorization_with_reason(
             None,
             false,
@@ -1698,7 +1762,7 @@ mod tests {
             reason,
             AuthResolutionReason::Spawn(std::io::ErrorKind::ExecutableFileBusy, Some(26))
         );
-        drop(writable);
+        writable.close_and_wait();
         let (auth, mode, reason) = resolve_authorization_with_reason(
             None,
             false,
