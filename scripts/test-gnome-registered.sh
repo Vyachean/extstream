@@ -1504,12 +1504,141 @@ PY
     else
         rm -f -- "$HOME/native-fresh-background-was-present"
     fi
-    if ! EXTSTREAM_GITHUB_TOKEN="$preview_token" "$HOME/extstream" install "$url" --apply-json notify \
-        < "$HOME/native-install-preview.json" > "$HOME/native-apply-fresh.stdout" 2> "$HOME/native-apply-fresh.stderr"; then
-        echo 'Exact fresh preview apply failed; bounded stderr follows:' >&2
-        head -c 4096 "$HOME/native-apply-fresh.stderr" >&2
-        exit 1
-    fi
+    # Exercise the actual production preferences class against the compiled
+    # CLI. The wrapper scopes the existing CI credential to each CLI child;
+    # the token is never printed or added to the Shell/preferences process.
+    ui_wrapper="$HOME/extstream-companion-real-cli"
+    cat > "$ui_wrapper" <<'SH'
+#!/usr/bin/env bash
+set -eu
+test -s "$HOME/.extstream-ci-token"
+token=$(cat "$HOME/.extstream-ci-token")
+if test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
+  output=$(mktemp "$HOME/extstream-ui-result.XXXXXX")
+  if EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@" > "$output"; then
+    tee "$HOME/native-ui-install-result.json" < "$output"
+    rm -f -- "$output"
+  else
+    status=$?
+    cat "$output"
+    rm -f -- "$output"
+    exit "$status"
+  fi
+else
+  exec env EXTSTREAM_GITHUB_TOKEN="$token" "$HOME/extstream" "$@"
+fi
+SH
+    chmod 0700 "$ui_wrapper"
+    python3 - "$fixture_dir/config.js" "$ui_wrapper" <<'PYCONFIG'
+import json, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
+PYCONFIG
+    ui_marker="$XDG_CONFIG_HOME/extstream-companion-real-cli-ui"
+    ui_release="$HOME/extstream-companion-real-cli-release"
+    rm -f -- "$ui_marker" "$ui_marker.ready" "$ui_marker.failed" "$ui_release" "$HOME/native-ui-install-result.json"
+    cat > "$fixture_dir/prefs.js" <<'JS'
+import GLib from 'gi://GLib';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import ProductionPreferences from './prefs-production.js';
+
+const home = GLib.get_home_dir();
+const config = GLib.get_user_config_dir();
+const marker = GLib.build_filenamev([config, 'extstream-companion-real-cli-ui']);
+const reviewedPath = GLib.build_filenamev([home, 'native-install-preview.json']);
+export default class FixturePreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        const production = new ProductionPreferences(this.metadata);
+        production.fillPreferencesWindow(window);
+        const started = GLib.get_monotonic_time();
+        let phase = 0;
+        let reviewedUuid = null;
+        const fail = error => {
+            GLib.file_set_contents(marker + '.failed', String(error) + '\n');
+            window.close();
+            return GLib.SOURCE_REMOVE;
+        };
+        production._url.set_text('https://github.com/Vyachean/gnome-extension-transcode-searchapp');
+        production._previewButton.emit('clicked');
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            try {
+                if (phase === 0 && !production._busy && production._review !== null) {
+                    const [ok, bytes] = GLib.file_get_contents(reviewedPath);
+                    if (!ok) throw new Error('real CLI preview fixture disappeared');
+                    const expected = JSON.parse(new TextDecoder().decode(bytes));
+                    reviewedUuid = expected.uuid;
+                    if (JSON.stringify(production._review) !== JSON.stringify(expected))
+                        throw new Error('UI review does not equal the real CLI preview');
+                    const label = production._reviewLabel.get_label();
+                    for (const value of [expected.repository_url, expected.repository_id,
+                        expected.owner_id, expected.display_name, expected.uuid, expected.release_tag,
+                        expected.release_id, expected.asset_name, expected.asset_id, expected.digest,
+                        String(expected.gnome_major)]) {
+                        if (!label.includes(value)) throw new Error('review label omitted exact field: ' + value);
+                    }
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('Apply was enabled before explicit mode selection');
+                    production._mode.set_selected(1);
+                    if (!production._applyButton.get_sensitive()) throw new Error('notify choice did not enable Apply');
+                    GLib.file_set_contents(marker + '.ready', 'reviewed\n');
+                    phase = 1;
+                }
+                if (phase === 1 && GLib.file_test(home + '/extstream-companion-real-cli-release', GLib.FileTest.EXISTS)) {
+                    production._applyButton.emit('clicked');
+                    phase = 2;
+                }
+                if (phase === 2 && !production._busy && production._review === null &&
+                    production._rows.some(row => row.get_title() === reviewedUuid &&
+                        row.get_subtitle().includes('Mode: notify'))) {
+                    if (!production._reviewStatus.get_label().startsWith('Added ' + reviewedUuid + ' at '))
+                        throw new Error('UI did not report successful reviewed install: ' + production._reviewStatus.get_label());
+                    GLib.file_set_contents(marker, 'production-cli-preview-notify-apply-refresh\n');
+                    window.close();
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (GLib.get_monotonic_time() - started > 25_000_000)
+                    return fail('production CLI preferences timeout at phase ' + phase);
+            } catch (error) { return fail(error); }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+}
+JS
+    chmod 0644 "$fixture_dir/prefs.js" "$fixture_dir/config.js"
+    gnome-extensions prefs "$fixture_uuid"
+    ui_ready=false
+    for _ in $(seq 1 250); do
+        if [[ -e "$ui_marker.ready" ]]; then ui_ready=true; break; fi
+        if [[ -e "$ui_marker.failed" ]]; then cat "$ui_marker.failed" >&2; exit 1; fi
+        sleep 0.1
+    done
+    test "$ui_ready" = true
+    # The actual Preview and mode-choice widgets are now populated, while
+    # Apply is still gated. Verify all mutation and session snapshots before
+    # allowing the UI driver to click Apply.
+    if [[ -e "$registry" ]]; then ui_registry_before="present:$(sha256sum "$registry")"; else ui_registry_before=absent; fi
+    test "$ui_registry_before" = "$preview_apply_registry_before"
+    test "$(preview_state_snapshot)" = "$preview_apply_state_before"
+    test ! -e "$installed"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$local_update"
+    test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/transcode-appsearch@vyachean.github.io"
+    test "$(gsettings get org.gnome.shell enabled-extensions)" = "$preview_apply_settings_enabled"
+    test "$(gsettings get org.gnome.shell disabled-extensions)" = "$preview_apply_settings_disabled"
+    test "$(systemctl --user is-active extstream-check.timer 2>/dev/null || true)" = "$preview_apply_timer"
+    test "$(systemctl --user is-enabled extstream-check.timer 2>/dev/null || true)" = "$preview_apply_timer_enabled"
+    touch "$ui_release"
+    ui_done=false
+    for _ in $(seq 1 250); do
+        if [[ -e "$ui_marker" ]]; then ui_done=true; break; fi
+        if [[ -e "$ui_marker.failed" ]]; then cat "$ui_marker.failed" >&2; exit 1; fi
+        sleep 0.1
+    done
+    test "$ui_done" = true
+    grep -Fx 'production-cli-preview-notify-apply-refresh' "$ui_marker"
+    test -s "$HOME/native-ui-install-result.json"
+    live_extstream doctor "$local_update" > "$HOME/native-ui-fresh-doctor.log"
+    grep -F 'Installed identity: matches recorded local fingerprint' "$HOME/native-ui-fresh-doctor.log"
+    cp "$HOME/native-ui-install-result.json" "$HOME/native-apply-fresh.stdout"
+    echo 'native production preferences real CLI fresh notify apply passed'
     python3 - "$HOME/native-apply-fresh.stdout" "$registry" "$installed" "$local_update" "$HOME/native-install-preview.json" <<'PY'
 import json, pathlib, sys
 result=json.loads(pathlib.Path(sys.argv[1]).read_text()); state=json.loads(pathlib.Path(sys.argv[2]).read_text()); root=pathlib.Path(sys.argv[3]); uuid=sys.argv[4]; reviewed=json.loads(pathlib.Path(sys.argv[5]).read_text())
