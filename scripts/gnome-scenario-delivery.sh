@@ -506,7 +506,7 @@ PY
     pending_snapshot > "$HOME/native-source-pending-after-refusals.sha256"
     cmp "$HOME/native-source-pending-before.sha256" "$HOME/native-source-pending-after-refusals.sha256"
     cp "$registry" "$HOME/native-source-pending-before-revoke.json"
-    sha256sum "$background" > "$HOME/native-source-pending-background-before-revoke.sha256"
+    cp "$background" "$HOME/native-source-pending-background-before-revoke.json"
     find "$queue" -type f -print0 | sort -z | xargs -0 sha256sum > "$HOME/native-source-pending-queue-before-revoke.sha256"
     live_extstream source-action "$local_update" notify --preview-json > "$HOME/native-pending-notify-preview.json"
     python3 - "$HOME/native-pending-notify-preview.json" <<'PY'
@@ -521,7 +521,17 @@ assert json.load(open(sys.argv[1])) == {"format":"extstream-companion-source-act
 PY
     find "$queue" -type f -print0 | sort -z | xargs -0 sha256sum > "$HOME/native-source-pending-queue-after-revoke.sha256"
     cmp "$HOME/native-source-pending-queue-before-revoke.sha256" "$HOME/native-source-pending-queue-after-revoke.sha256"
-    sha256sum -c "$HOME/native-source-pending-background-before-revoke.sha256"
+    python3 - "$HOME/native-source-pending-background-before-revoke.json" "$background" "$local_update" <<'PY'
+import json, sys
+before, after = (json.load(open(path)) for path in sys.argv[1:3])
+uuid = sys.argv[3]
+expected = before.copy()
+for collection in ("actions", "notified", "checked"):
+    if collection in expected:
+        expected[collection] = [entry for entry in expected[collection]
+                                if entry.get("uuid") != uuid]
+assert after == expected
+PY
     python3 - "$HOME/native-source-pending-before-revoke.json" "$registry" "$local_update" <<'PY'
 import json, sys
 before, after = (json.load(open(path)) for path in sys.argv[1:3])
