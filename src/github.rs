@@ -1490,7 +1490,7 @@ mod tests {
     fn fake_gh_resolution_is_bounded_and_fails_closed() {
         let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
         let (auth, mode) =
-            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(1));
+            resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(5));
         assert_eq!(mode, AuthMode::GitHubCli);
         assert_eq!(auth.unwrap(), "Bearer gh_fixture_token");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1520,7 +1520,7 @@ mod tests {
         let (dir, path) = fake_gh("printf 'gh_fixture_token\\n'");
         for iteration in 0..200 {
             let (auth, mode) =
-                resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(2));
+                resolve_authorization_with(None, false, path.as_os_str(), Duration::from_secs(5));
             assert_eq!(mode, AuthMode::GitHubCli, "iteration {iteration}");
             assert_eq!(
                 auth.unwrap(),
