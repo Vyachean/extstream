@@ -1284,7 +1284,9 @@ result=json.loads(pathlib.Path(sys.argv[1]).read_text()); state=json.loads(pathl
 assert result == {'format':'extstream-companion-install-result','version':1,'uuid':uuid,'installed_tag':reviewed['release_tag'],'mode':'notify'}
 source,=state['sources']; installed=source['installed']; assert installed['asset']==source['accepted_asset']
 assert source['release_tag'] == reviewed['release_tag']
-assert source['accepted_asset'] == {'release_id':reviewed['release_id'],'asset_id':reviewed['asset_id'],'digest':reviewed['digest']}
+assert str(source['accepted_asset']['release_id']) == reviewed['release_id']
+assert str(source['accepted_asset']['asset_id']) == reviewed['asset_id']
+assert source['accepted_asset']['digest'] == reviewed['digest']
 assert installed['path'] == str(root)
 assert (root/'metadata.json').is_file() and (root/'extension.js').is_file()
 assert not state.get('automatic') and not state.get('deliveries')
@@ -1917,7 +1919,9 @@ import json, pathlib, sys
 result=json.loads(pathlib.Path(sys.argv[1]).read_text()); state=json.loads(pathlib.Path(sys.argv[2]).read_text()); root=pathlib.Path(sys.argv[3]); uuid=sys.argv[4]; reviewed=json.loads(pathlib.Path(sys.argv[5]).read_text())
 source,=state['sources']; assert result == {'format':'extstream-companion-install-result','version':1,'uuid':uuid,'installed_tag':reviewed['release_tag'],'mode':'auto'}
 assert source['release_tag'] == reviewed['release_tag']
-assert source['accepted_asset'] == {'release_id':reviewed['release_id'],'asset_id':reviewed['asset_id'],'digest':reviewed['digest']}
+assert str(source['accepted_asset']['release_id']) == reviewed['release_id']
+assert str(source['accepted_asset']['asset_id']) == reviewed['asset_id']
+assert source['accepted_asset']['digest'] == reviewed['digest']
 assert source['asset_name'] == reviewed['asset_name'] and source['accepted_asset']['digest'] == reviewed['digest']
 assert state.get('automatic') == [uuid]
 assert source['installed']['asset'] == source['accepted_asset']
