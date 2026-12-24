@@ -63,7 +63,8 @@ if [[ "$phase" == before ]]; then
     test_binary="$HOME/extstream-companion-fixture"
     test_state="$HOME/extstream-companion-fixture-state"
     rm -f "$HOME/extstream-companion-ui-argv" "$HOME/extstream-companion-ui-stdin" \
-        "$HOME/extstream-companion-apply-count" "$HOME/extstream-companion-fixture-scenario"
+        "$HOME/extstream-companion-apply-count" "$HOME/extstream-companion-fixture-scenario" \
+        "$HOME/extstream-companion-slow-preview-reached"
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
@@ -82,7 +83,7 @@ elif test "$#" = 3 && test "$1" = install && test "$3" = --preview-json; then
   case "$scenario" in
     preview-refused) printf 'fixture preview refused\n' >&2; exit 7 ;;
     preview-malformed) printf '{not-json}\n'; exit 0 ;;
-    slow-preview) sleep 2 ;;
+    slow-preview) : > "$HOME/extstream-companion-slow-preview-reached"; sleep 2 ;;
   esac
   cat "$HOME/extstream-companion-preview.json"
 elif test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
@@ -409,11 +410,18 @@ export default class FixturePreferences extends ExtensionPreferences {
                     negativeStarted = 0;
                     GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-preview');
                     production._previewButton.emit('clicked');
-                    production._cancelButton.emit('clicked');
                     phase = 17;
                     negativeStarted = GLib.get_monotonic_time();
+                } else if (phase === 17 && !production._reviewLabel.get_label().includes('Preview cancelled')) {
+                    if (GLib.get_monotonic_time() - negativeStarted > 25_000_000)
+                        throw new Error('slow preview did not reach cancellable state within 25 seconds');
+                    if (!production._busy || !production._cancelButton.get_sensitive() ||
+                        !GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS))
+                        return GLib.SOURCE_CONTINUE;
+                    production._cancelButton.emit('clicked');
+                    negativeStarted = GLib.get_monotonic_time();
                 } else if (phase === 17 && !production._busy) {
-                    if (GLib.get_monotonic_time() - negativeStarted < 2_500_000) return GLib.SOURCE_CONTINUE;
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
                     if (production._review !== null || production._applyButton.get_sensitive() ||
                         !production._reviewLabel.get_label().includes('Preview cancelled') ||
                         production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
@@ -430,12 +438,11 @@ export default class FixturePreferences extends ExtensionPreferences {
                     window.close();
                     if (!window.get_visible()) throw new Error('window close was not prevented during slow apply');
                     production._applyButton.emit('clicked');
-                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
-                        throw new Error('repeated click started another apply during slow apply');
                     phase = 19;
                     negativeStarted = GLib.get_monotonic_time();
                 } else if (phase === 19 && !production._busy && production._rows[0]?.get_title() === 'literal@example.org' &&
-                    contains(production._rows[0], 'Mode: auto')) {
+                    contains(production._rows[0], 'Mode: auto') &&
+                    production._reviewStatus.get_label().startsWith('Added literal@example.org at <v1>& with auto mode.')) {
                     if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
                     if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
                         throw new Error('slow apply generated duplicate invocation');
