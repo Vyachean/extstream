@@ -62,7 +62,8 @@ if [[ "$phase" == before ]]; then
     fixture_dir="$XDG_DATA_HOME/gnome-shell/extensions/$fixture_uuid"
     test_binary="$HOME/extstream-companion-fixture"
     test_state="$HOME/extstream-companion-fixture-state"
-    rm -f "$HOME/extstream-companion-ui-argv" "$HOME/extstream-companion-ui-stdin" "$HOME/extstream-companion-apply-count"
+    rm -f "$HOME/extstream-companion-ui-argv" "$HOME/extstream-companion-ui-stdin" \
+        "$HOME/extstream-companion-apply-count" "$HOME/extstream-companion-fixture-scenario"
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
@@ -77,6 +78,12 @@ if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
   esac
 elif test "$#" = 3 && test "$1" = install && test "$3" = --preview-json; then
   printf '%s\n' "$@" > "$HOME/extstream-companion-ui-argv"
+  scenario=success; test ! -f "$HOME/extstream-companion-fixture-scenario" || scenario=$(cat "$HOME/extstream-companion-fixture-scenario")
+  case "$scenario" in
+    preview-refused) printf 'fixture preview refused\n' >&2; exit 7 ;;
+    preview-malformed) printf '{not-json}\n'; exit 0 ;;
+    slow-preview) sleep 2 ;;
+  esac
   cat "$HOME/extstream-companion-preview.json"
 elif test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
   printf '%s\n' "$@" > "$HOME/extstream-companion-ui-argv"
@@ -90,7 +97,13 @@ expected=json.dumps(preview, separators=(",", ":")) + "\n"
 if pathlib.Path(sys.argv[2]).read_text() != expected:
     raise SystemExit(1)
 PYAPPLY
-  if test "$(cat "$HOME/extstream-companion-fixture-state")" = apply-fail; then printf 'fixture apply failed\n' >&2; exit 8; fi
+  scenario=success; test ! -f "$HOME/extstream-companion-fixture-scenario" || scenario=$(cat "$HOME/extstream-companion-fixture-scenario")
+  case "$scenario" in
+    identity-refused) printf 'fixture changed identity refusal\n' >&2; exit 8 ;;
+    partial-failed) printf 'fixture partial install diagnostic\n' >&2; exit 8 ;;
+    mismatch-result) printf '{"format":"extstream-companion-install-result","version":1,"uuid":"other@example.org","installed_tag":"<v1>&","mode":"%s"}' "$4"; exit 0 ;;
+    slow-apply) sleep 2 ;;
+  esac
   printf 'applied:%s\n' "$4" > "$HOME/extstream-companion-fixture-state"
   printf '{"format":"extstream-companion-install-result","version":1,"uuid":"literal@example.org","installed_tag":"<v1>&","mode":"%s"}' "$4"
 else exit 9; fi
@@ -201,6 +214,7 @@ export default class FixturePreferences extends ExtensionPreferences {
         const started = GLib.get_monotonic_time();
         let phase = 0;
         let phase6Started = 0;
+        let negativeStarted = 0;
         const fail = error => {
             GLib.file_set_contents(marker + '.failed', String(error) + '\n');
             window.close();
@@ -321,8 +335,112 @@ export default class FixturePreferences extends ExtensionPreferences {
                         !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
                         !countOk || new TextDecoder().decode(count).trim() !== '2')
                         throw new Error('automatic apply argv or exact preview stdin mismatch');
+                    writeState('applied:auto');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'preview-refused');
+                    production._url.set_text('https://github.com/owner/repo');
+                    production._previewButton.emit('clicked');
+                    phase = 7;
+                } else if (phase === 7 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('fixture preview refused')) {
+                    if (production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('refused preview changed rows or retained review/mode');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'preview-malformed');
+                    production._previewButton.emit('clicked');
+                    phase = 8;
+                } else if (phase === 8 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('malformed JSON')) {
+                    if (production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
+                        throw new Error('malformed preview changed rows or retained review/mode');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'identity-refused');
+                    production._previewButton.emit('clicked');
+                    phase = 9;
+                } else if (phase === 9 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(1);
+                    production._applyButton.emit('clicked');
+                    phase = 12;
+                } else if (phase === 12 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('fixture changed identity refusal')) {
+                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org')
+                        throw new Error('identity refusal retained review/mode or lost prior row');
+                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
+                    if (!countOk || new TextDecoder().decode(count).trim() !== '3') throw new Error('identity refusal apply count mismatch');
+                    production._applyButton.emit('clicked');
+                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '3')
+                        throw new Error('cleared identity allowed a retry without new preview');
+                    negativeStarted = 0;
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'partial-failed');
+                    production._previewButton.emit('clicked');
+                    phase = 13;
+                } else if (phase === 13 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(2);
+                    production._applyButton.emit('clicked');
+                    phase = 14;
+                } else if (phase === 14 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('fixture partial install diagnostic')) {
+                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        !production._reviewStatus.get_label().includes('Do not retry automatically'))
+                        throw new Error('partial failure state or diagnostic mismatch');
+                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '4')
+                        throw new Error('partial failure did not make exactly one apply attempt');
+                    negativeStarted = 0;
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'mismatch-result');
+                    production._previewButton.emit('clicked');
+                    phase = 15;
+                } else if (phase === 15 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(1);
+                    production._applyButton.emit('clicked');
+                    phase = 16;
+                } else if (phase === 16 && !production._busy && production._review === null &&
+                    production._reviewStatus.get_label().includes('mismatched install result')) {
+                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '5')
+                        throw new Error('mismatched result did not clear review and retain prior row');
+                    negativeStarted = 0;
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-preview');
+                    production._previewButton.emit('clicked');
+                    production._cancelButton.emit('clicked');
+                    phase = 17;
+                    negativeStarted = GLib.get_monotonic_time();
+                } else if (phase === 17 && !production._busy) {
+                    if (GLib.get_monotonic_time() - negativeStarted < 2_500_000) return GLib.SOURCE_CONTINUE;
+                    if (production._review !== null || production._applyButton.get_sensitive() ||
+                        !production._reviewLabel.get_label().includes('Preview cancelled') ||
+                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
+                        new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '5')
+                        throw new Error('cancelled slow preview produced stale review or changed rows');
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-apply');
+                    production._previewButton.emit('clicked');
+                    phase = 18;
+                } else if (phase === 18 && !production._busy && production._review !== null) {
+                    production._mode.set_selected(2);
+                    production._applyButton.emit('clicked');
+                    if (production._cancelButton.get_sensitive() || production._applyButton.get_sensitive())
+                        throw new Error('slow apply remained cancellable or clickable');
                     window.close();
-                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\n');
+                    if (!window.get_visible()) throw new Error('window close was not prevented during slow apply');
+                    production._applyButton.emit('clicked');
+                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
+                        throw new Error('repeated click started another apply during slow apply');
+                    phase = 19;
+                    negativeStarted = GLib.get_monotonic_time();
+                } else if (phase === 19 && !production._busy && production._rows[0]?.get_title() === 'literal@example.org' &&
+                    contains(production._rows[0], 'Mode: auto')) {
+                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
+                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
+                        throw new Error('slow apply generated duplicate invocation');
+                    window.close();
+                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
                     return GLib.SOURCE_REMOVE;
                 }
                 if (GLib.get_monotonic_time() - started > 25_000_000)
@@ -1036,15 +1154,15 @@ PY
     gnome-extensions prefs "$fixture_uuid"
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
-        if test -f "$XDG_CONFIG_HOME/extstream-companion-populated" && grep -Fxq retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-populated"; then ready=true; break; fi
+        if test -f "$XDG_CONFIG_HOME/extstream-companion-populated" && grep -Fxq ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"; then ready=true; break; fi
         if test -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"; then cat "$XDG_CONFIG_HOME/extstream-companion-populated.failed" >&2; exit 1; fi
         kill -0 "$shell_pid"
         sleep 1
     done
     test "$ready" = true
-    grep -Fx retry-replaced-rows "$XDG_CONFIG_HOME/extstream-companion-populated"
+    grep -Fx ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"
     sleep 1
-    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\n' |
+    printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n' |
         cmp - "$XDG_CONFIG_HOME/extstream-companion-populated"
     test ! -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"
     ! pgrep -u "$(id -u)" -f "bash $test_binary"
