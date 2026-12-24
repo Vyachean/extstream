@@ -21,6 +21,95 @@
     sha256sum -c "$HOME/native-repeat-install.sha256"
     sha256sum -c "$HOME/native-history.sha256"
     test ! -e "$queue"
+
+    # Exercise source-action on the exact registered, verified historical
+    # baseline using the compiled CLI and the same disposable live fixture.
+    source_action_apply() {
+        local uuid="$1" action="$2" input="$3" output="$4"
+        live_extstream source-action "$uuid" "$action" --apply-json < "$input" > "$output"
+    }
+    live_extstream source-action "$local_update" auto --preview-json > "$HOME/native-source-auto-preview.json"
+    python3 - "$HOME/native-source-auto-preview.json" "$local_update" <<'PY'
+import json, sys
+view = json.load(open(sys.argv[1]))
+assert view["format"] == "extstream-companion-source-action-preview"
+assert view["version"] == 1 and view["uuid"] == sys.argv[2]
+assert view["action"] == "auto" and view["verified_baseline"] is True
+assert view["pending"] is False and not view["restrictions"]
+assert view["current_mode"] == "notify"
+PY
+    source_action_apply "$local_update" auto "$HOME/native-source-auto-preview.json" "$HOME/native-source-auto-result.json"
+    python3 - "$HOME/native-source-auto-result.json" "$local_update" <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result == {"format":"extstream-companion-source-action-result", "version":1,
+                  "uuid":sys.argv[2], "action":"auto"}
+PY
+    live_extstream source-action "$local_update" notify --preview-json > "$HOME/native-source-notify-preview.json"
+    source_action_apply "$local_update" notify "$HOME/native-source-notify-preview.json" "$HOME/native-source-notify-result.json"
+    python3 - "$HOME/native-source-notify-result.json" "$local_update" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1])) == {"format":"extstream-companion-source-action-result", "version":1,
+                                       "uuid":sys.argv[2], "action":"notify"}
+PY
+    # Actual mode and source changes invalidate a previously reviewed request.
+    live_extstream source-action "$local_update" auto --preview-json > "$HOME/native-source-stale-mode.json"
+    printf 'y\n' | live_extstream mode "$local_update" auto > /dev/null
+    if live_extstream source-action "$local_update" auto --apply-json < "$HOME/native-source-stale-mode.json" > "$HOME/native-source-stale-mode.out" 2> "$HOME/native-source-stale-mode.err"; then
+        echo "Unexpected source-action apply after actual mode changed"
+        exit 1
+    fi
+    test ! -s "$HOME/native-source-stale-mode.out"
+    live_extstream mode "$local_update" notify > /dev/null
+    live_extstream source-action "$local_update" notify --preview-json > "$HOME/native-source-stale-source.json"
+    cp "$registry" "$HOME/native-source-before-edit.json"
+    python3 - "$registry" <<'PY'
+import json, sys
+path = sys.argv[1]
+state = json.load(open(path))
+state["sources"][0]["release_tag"] += ".fixture-stale"
+with open(path, "w") as f: json.dump(state, f)
+PY
+    cp "$registry" "$HOME/native-source-stale-source-actual.json"
+    if live_extstream source-action "$local_update" notify --apply-json < "$HOME/native-source-stale-source.json" > "$HOME/native-source-stale-source.out" 2> "$HOME/native-source-stale-source.err"; then
+        echo "Unexpected source-action apply after actual source changed"
+        exit 1
+    fi
+    test ! -s "$HOME/native-source-stale-source.out"
+    cmp "$registry" "$HOME/native-source-stale-source-actual.json"
+    cp "$HOME/native-source-before-edit.json" "$registry"
+
+    # A well-formed unknown UUID must reach the read-only registry lookup.
+    unknown_uuid=fixture.unknown.extension
+    sha256sum "$registry" "$background" > "$HOME/native-source-unknown-before.sha256"
+    if live_extstream source-action "$unknown_uuid" notify --preview-json > "$HOME/native-source-unknown.out" 2> "$HOME/native-source-unknown.err"; then
+        echo "Unexpected source-action preview for unregistered UUID"
+        exit 1
+    fi
+    test ! -s "$HOME/native-source-unknown.out"
+    grep -F 'UUID is not registered' "$HOME/native-source-unknown.err"
+    sha256sum -c "$HOME/native-source-unknown-before.sha256"
+    python3 - "$HOME/native-source-notify-preview.json" "$HOME/native-source-unknown-apply.json" "$unknown_uuid" <<'PY'
+import json, sys
+view=json.load(open(sys.argv[1])); view["uuid"]=sys.argv[3]
+with open(sys.argv[2],"w") as f: json.dump(view,f)
+PY
+    if live_extstream source-action "$unknown_uuid" notify --apply-json < "$HOME/native-source-unknown-apply.json" > "$HOME/native-source-unknown-apply.out" 2> "$HOME/native-source-unknown-apply.err"; then
+        echo "Unexpected source-action apply for valid matching unknown UUID"
+        exit 1
+    fi
+    test ! -s "$HOME/native-source-unknown-apply.out"
+    grep -F 'UUID is not registered' "$HOME/native-source-unknown-apply.err"
+    mv "$registry" "$HOME/native-source-registry-saved.json"
+    if live_extstream source-action "$local_update" notify --apply-json < "$HOME/native-source-notify-preview.json" > "$HOME/native-source-absent-registry.out" 2> "$HOME/native-source-absent-registry.err"; then
+        echo "Unexpected source-action apply with absent registry"
+        exit 1
+    fi
+    test ! -s "$HOME/native-source-absent-registry.out"
+    test ! -e "$registry"
+    mv "$HOME/native-source-registry-saved.json" "$registry"
+    sha256sum -c "$HOME/native-source-unknown-before.sha256"
+    echo "Compiled source-action exact grant/revoke results and stale/unknown refusals passed"
     # Ask the sentinel to drive the actual rendered notification via
     # compositor pointer motion and button press/release in the persistent
     # notification center. A bounded wait fails if the button is unavailable.
@@ -229,7 +318,7 @@ PY
         exit 1
     fi
     pending_snapshot() {
-        sha256sum "$registry"
+        sha256sum "$registry" "$background"
         find "$queue" "$installed" -type f -print0 | sort -z | xargs -0 sha256sum
     }
     pending_snapshot > "$HOME/native-pending-before-update.sha256"
@@ -387,6 +476,105 @@ assert not json.load(open(sys.argv[2])).get("actions")
 PY
     diff -r "$HOME/native-notify-delivered" "$queue"
     echo "Timer automatically delivered same verified package without notification approval"
+
+    # Pending state blocks new automatic grants and source removal, while
+    # revoking auto remains allowed and must preserve the exact delivery.
+    live_extstream source-action "$local_update" auto --preview-json > "$HOME/native-pending-auto-preview.json"
+    python3 - "$HOME/native-pending-auto-preview.json" <<'PY'
+import json, sys
+view = json.load(open(sys.argv[1]))
+assert view["pending"] is True
+assert "pending delivery blocks automatic mode" in view["restrictions"]
+PY
+    live_extstream source-action "$local_update" remove --preview-json > "$HOME/native-pending-remove-preview.json"
+    python3 - "$HOME/native-pending-remove-preview.json" <<'PY'
+import json, sys
+view = json.load(open(sys.argv[1]))
+assert view["pending"] is True
+assert "pending delivery blocks source removal" in view["restrictions"]
+PY
+    pending_snapshot > "$HOME/native-source-pending-before.sha256"
+    for action in auto remove; do
+        if live_extstream source-action "$local_update" "$action" --apply-json < "$HOME/native-pending-$action-preview.json" > "$HOME/native-pending-$action.out" 2> "$HOME/native-pending-$action.err"; then
+            echo "Unexpected pending source-action $action"
+            exit 1
+        fi
+        test ! -s "$HOME/native-pending-$action.out"
+    done
+    grep -F 'Pending delivery prevents automatic updates' "$HOME/native-pending-auto.err"
+    grep -F 'Pending delivery or recorded previous tree prevents source removal' "$HOME/native-pending-remove.err"
+    pending_snapshot > "$HOME/native-source-pending-after-refusals.sha256"
+    cmp "$HOME/native-source-pending-before.sha256" "$HOME/native-source-pending-after-refusals.sha256"
+    cp "$registry" "$HOME/native-source-pending-before-revoke.json"
+    sha256sum "$background" > "$HOME/native-source-pending-background-before-revoke.sha256"
+    find "$queue" -type f -print0 | sort -z | xargs -0 sha256sum > "$HOME/native-source-pending-queue-before-revoke.sha256"
+    live_extstream source-action "$local_update" notify --preview-json > "$HOME/native-pending-notify-preview.json"
+    live_extstream source-action "$local_update" notify --apply-json < "$HOME/native-pending-notify-preview.json" > "$HOME/native-pending-notify-result.json"
+    python3 - "$HOME/native-pending-notify-result.json" "$local_update" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1])) == {"format":"extstream-companion-source-action-result", "version":1,
+                                       "uuid":sys.argv[2], "action":"notify"}
+PY
+    find "$queue" -type f -print0 | sort -z | xargs -0 sha256sum > "$HOME/native-source-pending-queue-after-revoke.sha256"
+    cmp "$HOME/native-source-pending-queue-before-revoke.sha256" "$HOME/native-source-pending-queue-after-revoke.sha256"
+    sha256sum -c "$HOME/native-source-pending-background-before-revoke.sha256"
+    python3 - "$HOME/native-source-pending-before-revoke.json" "$registry" "$local_update" <<'PY'
+import json, sys
+before, after = (json.load(open(path)) for path in sys.argv[1:3])
+uuid = sys.argv[3]
+old = next(d for d in before["deliveries"] if d["before"]["uuid"] == uuid)
+new = next(d for d in after["deliveries"] if d["before"]["uuid"] == uuid)
+assert old == new
+assert uuid not in after.get("automatic", [])
+PY
+
+    # Replay reviewed pending→absent and absent→pending requests. Each stale
+    # apply must have empty stdout and leave the deliberately seeded state
+    # byte-for-byte unchanged.
+    cp "$registry" "$HOME/native-source-pending-registry.json"
+    live_extstream source-action "$local_update" notify --preview-json > "$HOME/native-source-reviewed-pending.json"
+    mv "$queue" "$HOME/native-source-pending-queue"
+    python3 - "$registry" <<'PY'
+import json, sys
+path=sys.argv[1]; state=json.load(open(path)); state["deliveries"]=[]
+with open(path,"w") as f: json.dump(state,f)
+PY
+    cp "$registry" "$HOME/native-source-absent-registry.json"
+    live_extstream source-action "$local_update" notify --preview-json > "$HOME/native-source-reviewed-absent.json"
+    cp "$HOME/native-source-pending-registry.json" "$registry"
+    cp -a "$HOME/native-source-pending-queue" "$queue"
+    cp "$registry" "$HOME/native-source-pending-seeded.json"
+    find "$queue" "$installed" -type f -print0 | sort -z | xargs -0 sha256sum > "$HOME/native-source-pending-files.sha256"
+    if live_extstream source-action "$local_update" notify --apply-json < "$HOME/native-source-reviewed-absent.json" > "$HOME/native-source-absent-stale.out" 2> "$HOME/native-source-absent-stale.err"; then
+        echo "Unexpected stale absent-to-pending source-action apply"
+        exit 1
+    fi
+    test ! -s "$HOME/native-source-absent-stale.out"
+    cmp "$registry" "$HOME/native-source-pending-seeded.json"
+    find "$queue" "$installed" -type f -print0 | sort -z | xargs -0 sha256sum > "$HOME/native-source-pending-files-after.sha256"
+    cmp "$HOME/native-source-pending-files.sha256" "$HOME/native-source-pending-files-after.sha256"
+    mv "$HOME/native-source-pending-queue" "$queue"
+    cp "$HOME/native-source-pending-registry.json" "$registry"
+
+    # Make the actual state absent, then replay the request reviewed while it
+    # was pending. Compare the seeded absent registry and remaining files.
+    mv "$queue" "$HOME/native-source-pending-queue"
+    cp "$HOME/native-source-absent-registry.json" "$registry"
+    cp "$registry" "$HOME/native-source-absent-seeded.json"
+    sha256sum "$background" > "$HOME/native-source-absent-background.sha256"
+    if live_extstream source-action "$local_update" notify --apply-json < "$HOME/native-source-reviewed-pending.json" > "$HOME/native-source-pending-stale.out" 2> "$HOME/native-source-pending-stale.err"; then
+        echo "Unexpected stale pending-to-absent source-action apply"
+        exit 1
+    fi
+    test ! -s "$HOME/native-source-pending-stale.out"
+    cmp "$registry" "$HOME/native-source-absent-seeded.json"
+    sha256sum -c "$HOME/native-source-absent-background.sha256"
+    find "$installed" -type f -print0 | sort -z | xargs -0 sha256sum > "$HOME/native-source-pending-files-after.sha256"
+    grep -vF "$queue/" "$HOME/native-source-pending-files.sha256" > "$HOME/native-source-absent-files.sha256"
+    cmp "$HOME/native-source-absent-files.sha256" "$HOME/native-source-pending-files-after.sha256"
+    mv "$HOME/native-source-pending-queue" "$queue"
+    cp "$HOME/native-source-pending-registry.json" "$registry"
+    echo "Pending restrictions, allowed revoke, and both stale delivery-state replays passed"
     mv "$queue" "$HOME/native-auto-delivered"
 
     # Restore the verified baseline in notify mode. Explicit manual update
