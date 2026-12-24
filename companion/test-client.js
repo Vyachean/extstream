@@ -1,6 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {readView, validateExecutable, validateResponse} from './client.js';
+import {applyInstall, previewInstall, readView, validateExecutable, validatePreview, validateResponse} from './client.js';
 import {eligibleNotifications} from './poll.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
@@ -91,6 +91,63 @@ try {
     await readView(executable, 'pending');
     const [pendingOk, pendingArgs] = GLib.file_get_contents(argvLog);
     assert(pendingOk && new TextDecoder().decode(pendingArgs) === 'pending\n--json\n', 'pending argv was not fixed');
+    const previewValue = {format: 'extstream-companion-install-preview', version: 1,
+        repository_url: 'https://github.com/owner/repo', repository_id: '123', owner_id: '456',
+        uuid: 'sample@example.org', display_name: 'Sample', release_tag: 'v2', release_id: '789',
+        asset_name: 'sample.zip', asset_id: '790', digest: `sha256:${'a'.repeat(64)}`,
+        gnome_major: 51, registered_only: false, existing_mode: null, available_modes: ['notify', 'auto']};
+    const previewJson = JSON.stringify(previewValue);
+    const preview = validatePreview(previewJson, previewValue.repository_url);
+    assert(Object.isFrozen(preview) && Object.isFrozen(preview.available_modes), 'preview was not deeply immutable');
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport json,sys\nwith open('${argvLog}', 'w') as f: json.dump(sys.argv[1:], f)\nsys.stdout.write(${JSON.stringify(previewJson)})\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    const previewFromChild = await previewInstall(executable, previewValue.repository_url);
+    const [previewArgvOk, previewArgvBytes] = GLib.file_get_contents(argvLog);
+    assert(previewArgvOk && JSON.stringify(JSON.parse(new TextDecoder().decode(previewArgvBytes))) === JSON.stringify(['install', previewValue.repository_url, '--preview-json']), 'preview argv was not fixed');
+    assert(previewFromChild.uuid === preview.uuid, 'preview result identity changed');
+    for (const invalid of [
+        {...previewValue, digest: 'a'.repeat(64)}, {...previewValue, digest: `sha256:${'A'.repeat(64)}.`,},
+        {...previewValue, repository_id: '0'}, {...previewValue, owner_id: '18446744073709551616'},
+        {...previewValue, release_id: 12}, {...previewValue, asset_id: '01'},
+        {...previewValue, uuid: 'bad uuid'}, {...previewValue, registered_only: true},
+        {...previewValue, available_modes: ['auto', 'notify']}, {...previewValue, unexpected: true},
+    ]) rejected(() => validatePreview(JSON.stringify(invalid), previewValue.repository_url), '');
+    rejected(() => validatePreview(previewJson, 'https://github.com/other/repo'), '');
+    rejected(() => validatePreview(previewJson.replace('"version":1', '"version":1,"version":1'), previewValue.repository_url), 'duplicate');
+    const installResult = {format: 'extstream-companion-install-result', version: 1,
+        uuid: preview.uuid, installed_tag: preview.release_tag, mode: 'notify'};
+    const applyScript = `#!/usr/bin/python3\nimport json,sys\nwith open('${argvLog}', 'w') as f: json.dump({'argv':sys.argv[1:],'stdin':sys.stdin.read()}, f)\nsys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`;
+    GLib.file_set_contents(executable, applyScript);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    const applied = await applyInstall(executable, preview, 'notify');
+    assert(applied.mode === 'notify', 'notify apply result rejected');
+    const [applyLogOk, applyLogBytes] = GLib.file_get_contents(argvLog);
+    const applyLog = JSON.parse(new TextDecoder().decode(applyLogBytes));
+    assert(applyLogOk && JSON.stringify(applyLog.argv) === JSON.stringify(['install', previewValue.repository_url, '--apply-json', 'notify']), 'apply argv was not fixed');
+    assert(applyLog.stdin === `${previewJson}\n`, 'apply did not send exact validated preview bytes and close stdin');
+    const autoResult = {...installResult, mode: 'auto'};
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stdout.write(${JSON.stringify(JSON.stringify(autoResult))})\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    assert((await applyInstall(executable, preview, 'auto')).mode === 'auto', 'auto apply result rejected');
+    try { await applyInstall(executable, preview, 'invalid'); throw new Error('missing mode was accepted'); }
+    catch (error) { assert(String(error).includes('notify or auto'), 'missing mode did not fail explicitly'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys,time\nsys.stdin.read(); time.sleep(1)\nsys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    const slowApply = applyInstall(executable, preview, 'notify');
+    try { await readView(executable, 'pending'); throw new Error('concurrent operation was accepted'); }
+    catch (error) { assert(String(error).includes('already in progress'), 'busy slot was not retained during apply'); }
+    assert((await slowApply).mode === 'notify', 'slow apply failed');
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stdout.write(${JSON.stringify(JSON.stringify({...installResult, uuid: 'other@example.org'}))})\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await applyInstall(executable, preview, 'notify'); throw new Error('mismatched apply result was accepted'); }
+    catch (error) { assert(String(error).includes('uncertain'), 'mismatched result lacked recovery guidance'); }
+    GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport os,sys,time\nsys.stdin.read(); os.close(1); os.close(2); time.sleep(60)\n');
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    try { await applyInstall(executable, preview, 'notify'); throw new Error('timed out apply was accepted'); }
+    catch (error) { assert(String(error).includes('outcome is uncertain'), 'apply timeout did not report uncertain outcome'); }
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    assert((await applyInstall(executable, preview, 'notify')).mode === 'notify', 'operation slot remained busy after timed out child settled');
     GLib.file_set_contents(executable, '#!/bin/sh\nprintf hostile-error >&2\nexit 7\n');
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('nonzero child was accepted'); }
