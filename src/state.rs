@@ -632,19 +632,20 @@ impl Registry {
 
     /// Forget tracking only. Never touch an extension's files or settings.
     pub fn remove(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
-        self.remove_inner(uuid, false, || Ok(()))
+        self.remove_inner(uuid, false, None, || Ok(()))
     }
 
     /// Explicit acknowledgment that the user has moved the backup outside the
     /// managed workspace. Never moves/deletes backup or installed files.
     pub fn remove_after_backup_moved(&self, uuid: &ExtensionUuid) -> Result<(), StateError> {
-        self.remove_inner(uuid, true, || Ok(()))
+        self.remove_inner(uuid, true, None, || Ok(()))
     }
 
     fn remove_inner(
         &self,
         uuid: &ExtensionUuid,
         backup_moved: bool,
+        expected: Option<(&Source, bool, Option<&PendingDelivery>)>,
         before_commit: impl FnOnce() -> Result<(), StateError>,
     ) -> Result<(), StateError> {
         if !self.check_directory()? {
@@ -658,6 +659,20 @@ impl Registry {
             .iter()
             .find(|source| &source.uuid == uuid)
             .ok_or(StateError::NotRegistered)?;
+        if let Some((expected_source, expected_automatic, expected_pending)) = expected {
+            let pending = data
+                .deliveries
+                .iter()
+                .find(|delivery| &delivery.before.uuid == uuid);
+            if source != expected_source
+                || data.automatic.contains(uuid) != expected_automatic
+                || pending != expected_pending
+            {
+                return Err(StateError::Invalid(
+                    "Source, mode or pending delivery changed",
+                ));
+            }
+        }
         if data.deliveries.iter().any(|d| &d.before.uuid == uuid) {
             return Err(StateError::Invalid(
                 "Native delivery pending; reconcile with update first",
@@ -704,6 +719,21 @@ impl Registry {
         self.save_after(&data, before_commit)
     }
 
+    fn remove_checked_inner(
+        &self,
+        expected: &Source,
+        expected_automatic: bool,
+        expected_pending: Option<&PendingDelivery>,
+        before_commit: impl FnOnce() -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
+        self.remove_inner(
+            &expected.uuid,
+            false,
+            Some((expected, expected_automatic, expected_pending)),
+            before_commit,
+        )
+    }
+
     /// Local authorization only. A changed or removed source cannot inherit
     /// consent, and old state with no permission list defaults to notification mode.
     pub fn automatic_updates(&self, uuid: &ExtensionUuid) -> Result<bool, StateError> {
@@ -718,13 +748,15 @@ impl Registry {
         expected: &Source,
         enabled: bool,
     ) -> Result<(), StateError> {
-        self.set_automatic_updates_inner(expected, enabled, || Ok(()))
+        self.set_automatic_updates_inner(expected, enabled, None, false, || Ok(()))
     }
 
     fn set_automatic_updates_inner(
         &self,
         expected: &Source,
         enabled: bool,
+        expected_state: Option<(bool, Option<&PendingDelivery>)>,
+        reject_pending_grant: bool,
         before_commit: impl FnOnce() -> Result<(), StateError>,
     ) -> Result<(), StateError> {
         let _lock = self.lock()?;
@@ -734,6 +766,24 @@ impl Registry {
             return Err(StateError::Invalid(
                 "Source changed; review permission again",
             ));
+        }
+        if let Some((expected_automatic, expected_pending)) = expected_state {
+            let pending = data
+                .deliveries
+                .iter()
+                .find(|delivery| delivery.before.uuid == expected.uuid);
+            if data.automatic.contains(&expected.uuid) != expected_automatic
+                || pending != expected_pending
+            {
+                return Err(StateError::Invalid(
+                    "Source, mode or pending delivery changed",
+                ));
+            }
+            if enabled && reject_pending_grant && pending.is_some() {
+                return Err(StateError::Invalid(
+                    "Native delivery pending; reconcile with update first",
+                ));
+            }
         }
         if enabled && !expected.has_verified_baseline() {
             return Err(StateError::Invalid(
@@ -1020,7 +1070,21 @@ impl BackgroundSession<'_> {
         backup_moved: bool,
     ) -> Result<(), StateError> {
         self.registry
-            .remove_inner(uuid, backup_moved, || self.invalidate(uuid))
+            .remove_inner(uuid, backup_moved, None, || self.invalidate(uuid))
+    }
+
+    /// Remove tracking only when the complete state reviewed by the caller is
+    /// still current. Removal never accepts the backup-moved escape hatch.
+    pub fn remove_source_if(
+        &self,
+        expected: &Source,
+        expected_automatic: bool,
+        expected_pending: Option<&PendingDelivery>,
+    ) -> Result<(), StateError> {
+        self.registry
+            .remove_checked_inner(expected, expected_automatic, expected_pending, || {
+                self.invalidate(&expected.uuid)
+            })
     }
 
     pub fn set_automatic_updates(
@@ -1029,7 +1093,29 @@ impl BackgroundSession<'_> {
         enabled: bool,
     ) -> Result<(), StateError> {
         self.registry
-            .set_automatic_updates_inner(expected, enabled, || self.invalidate(&expected.uuid))
+            .set_automatic_updates_inner(expected, enabled, None, false, || {
+                self.invalidate(&expected.uuid)
+            })
+    }
+
+    /// Change automatic consent only if source, mode and pending state still
+    /// match the reviewed values. Revocation is allowed for unverified and
+    /// pending sources; granting requires a verified baseline and no pending
+    /// delivery.
+    pub fn set_automatic_updates_if(
+        &self,
+        expected: &Source,
+        expected_automatic: bool,
+        expected_pending: Option<&PendingDelivery>,
+        enabled: bool,
+    ) -> Result<(), StateError> {
+        self.registry.set_automatic_updates_inner(
+            expected,
+            enabled,
+            Some((expected_automatic, expected_pending)),
+            true,
+            || self.invalidate(&expected.uuid),
+        )
     }
 
     pub fn retrust(&self, expected: &Source, target: &Source) -> Result<(), StateError> {
