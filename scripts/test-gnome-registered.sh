@@ -89,7 +89,10 @@ launch_populated_preferences() {
         rm -f "$status_file"
         (command_status=0; gnome-extensions prefs "$uuid" >"$stdout_file" 2>"$stderr_file" || command_status=$?; printf '%s\n' "$command_status" > "$status_file") &
         for ((attempt=0; attempt<45; attempt++)); do
-            if [[ -e "$failed" || ( -e "$started" && -e "$mapped" && -e "$complete" ) ]]; then break; fi
+            if [[ -e "$failed" ]]; then break; fi
+            if [[ -e "$started" && -e "$mapped" && -e "$status_file" ]] &&
+                grep -Fxq ui-slow-apply-single-invocation "$complete" 2>/dev/null; then break; fi
+            if [[ -s "$status_file" && "$(cat "$status_file" 2>/dev/null || true)" != 0 ]]; then break; fi
             kill -0 "$shell_pid" 2>/dev/null || break
             sleep 1
         done
@@ -103,11 +106,14 @@ launch_populated_preferences() {
         fi
         break
     done
-    if [[ ! -e "$started" || ! -e "$mapped" || ! -e "$complete" || -e "$failed" || "$command_status" != 0 ]]; then
-        printf 'Populated preferences launch failed: phase=%s uuid=%s started=%s mapped=%s complete=%s failed=%s command_status=%s retry=%s\n' \
+    if [[ ! -e "$started" || ! -e "$mapped" || ! -e "$status_file" || -e "$failed" || "$command_status" != 0 ]] ||
+        ! grep -Fxq ui-slow-apply-single-invocation "$complete" 2>/dev/null; then
+        printf 'Populated preferences launch failed: phase=%s uuid=%s started=%s mapped=%s final_marker=%s failed=%s command_status=%s retry=%s\n' \
             "$phase" "$uuid" "$(test -e "$started" && echo yes || echo no)" \
-            "$(test -e "$mapped" && echo yes || echo no)" "$(test -e "$complete" && echo yes || echo no)" \
+            "$(test -e "$mapped" && echo yes || echo no)" "$(grep -Fxq ui-slow-apply-single-invocation "$complete" 2>/dev/null && echo yes || echo no)" \
             "$(test -e "$failed" && echo yes || echo no)" "$command_status" "$retry" >&2
+        printf 'Populated marker contents (partial or final):\n' >&2
+        cat "$complete" >&2 2>/dev/null || true
         cat "$stdout_file" "$stderr_file" >&2 2>/dev/null || true
         journalctl --user -b --since '-3 minutes' -n 160 --no-pager -o cat >&2 || true
         tail -n 160 "$HOME/registered-shell.log" >&2 || true
