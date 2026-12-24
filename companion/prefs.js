@@ -30,6 +30,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._review = null;
         this._rows = [];
         this._refreshQueued = false;
+        this._refreshIdle = 0;
 
         this._page = new Adw.PreferencesPage({title: 'Tracked extensions', icon_name: 'view-list-symbolic'});
         this._group = new Adw.PreferencesGroup({title: 'Sources', description: 'Source state is read from the Extstream command line.'});
@@ -58,17 +59,23 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._previewButton = new Gtk.Button({label: 'Preview', halign: Gtk.Align.START});
         this._previewButton.connect('clicked', () => this._previewInstall());
         this._addGroup.add(this._previewButton);
-        this._reviewLabel = new Gtk.Label({label: 'Preview a repository to review its release identity.', xalign: 0, wrap: true, selectable: true});
+        this._reviewLabel = new Gtk.Label({label: 'Preview a repository to review its release identity.', xalign: 0, wrap: true, selectable: true, use_markup: false});
         this._reviewLabel.set_margin_top(6);
         this._reviewLabel.set_margin_bottom(6);
         this._addGroup.add(this._reviewLabel);
         this._mode = new Gtk.DropDown({model: Gtk.StringList.new(['Choose a mode', 'Notify me (recommended)', 'Apply automatically']), selected: 0});
-        const modeRow = new Adw.ActionRow({title: 'Update mode', subtitle: 'Notify queues a verified update for GNOME. Automatic mode authorizes delivery after explicit consent.'});
-        modeRow.add_suffix(this._mode);
-        this._addGroup.add(modeRow);
+        this._mode.connect('notify::selected', () => this._syncApplySensitive());
+        this._modeRow = new Adw.ActionRow({title: 'Update mode', subtitle: 'Both modes install only the reviewed release now. Notify alerts for user-approved delivery; automatic authorizes future verified delivery during scheduled checks. Scheduling must be set up separately.', use_markup: false});
+        this._modeRow.add_suffix(this._mode);
+        this._addGroup.add(this._modeRow);
         this._applyButton = new Gtk.Button({label: 'Confirm and add source', halign: Gtk.Align.START, sensitive: false});
         this._applyButton.connect('clicked', () => this._applyInstall());
         this._addGroup.add(this._applyButton);
+        this._cancelReviewButton = new Gtk.Button({label: 'Cancel review', halign: Gtk.Align.START, sensitive: false});
+        this._cancelReviewButton.connect('clicked', () => this._clearReview('Review cancelled. No source was added.'));
+        this._addGroup.add(this._cancelReviewButton);
+        this._reviewStatus = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false});
+        this._addGroup.add(this._reviewStatus);
         this._page.add(this._addGroup);
         this._page.add(this._group);
         window.add(this._page);
@@ -86,6 +93,9 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             this._closed = true;
             if (this._timer) GLib.Source.remove(this._timer);
             this._timer = 0;
+            if (this._refreshIdle) GLib.Source.remove(this._refreshIdle);
+            this._refreshIdle = 0;
+            this._refreshQueued = false;
             this._review = null;
             this._cancellable?.cancel();
             return false;
@@ -94,15 +104,31 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
 
     _invalidateReview() {
         this._review = null;
-        this._applyButton.set_sensitive(false);
+        this._syncApplySensitive();
+        this._cancelReviewButton.set_sensitive(false);
         this._mode.set_selected(0);
         this._reviewLabel.set_label('URL changed. Preview again to review this repository.');
+        this._reviewStatus.set_label('');
+    }
+
+    _syncApplySensitive() {
+        if (this._applyButton) this._applyButton.set_sensitive(!this._busy && this._review !== null && [1, 2].includes(this._mode.get_selected()));
+    }
+
+    _clearReview(message) {
+        this._review = null;
+        this._mode.set_selected(0);
+        this._reviewLabel.set_label('Preview a repository to review its release identity.');
+        this._reviewStatus.set_label(message);
+        this._syncApplySensitive();
+        this._cancelReviewButton.set_sensitive(false);
     }
 
     _setBusy(busy) {
         this._busy = busy;
-        for (const widget of [this._retry, this._previewButton, this._url, this._mode, this._applyButton])
-            widget.set_sensitive(!busy && (widget !== this._applyButton || this._review !== null));
+        for (const widget of [this._retry, this._previewButton, this._url, this._mode]) widget.set_sensitive(!busy);
+        this._syncApplySensitive();
+        this._cancelReviewButton.set_sensitive(!busy && this._review !== null);
         this._cancelButton.set_sensitive(busy && !this._applying);
     }
 
@@ -112,11 +138,11 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             if (kind === 'refresh') this._refreshQueued = true;
             return;
         }
+        this._applying = kind === 'apply';
         this._setBusy(true);
         const cancellable = new Gio.Cancellable();
         this._cancellable = cancellable;
         this._operationKind = kind;
-        this._applying = kind === 'apply';
         try { await action(cancellable); }
         finally {
             this._applying = false;
@@ -126,7 +152,11 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 this._setBusy(false);
                 if (this._refreshQueued) {
                     this._refreshQueued = false;
-                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { this._refresh(); return GLib.SOURCE_REMOVE; });
+                    this._refreshIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        this._refreshIdle = 0;
+                        if (!this._closed) this._refresh();
+                        return GLib.SOURCE_REMOVE;
+                    });
                 }
             }
         }
@@ -138,7 +168,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 const rows = await readView(executablePath, 'sources', cancellable);
                 if (this._closed || cancellable.is_cancelled()) return;
                 const replacements = rows.map(row => {
-                    const item = new Adw.ActionRow({title: row.uuid, subtitle: sourceDetail(row)});
+                    const item = new Adw.ActionRow({title: row.uuid, subtitle: sourceDetail(row), use_markup: false});
                     item.set_title_lines(1);
                     item.set_subtitle_lines(6);
                     item.set_tooltip_text(sourceDetail(row));
@@ -157,22 +187,31 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
     async _previewInstall() {
         let canonical;
         try { canonical = normalizeUrl(this._url.get_text()); }
-        catch (error) { this._review = null; this._applyButton.set_sensitive(false); this._reviewLabel.set_label(plain(error.message)); return; }
+        catch (error) { this._review = null; this._mode.set_selected(0); this._syncApplySensitive(); this._cancelReviewButton.set_sensitive(false); this._reviewLabel.set_label(plain(error.message)); this._reviewStatus.set_label(''); return; }
         this._url.set_text(canonical);
         await this._exclusive('preview', async cancellable => {
             this._review = null;
-            this._applyButton.set_sensitive(false);
+            this._syncApplySensitive();
             this._mode.set_selected(0);
             this._reviewLabel.set_label('Checking repository and release…');
+            this._reviewStatus.set_label('');
             try {
                 const preview = await previewInstall(executablePath, canonical, cancellable);
                 if (this._closed || cancellable.is_cancelled() || this._url.get_text() !== canonical) return;
                 this._review = preview;
                 const scope = preview.registered_only ? `Registered source; current mode: ${preview.existing_mode}.` : 'New source.';
                 this._reviewLabel.set_label(`Repository: ${preview.repository_url}\nRepository ID: ${preview.repository_id}\nOwner ID: ${preview.owner_id}\nDisplay name: ${preview.display_name}\nUUID: ${preview.uuid}\nRelease: ${preview.release_tag} (ID ${preview.release_id})\nAsset: ${preview.asset_name} (ID ${preview.asset_id})\nPublished digest: ${preview.digest}\nGNOME major: ${preview.gnome_major}\n${scope}`);
-                this._applyButton.set_sensitive(true);
+                this._syncApplySensitive();
+                this._cancelReviewButton.set_sensitive(true);
             } catch (error) {
-                if (!this._closed && !cancellable.is_cancelled()) this._reviewLabel.set_label(`Preview refused or failed. No source was added. ${plain(error.message ?? error)} For managed, unmanaged, or ambiguous local extensions, use extstream install for the guided ownership decision.`);
+                if (!this._closed && !cancellable.is_cancelled()) {
+                    this._review = null;
+                    this._mode.set_selected(0);
+                    this._syncApplySensitive();
+                    this._cancelReviewButton.set_sensitive(false);
+                    this._reviewLabel.set_label('Preview refused or failed. No source was added.');
+                    this._reviewStatus.set_label(`${plain(error.message ?? error)} For managed, unmanaged, or ambiguous local extensions, use extstream install for the guided ownership decision.`);
+                }
             }
         });
     }
@@ -181,7 +220,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         const reviewed = this._review;
         const selected = this._mode.get_selected();
         if (!reviewed || selected === 0) {
-            this._reviewLabel.set_label('Choose Notify me or Apply automatically explicitly before confirming.');
+            this._reviewStatus.set_label('Choose Notify me or Apply automatically explicitly before confirming.');
             return;
         }
         const requestedMode = selected === 1 ? 'notify' : 'auto';
@@ -190,12 +229,20 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 const result = await applyInstall(executablePath, reviewed, requestedMode, cancellable);
                 if (this._closed) return;
                 this._review = null;
-                this._reviewLabel.set_label(`Added ${result.uuid} at ${result.installed_tag} with ${result.mode} mode.`);
+                this._mode.set_selected(0);
+                this._reviewLabel.set_label('Preview a repository to review its release identity.');
+                this._reviewStatus.set_label(`Added ${result.uuid} at ${result.installed_tag} with ${result.mode} mode.`);
+                this._syncApplySensitive();
+                this._cancelReviewButton.set_sensitive(false);
                 this._refreshQueued = true;
             } catch (error) {
                 this._review = null;
+                this._mode.set_selected(0);
+                this._reviewLabel.set_label('Preview a repository to review its release identity.');
+                this._syncApplySensitive();
+                this._cancelReviewButton.set_sensitive(false);
                 if (!this._closed) {
-                    this._reviewLabel.set_label(`Could not confirm installation. Do not retry automatically. ${plain(error.message ?? error)} Inspect with extstream list and extstream doctor.`);
+                    this._reviewStatus.set_label(`Could not confirm installation. Do not retry automatically. ${plain(error.message ?? error)} Inspect with extstream list and extstream doctor.`);
                     this._refreshQueued = true;
                 }
             }
