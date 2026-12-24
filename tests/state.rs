@@ -1466,7 +1466,7 @@ fn conditional_state_mismatches_do_not_write_registry_or_background() {
         } else {
             &tracked
         };
-        let expected_mode = mismatch != "mode";
+        let expected_mode = false;
         let expected_pending = if mismatch == "pending" {
             None
         } else if has_pending {
@@ -1474,6 +1474,12 @@ fn conditional_state_mismatches_do_not_write_registry_or_background() {
         } else {
             None
         };
+        assert_eq!(expected_source != &tracked, mismatch == "source");
+        assert_eq!(expected_mode != mode, mismatch == "mode");
+        assert_eq!(
+            expected_pending != if has_pending { Some(&pending) } else { None },
+            mismatch == "pending"
+        );
         assert!(
             session
                 .set_automatic_updates_if(expected_source, expected_mode, expected_pending, true)
