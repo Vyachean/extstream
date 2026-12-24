@@ -77,6 +77,44 @@ launch_empty_preferences() {
         return 1
     fi
 }
+launch_populated_preferences() {
+    local uuid="$1" started="$XDG_CONFIG_HOME/extstream-companion-populated-started"
+    local mapped="$XDG_CONFIG_HOME/extstream-companion-populated-mapped"
+    local complete="$XDG_CONFIG_HOME/extstream-companion-populated"
+    local failed="$XDG_CONFIG_HOME/extstream-companion-populated.failed"
+    local status_file="$XDG_CONFIG_HOME/extstream-companion-populated-command-status"
+    local stdout_file="$HOME/gnome-populated-prefs.stdout.log" stderr_file="$HOME/gnome-populated-prefs.stderr.log"
+    local attempt retry=0 command_status
+    while :; do
+        rm -f "$status_file"
+        (command_status=0; gnome-extensions prefs "$uuid" >"$stdout_file" 2>"$stderr_file" || command_status=$?; printf '%s\n' "$command_status" > "$status_file") &
+        for ((attempt=0; attempt<45; attempt++)); do
+            if [[ -e "$failed" || ( -e "$started" && -e "$mapped" && -e "$complete" ) ]]; then break; fi
+            kill -0 "$shell_pid" 2>/dev/null || break
+            sleep 1
+        done
+        command_status="$(cat "$status_file" 2>/dev/null || true)"
+        if [[ "$retry" = 0 && -e "$status_file" && "$command_status" != 0 ]] &&
+            grep -Eiq 'already[[:space:]]+open|preferences.*open' "$stdout_file" "$stderr_file" &&
+            [[ ! -e "$started" && -e "$XDG_CONFIG_HOME/extstream-companion-prefs-closed-2" ]]; then
+            wait_preferences_closed 2 || return 1
+            retry=1
+            continue
+        fi
+        break
+    done
+    if [[ ! -e "$started" || ! -e "$mapped" || ! -e "$complete" || -e "$failed" || "$command_status" != 0 ]]; then
+        printf 'Populated preferences launch failed: phase=%s uuid=%s started=%s mapped=%s complete=%s failed=%s command_status=%s retry=%s\n' \
+            "$phase" "$uuid" "$(test -e "$started" && echo yes || echo no)" \
+            "$(test -e "$mapped" && echo yes || echo no)" "$(test -e "$complete" && echo yes || echo no)" \
+            "$(test -e "$failed" && echo yes || echo no)" "$command_status" "$retry" >&2
+        cat "$stdout_file" "$stderr_file" >&2 2>/dev/null || true
+        journalctl --user -b --since '-3 minutes' -n 160 --no-pager -o cat >&2 || true
+        tail -n 160 "$HOME/registered-shell.log" >&2 || true
+        test ! -e "$failed" || cat "$failed" >&2
+        return 1
+    fi
+}
 wait_preferences_closed() {
     local count="$1" marker="$XDG_CONFIG_HOME/extstream-companion-prefs-closed-$1" attempt
     for ((attempt=0; attempt<20; attempt++)); do
@@ -253,7 +291,10 @@ JSON
 import json, pathlib, sys
 pathlib.Path(sys.argv[1]).write_text('export const executablePath = ' + json.dumps(sys.argv[2]) + ';\n')
 PY
-    rm -f "$XDG_CONFIG_HOME/extstream-companion-populated"{,.failed}
+    rm -f "$XDG_CONFIG_HOME/extstream-companion-populated"{,.failed} \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-started" \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-mapped" \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-command-status"
     cat > "$fixture_dir/prefs.js" <<'JS'
 import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -261,6 +302,8 @@ import ProductionPreferences from './prefs-production.js';
 
 const config = GLib.get_user_config_dir();
 const marker = GLib.build_filenamev([config, 'extstream-companion-populated']);
+const startedMarker = GLib.build_filenamev([config, 'extstream-companion-populated-started']);
+const mappedMarker = GLib.build_filenamev([config, 'extstream-companion-populated-mapped']);
 const home = GLib.get_home_dir();
 const state = GLib.build_filenamev([home, 'extstream-companion-fixture-state']);
 function writeState(value) { GLib.file_set_contents(state, value + '\n'); }
@@ -269,6 +312,8 @@ export default class FixturePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         const production = new ProductionPreferences(this.metadata);
         production.fillPreferencesWindow(window);
+        GLib.file_set_contents(startedMarker, 'populated-fixture-started\n');
+        window.connect('map', () => GLib.file_set_contents(mappedMarker, 'populated-fixture-mapped\n'));
         const started = GLib.get_monotonic_time();
         let phase = 0;
         let phase6Started = 0;
@@ -1223,15 +1268,7 @@ PY
     grep -Fx visible-empty-state-2 "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"
 
     wait_preferences_closed 2
-    gnome-extensions prefs "$fixture_uuid"
-    ready=false
-    for ((attempt=0; attempt<30; attempt++)); do
-        if test -f "$XDG_CONFIG_HOME/extstream-companion-populated" && grep -Fxq ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"; then ready=true; break; fi
-        if test -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"; then cat "$XDG_CONFIG_HOME/extstream-companion-populated.failed" >&2; exit 1; fi
-        kill -0 "$shell_pid"
-        sleep 1
-    done
-    test "$ready" = true
+    launch_populated_preferences "$fixture_uuid"
     grep -Fx ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"
     sleep 1
     printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n' |
