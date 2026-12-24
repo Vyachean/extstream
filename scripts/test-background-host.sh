@@ -180,10 +180,23 @@ reset_failed_service_if_needed() {
 gh_test="$root/gh-auth-test"
 mkdir -m 0700 "$gh_test" "$gh_test/auth-config" "$gh_test/anonymous-config"
 chmod 0700 "$gh_test/auth-config" "$gh_test/anonymous-config"
-gh auth token --help | grep -q -- '--hostname' && gh auth token --help | grep -q -- '--no-refresh' || {
+gh_help=
+gh_help_status=0
+gh_help=$(gh auth token --help 2>&1) || gh_help_status=$?
+if test "$gh_help_status" -ne 0 || test "${#gh_help}" -gt 65536 ||
+    ! grep -Fq -- '--hostname' <<< "$gh_help" ||
+    ! grep -Fq -- '--no-refresh' <<< "$gh_help"; then
     echo "Fedora gh does not support gh auth token --hostname github.com --no-refresh" >&2
+    gh --version >&2 || true
+    if test "$gh_help_status" -ne 0; then
+        printf 'gh auth token --help failed (status=%s)\n' "$gh_help_status" >&2
+    elif test "${#gh_help}" -gt 65536; then
+        echo 'gh auth token --help exceeded 65536 bytes' >&2
+    else
+        printf '%s\n' "$gh_help" >&2
+    fi
     exit 1
-}
+fi
 token=$(cat "$HOME/.extstream-ci-token")
 cat > "$gh_test/auth-config/hosts.yml" <<GHCONFIG
 github.com:
