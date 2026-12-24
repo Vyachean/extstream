@@ -40,6 +40,55 @@ adapter_probe=extstream-update-probe@example.org
 production_uuid=extstream-notification-test@example.org
 production_probe=extstream-production-probe@example.org
 notification_observer=extstream-notification-observer@example.org
+launch_empty_preferences() {
+    local uuid="$1" count="$2" status_file="$XDG_CONFIG_HOME/extstream-companion-prefs-command-$2"
+    local started="$XDG_CONFIG_HOME/extstream-companion-prefs-started-$2"
+    local mapped="$XDG_CONFIG_HOME/extstream-companion-prefs-mapped-$2"
+    local visible="$XDG_CONFIG_HOME/extstream-companion-prefs-visible-$2"
+    local failed="$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+    local command_log="$HOME/gnome-prefs-command-$count.log" attempt retry=0
+    while :; do
+        rm -f "$status_file"
+        (command_status=0; gnome-extensions prefs "$uuid" >"$command_log" 2>&1 || command_status=$?; printf '%s\n' "$command_status" > "$status_file") &
+        for ((attempt=0; attempt<45; attempt++)); do
+            if [[ -e "$failed" ]]; then break; fi
+            if [[ -e "$started" && -e "$mapped" && -e "$visible" && -e "$status_file" ]]; then break; fi
+            if ! kill -0 "$shell_pid" 2>/dev/null; then break; fi
+            sleep 1
+        done
+        if [[ -f "$status_file" && "$(cat "$status_file")" != 0 && "$count" = 2 && "$retry" = 0 ]] &&
+            grep -Eiq 'already[[:space:]]+open|preferences.*open' "$command_log"; then
+            wait_preferences_closed 1 || return 1
+            retry=1
+            continue
+        fi
+        break
+    done
+    if [[ ! -e "$started" || ! -e "$mapped" || ! -e "$visible" || -e "$failed" || ! -e "$status_file" ]] ||
+        [[ "$(cat "$status_file" 2>/dev/null || true)" != 0 ]]; then
+        printf 'Preferences launch failed: phase=%s uuid=%s started=%s mapped=%s visible=%s command_status=%s\n' \
+            "$phase" "$uuid" "$(test -e "$started" && echo yes || echo no)" \
+            "$(test -e "$mapped" && echo yes || echo no)" "$(test -e "$visible" && echo yes || echo no)" \
+            "$(cat "$status_file" 2>/dev/null || echo pending)" >&2
+        cat "$command_log" >&2 2>/dev/null || true
+        journalctl --user -b --since '-3 minutes' -n 120 --no-pager -o cat >&2 || true
+        tail -n 120 "$HOME/registered-shell.log" >&2 || true
+        test ! -e "$failed" || cat "$failed" >&2
+        return 1
+    fi
+}
+wait_preferences_closed() {
+    local count="$1" marker="$XDG_CONFIG_HOME/extstream-companion-prefs-closed-$1" attempt
+    for ((attempt=0; attempt<20; attempt++)); do
+        [[ -e "$marker" ]] && return 0
+        kill -0 "$shell_pid" 2>/dev/null || break
+        sleep 1
+    done
+    printf 'Preferences close did not complete: phase=%s dialog=%s\n' "$phase" "$count" >&2
+    journalctl --user -b --since '-3 minutes' -n 120 --no-pager -o cat >&2 || true
+    tail -n 120 "$HOME/registered-shell.log" >&2 || true
+    return 1
+}
 fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
 native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
 fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
@@ -56,7 +105,15 @@ if [[ "$phase" == before ]]; then
     rm -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible" \
         "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1" \
         "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2" \
-        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed"
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-visible.failed" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-started-1" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-started-2" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-mapped-1" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-mapped-2" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-closed-1" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-closed-2" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-command-1" \
+        "$XDG_CONFIG_HOME/extstream-companion-prefs-command-2"
     bash "$seed_dir/companion/render-dev-fixture.sh" "$HOME/extstream" "$companion_dir"
     fixture_uuid=extstream-companion-fixture@example.org
     fixture_dir="$XDG_DATA_HOME/gnome-shell/extensions/$fixture_uuid"
@@ -472,6 +529,9 @@ import ProductionPreferences from './prefs-production.js';
 const config = GLib.get_user_config_dir();
 const marker = GLib.build_filenamev([config, 'extstream-companion-prefs-visible']);
 const countPath = GLib.build_filenamev([config, 'extstream-companion-prefs-launch-count']);
+const startedBase = GLib.build_filenamev([config, 'extstream-companion-prefs-started-']);
+const mappedBase = GLib.build_filenamev([config, 'extstream-companion-prefs-mapped-']);
+const closedBase = GLib.build_filenamev([config, 'extstream-companion-prefs-closed-']);
 
 export default class FixturePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
@@ -479,6 +539,9 @@ export default class FixturePreferences extends ExtensionPreferences {
         try { count = Number(new TextDecoder().decode(GLib.file_get_contents(countPath)[1])); } catch (_) {}
         count++;
         GLib.file_set_contents(countPath, String(count));
+        GLib.file_set_contents(startedBase + count, 'preferences-entrypoint-started\n');
+        window.connect('map', () => GLib.file_set_contents(mappedBase + count, 'mapped\n'));
+        window.connect('unmap', () => GLib.file_set_contents(closedBase + count, 'unmapped-after-close\n'));
         const production = new ProductionPreferences(this.metadata);
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
@@ -1095,7 +1158,7 @@ PY
     done
     test "$fixture_ready" = true
     gsettings get org.gnome.shell enabled-extensions > "$HOME/enabled-before-companion.txt"
-    gnome-extensions prefs "$companion_uuid"
+    launch_empty_preferences "$companion_uuid" 1
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
         if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-1"; then
@@ -1147,7 +1210,8 @@ PY
         exit 1
     fi
     test ! -e "$XDG_STATE_HOME/extstream" && test ! -e "$XDG_STATE_HOME/extstream/state.json"
-    gnome-extensions prefs "$companion_uuid"
+    wait_preferences_closed 1
+    launch_empty_preferences "$companion_uuid" 2
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
         if test -f "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"; then ready=true; break; fi
@@ -1158,6 +1222,7 @@ PY
     test "$ready" = true
     grep -Fx visible-empty-state-2 "$XDG_CONFIG_HOME/extstream-companion-prefs-visible-2"
 
+    wait_preferences_closed 2
     gnome-extensions prefs "$fixture_uuid"
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do

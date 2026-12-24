@@ -72,6 +72,32 @@ fn private_write(path: &Path, data: &[u8]) {
     file.write_all(data).unwrap();
 }
 
+fn seed_action(
+    session: &extstream::state::BackgroundSession<'_>,
+    tracked: &Source,
+) -> extstream::background::UpdateAction {
+    use extstream::background::{BackgroundState, check_batch};
+    use extstream::github::{CheckResult, CheckStatus};
+
+    let sources = [tracked.clone()];
+    let mut asset = tracked.accepted_asset;
+    asset.release_id = 5.try_into().unwrap();
+    asset.asset_id = 6.try_into().unwrap();
+    let batch = check_batch(&sources, None, |_| {
+        Ok(CheckResult {
+            status: CheckStatus::NewerTag,
+            latest_tag: Some("v2".into()),
+            candidate_asset: Some(asset),
+        })
+    });
+    let mut state = BackgroundState::default();
+    let notices = state.observe(&sources, &batch).unwrap();
+    let action = state.prepare_action(tracked, &notices[0]).unwrap();
+    state.acknowledge(&notices);
+    session.save(&state).unwrap();
+    action
+}
+
 #[test]
 fn explicit_retrust_preserves_local_history_and_revokes_auto() {
     let temp = Temp::new();
@@ -1352,6 +1378,336 @@ fn refused_tracking_changes_preserve_notification_history() {
     session.set_automatic_updates(&tracked, true).unwrap();
     assert!(session.load().unwrap().action(action.token).is_none());
     assert!(registry.automatic_updates(&tracked.uuid).unwrap());
+}
+
+#[test]
+fn conditional_mode_revoke_preserves_pending_and_installed_identity() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut tracked = source("one@example.org");
+    tracked.installed = Some(InstalledIdentity {
+        path: temp.0.join(tracked.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    registry.add(source("one@example.org")).unwrap();
+    let mut target = tracked.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset.release_id = 5.try_into().unwrap();
+    target.accepted_asset.asset_id = 6.try_into().unwrap();
+    let pending = extstream::state::PendingDelivery {
+        before: tracked.clone(),
+        target,
+        candidate: Sha256Digest::from_bytes([2; 32]),
+        delivered: Sha256Digest::from_bytes([3; 32]),
+    };
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked], "automatic": [&tracked.uuid],
+            "deliveries": [&pending]
+        }))
+        .unwrap(),
+    );
+    let session = registry.background().unwrap();
+    session
+        .set_automatic_updates_if(&tracked, true, Some(&pending), false)
+        .unwrap();
+    assert_eq!(registry.list().unwrap(), vec![tracked.clone()]);
+    assert_eq!(
+        registry.pending_delivery(&tracked.uuid).unwrap(),
+        Some(pending)
+    );
+    assert!(!registry.automatic_updates(&tracked.uuid).unwrap());
+}
+
+#[test]
+fn conditional_state_mismatches_do_not_write_registry_or_background() {
+    for mismatch in ["source", "mode", "pending"] {
+        let temp = Temp::new();
+        let registry = temp.registry();
+        let mut tracked = source("one@example.org");
+        tracked.installed = Some(InstalledIdentity {
+            path: temp.0.join(tracked.uuid.as_str()),
+            fingerprint: Sha256Digest::from_bytes([1; 32]),
+            asset: Some(tracked.accepted_asset),
+        });
+        registry.add(source("one@example.org")).unwrap();
+        let mut target = tracked.clone();
+        target.release_tag = "v2".into();
+        target.accepted_asset.release_id = 5.try_into().unwrap();
+        target.accepted_asset.asset_id = 6.try_into().unwrap();
+        let pending = extstream::state::PendingDelivery {
+            before: tracked.clone(),
+            target,
+            candidate: Sha256Digest::from_bytes([2; 32]),
+            delivered: Sha256Digest::from_bytes([3; 32]),
+        };
+        let mode = mismatch == "mode";
+        let has_pending = mismatch == "pending";
+        private_write(
+            &temp.state(),
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1, "sources": [&tracked],
+                "automatic": if mode { vec![&tracked.uuid] } else { vec![] },
+                "deliveries": if has_pending { vec![&pending] } else { vec![] }
+            }))
+            .unwrap(),
+        );
+        let session = registry.background().unwrap();
+        let action = seed_action(&session, &tracked);
+        let state_before = fs::read(temp.state()).unwrap();
+        let background_path = temp.0.join("extstream/background.json");
+        let background_before = fs::read(&background_path).unwrap();
+        let mut stale = tracked.clone();
+        stale.release_tag = "v0".into();
+        let expected_source = if mismatch == "source" {
+            &stale
+        } else {
+            &tracked
+        };
+        let expected_mode = false;
+        let expected_pending = if mismatch == "pending" {
+            None
+        } else if has_pending {
+            Some(&pending)
+        } else {
+            None
+        };
+        assert_eq!(expected_source != &tracked, mismatch == "source");
+        assert_eq!(expected_mode != mode, mismatch == "mode");
+        assert_eq!(
+            expected_pending != if has_pending { Some(&pending) } else { None },
+            mismatch == "pending"
+        );
+        assert!(
+            session
+                .set_automatic_updates_if(expected_source, expected_mode, expected_pending, true)
+                .is_err(),
+            "grant {mismatch}"
+        );
+        assert!(
+            session
+                .remove_source_if(expected_source, expected_mode, expected_pending)
+                .is_err(),
+            "remove {mismatch}"
+        );
+        assert_eq!(
+            fs::read(temp.state()).unwrap(),
+            state_before,
+            "state {mismatch}"
+        );
+        assert_eq!(
+            fs::read(background_path).unwrap(),
+            background_before,
+            "background {mismatch}"
+        );
+        assert_eq!(
+            session.load().unwrap().action(action.token),
+            Some(&action),
+            "action {mismatch}"
+        );
+    }
+}
+
+#[test]
+fn conditional_remove_refuses_pending_backup_and_intent() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut tracked = source("one@example.org");
+    tracked.installed = Some(InstalledIdentity {
+        path: temp.0.join(tracked.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    registry.add(source("one@example.org")).unwrap();
+    let mut target = tracked.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset.release_id = 5.try_into().unwrap();
+    target.accepted_asset.asset_id = 6.try_into().unwrap();
+    let pending = extstream::state::PendingDelivery {
+        before: tracked.clone(),
+        target,
+        candidate: Sha256Digest::from_bytes([2; 32]),
+        delivered: Sha256Digest::from_bytes([3; 32]),
+    };
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked], "deliveries": [&pending]
+        }))
+        .unwrap(),
+    );
+    let session = registry.background().unwrap();
+    assert!(
+        session
+            .remove_source_if(&tracked, false, Some(&pending))
+            .is_err()
+    );
+    assert!(session.remove_source_if(&tracked, false, None).is_err());
+
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked]
+        }))
+        .unwrap(),
+    );
+    let mut with_backup = tracked.clone();
+    with_backup.previous = Some(with_backup.installed.clone().unwrap());
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&with_backup]
+        }))
+        .unwrap(),
+    );
+    assert!(session.remove_source_if(&with_backup, false, None).is_err());
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked]
+        }))
+        .unwrap(),
+    );
+    let guard = registry.transaction().unwrap();
+    assert!(session.remove_source_if(&tracked, false, None).is_err());
+    drop(guard);
+    let state_before = fs::read(temp.state()).unwrap();
+    let action = seed_action(&session, &tracked);
+    let background_path = temp.0.join("extstream/background.json");
+    let background_before = fs::read(&background_path).unwrap();
+    let valid_intent = extstream::transaction::Intent {
+        operation: extstream::transaction::Operation::Replace,
+        before: tracked.clone(),
+        after: tracked.clone(),
+        candidate: temp.0.join("candidate"),
+        previous: temp.0.join("previous"),
+    };
+    let malformed = b"not-json".to_vec();
+    let valid = serde_json::to_vec(&valid_intent).unwrap();
+    for intent in [malformed, valid] {
+        private_write(&temp.0.join("extstream/intent.json"), &intent);
+        assert!(session.remove_source_if(&tracked, false, None).is_err());
+        assert_eq!(fs::read(temp.state()).unwrap(), state_before);
+        assert_eq!(fs::read(&background_path).unwrap(), background_before);
+        assert_eq!(session.load().unwrap().action(action.token), Some(&action));
+        fs::remove_file(temp.0.join("extstream/intent.json")).unwrap();
+    }
+}
+
+#[test]
+fn conditional_remove_forgets_only_registration_and_consent() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut tracked = source("one@example.org");
+    let files = temp.0.join(tracked.uuid.as_str());
+    fs::create_dir(&files).unwrap();
+    private_write(&files.join("sentinel"), b"preserve");
+    tracked.installed = Some(InstalledIdentity {
+        path: files,
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    registry.add(source("one@example.org")).unwrap();
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked], "automatic": [&tracked.uuid]
+        }))
+        .unwrap(),
+    );
+    let session = registry.background().unwrap();
+    let action = seed_action(&session, &tracked);
+    session.remove_source_if(&tracked, true, None).unwrap();
+    assert!(session.load().unwrap().action(action.token).is_none());
+    assert!(registry.list().unwrap().is_empty());
+    assert!(!registry.automatic_updates(&tracked.uuid).unwrap());
+    assert_eq!(
+        fs::read(tracked.installed.unwrap().path.join("sentinel")).unwrap(),
+        b"preserve"
+    );
+}
+
+#[test]
+fn conditional_auto_grant_requires_verified_baseline_and_no_pending_delivery() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let unverified = source("one@example.org");
+    registry.add(unverified.clone()).unwrap();
+    let session = registry.background().unwrap();
+    assert!(
+        session
+            .set_automatic_updates_if(&unverified, false, None, true)
+            .is_err()
+    );
+    let mut tracked = source("one@example.org");
+    tracked.installed = Some(InstalledIdentity {
+        path: temp.0.join(tracked.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    let mut target = tracked.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset.release_id = 5.try_into().unwrap();
+    target.accepted_asset.asset_id = 6.try_into().unwrap();
+    let pending = extstream::state::PendingDelivery {
+        before: tracked.clone(),
+        target,
+        candidate: Sha256Digest::from_bytes([2; 32]),
+        delivered: Sha256Digest::from_bytes([3; 32]),
+    };
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked], "deliveries": [&pending]
+        }))
+        .unwrap(),
+    );
+    assert!(
+        session
+            .set_automatic_updates_if(&tracked, false, Some(&pending), true)
+            .is_err()
+    );
+    assert!(!registry.automatic_updates(&tracked.uuid).unwrap());
+    assert_eq!(
+        registry.pending_delivery(&tracked.uuid).unwrap(),
+        Some(pending)
+    );
+}
+
+#[test]
+fn conditional_auto_grant_and_revoke_invalidate_action_on_success() {
+    let temp = Temp::new();
+    let registry = temp.registry();
+    let mut tracked = source("one@example.org");
+    tracked.installed = Some(InstalledIdentity {
+        path: temp.0.join(tracked.uuid.as_str()),
+        fingerprint: Sha256Digest::from_bytes([1; 32]),
+        asset: Some(tracked.accepted_asset),
+    });
+    registry.add(source("one@example.org")).unwrap();
+    private_write(
+        &temp.state(),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sources": [&tracked]
+        }))
+        .unwrap(),
+    );
+    let session = registry.background().unwrap();
+    let action = seed_action(&session, &tracked);
+    session
+        .set_automatic_updates_if(&tracked, false, None, true)
+        .unwrap();
+    assert!(registry.automatic_updates(&tracked.uuid).unwrap());
+    assert!(session.load().unwrap().action(action.token).is_none());
+
+    let action = seed_action(&session, &tracked);
+    session
+        .set_automatic_updates_if(&tracked, true, None, false)
+        .unwrap();
+    assert!(!registry.automatic_updates(&tracked.uuid).unwrap());
+    assert!(session.load().unwrap().action(action.token).is_none());
 }
 
 #[test]
