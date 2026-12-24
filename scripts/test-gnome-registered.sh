@@ -62,16 +62,17 @@ if [[ "$phase" == before ]]; then
     fixture_dir="$XDG_DATA_HOME/gnome-shell/extensions/$fixture_uuid"
     test_binary="$HOME/extstream-companion-fixture"
     test_state="$HOME/extstream-companion-fixture-state"
-    rm -f "$HOME/extstream-companion-ui-argv" "$HOME/extstream-companion-ui-stdin"
+    rm -f "$HOME/extstream-companion-ui-argv" "$HOME/extstream-companion-ui-stdin" "$HOME/extstream-companion-apply-count"
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
 if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
-  case "$(cat "$HOME/extstream-companion-fixture-state")" in
+  state=$(cat "$HOME/extstream-companion-fixture-state")
+  case "$state" in
     populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
     failed) printf 'fixture command failed\n' >&2; exit 7 ;;
     changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
-    applied) printf '{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"literal@example.org","url":"https://github.com/owner/repo","mode":"notify","installed_version":"<v1>&","available_version":null,"state":"installed"}]}' ;;
+    applied:*) mode=${state#applied:}; printf '{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"literal@example.org","url":"https://github.com/owner/repo","mode":"%s","installed_version":"<v1>&","available_version":null,"state":"installed"}]}' "$mode" ;;
     *) exit 9 ;;
   esac
 elif test "$#" = 3 && test "$1" = install && test "$3" = --preview-json; then
@@ -80,7 +81,17 @@ elif test "$#" = 3 && test "$1" = install && test "$3" = --preview-json; then
 elif test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
   printf '%s\n' "$@" > "$HOME/extstream-companion-ui-argv"
   cat > "$HOME/extstream-companion-ui-stdin"
+  count=0; test ! -f "$HOME/extstream-companion-apply-count" || count=$(cat "$HOME/extstream-companion-apply-count")
+  printf '%s\n' "$((count + 1))" > "$HOME/extstream-companion-apply-count"
+  python3 - "$HOME/extstream-companion-preview.json" "$HOME/extstream-companion-ui-stdin" <<'PYAPPLY' || { printf 'fixture apply preview mismatch\n' >&2; exit 8; }
+import json, pathlib, sys
+preview=json.loads(pathlib.Path(sys.argv[1]).read_text())
+expected=json.dumps(preview, separators=(",", ":")) + "\n"
+if pathlib.Path(sys.argv[2]).read_text() != expected:
+    raise SystemExit(1)
+PYAPPLY
   if test "$(cat "$HOME/extstream-companion-fixture-state")" = apply-fail; then printf 'fixture apply failed\n' >&2; exit 8; fi
+  printf 'applied:%s\n' "$4" > "$HOME/extstream-companion-fixture-state"
   printf '{"format":"extstream-companion-install-result","version":1,"uuid":"literal@example.org","installed_tag":"<v1>&","mode":"%s"}' "$4"
 else exit 9; fi
 SH
@@ -217,21 +228,19 @@ export default class FixturePreferences extends ExtensionPreferences {
                         throw new Error('untrusted preferences row text permits markup');
                     if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
                         throw new Error('apply enabled before explicit mode selection');
-                    production._review = Object.freeze({repository_url: 'https://github.com/test/literal', repository_id: '1', owner_id: '2', uuid: 'literal@example.org', display_name: '<name>&', release_tag: '<v1>&', release_id: '3', asset_name: 'asset.zip', asset_id: '4', digest: 'sha256:' + 'a'.repeat(64), gnome_major: 51, registered_only: false, existing_mode: null, available_modes: Object.freeze(['notify', 'auto'])});
-                    production._reviewLabel.set_label('Release: <v1>&');
-                    production._syncApplySensitive();
-                    if (production._applyButton.get_sensitive() || production._reviewLabel.get_label() !== 'Release: <v1>&')
+                    production._url.set_text('https://github.com/owner/repo');
+                    production._previewButton.emit('clicked');
+                    phase = 10;
+                } else if (phase === 10 && !production._busy && production._review !== null) {
+                    if (production._applyButton.get_sensitive() || !production._reviewLabel.get_label().includes('Release: <v1>&'))
                         throw new Error('literal release text or explicit mode gating failed');
                     production._mode.set_selected(1);
-                    if (!production._applyButton.get_sensitive()) throw new Error('apply stayed disabled after explicit mode selection');
                     production._cancelReviewButton.emit('clicked');
                     if (production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
                         throw new Error('cancel review retained identity or mode');
                     production._applyButton.emit('clicked');
-                    if (GLib.file_test(home + '/extstream-companion-ui-argv', GLib.FileTest.EXISTS))
+                    if (GLib.file_test(home + '/extstream-companion-apply-count', GLib.FileTest.EXISTS))
                         throw new Error('cancelled review invoked apply');
-                    production._review = Object.freeze({repository_url: 'https://github.com/test/literal', repository_id: '1', owner_id: '2', uuid: 'literal@example.org', display_name: '<name>&', release_tag: '<v1>&', release_id: '3', asset_name: 'asset.zip', asset_id: '4', digest: 'sha256:' + 'a'.repeat(64), gnome_major: 51, registered_only: false, existing_mode: null, available_modes: Object.freeze(['notify', 'auto'])});
-                    production._mode.set_selected(1);
                     production._url.set_text('https://github.com/changed/repository');
                     if (production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
                         throw new Error('URL edit retained reviewed identity or mode');
@@ -263,7 +272,6 @@ export default class FixturePreferences extends ExtensionPreferences {
                         throw new Error('preview argv did not contain canonical repository URL');
                     production._mode.set_selected(1);
                     if (!production._applyButton.get_sensitive()) throw new Error('explicit mode did not enable apply');
-                    writeState('applied');
                     production._applyButton.emit('clicked');
                     phase = 4;
                 } else if (phase === 4 && !production._busy && production._rows.length === 1 &&
@@ -271,8 +279,11 @@ export default class FixturePreferences extends ExtensionPreferences {
                     const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
                     const [stdinOk, stdin] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
                     const [previewOk, preview] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
+                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
                     if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--apply-json\nnotify\n' ||
-                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== new TextDecoder().decode(preview) + '\n' ||
+                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
+                        !countOk || new TextDecoder().decode(count).trim() !== '1' ||
+                        !production._rows[0].get_subtitle().includes('Mode: notify') ||
                         production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
                         throw new Error('apply argv/stdin, review clearing, or source refresh failed');
                     production._previewButton.emit('clicked');
@@ -287,11 +298,14 @@ export default class FixturePreferences extends ExtensionPreferences {
                     const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
                     const [stdinOk, stdin] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
                     const [previewOk, preview] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
+                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
                     if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--apply-json\nauto\n' ||
-                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== new TextDecoder().decode(preview) + '\n')
+                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
+                        !countOk || new TextDecoder().decode(count).trim() !== '2' ||
+                        !production._rows[0].get_subtitle().includes('Mode: auto'))
                         throw new Error('automatic apply argv or exact preview stdin mismatch');
                     window.close();
-                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-preview-canonical\nui-notify-exact\nui-auto-exact\n');
+                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\n');
                     return GLib.SOURCE_REMOVE;
                 }
                 if (GLib.get_monotonic_time() - started > 25_000_000)
