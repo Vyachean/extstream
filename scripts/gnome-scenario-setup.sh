@@ -340,6 +340,185 @@ PY
     systemctl --user disable --now extstream-check.timer
     systemctl --user stop extstream-check.service
     echo "Packaged companion setup, refusals, pause/resume and unsetup preserved state"
+    # Distinct-version Cellar refresh. The predecessor is this candidate's CLI and
+    # its exact companion, installed from a canonical Cellar keg; the new version is
+    # the test-only overlay. The stable launcher is relinked and the old keg removed
+    # (Homebrew's upgrade and cleanup, modelled in the VM; Homebrew itself is not
+    # run here). Only the existing explicit setup/unsetup is used. Nothing enables
+    # the extension or changes its settings, and no reload is expected.
+    predecessor_version=$("$HOME/extstream" --version | awk '{print $2}')
+    overlay_version=$("$HOME/extstream-overlay" --version | awk '{print $2}')
+    test "$predecessor_version" != "$overlay_version"
+    python3 -I -c 'import sys; a, b = (tuple(map(int, v.split("."))) for v in sys.argv[1:3]); sys.exit(0 if b > a else 1)' "$predecessor_version" "$overlay_version"
+    cellar="$HOME/Cellar/extstream"
+    launcher="$HOME/bin/extstream"
+    rm -rf "$cellar" "$launcher"
+    mkdir -p "$HOME/bin" "$cellar/$predecessor_version/bin" "$cellar/$predecessor_version/share/extstream" \
+        "$cellar/$overlay_version/bin" "$cellar/$overlay_version/share/extstream"
+    install -m 0755 "$HOME/extstream" "$cellar/$predecessor_version/bin/extstream"
+    install -m 0644 "$HOME/companion.zip" "$cellar/$predecessor_version/share/extstream/companion.zip"
+    install -m 0755 "$HOME/extstream-overlay" "$cellar/$overlay_version/bin/extstream"
+    install -m 0644 "$HOME/companion-overlay.zip" "$cellar/$overlay_version/share/extstream/companion.zip"
+    ln -s "$cellar/$predecessor_version/bin/extstream" "$launcher"
+    # setup accepts the stable launcher only when it resolves to the running binary.
+    scenario_cli() { env PATH="$HOME/bin:$PATH" "$@"; }
+    # Exact tree for one executable and package: seven fixed regular files, config.js
+    # rendered for that canonical executable, the given version, and a matching receipt.
+    companion_expect_exact() {
+        python3 -I - "$companion_dir" "$companion_state" "$1" "$2" "$3" <<'PY'
+import hashlib, json, os, pathlib, re, stat, sys, zipfile
+tree, state, executable, package, version = (pathlib.Path(arg) for arg in sys.argv[1:6])
+version = str(version)
+names = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE"]
+match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version)
+assert match, version
+numeric = int(match.group(1)) * 1000000 + int(match.group(2)) * 1000 + int(match.group(3))
+canonical_exe = os.path.realpath(executable)
+with zipfile.ZipFile(package) as archive:
+    assert archive.namelist() == names, archive.namelist()
+    members = {name: archive.read(name) for name in names}
+assert sorted(os.listdir(tree)) == sorted(names), sorted(os.listdir(tree))
+for name in names:
+    path = tree / name
+    st = os.lstat(path)
+    assert stat.S_ISREG(st.st_mode) and st.st_nlink == 1, name
+    assert stat.S_IMODE(st.st_mode) == 0o644, name
+    expected = members[name]
+    if name == "config.js":
+        expected = ('// Rendered by extstream from the verified installation executable.\n'
+                    'export const executablePath = ' + json.dumps(canonical_exe) + ';\n').encode()
+    assert path.read_bytes() == expected, name
+metadata = json.loads(members["metadata.json"])
+assert metadata["uuid"] == "extstream@vyachean.github.io"
+assert metadata["version-name"] == version and metadata["version"] == numeric
+receipt = json.loads((state / "receipt.json").read_bytes())
+assert receipt["format"] == "extstream-companion-receipt" and receipt["version"] == 1
+assert os.path.realpath(receipt["destination"]) == os.path.realpath(tree)
+build = receipt["tree"]["build"]
+assert build["package_version"] == version and build["executable"] == canonical_exe, build
+assert [member["name"] for member in build["members"]] == names
+for member in build["members"]:
+    data = (tree / member["name"]).read_bytes()
+    assert member["len"] == len(data), member["name"]
+    assert member["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest(), member["name"]
+print("exact companion tree verified:", version, canonical_exe)
+PY
+    }
+    # Everything except the companion tree itself under the GNOME Shell data
+    # directory (other extensions, pending and previous trees), the settings and the
+    # registry. A refresh must leave all of it. Notification and scheduling
+    # integration files are excluded because setup and unsetup own them.
+    unrelated_observe() {
+        python3 -I - "$XDG_DATA_HOME/gnome-shell" "$companion_dir" <<'PY'
+import hashlib, os, sys
+root, excluded = sys.argv[1], os.path.realpath(sys.argv[2])
+def skipped(path):
+    real = os.path.realpath(path)
+    return real == excluded or real.startswith(excluded + os.sep)
+for dirpath, dirnames, filenames in os.walk(root):
+    if skipped(dirpath):
+        dirnames[:] = []
+        continue
+    dirnames[:] = [name for name in dirnames if not skipped(os.path.join(dirpath, name))]
+    for name in sorted(dirnames + filenames):
+        path = os.path.join(dirpath, name)
+        if skipped(path):
+            continue
+        rel = os.path.relpath(path, root)
+        if os.path.islink(path):
+            print(rel, "symlink", os.readlink(path))
+        elif os.path.isdir(path):
+            print(rel, "dir", oct(os.lstat(path).st_mode & 0o777))
+        else:
+            with open(path, "rb") as handle:
+                print(rel, "file", oct(os.lstat(path).st_mode & 0o777), hashlib.sha256(handle.read()).hexdigest())
+PY
+        gsettings get org.gnome.shell enabled-extensions
+        gsettings get org.gnome.shell disabled-extensions
+        gsettings get org.gnome.shell disable-user-extensions
+        sha256sum "$migration_registry"
+    }
+    distinct_observe() {
+        unrelated_observe
+        companion_scheduling_observe
+    }
+    systemctl --user disable --now extstream-check.timer || true
+    systemctl --user stop extstream-check.service || true
+    # 1. Predecessor: the candidate CLI at its canonical keg path takes over the tree.
+    unrelated_before=$(unrelated_observe)
+    scenario_cli "$launcher" setup > "$HOME/native-distinct-predecessor.log" 2>&1
+    grep -F 'Companion refreshed at' "$HOME/native-distinct-predecessor.log"
+    companion_expect_exact "$cellar/$predecessor_version/bin/extstream" "$cellar/$predecessor_version/share/extstream/companion.zip" "$predecessor_version"
+    test "$(unrelated_observe)" = "$unrelated_before"
+    systemctl --user cat extstream-check.service > "$HOME/native-distinct-unit.txt"
+    grep -F "$launcher" "$HOME/native-distinct-unit.txt"
+    systemctl --user disable --now extstream-check.timer
+    systemctl --user stop extstream-check.service
+    # 2. Upgrade: relink the launcher to the new keg, then remove the old keg explicitly.
+    ln -sfn "$cellar/$overlay_version/bin/extstream" "$launcher"
+    rm -rf "$cellar/$predecessor_version"
+    test ! -e "$cellar/$predecessor_version/bin/extstream"
+    # The installed companion still names the removed keg: its client refuses that path.
+    grep -F "$cellar/$predecessor_version/bin/extstream" "$companion_dir/config.js"
+    # 3. Refusals with the new executable must change nothing (tree, settings, schedule).
+    distinct_refuses() {
+        local label="$1" pattern="$2" log="$HOME/native-distinct-$1.log"
+        if scenario_cli "$launcher" setup > "$log" 2>&1; then
+            echo "Unexpected distinct-version setup with $label"
+            exit 1
+        fi
+        grep -E -- "$pattern" "$log"
+    }
+    before=$(distinct_observe)
+    mv "$cellar/$overlay_version/share/extstream/companion.zip" "$HOME/distinct-companion.aside"
+    distinct_refuses missing-package 'missing or inaccessible'
+    test "$(distinct_observe)" = "$before"
+    mv "$HOME/distinct-companion.aside" "$cellar/$overlay_version/share/extstream/companion.zip"
+    install -m 0644 "$HOME/companion.zip" "$cellar/$overlay_version/share/extstream/companion.zip"
+    distinct_refuses mismatched-package "does not match Extstream $overlay_version"
+    test "$(distinct_observe)" = "$before"
+    install -m 0644 "$HOME/companion-overlay.zip" "$cellar/$overlay_version/share/extstream/companion.zip"
+    install -m 0644 "$companion_dir/extension.js" "$HOME/distinct-extension.good"
+    printf '\n// fixture tamper\n' >> "$companion_dir/extension.js"
+    before=$(distinct_observe)
+    distinct_refuses tampered-tree 'does not match its companion receipt'
+    test "$(distinct_observe)" = "$before"
+    install -m 0644 "$HOME/distinct-extension.good" "$companion_dir/extension.js"
+    # 4. Explicit refresh from the current version: exact tree, receipt and launcher path.
+    unrelated_before=$(unrelated_observe)
+    scenario_cli "$launcher" setup > "$HOME/native-distinct-refresh.log" 2>&1
+    grep -F 'Companion refreshed at' "$HOME/native-distinct-refresh.log"
+    companion_expect_exact "$cellar/$overlay_version/bin/extstream" "$cellar/$overlay_version/share/extstream/companion.zip" "$overlay_version"
+    if grep -F "$cellar/$predecessor_version/bin/extstream" "$companion_dir/config.js" > /dev/null; then
+        echo "Refreshed companion still names the removed predecessor keg"
+        exit 1
+    fi
+    test "$(unrelated_observe)" = "$unrelated_before"
+    test "$(systemctl --user is-enabled extstream-check.timer)" = enabled
+    systemctl --user cat extstream-check.service > "$HOME/native-distinct-unit.txt"
+    grep -F "$launcher" "$HOME/native-distinct-unit.txt"
+    # Repeated setup on the new tree is idempotent.
+    before=$(companion_tree_observe)
+    scenario_cli "$launcher" setup > "$HOME/native-distinct-repeat.log" 2>&1
+    grep -F 'Companion already current' "$HOME/native-distinct-repeat.log"
+    test "$(companion_tree_observe)" = "$before"
+    # 5. Safe unsetup through the same launcher, then restore the canonical candidate.
+    systemctl --user stop extstream-check.service
+    scenario_cli "$launcher" unsetup > "$HOME/native-distinct-unsetup.log" 2>&1
+    grep -F 'Companion removed from' "$HOME/native-distinct-unsetup.log"
+    grep -F 'Scheduling integration removed' "$HOME/native-distinct-unsetup.log"
+    test ! -e "$companion_dir"
+    test ! -e "$companion_state/receipt.json"
+    test ! -e "$migration_units/extstream-check.service"
+    test ! -e "$migration_units/extstream-check.timer"
+    test "$(unrelated_observe)" = "$unrelated_before"
+    rm -rf "$cellar" "$launcher"
+    "$HOME/extstream" setup > "$HOME/native-distinct-restored.log" 2>&1
+    grep -F 'Companion installed at' "$HOME/native-distinct-restored.log"
+    companion_expect_packaged
+    systemctl --user disable --now extstream-check.timer
+    systemctl --user stop extstream-check.service
+    echo "Distinct-version Cellar refresh ($predecessor_version to $overlay_version) refreshed the exact tree, refused stale, mismatched and tampered inputs, and unsetup preserved state"
     gdbus call --session --dest "$app_id" --object-path /io/github/Vyachean/Extstream \
         --method org.freedesktop.Application.ActivateAction update "[<'invalid-token'>]" "{}"
     ready=false

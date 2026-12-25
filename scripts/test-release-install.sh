@@ -10,11 +10,21 @@ mode="${4:-local}"
 # An explicit absolute candidate checkout selects exact companion validation.
 # Published archives must not receive one; their shape follows the historical version.
 candidate="${5:-}"
+# Optional test-only distinct-version overlay (local mode only): an absolute
+# directory with the archives and formula from scripts/release_overlay.py. It
+# is never a release preview, never published and never feeds publication.
+overlay="${6:-}"
+overlay_version="${7:-}"
 case "$mode" in
     local) test -n "$candidate" && test "${candidate:0:1}" = / && test -d "$candidate" || { echo "Local mode requires an absolute candidate checkout" >&2; exit 1; } ;;
-    published) test "$version" != "0.1.0" && test -z "$candidate" || { echo "Published mode requires a non-preview version and no candidate" >&2; exit 1; } ;;
+    published) test "$version" != "0.1.0" && test -z "$candidate" && test -z "$overlay" || { echo "Published mode requires a non-preview version, no candidate and no overlay" >&2; exit 1; } ;;
     *) echo "Unknown installation test mode" >&2; exit 1 ;;
 esac
+if [[ -n "$overlay" ]]; then
+    test "$mode" = local && test "${overlay:0:1}" = / && test -d "$overlay" || { echo "Overlay requires local mode and an absolute directory" >&2; exit 1; }
+    test "$overlay_version" != "$version" || { echo "Overlay version must differ from the candidate version" >&2; exit 1; }
+    python3 -c 'import sys; v = tuple(map(int, sys.argv[1].split("."))); sys.exit(0 if v > (1, 3, 1) and len(v) == 3 else 1)' "$overlay_version" || { echo "Overlay version must be a newer MAJOR.MINOR.PATCH" >&2; exit 1; }
+fi
 arch="$(uname -m)"
 root="$(mktemp -d "$HOME/.extstream-release-test.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
@@ -318,5 +328,118 @@ PY
     brew uninstall --force "$qualified"
     cmp "$root/before.json" "$state/extstream/state.json"
     echo "Homebrew v1.0.0 to $version upgrade preserved installed and backup registry identities ($arch, $mode URLs)"
+fi
+# Distinct-version Homebrew upgrade of the actual published CLI-only v1.3.1
+# keg. v1.3.1 never shipped companion.zip; this section proves only the CLI and
+# keg lifecycle. The newer version is the test-only overlay, not a same-version
+# revision. Brew's stable launcher must resolve to the new canonical keg, and
+# the stale keg must be removed by an explicit cleanup, not just unlinked.
+if [[ -n "$overlay" ]]; then
+    predecessor_version=1.3.1
+    predecessor_commit=c0107d85e9036b4224f2e0c8473d333ff38f3a79
+    predecessor_x86_hash=69c7b2862c693b71b897d8ed084d60ef502dd5738394c430304a60a6d761e45a
+    predecessor_arm_hash=513284fddbfd02df4e67cbfe5aab702b384edc2cda619b5971635344df67b4e0
+    predecessor_formula_hash=3a6386c87b417b1afb5280fe5bcbae302b4c4e1cc5feceb9d9b1d72b3d49933d
+    case "$arch" in
+        x86_64) predecessor_hash="$predecessor_x86_hash" ;;
+        aarch64) predecessor_hash="$predecessor_arm_hash" ;;
+        *) exit 1 ;;
+    esac
+    predecessor_dir="$root/predecessor"
+    predecessor_archive="extstream-$predecessor_version-linux-$arch.tar.gz"
+    mkdir "$predecessor_dir"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 90 --max-filesize 8388608 \
+        "https://github.com/Vyachean/extstream/releases/download/v$predecessor_version/$predecessor_archive" \
+        -o "$predecessor_dir/$predecessor_archive"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 60 --max-filesize 1048576 \
+        "https://github.com/Vyachean/extstream/releases/download/v$predecessor_version/extstream.rb" \
+        -o "$predecessor_dir/extstream.rb"
+    printf '%s  %s\n' "$predecessor_hash" "$predecessor_dir/$predecessor_archive" | sha256sum -c -
+    printf '%s  %s\n' "$predecessor_formula_hash" "$predecessor_dir/extstream.rb" | sha256sum -c -
+    PYTHONPATH=scripts python3 - "$predecessor_dir/$predecessor_archive" "$predecessor_dir/extstream.rb" \
+        "$predecessor_commit" "$arch" "$predecessor_x86_hash" "$predecessor_arm_hash" <<'PY'
+import sys
+from pathlib import Path
+from release import formula, validate_archive
+archive, published, commit, arch, x86_hash, arm_hash = sys.argv[1:]
+validate_archive(Path(archive), "1.3.1", arch, commit)
+# The published formula must be exactly what release.py generates for the CLI-only shape.
+generated = formula("1.3.1", {"x86_64": x86_hash, "aarch64": arm_hash}, companion=False)
+if Path(published).read_text(encoding="utf-8") != generated:
+    raise SystemExit("Published 1.3.1 formula differs from the CLI-only generated formula")
+PY
+    mkdir "$predecessor_dir/unpacked"
+    tar -xzf "$predecessor_dir/$predecessor_archive" -C "$predecessor_dir/unpacked"
+    test ! -e "$predecessor_dir/unpacked/companion.zip"
+    test "$(head -n 1 "$predecessor_dir/unpacked/BUILD-INFO.txt")" = "Version: 1.3.1"
+    # Predecessor formula and overlay formula: local file URLs only for the
+    # archives verified above; the bytes and version identities are unchanged.
+    python3 - "$predecessor_dir/extstream.rb" "$formula_path" "$predecessor_dir" "$predecessor_version" <<'PY'
+import sys
+from pathlib import Path
+source, target, directory, version = sys.argv[1:]
+text = Path(source).read_text(encoding="utf-8")
+base = f"https://github.com/Vyachean/extstream/releases/download/v{version}"
+assert text.count(base) == 2
+Path(target).write_text(text.replace(base, Path(directory).as_uri()), encoding="utf-8")
+PY
+    brew install "$qualified"
+    brew test "$qualified"
+    old_prefix="$(brew --prefix "$qualified")"
+    old_keg="$(realpath "$old_prefix")"
+    test "$(basename "$old_keg")" = "$predecessor_version"
+    test "$(basename "$(dirname "$old_keg")")" = extstream
+    test "$("$old_prefix/bin/extstream" --version)" = "extstream $predecessor_version"
+    test -x "$old_keg/bin/extstream"
+    test ! -e "$old_keg/share/extstream/companion.zip"
+    cmp "$predecessor_dir/unpacked/BUILD-INFO.txt" "$old_keg/share/extstream/BUILD-INFO.txt"
+    state="$root/brew-distinct-state"
+    seed_stable "$old_prefix/bin/extstream"
+    cp "$state/extstream/state.json" "$root/distinct-before.json"
+    # The overlay archives are verified as exact bundles for their own version and commit.
+    PYTHONPATH=scripts python3 - "$overlay/extstream-$overlay_version-linux-$arch.tar.gz" "$overlay_version" "$arch" "$commit" <<'PY'
+import sys
+from pathlib import Path
+from release import validate_archive
+archive, version, arch, commit = sys.argv[1:]
+validate_archive(Path(archive), version, arch, commit)
+PY
+    python3 - "$overlay/extstream.rb" "$formula_path" "$overlay" "$overlay_version" <<'PY'
+import sys
+from pathlib import Path
+source, target, directory, version = sys.argv[1:]
+text = Path(source).read_text(encoding="utf-8")
+base = f"https://github.com/Vyachean/extstream/releases/download/v{version}"
+assert text.count(base) == 2
+Path(target).write_text(text.replace(base, Path(directory).as_uri()), encoding="utf-8")
+PY
+    brew upgrade "$qualified"
+    brew test "$qualified"
+    new_prefix="$(brew --prefix "$qualified")"
+    new_keg="$(realpath "$new_prefix")"
+    test "$new_keg" = "$(dirname "$old_keg")/$overlay_version"
+    test -x "$old_keg/bin/extstream"
+    test "$("$new_prefix/bin/extstream" --version)" = "extstream $overlay_version"
+    # Upgrade alone keeps the old keg (HOMEBREW_NO_INSTALL_CLEANUP); cleanup removes it explicitly.
+    brew cleanup "$qualified"
+    test ! -e "$old_keg"
+    test ! -e "$old_keg/bin/extstream"
+    test "$(realpath "$old_prefix")" = "$new_keg"
+    stable_launcher="$(brew --prefix)/bin/extstream"
+    test "$(realpath "$stable_launcher")" = "$new_keg/bin/extstream"
+    test "$("$stable_launcher" --version)" = "extstream $overlay_version"
+    overlay_unpacked="$root/overlay-unpacked"
+    mkdir "$overlay_unpacked"
+    tar -xzf "$overlay/extstream-$overlay_version-linux-$arch.tar.gz" -C "$overlay_unpacked"
+    cmp "$overlay_unpacked/extstream" "$new_keg/bin/extstream"
+    cmp "$overlay_unpacked/companion.zip" "$new_keg/share/extstream/companion.zip"
+    cmp "$overlay_unpacked/BUILD-INFO.txt" "$new_keg/share/extstream/BUILD-INFO.txt"
+    cmp "$root/distinct-before.json" "$state/extstream/state.json"
+    run_cli "$stable_launcher" list | grep -F 'keep@example.org'
+    echo "Distinct-version Homebrew upgrade: $predecessor_version keg $old_keg removed; $overlay_version keg $new_keg resolved by stable launcher $stable_launcher; registry unchanged ($arch, test-only overlay)"
+    brew uninstall --force "$qualified"
+    cmp "$root/distinct-before.json" "$state/extstream/state.json"
 fi
 brew untap "$tap"

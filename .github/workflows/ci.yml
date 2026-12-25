@@ -23,6 +23,11 @@ defaults:
   run:
     shell: bash
 
+env:
+  # Test-only newer version for the GNOME Cellar refresh gate. The overlay is
+  # never a release candidate and is never published.
+  TEST_OVERLAY_VERSION: 1.4.0
+
 jobs:
   # Draft PRs run the fast Rust and local integration jobs. All other
   # events (including manual dispatch and ready_for_review) run every job.
@@ -88,10 +93,22 @@ jobs:
           PY
           test -x "$out/prepare-test"
           git rev-parse HEAD > "$out/BUILD_COMMIT"
+          # Test-only distinct-version overlay from this exact commit: only the root
+          # version fields change. Its debug CLI and exact bundle are for the GNOME
+          # Cellar refresh phase; they are never release candidates or published.
+          overlay="$RUNNER_TEMP/extstream-test-overlay-src"
+          mkdir "$overlay"
+          git archive HEAD | tar -x -C "$overlay"
+          python3 scripts/release_overlay.py "$overlay" "$TEST_OVERLAY_VERSION"
+          CARGO_TARGET_DIR="$PWD/target" cargo +stable build --locked --manifest-path "$overlay/Cargo.toml"
+          test "$(target/debug/extstream --version)" = "extstream $TEST_OVERLAY_VERSION"
+          install -m 0755 target/debug/extstream "$out/extstream-overlay"
+          python3 scripts/companion_bundle.py --root "$overlay" render "$out/companion-overlay.zip"
+          python3 scripts/companion_bundle.py --root "$overlay" validate "$out/companion-overlay.zip"
           test "$(cat "$out/BUILD_COMMIT")" = "$GITHUB_SHA"
           printf '%s\n' "$PR_HEAD" > "$out/PR_HEAD"
-          (cd "$out" && sha256sum extstream prepare-test BUILD_COMMIT PR_HEAD > SHA256SUMS)
-          tar -C "$out" -czf "$RUNNER_TEMP/extstream-host-test.tar.gz" extstream prepare-test BUILD_COMMIT PR_HEAD SHA256SUMS
+          (cd "$out" && sha256sum extstream prepare-test BUILD_COMMIT PR_HEAD extstream-overlay companion-overlay.zip > SHA256SUMS)
+          tar -C "$out" -czf "$RUNNER_TEMP/extstream-host-test.tar.gz" extstream prepare-test BUILD_COMMIT PR_HEAD extstream-overlay companion-overlay.zip SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: extstream-host-test-x86_64
@@ -229,7 +246,7 @@ jobs:
       - name: Run GNOME 51 on a Fedora 45 VM
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$PWD/target/debug/prepare-test"
+        run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$PWD/target/debug/prepare-test" "$PWD/target/debug/extstream-overlay" "$PWD/target/debug/companion-overlay.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
