@@ -1,0 +1,253 @@
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import tempfile
+import unittest
+import warnings
+import zipfile
+from pathlib import Path
+
+from companion_bundle import (
+    BUNDLE_FILES, CONFIG_PLACEHOLDER, FIXED_TIME, MAX_BUNDLE_BYTES, BundleError,
+    bundle_version, main, render_bundle, validate_bundle,
+)
+from release import ARCHES
+
+REPO = Path(__file__).resolve().parents[1]
+SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js")
+
+
+def make_root(directory, version="1.3.1"):
+    root = Path(directory)
+    (root / "companion").mkdir(parents=True, exist_ok=True)
+    (root / "Cargo.toml").write_text(f'[package]\nname = "extstream"\nversion = "{version}"\n')
+    shutil.copyfile(REPO / "LICENSE", root / "LICENSE")
+    for name in SOURCE_FILES:
+        shutil.copyfile(REPO / "companion" / name, root / "companion" / name)
+    return root
+
+
+def rebuild(entries):
+    """Build a ZIP from (ZipInfo-or-name, bytes) pairs; duplicates are allowed for tests."""
+    buffer = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+            for target, data in entries:
+                archive.writestr(target, data)
+    return buffer.getvalue()
+
+
+def entries_of(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return [(info.filename, archive.read(info.filename)) for info in archive.infolist()]
+
+
+def canonical_info(name, mode=stat.S_IFREG | 0o644):
+    info = zipfile.ZipInfo(name, date_time=FIXED_TIME)
+    info.compress_type = zipfile.ZIP_STORED
+    info.create_system = 3
+    info.external_attr = mode << 16
+    return info
+
+
+class CompanionBundleTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.root = make_root(self.tmp / "source")
+        self.bundle = render_bundle(self.root)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def assertRejected(self, data, root=None):
+        with self.assertRaises(BundleError):
+            validate_bundle(data, root or self.root)
+
+    def test_render_is_reproducible_across_build_dirs_and_mtimes(self):
+        first = render_bundle(self.root)
+        for name in BUNDLE_FILES:
+            path = self.root / ("LICENSE" if name == "LICENSE" else f"companion/{name}")
+            os.utime(path, (1_000_000_000, 1_000_000_000))
+        copied = make_root(self.tmp / "other-build")
+        second = render_bundle(self.root)
+        third = render_bundle(copied)
+        self.assertEqual(first, second)
+        self.assertEqual(first, third)
+        self.assertEqual(hashlib.sha256(first).hexdigest(), hashlib.sha256(third).hexdigest())
+        validate_bundle(first, self.root)
+
+    def test_bundle_has_fixed_flat_zip_identity(self):
+        with zipfile.ZipFile(io.BytesIO(self.bundle)) as archive:
+            self.assertEqual(archive.comment, b"")
+            infos = archive.infolist()
+        self.assertEqual([info.filename for info in infos], list(BUNDLE_FILES))
+        for info in infos:
+            self.assertEqual(info.date_time, FIXED_TIME)
+            self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(info.external_attr >> 16, stat.S_IFREG | 0o644)
+            self.assertEqual(info.extra, b"")
+            self.assertEqual(info.comment, b"")
+
+    def test_both_release_architectures_render_identical_bytes(self):
+        outputs = []
+        for arch in ARCHES:
+            build = make_root(self.tmp / f"build-{arch}")
+            output = self.tmp / f"{arch}.zip"
+            self.assertEqual(main(["--root", str(build), "render", str(output)]), 0)
+            outputs.append(output.read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], self.bundle)
+
+    def test_cargo_version_drives_metadata_and_overrides_stale_template(self):
+        root = make_root(self.tmp / "bumped", version="2.4.7")
+        data = render_bundle(root)
+        metadata = dict(entries_of(data))["metadata.json"]
+        parsed = json.loads(metadata)
+        self.assertEqual(parsed["version-name"], "2.4.7")
+        self.assertEqual(parsed["version"], 2004007)
+        self.assertEqual(parsed["uuid"], "extstream@vyachean.github.io")
+        self.assertEqual(parsed["shell-version"], ["51"])
+        self.assertEqual(parsed["name"], "Extstream")
+        self.assertNotIn(b"1.3.1", metadata)
+        validate_bundle(data, root)
+
+    def test_stale_bundle_is_rejected_after_cargo_version_changes(self):
+        (self.root / "Cargo.toml").write_text('[package]\nname = "extstream"\nversion = "1.3.2"\n')
+        self.assertRejected(self.bundle)
+        self.assertEqual(bundle_version(self.root), ("1.3.2", 1003002))
+
+    def test_version_bounds_and_malformed_versions(self):
+        self.assertEqual(bundle_version(make_root(self.tmp / "max", "999.999.999")), ("999.999.999", 999999999))
+        for version in ("01.2.3", "1.2", "1.2.3.4", "1.2.3-rc.1", "1.2.3+build", "v1.2.3",
+                        "1000.0.0", "1.1000.0", "1.0.1000", "1.2.-3", "a.b.c"):
+            with self.subTest(version=version):
+                root = make_root(self.tmp / f"bad-{version.replace('.', '_').replace('+', 'p')}", version)
+                with self.assertRaises(BundleError):
+                    render_bundle(root)
+
+    def test_missing_or_non_string_version_is_rejected(self):
+        (self.root / "Cargo.toml").write_text('[package]\nname = "extstream"\n')
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+        (self.root / "Cargo.toml").write_text('[package]\nname = "extstream"\nversion = 1\n')
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+
+    def test_truncated_appended_empty_and_oversized_bundles_are_rejected(self):
+        self.assertRejected(self.bundle[:-1])
+        self.assertRejected(self.bundle + b"\0")
+        self.assertRejected(b"")
+        self.assertRejected(self.bundle + b"\0" * (MAX_BUNDLE_BYTES - len(self.bundle) + 1))
+
+    def test_single_byte_corruption_is_rejected(self):
+        for offset in list(range(0, len(self.bundle), 997)) + [len(self.bundle) - 1]:
+            with self.subTest(offset=offset):
+                altered = bytearray(self.bundle)
+                altered[offset] ^= 0x01
+                self.assertRejected(bytes(altered))
+
+    def test_metadata_identity_or_version_tampering_is_rejected(self):
+        entries = entries_of(self.bundle)
+        for old, new in ((b'"version-name": "1.3.1"', b'"version-name": "9.9.9"'),
+                         (b"1003001", b"9009001"),
+                         (b"extstream@vyachean.github.io", b"other@example.org")):
+            with self.subTest(replacement=new):
+                tampered = [(name, data.replace(old, new) if name == "metadata.json" else data)
+                            for name, data in entries]
+                self.assertRejected(rebuild(tampered))
+
+    def test_unexpected_directory_link_duplicate_and_extra_entries_are_rejected(self):
+        entries = entries_of(self.bundle)
+        self.assertRejected(rebuild(entries + [("extra.js", b"x")]))
+        self.assertRejected(rebuild(entries + [("companion/", b"")]))
+        self.assertRejected(rebuild([(canonical_info("companion/"), b"")] + entries))
+        self.assertRejected(rebuild(entries[:1] + [entries[0]] + entries[1:]))
+        self.assertRejected(rebuild([(canonical_info(name, stat.S_IFLNK | 0o777), data)
+                                     if name == "poll.js" else (name, data) for name, data in entries]))
+        self.assertRejected(rebuild([(name, data) for name, data in entries if name != "poll.js"]))
+        self.assertRejected(rebuild([("companion/" + name, data) for name, data in entries]))
+        self.assertRejected(rebuild([(name.upper() if name == "LICENSE" else name, data)
+                                     for name, data in entries]))
+
+    def test_entries_with_altered_payload_or_non_canonical_container_are_rejected(self):
+        entries = entries_of(self.bundle)
+        self.assertRejected(rebuild([(name, data + b"\n" if name == "client.js" else data)
+                                     for name, data in entries]))
+        self.assertRejected(rebuild([(name, data) for name, data in entries[:-1]] + [("LICENSE", b"")]))
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in entries:
+                archive.writestr(name, data)
+        self.assertRejected(buffer.getvalue())
+        commented = io.BytesIO()
+        with zipfile.ZipFile(commented, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.comment = b"local build"
+            for name, data in entries:
+                archive.writestr(name, data)
+        self.assertRejected(commented.getvalue())
+
+    def test_config_with_development_path_is_never_rendered(self):
+        dev = 'export const executablePath = "/home/node/workspace/target/release/extstream";\n'
+        (self.root / "companion" / "config.js").write_text(dev)
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+        tampered = rebuild([(name, dev.encode() if name == "config.js" else data)
+                            for name, data in entries_of(self.bundle)])
+        self.assertRejected(tampered, make_root(self.tmp / "clean"))
+
+    def test_config_placeholder_is_exact_and_retained(self):
+        self.assertIn(b"export const executablePath = null;\n", self.bundle)
+        self.assertEqual(dict(entries_of(self.bundle))["config.js"], CONFIG_PLACEHOLDER)
+
+    def test_source_allowlist_ignores_unlisted_files(self):
+        (self.root / "companion" / "test-client.js").write_text("// test only\n")
+        (self.root / "companion" / "evil.js").write_text("// not packaged\n")
+        (self.root / "companion" / "nested").mkdir()
+        (self.root / "companion" / "nested" / "x.js").write_text("// no recursion\n")
+        data = render_bundle(self.root)
+        self.assertEqual([name for name, _ in entries_of(data)], list(BUNDLE_FILES))
+        self.assertEqual(data, self.bundle)
+
+    def test_source_links_directories_and_missing_files_are_rejected(self):
+        secret = self.tmp / "secret.js"
+        secret.write_text("// outside\n")
+        target = self.root / "companion" / "poll.js"
+        target.unlink()
+        os.symlink(secret, target)
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+        target.unlink()
+        shutil.copyfile(REPO / "companion" / "poll.js", target)
+        (self.root / "LICENSE").unlink()
+        os.symlink(secret, self.root / "LICENSE")
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+        (self.root / "LICENSE").unlink()
+        (self.root / "LICENSE").mkdir()
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+        (self.root / "LICENSE").rmdir()
+        (self.root / "companion" / "client.js").unlink()
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+
+    def test_oversized_source_is_rejected(self):
+        (self.root / "companion" / "prefs.js").write_bytes(b"x" * (256 * 1024 + 1))
+        with self.assertRaises(BundleError):
+            render_bundle(self.root)
+
+    def test_cli_validate_reports_failure_without_success(self):
+        output = self.tmp / "candidate.zip"
+        self.assertEqual(main(["--root", str(self.root), "render", str(output)]), 0)
+        self.assertEqual(main(["--root", str(self.root), "validate", str(output)]), 0)
+        output.write_bytes(self.bundle[:-1])
+        self.assertEqual(main(["--root", str(self.root), "validate", str(output)]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

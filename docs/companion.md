@@ -78,6 +78,8 @@ Place source under `companion/` in this repository. Implement it as a GNOME Shel
 
 The CLI and companion share the exact same release version. One repository version source drives the CLI version, companion metadata version, bundled package name and archive contents; CI fails if any rendered version differs. Release archives include the companion package plus its notice/license material. The Homebrew formula installs the bundled package alongside the CLI in its versioned package data location so `extstream setup` can install it without network access. Formula packaging and native archives must contain the same package bytes for a given release.
 
+The offline bundle renderer `scripts/companion_bundle.py` is an implemented packaging prerequisite, not a shipped package. It renders a deterministic `companion.zip` from exactly `companion/{metadata.json,extension.js,prefs.js,client.js,poll.js,config.js}` and the project `LICENSE`, uses `Cargo.toml` as the only version source with bounded MAJOR.MINOR.PATCH values and GNOME numeric encoding, keeps `config.js` as the null placeholder, and validates a candidate by exact byte comparison with a fresh render. It makes no network request and does not run GNOME. Setup does not yet install this bundle, release archives and the Homebrew formula do not yet include it, and no native GNOME fixture covers it.
+
 ## Preferences behavior
 
 The source list shows UUID, source URL, mode, installed version, available version, and state from `sources --json`. It refreshes from the CLI and does not imply that a version comparison or source trust decision happened in the UI.
