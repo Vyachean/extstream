@@ -261,7 +261,11 @@ check_restrictions() {
     restriction_registry_snapshot | cmp - "$work/restriction-registry-baseline.txt"
     restriction_snapshot | cmp - "$work/restriction-trees-baseline.txt"
     # The previous backup and the installed trees must still fingerprint to the seeded identities.
-    "$HOME/host-test" --ignored --exact host_packaged_restriction_check --nocapture > "$work/restriction-trees-$name.log" 2>&1
+    if ! "$HOME/host-test" --ignored --exact host_packaged_restriction_check --nocapture > "$work/restriction-trees-$name.log" 2>&1; then
+        echo "Packaged restriction tree check failed at checkpoint $name; bounded host-test output follows:" >&2
+        tail -c 8192 "$work/restriction-trees-$name.log" >&2
+        return 1
+    fi
     grep -F 'Packaged restriction trees match the seeded identities' "$work/restriction-trees-$name.log"
     check_unrelated_state
 }

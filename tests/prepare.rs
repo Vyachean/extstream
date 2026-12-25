@@ -803,9 +803,11 @@ fn host_packaged_restriction_check() {
     let previous: Source = serde_json::from_value(manifest["sources"]["previous"].clone()).unwrap();
 
     let pending_installed = pending.installed.as_ref().unwrap();
+    // Read-only inspection after the pending candidate is published: the clear-gate layout refuses
+    // official pending, so use the bookkeeping layout (same canonical paths, no clear requirement).
     let pending_layout = gnome::ExtensionPaths::resolve(&pending.uuid)
         .unwrap()
-        .installation_layout(&pending.uuid)
+        .bookkeeping_layout(&pending.uuid)
         .unwrap();
     assert_eq!(pending_installed.path, pending_layout.destination);
     assert_eq!(
@@ -816,7 +818,7 @@ fn host_packaged_restriction_check() {
     let previous_installed = previous.installed.as_ref().unwrap();
     let previous_layout = gnome::ExtensionPaths::resolve(&previous.uuid)
         .unwrap()
-        .installation_layout(&previous.uuid)
+        .bookkeeping_layout(&previous.uuid)
         .unwrap();
     assert_eq!(previous_installed.path, previous_layout.destination);
     assert_eq!(
