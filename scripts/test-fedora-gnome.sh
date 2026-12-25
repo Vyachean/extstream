@@ -22,6 +22,13 @@ install -m 0755 "$1" "$root/seed/extstream"
 install -m 0755 "$2" "$root/seed/host-test"
 cp -R companion "$root/seed/companion"
 cp Cargo.toml "$root/seed/Cargo.toml"
+# Render the packaged companion from the checked sources and this Cargo version,
+# validate it byte-for-byte against a fresh render, then record its identity for
+# the guest. The guest verifies these exact bytes before any use.
+# Not isolated mode: the renderer imports its sibling versioning module.
+python3 scripts/companion_bundle.py --root "$PWD" render "$root/seed/companion.zip"
+python3 scripts/companion_bundle.py --root "$PWD" validate "$root/seed/companion.zip"
+(cd "$root/seed" && sha256sum companion.zip > companion.zip.sha256)
 cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-registered.sh \
     scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
     scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \

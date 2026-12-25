@@ -598,7 +598,16 @@ pub(super) fn pause(remove: bool) -> Result<(), Box<dyn std::error::Error>> {
     let integration = integration_paths()?;
     removal_preflight(&integration)?;
     let registry = extstream::state::Registry::open_default_write()?;
-    let _session = registry.background()?;
+    let session = registry.background()?;
+    pause_locked(&session, remove)
+}
+
+/// Pause, and optionally remove, scheduling while the caller holds the lock.
+pub(super) fn pause_locked(
+    _session: &extstream::state::BackgroundSession<'_>,
+    remove: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let integration = integration_paths()?;
     let files = removal_preflight(&integration)?;
     pause_owned_timer(&integration, &files)?;
     if !remove {
@@ -627,7 +636,7 @@ pub(super) fn pause(remove: bool) -> Result<(), Box<dyn std::error::Error>> {
         return Err("Owned files removed, but notification registration remains; inspect the user D-Bus configuration.".into());
     }
     println!(
-        "Extstream integration removed. Extension files, registry, permissions, pending deliveries and custom drop-ins preserved."
+        "Scheduling integration removed. Extension files, registry, permissions, pending deliveries and custom drop-ins preserved."
     );
     Ok(())
 }
@@ -666,14 +675,40 @@ pub(super) fn configure(mode: SetupMode) -> Result<(), Box<dyn std::error::Error
 fn configure_reported(mode: SetupMode, details: bool) -> Result<(), Box<dyn std::error::Error>> {
     let result = configure_approved(mode, details);
     if result.is_err() {
-        eprintln!("Update scheduling setup did not complete.");
-        match scheduling() {
-            Ok(status) => eprintln!("Observed scheduled updates: {status}."),
-            Err(_) => eprintln!("Scheduled update state could not be established."),
-        }
-        eprintln!("Inspect extstream status; resolve the reported issue before resuming.");
+        report_configure_failure();
     }
     result
+}
+
+/// Explain a failed scheduling setup using the observed state, never a guess.
+pub(super) fn report_configure_failure() {
+    eprintln!("Update scheduling setup did not complete.");
+    match scheduling() {
+        Ok(status) => eprintln!("Observed scheduled updates: {status}."),
+        Err(_) => eprintln!("Scheduled update state could not be established."),
+    }
+    eprintln!("Inspect extstream status; resolve the reported issue before resuming.");
+}
+
+/// Read-only explicit-setup preflight: GNOME 51, trusted configuration and no
+/// competing or customized scheduling files. It never writes.
+pub(super) fn scheduling_preflight() -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Update scheduling currently requires GNOME 51 Wayland".into());
+    }
+    let integration = integration_paths()?;
+    gnome::check_setup_config(&integration.config, false)?;
+    scheduling().map(|_| ())
+}
+
+/// Read-only scheduling-removal check for explicit unsetup. It refuses a
+/// competing or customized integration before any companion recovery can run.
+pub(super) fn removal_check() -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Integration management requires GNOME 51 Wayland".into());
+    }
+    let integration = integration_paths()?;
+    removal_preflight(&integration).map(|_| ())
 }
 
 fn configure_approved(mode: SetupMode, details: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -683,7 +718,17 @@ fn configure_approved(mode: SetupMode, details: bool) -> Result<(), Box<dyn std:
     let integration = integration_paths()?;
     gnome::check_setup_config(&integration.config, false)?;
     let registry = extstream::state::Registry::open_default_write()?;
-    let _session = registry.background()?;
+    let session = registry.background()?;
+    configure_locked(&session, mode, details)
+}
+
+/// Configure scheduling while the caller holds the background lock. Explicit
+/// companion setup shares this lock so both changes are serialized together.
+pub(super) fn configure_locked(
+    _session: &extstream::state::BackgroundSession<'_>,
+    mode: SetupMode,
+    details: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     configure_inner(mode)?;
     let observed = scheduling_with_details(details)?;
     if mode.enable_timer() && observed != Scheduling::Running {

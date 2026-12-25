@@ -143,10 +143,12 @@ fixture="$XDG_DATA_HOME/gnome-shell/extensions/$sentinel"
 native_pending="$XDG_DATA_HOME/gnome-shell/extension-updates/$sentinel"
 fresh_tree="$XDG_DATA_HOME/gnome-shell/extensions/$native_fresh"
 if [[ "$phase" == before ]]; then
-    # Render the extension inside the real test user's XDG tree before Shell
-    # starts. The companion source stays in an absolute readable location;
+    # Render the development fixture inside the real test user's XDG tree before
+    # Shell starts. It uses a distinct test UUID so the canonical companion UUID
+    # stays free for the packaged install exercised by explicit setup below.
+    # The companion source stays in an absolute readable location;
     # the PAM unit does not inherit RUNNER_TEMP.
-    companion_uuid=extstream@vyachean.github.io
+    companion_uuid=extstream-dev-companion@example.org
     companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
     seed_dir=/var/tmp/extstream-ci
     test -r "$seed_dir/Cargo.toml" && test -r "$seed_dir/companion/render-dev-fixture.sh"
@@ -165,6 +167,14 @@ if [[ "$phase" == before ]]; then
         "$XDG_CONFIG_HOME/extstream-companion-prefs-command-1" \
         "$XDG_CONFIG_HOME/extstream-companion-prefs-command-2"
     bash "$seed_dir/companion/render-dev-fixture.sh" "$HOME/extstream" "$companion_dir"
+    # The renderer copies the canonical metadata; rename only this disposable copy.
+    python3 -I - "$companion_dir/metadata.json" "$companion_uuid" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+data = json.loads(path.read_text())
+data["uuid"] = sys.argv[2]
+path.write_text(json.dumps(data, indent=2) + "\n")
+PY
     fixture_uuid=extstream-companion-fixture@example.org
     fixture_dir="$XDG_DATA_HOME/gnome-shell/extensions/$fixture_uuid"
     test_binary="$HOME/extstream-companion-fixture"
@@ -1218,7 +1228,7 @@ if [[ "$phase" == before ]]; then
     test ! -e "$XDG_STATE_HOME/extstream"
     # Launch the real stage-2 preferences package in this GNOME 51 session.
     # It was staged before Shell startup so the current process can recognize it.
-    companion_uuid=extstream@vyachean.github.io
+    companion_uuid=extstream-dev-companion@example.org
     companion_dir="$XDG_DATA_HOME/gnome-shell/extensions/$companion_uuid"
     test ! -e "$XDG_STATE_HOME/extstream/state.json"
     test -r "$companion_dir/metadata.json" && test -r "$companion_dir/config.js"
@@ -1229,7 +1239,7 @@ manifest = open(sys.argv[2]).read()
 match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', manifest, re.M)
 assert match
 major, minor, patch = map(int, match.groups())
-assert metadata["uuid"] == "extstream@vyachean.github.io"
+assert metadata["uuid"] == "extstream-dev-companion@example.org"
 assert metadata["version-name"] == match.group(0).split('"')[1]
 assert metadata["version"] == major * 1_000_000 + minor * 1_000 + patch
 PY
@@ -1238,7 +1248,7 @@ PY
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
         if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["version"]["data"] == int(sys.argv[1]) and d["state"]["data"] in (1,2,3,4,5,6)' "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$companion_dir/metadata.json")" 2>/dev/null; then
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream-dev-companion@example.org" and d["version"]["data"] == int(sys.argv[1]) and d["state"]["data"] in (1,2,3,4,5,6)' "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$companion_dir/metadata.json")" 2>/dev/null; then
             ready=true
             break
         fi
@@ -1279,7 +1289,7 @@ PY
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
         if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["state"]["data"] == 1'; then
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream-dev-companion@example.org" and d["state"]["data"] == 1'; then
             ready=true; break
         fi
         kill -0 "$shell_pid"
@@ -1290,7 +1300,7 @@ PY
     ready=false
     for ((attempt=0; attempt<30; attempt++)); do
         if busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell org.gnome.Shell.Extensions GetExtensionInfo s "$companion_uuid" 2>/dev/null |
-            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream@vyachean.github.io" and d["state"]["data"] in (2,6)'; then
+            python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; assert d["uuid"]["data"] == "extstream-dev-companion@example.org" and d["state"]["data"] in (2,6)'; then
             ready=true; break
         fi
         kill -0 "$shell_pid"
@@ -1301,7 +1311,7 @@ PY
     gsettings set org.gnome.shell disabled-extensions "$(cat "$HOME/disabled-before-companion-lifecycle.txt")"
     gsettings get org.gnome.shell enabled-extensions | cmp "$HOME/enabled-before-companion-lifecycle.txt" -
     gsettings get org.gnome.shell disabled-extensions | cmp "$HOME/disabled-before-companion-lifecycle.txt" -
-    if grep -Ei '(error|exception|failed).{0,160}extstream@vyachean\.github\.io|extstream@vyachean\.github\.io.{0,160}(error|exception|failed)' "$HOME/registered-shell.log"; then
+    if grep -Ei '(error|exception|failed).{0,160}extstream(-dev-companion)?@(vyachean\.github\.io|example\.org)|extstream(-dev-companion)?@(vyachean\.github\.io|example\.org).{0,160}(error|exception|failed)' "$HOME/registered-shell.log"; then
         echo 'Shell logged an error attributable to the companion' >&2
         exit 1
     fi

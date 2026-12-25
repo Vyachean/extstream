@@ -31,6 +31,12 @@ trap cleanup EXIT
 install -o extstream-ci -g extstream-ci -m 0600 "$3" /home/extstream-ci/.extstream-ci-token
 install -m 0755 "$1" /home/extstream-ci/extstream
 install -m 0755 "$2" /home/extstream-ci/host-test
+# The packaged companion sits beside the canonical $HOME/extstream (unpacked layout).
+# Verify the exact identity the host recorded before the account can use it.
+test -s "$4" && test -s "$5"
+(cd "$(dirname "$4")" && sha256sum -c "$(basename "$5")")
+install -o extstream-ci -g extstream-ci -m 0644 "$4" /home/extstream-ci/companion.zip
+install -o extstream-ci -g extstream-ci -m 0644 "$5" /home/extstream-ci/companion.zip.sha256
 # Test a PAM-registered compositor of the same account as the tty.
 install -m 0755 "$(dirname "$0")/test-gnome-registered.sh" /home/extstream-ci/graphical-test
 install -m 0644 "$(dirname "$0")/gnome-scenario-setup.sh" \

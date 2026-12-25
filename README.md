@@ -42,9 +42,12 @@ Downloadable assets and newer versions are listed on the [Releases page](https:/
 | `extstream update [UUID]` | Deliver compatible updates from trusted sources |
 | `extstream mode UUID notify` / `auto` | Change per-source update authorization |
 | `extstream pause` / `resume` | Pause or resume scheduled checks |
-| `extstream unsetup` | Remove recognized scheduling/notification integration; retain extension data |
+| `extstream setup` | Install or refresh the bundled GNOME companion from the verified package, then enable scheduled checks; `resume` changes only scheduling |
+| `extstream unsetup` | Remove the recognized companion and scheduling/notification integration; retain extension data and settings |
 | `extstream doctor [UUID]` | Inspect local state and GNOME conflicts |
 | `extstream remove UUID` | Stop tracking; keep extension files |
+
+Releases through 1.3.1 predate `companion.zip`. Their own `extstream setup` is the older command: it manages scheduling only and never installs the companion. The companion step in this source tree is different: it needs the matching `companion.zip` beside the running executable (or in the Homebrew keg), and a CLI without that package refuses `setup` before changing any integration. A 1.3.1 archive cannot supply it. The companion is not yet a released user feature, and its packaged GNOME workflow is not yet accepted.
 
 A queued update is not yet installed. GNOME applies queued packages at a later supported Shell startup, usually after logout/login, without a new rollback backup. Manual updates remain available when scheduling is disabled. If setup fails after installation, resolve the reported problem and use `extstream resume`; do not reinstall unnecessarily. If anonymous GitHub primary quota is exhausted, optional recovery is to install GitHub CLI, run `gh auth login --hostname github.com`, then retry the same safe operation. Extstream can reuse an existing GitHub CLI login; it never prompts or logs in itself. Authenticated quota may also be exhausted, and secondary throttling still requires waiting. Public repositories continue to work anonymously; that quota is shared by IP.
 

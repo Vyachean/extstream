@@ -361,6 +361,22 @@ pub fn preflight_remove(ctx: &Context) -> Result<Plan, CompanionError> {
     })
 }
 
+/// Refuse a previous tree recorded in the companion UUID's source workspace.
+/// That tree belongs to a tracked source; setup and unsetup never adopt or
+/// remove it. Read-only.
+pub fn check_previous_absent(
+    paths: &ExtensionPaths,
+    uuid: &ExtensionUuid,
+) -> Result<(), CompanionError> {
+    let layout = paths.installation_layout(uuid).map_err(to_error)?;
+    match crate::gnome::presence(&layout.previous(uuid)).map_err(to_error)? {
+        crate::gnome::Presence::Missing => Ok(()),
+        _ => Err(CompanionError::new(
+            "A previous workspace tree exists for the companion UUID; inspect and move it before changing the companion",
+        )),
+    }
+}
+
 /// Read-only description of recorded work. Run it after the caller's session,
 /// registry, system and identity checks, and without taking the lock.
 pub fn pending(ctx: &Context) -> Result<Pending, CompanionError> {
@@ -2048,5 +2064,31 @@ mod tests {
             assert_eq!(snapshot(&scope.destination), live_before, "{variant} live");
             assert_eq!(snapshot(&scope.state), state_before, "{variant} state");
         }
+    }
+
+    #[test]
+    fn recorded_previous_workspace_tree_is_refused_without_changes() {
+        let sandbox = Sandbox::new("previous");
+        let uuid: ExtensionUuid = UUID.parse().unwrap();
+        let paths = ExtensionPaths::from_environment(
+            &uuid,
+            Some(sandbox.path("data").as_os_str()),
+            None,
+            Some(sandbox.path("system").as_os_str()),
+        )
+        .unwrap();
+        check_previous_absent(&paths, &uuid).unwrap();
+        let previous = paths.installation_layout(&uuid).unwrap().previous(&uuid);
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("extension.js"), b"user code").unwrap();
+        let error = check_previous_absent(&paths, &uuid).unwrap_err();
+        assert!(
+            error.message().contains("previous workspace tree"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(previous.join("extension.js")).unwrap(),
+            b"user code"
+        );
     }
 }
