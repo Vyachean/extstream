@@ -438,9 +438,47 @@ PY
         gsettings get org.gnome.shell disable-user-extensions
         sha256sum "$migration_registry"
     }
+    # Every distinct-version refusal must leave the companion tree, its receipt, the
+    # unrelated data, the settings, the registry and the scheduling files unchanged.
     distinct_observe() {
         unrelated_observe
         companion_scheduling_observe
+        companion_snapshot "$companion_dir"
+        companion_snapshot "$companion_state"
+    }
+    # Installed client: the real client module, imported from the installed config.js
+    # and client.js by absolute URI in a bounded gjs process per phase. This is not
+    # GTK preferences or Shell notification evidence.
+    canonical_path() { python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+    companion_client_driver() {
+        python3 -I - "$HOME/gnome-companion-installed-client.js" "$HOME/companion-client-driver.js" "$companion_dir" <<'PY'
+import os, pathlib, sys
+template, output, canonical_dir = sys.argv[1:4]
+replacements = {
+    '__CANONICAL_CONFIG_URI__': 'file://' + os.path.realpath(os.path.join(canonical_dir, 'config.js')),
+    '__CANONICAL_CLIENT_URI__': 'file://' + os.path.realpath(os.path.join(canonical_dir, 'client.js')),
+}
+text = pathlib.Path(template).read_text(encoding='utf-8')
+for key, value in replacements.items():
+    assert text.count(key) == 1, key
+    text = text.replace(key, value)
+assert not any(key in text for key in replacements)
+pathlib.Path(output).write_text(text, encoding='utf-8')
+PY
+        chmod 0644 "$HOME/companion-client-driver.js"
+    }
+    companion_client_read() {
+        /usr/bin/timeout --kill-after=2s 60s /usr/bin/gjs -m "$HOME/companion-client-driver.js" "$1" "$2"
+    }
+    # The installed client's sources and pending views must equal the real CLI's rows.
+    client_view_matches_cli() {
+        python3 -I - "$1" "$2" "$3" <<'PY'
+import json, pathlib, sys
+client, sources, pending = (json.loads(pathlib.Path(path).read_text(encoding='utf-8')) for path in sys.argv[1:4])
+assert client["sources"] == sources["sources"], "installed client sources differ from the CLI"
+assert client["pending"] == pending["pending"], "installed client pending differs from the CLI"
+print("installed client view matches the CLI:", len(client["sources"]), "sources,", len(client["pending"]), "pending")
+PY
     }
     systemctl --user disable --now extstream-check.timer || true
     systemctl --user stop extstream-check.service || true
@@ -452,12 +490,24 @@ PY
     test "$(unrelated_observe)" = "$unrelated_before"
     systemctl --user cat extstream-check.service > "$HOME/native-distinct-unit.txt"
     grep -F "$launcher" "$HOME/native-distinct-unit.txt"
+    # Installed client before cleanup: the predecessor config names the keg about to be removed.
+    companion_client_driver
+    predecessor_exe=$(canonical_path "$cellar/$predecessor_version/bin/extstream")
+    companion_client_read before "$predecessor_exe" > "$HOME/native-distinct-client-before.json" 2> "$HOME/native-distinct-client-before.err"
+    scenario_cli "$launcher" sources --json > "$HOME/native-distinct-cli-sources-before.json"
+    scenario_cli "$launcher" pending --json > "$HOME/native-distinct-cli-pending-before.json"
+    client_view_matches_cli "$HOME/native-distinct-client-before.json" "$HOME/native-distinct-cli-sources-before.json" "$HOME/native-distinct-cli-pending-before.json"
     systemctl --user disable --now extstream-check.timer
     systemctl --user stop extstream-check.service
     # 2. Upgrade: relink the launcher to the new keg, then remove the old keg explicitly.
     ln -sfn "$cellar/$overlay_version/bin/extstream" "$launcher"
     rm -rf "$cellar/$predecessor_version"
     test ! -e "$cellar/$predecessor_version/bin/extstream"
+    # Installed client after removal: the stale config must refuse by itself, with no
+    # fallback to the launcher or PATH. Setup is run again below; nothing else changes.
+    companion_client_read stale "$predecessor_exe" > "$HOME/native-distinct-client-stale.log" 2> "$HOME/native-distinct-client-stale.err"
+    cat "$HOME/native-distinct-client-stale.log"
+    grep -F 'missing or inaccessible' "$HOME/native-distinct-client-stale.log"
     # The installed companion still names the removed keg: its client refuses that path.
     grep -F "$cellar/$predecessor_version/bin/extstream" "$companion_dir/config.js"
     # 3. Refusals with the new executable must change nothing (tree, settings, schedule).
@@ -484,6 +534,17 @@ PY
     distinct_refuses tampered-tree 'does not match its companion receipt'
     test "$(distinct_observe)" = "$before"
     install -m 0644 "$HOME/distinct-extension.good" "$companion_dir/extension.js"
+    # Unrecognized predecessor tree: the installed tree with its receipt withheld is
+    # refused, never adopted or overwritten. The receipt is restored byte for byte.
+    pre_receipt=$(distinct_observe)
+    cp -p "$companion_state/receipt.json" "$HOME/distinct-receipt.good"
+    mv "$companion_state/receipt.json" "$HOME/distinct-receipt.aside"
+    before=$(distinct_observe)
+    distinct_refuses no-receipt 'no companion receipt recognizes it'
+    test "$(distinct_observe)" = "$before"
+    mv "$HOME/distinct-receipt.aside" "$companion_state/receipt.json"
+    cmp "$HOME/distinct-receipt.good" "$companion_state/receipt.json"
+    test "$(distinct_observe)" = "$pre_receipt"
     # 4. Explicit refresh from the current version: exact tree, receipt and launcher path.
     unrelated_before=$(unrelated_observe)
     scenario_cli "$launcher" setup > "$HOME/native-distinct-refresh.log" 2>&1
@@ -497,6 +558,14 @@ PY
     test "$(systemctl --user is-enabled extstream-check.timer)" = enabled
     systemctl --user cat extstream-check.service > "$HOME/native-distinct-unit.txt"
     grep -F "$launcher" "$HOME/native-distinct-unit.txt"
+    # Installed client after refresh: the refreshed config names the new keg, and the
+    # same real client reads through it. Its views must equal the real CLI's rows.
+    companion_client_driver
+    overlay_exe=$(canonical_path "$cellar/$overlay_version/bin/extstream")
+    companion_client_read fresh "$overlay_exe" > "$HOME/native-distinct-client-fresh.json" 2> "$HOME/native-distinct-client-fresh.err"
+    scenario_cli "$launcher" sources --json > "$HOME/native-distinct-cli-sources-fresh.json"
+    scenario_cli "$launcher" pending --json > "$HOME/native-distinct-cli-pending-fresh.json"
+    client_view_matches_cli "$HOME/native-distinct-client-fresh.json" "$HOME/native-distinct-cli-sources-fresh.json" "$HOME/native-distinct-cli-pending-fresh.json"
     # Repeated setup on the new tree is idempotent.
     before=$(companion_tree_observe)
     scenario_cli "$launcher" setup > "$HOME/native-distinct-repeat.log" 2>&1

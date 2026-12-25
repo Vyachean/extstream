@@ -49,6 +49,8 @@ install -m 0644 "$(dirname "$0")/gnome-scenario-setup.sh" \
     "$(dirname "$0")/gnome-scenario-delivery.sh" /home/extstream-ci/
 install -m 0644 "$(dirname "$0")/gnome-companion-source-fixture.py" \
     "$(dirname "$0")/gnome-companion-source-scenario.js" /home/extstream-ci/
+# Companion D2 installed-client driver: rendered per phase by gnome-scenario-setup.sh.
+install -m 0644 "$(dirname "$0")/gnome-companion-installed-client.js" /home/extstream-ci/
 install -m 0755 "$(dirname "$0")/test-background-host.sh" /home/extstream-ci/background-host-test
 # Packaged companion UI phase: a separate PAM session with its own driver and verifier.
 install -m 0755 "$(dirname "$0")/test-gnome-packaged.sh" /home/extstream-ci/packaged-test

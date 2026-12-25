@@ -2,7 +2,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from release_overlay import overlay_versions
+import subprocess
+import sys
+
+from release_overlay import distinct_gate, gnome_overlay_version, overlay_versions
 
 MANIFEST = """[package]
 name = "extstream"
@@ -71,6 +74,87 @@ class OverlayVersionTests(unittest.TestCase):
         root = self.make_root(manifest='[package]\nname = "extstream"\n')
         with self.assertRaises(ValueError):
             overlay_versions(root, "1.4.0")
+
+
+class DistinctGateSelectionTests(unittest.TestCase):
+    def test_1_3_1_local_uses_the_fixture_overlay(self):
+        self.assertEqual(distinct_gate("1.3.1", "local"), ("fixture", "1.4.0"))
+
+    def test_1_3_1_published_has_no_gate(self):
+        # The published 1.3.1 is its own predecessor; no fixture is allowed in published mode.
+        self.assertEqual(distinct_gate("1.3.1", "published"), ("none", "-"))
+
+    def test_official_1_4_0_uses_the_actual_candidate_in_both_modes(self):
+        self.assertEqual(distinct_gate("1.4.0", "local"), ("actual", "1.4.0"))
+        self.assertEqual(distinct_gate("1.4.0", "published"), ("actual", "1.4.0"))
+
+    def test_newer_releases_compare_numerically_not_as_text(self):
+        self.assertEqual(distinct_gate("1.3.2", "local"), ("actual", "1.3.2"))
+        self.assertEqual(distinct_gate("1.10.0", "local"), ("actual", "1.10.0"))
+        self.assertEqual(distinct_gate("2.0.0", "published"), ("actual", "2.0.0"))
+
+    def test_older_or_preview_versions_have_no_gate(self):
+        for version in ("1.3.0", "1.2.9", "0.1.0", "0.9.9"):
+            with self.subTest(version=version):
+                self.assertEqual(distinct_gate(version, "local"), ("none", "-"))
+
+    def test_rejects_unknown_modes_and_malformed_versions(self):
+        with self.assertRaises(ValueError):
+            distinct_gate("1.4.0", "preview")
+        for version in ("1.4", "v1.4.0", "01.4.0", "1.4.0-rc1"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                distinct_gate(version, "local")
+
+
+class GnomeOverlayVersionTests(unittest.TestCase):
+    def test_next_patch_follows_the_current_version(self):
+        self.assertEqual(gnome_overlay_version("1.3.1"), "1.3.2")
+        self.assertEqual(gnome_overlay_version("1.3.9"), "1.3.10")
+        self.assertEqual(gnome_overlay_version("1.4.0"), "1.4.1")
+        self.assertEqual(gnome_overlay_version("0.1.0"), "0.1.1")
+
+    def test_derived_version_is_accepted_as_a_newer_overlay(self):
+        root_manifest = MANIFEST.replace('version = "1.3.1"', 'version = "1.4.0"')
+        root_lock = LOCK.replace('version = "1.3.1"', 'version = "1.4.0"')
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "Cargo.toml").write_text(root_manifest, encoding="utf-8")
+        (root / "Cargo.lock").write_text(root_lock, encoding="utf-8")
+        target = gnome_overlay_version("1.4.0")
+        self.assertEqual(overlay_versions(root, target), ("1.4.0", target))
+
+    def test_refuses_numeric_bounds_that_companion_metadata_cannot_encode(self):
+        for version in ("1.3.999", "1000.0.0", "1.1000.0"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                gnome_overlay_version(version)
+
+
+class OverlayCommandLineTests(unittest.TestCase):
+    SCRIPT = Path(__file__).resolve().parent / "release_overlay.py"
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(self.SCRIPT), *args],
+                              capture_output=True, text=True, check=False)
+
+    def test_plan_output_is_the_workflow_contract(self):
+        cases = (
+            (("plan", "1.3.1", "local"), "fixture 1.4.0"),
+            (("plan", "1.3.1", "published"), "none -"),
+            (("plan", "1.4.0", "local"), "actual 1.4.0"),
+            (("plan", "1.4.0", "published"), "actual 1.4.0"),
+        )
+        for args, expected in cases:
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected + "\n")
+
+    def test_gnome_version_output_and_rejections(self):
+        result = self.run_cli("gnome-version", "1.3.1")
+        self.assertEqual((result.returncode, result.stdout), (0, "1.3.2\n"))
+        self.assertNotEqual(self.run_cli("gnome-version", "1.3.999").returncode, 0)
+        self.assertNotEqual(self.run_cli("plan", "1.4.0", "preview").returncode, 0)
 
 
 if __name__ == "__main__":

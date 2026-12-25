@@ -23,11 +23,6 @@ defaults:
   run:
     shell: bash
 
-env:
-  # Test-only newer version for the GNOME Cellar refresh gate. The overlay is
-  # never a release candidate and is never published.
-  TEST_OVERLAY_VERSION: 1.4.0
-
 jobs:
   # Draft PRs run the fast Rust and local integration jobs. All other
   # events (including manual dispatch and ready_for_review) run every job.
@@ -66,6 +61,9 @@ jobs:
             cp "$package/$file" "$RUNNER_TEMP/check.mjs"
             node --check "$RUNNER_TEMP/check.mjs"
           done
+          # The installed-client driver is a template with import placeholders; its syntax must still parse.
+          cp scripts/gnome-companion-installed-client.js "$RUNNER_TEMP/check.mjs"
+          node --check "$RUNNER_TEMP/check.mjs"
           test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["uuid"])' "$package/metadata.json")" = extstream@vyachean.github.io
       # Reuse the already tested CLI and prepare harness. They are debug
       # artifacts from this run only, never release candidates.
@@ -94,14 +92,17 @@ jobs:
           test -x "$out/prepare-test"
           git rev-parse HEAD > "$out/BUILD_COMMIT"
           # Test-only distinct-version overlay from this exact commit: only the root
-          # version fields change. Its debug CLI and exact bundle are for the GNOME
-          # Cellar refresh phase; they are never release candidates or published.
+          # version fields change. Its version is the next patch of the checked Cargo
+          # version, so the GNOME Cellar refresh gate stays valid for future releases.
+          # Its debug CLI and exact bundle are never release candidates or published.
+          version=$(cargo +stable metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
+          overlay_version=$(python3 scripts/release_overlay.py gnome-version "$version")
           overlay="$RUNNER_TEMP/extstream-test-overlay-src"
           mkdir "$overlay"
           git archive HEAD | tar -x -C "$overlay"
-          python3 scripts/release_overlay.py "$overlay" "$TEST_OVERLAY_VERSION"
+          python3 scripts/release_overlay.py overlay "$overlay" "$overlay_version"
           CARGO_TARGET_DIR="$PWD/target" cargo +stable build --locked --manifest-path "$overlay/Cargo.toml"
-          test "$(target/debug/extstream --version)" = "extstream $TEST_OVERLAY_VERSION"
+          test "$(target/debug/extstream --version)" = "extstream $overlay_version"
           install -m 0755 target/debug/extstream "$out/extstream-overlay"
           python3 scripts/companion_bundle.py --root "$overlay" render "$out/companion-overlay.zip"
           python3 scripts/companion_bundle.py --root "$overlay" validate "$out/companion-overlay.zip"

@@ -13,6 +13,10 @@ candidate="${5:-}"
 # Optional test-only distinct-version overlay (local mode only): an absolute
 # directory with the archives and formula from scripts/release_overlay.py. It
 # is never a release preview, never published and never feeds publication.
+# The selector below decides which distinct-version side is used:
+#   fixture: version 1.3.1 (local only); the overlay directory and its version are required.
+#   actual:  version newer than 1.3.1; the verified candidate archives in $dist are used.
+#   none:    published 1.3.1 in published mode, or older; no distinct-version gate.
 overlay="${6:-}"
 overlay_version="${7:-}"
 case "$mode" in
@@ -20,11 +24,19 @@ case "$mode" in
     published) test "$version" != "0.1.0" && test -z "$candidate" && test -z "$overlay" || { echo "Published mode requires a non-preview version, no candidate and no overlay" >&2; exit 1; } ;;
     *) echo "Unknown installation test mode" >&2; exit 1 ;;
 esac
-if [[ -n "$overlay" ]]; then
-    test "$mode" = local && test "${overlay:0:1}" = / && test -d "$overlay" || { echo "Overlay requires local mode and an absolute directory" >&2; exit 1; }
-    test "$overlay_version" != "$version" || { echo "Overlay version must differ from the candidate version" >&2; exit 1; }
-    python3 -c 'import sys; v = tuple(map(int, sys.argv[1].split("."))); sys.exit(0 if v > (1, 3, 1) and len(v) == 3 else 1)' "$overlay_version" || { echo "Overlay version must be a newer MAJOR.MINOR.PATCH" >&2; exit 1; }
-fi
+gate=$(python3 scripts/release_overlay.py plan "$version" "$mode")
+read -r gate_kind gate_version <<< "$gate"
+case "$gate_kind" in
+    fixture)
+        test "$mode" = local && test "${overlay:0:1}" = / && test -d "$overlay" && test "$overlay_version" = "$gate_version" ||
+            { echo "Version $version requires the local test-only overlay directory and version $gate_version" >&2; exit 1; }
+        ;;
+    actual|none)
+        test -z "$overlay" && test -z "$overlay_version" ||
+            { echo "Version $version must not receive a test-only overlay" >&2; exit 1; }
+        ;;
+    *) echo "Unknown distinct-version gate: $gate_kind" >&2; exit 1 ;;
+esac
 arch="$(uname -m)"
 root="$(mktemp -d "$HOME/.extstream-release-test.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
@@ -331,10 +343,21 @@ PY
 fi
 # Distinct-version Homebrew upgrade of the actual published CLI-only v1.3.1
 # keg. v1.3.1 never shipped companion.zip; this section proves only the CLI and
-# keg lifecycle. The newer version is the test-only overlay, not a same-version
-# revision. Brew's stable launcher must resolve to the new canonical keg, and
-# the stale keg must be removed by an explicit cleanup, not just unlinked.
-if [[ -n "$overlay" ]]; then
+# keg lifecycle. The newer side is selected above: the test-only overlay for
+# 1.3.1 (fixture), or this candidate's own verified archives and formula for a
+# newer release (actual, published HTTPS formula in published mode). It is never
+# a same-version revision. Brew's stable launcher must resolve to the new
+# canonical keg, and the stale keg must be removed by an explicit cleanup.
+if [[ "$gate_kind" != none ]]; then
+    # Local mode passes local archive and formula URLs for the new side only; published
+    # mode keeps the exact published HTTPS formula for the candidate.
+    if [[ "$gate_kind" = fixture ]]; then
+        new_dir="$overlay"
+    else
+        new_dir="$dist"
+    fi
+    new_version="$gate_version"
+    new_archive="$new_dir/extstream-$new_version-linux-$arch.tar.gz"
     predecessor_version=1.3.1
     predecessor_commit=c0107d85e9036b4224f2e0c8473d333ff38f3a79
     predecessor_x86_hash=69c7b2862c693b71b897d8ed084d60ef502dd5738394c430304a60a6d761e45a
@@ -374,7 +397,7 @@ PY
     tar -xzf "$predecessor_dir/$predecessor_archive" -C "$predecessor_dir/unpacked"
     test ! -e "$predecessor_dir/unpacked/companion.zip"
     test "$(head -n 1 "$predecessor_dir/unpacked/BUILD-INFO.txt")" = "Version: 1.3.1"
-    # Predecessor formula and overlay formula: local file URLs only for the
+    # Predecessor formula: local file URLs only for the
     # archives verified above; the bytes and version identities are unchanged.
     python3 - "$predecessor_dir/extstream.rb" "$formula_path" "$predecessor_dir" "$predecessor_version" <<'PY'
 import sys
@@ -398,30 +421,34 @@ PY
     state="$root/brew-distinct-state"
     seed_stable "$old_prefix/bin/extstream"
     cp "$state/extstream/state.json" "$root/distinct-before.json"
-    # The overlay archives are verified as exact bundles for their own version and commit.
-    PYTHONPATH=scripts python3 - "$overlay/extstream-$overlay_version-linux-$arch.tar.gz" "$overlay_version" "$arch" "$commit" <<'PY'
+    # The new side's archive is verified as an exact bundle for its own version and commit.
+    # The fixture is built from this commit; the actual candidate was checked above.
+    PYTHONPATH=scripts python3 - "$new_archive" "$new_version" "$arch" "$commit" <<'PY'
 import sys
 from pathlib import Path
 from release import validate_archive
 archive, version, arch, commit = sys.argv[1:]
 validate_archive(Path(archive), version, arch, commit)
 PY
-    python3 - "$overlay/extstream.rb" "$formula_path" "$overlay" "$overlay_version" <<'PY'
+    # Local mode points the new formula at its local archives; published mode keeps HTTPS URLs.
+    python3 - "$new_dir/extstream.rb" "$formula_path" "$new_dir" "$new_version" "$mode" <<'PY'
 import sys
 from pathlib import Path
-source, target, directory, version = sys.argv[1:]
+source, target, directory, version, mode = sys.argv[1:]
 text = Path(source).read_text(encoding="utf-8")
 base = f"https://github.com/Vyachean/extstream/releases/download/v{version}"
 assert text.count(base) == 2
-Path(target).write_text(text.replace(base, Path(directory).as_uri()), encoding="utf-8")
+if mode == "local":
+    text = text.replace(base, Path(directory).as_uri())
+Path(target).write_text(text, encoding="utf-8")
 PY
     brew upgrade "$qualified"
     brew test "$qualified"
     new_prefix="$(brew --prefix "$qualified")"
     new_keg="$(realpath "$new_prefix")"
-    test "$new_keg" = "$(dirname "$old_keg")/$overlay_version"
+    test "$new_keg" = "$(dirname "$old_keg")/$new_version"
     test -x "$old_keg/bin/extstream"
-    test "$("$new_prefix/bin/extstream" --version)" = "extstream $overlay_version"
+    test "$("$new_prefix/bin/extstream" --version)" = "extstream $new_version"
     # Upgrade alone keeps the old keg (HOMEBREW_NO_INSTALL_CLEANUP); cleanup removes it explicitly.
     brew cleanup "$qualified"
     test ! -e "$old_keg"
@@ -429,16 +456,16 @@ PY
     test "$(realpath "$old_prefix")" = "$new_keg"
     stable_launcher="$(brew --prefix)/bin/extstream"
     test "$(realpath "$stable_launcher")" = "$new_keg/bin/extstream"
-    test "$("$stable_launcher" --version)" = "extstream $overlay_version"
-    overlay_unpacked="$root/overlay-unpacked"
-    mkdir "$overlay_unpacked"
-    tar -xzf "$overlay/extstream-$overlay_version-linux-$arch.tar.gz" -C "$overlay_unpacked"
-    cmp "$overlay_unpacked/extstream" "$new_keg/bin/extstream"
-    cmp "$overlay_unpacked/companion.zip" "$new_keg/share/extstream/companion.zip"
-    cmp "$overlay_unpacked/BUILD-INFO.txt" "$new_keg/share/extstream/BUILD-INFO.txt"
+    test "$("$stable_launcher" --version)" = "extstream $new_version"
+    new_unpacked="$root/new-unpacked"
+    mkdir "$new_unpacked"
+    tar -xzf "$new_archive" -C "$new_unpacked"
+    cmp "$new_unpacked/extstream" "$new_keg/bin/extstream"
+    cmp "$new_unpacked/companion.zip" "$new_keg/share/extstream/companion.zip"
+    cmp "$new_unpacked/BUILD-INFO.txt" "$new_keg/share/extstream/BUILD-INFO.txt"
     cmp "$root/distinct-before.json" "$state/extstream/state.json"
     run_cli "$stable_launcher" list | grep -F 'keep@example.org'
-    echo "Distinct-version Homebrew upgrade: $predecessor_version keg $old_keg removed; $overlay_version keg $new_keg resolved by stable launcher $stable_launcher; registry unchanged ($arch, test-only overlay)"
+    echo "Distinct-version Homebrew upgrade ($gate_kind, $mode URLs): $predecessor_version keg $old_keg removed; $new_version keg $new_keg resolved by stable launcher $stable_launcher; registry unchanged ($arch)"
     brew uninstall --force "$qualified"
     cmp "$root/distinct-before.json" "$state/extstream/state.json"
 fi
