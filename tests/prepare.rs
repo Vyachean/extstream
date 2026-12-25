@@ -759,6 +759,83 @@ fn restriction_source(
     }
 }
 
+// Replace one registry record atomically in its own directory, as production writers do. The caller
+// holds the registry lock. The temporary file is created in the same directory, synced, renamed over
+// the record and the directory is synced, so a concurrent reader sees either the old or the new record.
+fn replace_registry_record(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = path.parent().unwrap();
+    let temp = directory.join("state.json.tmp");
+    if temp.exists() {
+        fs::remove_file(&temp).unwrap();
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs::rename(&temp, path).unwrap();
+    fs::File::open(directory).unwrap().sync_all().unwrap();
+}
+
+// Read-only check run at every D1b checkpoint: the installed trees and the real previous backup must
+// still fingerprint exactly to the identities recorded in the seed manifest (which mirror the registry).
+#[test]
+#[ignore = "disposable packaged GNOME restriction fixture only"]
+fn host_packaged_restriction_check() {
+    use extstream::gnome;
+    use extstream::state::Source;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(home.join("packaged-restrictions-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["format"], "extstream-packaged-restriction-seed");
+    assert_eq!(manifest["version"], 1);
+    let pending: Source = serde_json::from_value(manifest["sources"]["pending"].clone()).unwrap();
+    let previous: Source = serde_json::from_value(manifest["sources"]["previous"].clone()).unwrap();
+
+    let pending_installed = pending.installed.as_ref().unwrap();
+    let pending_layout = gnome::ExtensionPaths::resolve(&pending.uuid)
+        .unwrap()
+        .installation_layout(&pending.uuid)
+        .unwrap();
+    assert_eq!(pending_installed.path, pending_layout.destination);
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&pending_installed.path).unwrap()),
+        pending_installed.fingerprint
+    );
+
+    let previous_installed = previous.installed.as_ref().unwrap();
+    let previous_layout = gnome::ExtensionPaths::resolve(&previous.uuid)
+        .unwrap()
+        .installation_layout(&previous.uuid)
+        .unwrap();
+    assert_eq!(previous_installed.path, previous_layout.destination);
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&previous_installed.path).unwrap()),
+        previous_installed.fingerprint
+    );
+
+    // The real previous backup is the managed workspace's `previous` tree; it must exist as a directory
+    // and fingerprint exactly to the seeded previous identity.
+    let backup = previous.previous.as_ref().unwrap();
+    let backup_path = previous_layout.previous(&previous.uuid);
+    assert!(fs::symlink_metadata(&backup_path).unwrap().is_dir());
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&backup_path).unwrap()),
+        backup.fingerprint
+    );
+    println!("Packaged restriction trees match the seeded identities");
+}
+
 // Seed the packaged D1b restriction states through the compiled prepare, publish and reconcile
 // helpers. Only the two synthetic source rows are added to existing registry state; unrelated rows
 // are preserved. Nothing is enabled, and the manifest records the exact rows and pending record.
@@ -777,6 +854,8 @@ fn host_packaged_restriction_seed() {
     let pending_uuid: ExtensionUuid = RESTRICTION_PENDING_UUID.parse().unwrap();
     let previous_uuid: ExtensionUuid = RESTRICTION_PREVIOUS_UUID.parse().unwrap();
     let registry = Registry::open_default_write().unwrap();
+    // Hold the existing registry lock from the first read through the merge, publish and reconcile.
+    let guard = registry.transaction().unwrap();
     assert!(registry.pending_intent().unwrap().is_none());
     assert!(
         registry
@@ -888,7 +967,7 @@ fn host_packaged_restriction_seed() {
         delivered: Sha256Digest::from_bytes(fingerprint_delivery(&staged.candidate).unwrap()),
     };
 
-    // Add only the two synthetic rows; every unrelated registry row and key is kept as stored.
+    // Add only the two synthetic rows under the held lock; every unrelated registry row and key is kept as stored.
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
     let object = state.as_object_mut().unwrap();
@@ -898,9 +977,8 @@ fn host_packaged_restriction_seed() {
     let sources = object.get_mut("sources").unwrap().as_array_mut().unwrap();
     sources.push(serde_json::to_value(&pending_source).unwrap());
     sources.push(serde_json::to_value(&previous_source).unwrap());
-    fs::write(&state_file, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    replace_registry_record(&state_file, &serde_json::to_vec_pretty(&state).unwrap());
 
-    let guard = registry.transaction().unwrap();
     assert_eq!(
         delivery::status(&pending_layout, &record).unwrap(),
         DeliveryStatus::Prepared

@@ -175,6 +175,13 @@ restriction_snapshot() {
     python3 -I "$verify" snapshot "$extensions/$restriction_pending"
     python3 -I "$verify" snapshot "$extensions/$restriction_previous"
     python3 -I "$verify" snapshot "$XDG_DATA_HOME/gnome-shell/extension-updates/$restriction_pending"
+    # The real previous backup: the managed workspace's `previous` tree (InstallationLayout::previous).
+    python3 -I "$verify" snapshot "$XDG_DATA_HOME/extstream/$restriction_previous/previous"
+}
+
+# Registry background state: the periodic checker's record, which the seed must leave byte for byte unchanged.
+restriction_background_snapshot() {
+    python3 -I "$verify" snapshot "$registry_dir/background.json"
 }
 
 # First Shell: no packaged companion is present yet. Start it so the real CLI
@@ -253,6 +260,9 @@ check_restrictions() {
     python3 -I "$verify" restriction-registry "$registry" "$restriction_manifest"
     restriction_registry_snapshot | cmp - "$work/restriction-registry-baseline.txt"
     restriction_snapshot | cmp - "$work/restriction-trees-baseline.txt"
+    # The previous backup and the installed trees must still fingerprint to the seeded identities.
+    "$HOME/host-test" --ignored --exact host_packaged_restriction_check --nocapture > "$work/restriction-trees-$name.log" 2>&1
+    grep -F 'Packaged restriction trees match the seeded identities' "$work/restriction-trees-$name.log"
     check_unrelated_state
 }
 
@@ -360,10 +370,17 @@ handle_checkpoint() {
             python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
             ;;
         restrictions-seeded)
+            # Before the seed: the synthetic trees are absent, and the registry and background state are recorded.
+            test "$(restriction_snapshot)" = "$(printf 'absent\nabsent\nabsent\nabsent')"
+            cp -- "$registry" "$work/restriction-state-pre-seed.json"
+            restriction_background_snapshot > "$work/restriction-background-pre-seed.txt"
             # The compiled host fixture creates the synthetic states through the production prepare,
             # publish and reconcile helpers; the driver only observes them through the real GTK controls.
             "$HOME/host-test" --ignored --exact host_packaged_restriction_seed --nocapture > "$HOME/packaged-restriction-seed.log" 2>&1
             grep -F 'Packaged restriction fixture seeded without enabling synthetic extensions' "$HOME/packaged-restriction-seed.log"
+            # The seed adds exactly the two synthetic rows and one pending record; background state is unchanged.
+            python3 -I "$verify" restriction-seed-delta "$work/restriction-state-pre-seed.json" "$registry" "$restriction_manifest"
+            restriction_background_snapshot | cmp - "$work/restriction-background-pre-seed.txt"
             restriction_registry_snapshot > "$work/restriction-registry-baseline.txt"
             restriction_snapshot > "$work/restriction-trees-baseline.txt"
             check_restrictions restrictions-seeded
@@ -406,6 +423,8 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 1
 done
 test "$(cat "$prefs_status")" = 0
+# After the last cancelled review and the driver's done marker, the complete D1b state must still be exactly as seeded.
+check_restrictions final
 # The driver's dash row is removed; the canonical companion and settings must be unchanged after the whole UI sequence.
 check_unrelated_state
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"

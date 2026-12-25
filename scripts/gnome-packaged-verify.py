@@ -274,6 +274,24 @@ def restriction_registry(state_path, manifest_path):
     print("restriction registry verified: pending and previous rows match the seeded fixture")
 
 
+def restriction_seed_delta(pre_path, post_path, manifest_path):
+    """The D1b seed adds exactly the two manifest rows and one pending record; every other key is unchanged."""
+    manifest = json.loads(pathlib.Path(manifest_path).read_text())
+    assert manifest["format"] == "extstream-packaged-restriction-seed" and manifest["version"] == 1
+    before = json.loads(pathlib.Path(pre_path).read_bytes())
+    after = json.loads(pathlib.Path(post_path).read_bytes())
+    assert isinstance(before.get("sources"), list), "pre-seed registry has no sources list"
+    assert after["sources"] == before["sources"] + [manifest["sources"]["pending"], manifest["sources"]["previous"]], \
+        "seed changed registry rows other than adding the two synthetic rows"
+    assert after.get("automatic", []) == before.get("automatic", []), "seed changed automatic permissions"
+    assert after.get("deliveries", []) == before.get("deliveries", []) + [manifest["pending_delivery"]], \
+        "seed changed deliveries other than adding the one pending record"
+    for key in set(before) | set(after):
+        if key not in ("sources", "automatic", "deliveries"):
+            assert before.get(key) == after.get(key), f"seed changed registry key {key}"
+    print("restriction seed delta verified: two rows and one pending record added")
+
+
 def expected_tag(expected_path):
     """Print the exact release tag resolved by `expect`; every installed-version check uses it."""
     tag = json.loads(pathlib.Path(expected_path).read_text())["release_tag"]
@@ -307,6 +325,8 @@ def main(argv):
         pending_entry(*args)
     elif command == "restriction-registry":
         restriction_registry(*args)
+    elif command == "restriction-seed-delta":
+        restriction_seed_delta(*args)
     elif command == "expected-tag":
         expected_tag(*args)
     else:
