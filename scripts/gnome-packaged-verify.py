@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Strict observations for the packaged companion native phase (CI-only).
+
+Run as `python3 -I`. Every subcommand either prints an observation or raises,
+so the calling shell fails closed. Nothing here mutates installed state.
+"""
+import hashlib
+import json
+import os
+import pathlib
+import re
+import stat
+import sys
+import urllib.request
+import zipfile
+
+CANONICAL_UUID = "extstream@vyachean.github.io"
+GITHUB_API = "https://api.github.com"
+MEMBERS = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE"]
+# GNOME Shell extension state values: ENABLED is 1. DISABLED and INITIALIZED are not enabled.
+NOT_ENABLED_STATES = (2, 6)
+
+
+def sha(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def snapshot(path):
+    root = pathlib.Path(path)
+    if not os.path.lexists(root):
+        return "absent"
+    st = os.lstat(root)
+    if stat.S_ISREG(st.st_mode):
+        return f"file {oct(stat.S_IMODE(st.st_mode))} sha256:{sha(root)}"
+    lines = []
+    for item in sorted(root.rglob("*")):
+        rel = item.relative_to(root).as_posix()
+        st = os.lstat(item)
+        if stat.S_ISLNK(st.st_mode):
+            lines.append(f"{rel} symlink {os.readlink(item)}")
+        elif stat.S_ISDIR(st.st_mode):
+            lines.append(f"{rel} dir {oct(stat.S_IMODE(st.st_mode))}")
+        else:
+            lines.append(f"{rel} file {oct(stat.S_IMODE(st.st_mode))} sha256:{sha(item)}")
+    return "\n".join(lines) if lines else "empty-dir"
+
+
+def expected_version(manifest):
+    text = pathlib.Path(manifest).read_text()
+    match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', text, re.M)
+    assert match, "Cargo.toml package version not found"
+    major, minor, patch = (int(part) for part in match.groups())
+    return ".".join(match.groups()), major * 1000000 + minor * 1000 + patch
+
+
+def tree(tree_dir, state_dir, executable, package, manifest):
+    """Verify the installed companion against the package, the executable and the receipt."""
+    tree_path, state_path = pathlib.Path(tree_dir), pathlib.Path(state_dir)
+    version, numeric = expected_version(manifest)
+    canonical_exe = os.path.realpath(executable)
+    with zipfile.ZipFile(package) as archive:
+        assert archive.namelist() == MEMBERS, archive.namelist()
+        members = {name: archive.read(name) for name in MEMBERS}
+    assert sorted(os.listdir(tree_path)) == sorted(MEMBERS), sorted(os.listdir(tree_path))
+    assert stat.S_IMODE(os.lstat(tree_path).st_mode) == 0o755
+    for name in MEMBERS:
+        path = tree_path / name
+        st = os.lstat(path)
+        assert stat.S_ISREG(st.st_mode) and st.st_nlink == 1, name
+        assert stat.S_IMODE(st.st_mode) == 0o644, name
+        expected = members[name]
+        if name == "config.js":
+            expected = ('// Rendered by extstream from the verified installation executable.\n'
+                        'export const executablePath = ' + json.dumps(canonical_exe) + ';\n').encode()
+        assert path.read_bytes() == expected, name
+    metadata = json.loads(members["metadata.json"])
+    assert metadata["uuid"] == CANONICAL_UUID
+    assert metadata["version-name"] == version and metadata["version"] == numeric
+    receipt = json.loads((state_path / "receipt.json").read_bytes())
+    assert receipt["format"] == "extstream-companion-receipt" and receipt["version"] == 1
+    assert receipt["uuid"] == CANONICAL_UUID
+    assert os.path.realpath(receipt["destination"]) == os.path.realpath(tree_path)
+    build = receipt["tree"]["build"]
+    assert build["package_version"] == version and build["executable"] == canonical_exe
+    assert [member["name"] for member in build["members"]] == MEMBERS
+    for member in build["members"]:
+        data = (tree_path / member["name"]).read_bytes()
+        assert member["len"] == len(data), member["name"]
+        assert member["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest(), member["name"]
+    assert sorted(os.listdir(state_path)) == ["receipt.json"], sorted(os.listdir(state_path))
+    print(f"packaged companion tree verified: version={version} numeric={numeric}")
+
+
+def info(busctl_json, uuid, tree_dir, manifest):
+    """Check the GNOME Shell view of one extension: path, version, default state and no update."""
+    _, numeric = expected_version(manifest)
+    data = json.loads(pathlib.Path(busctl_json).read_text())["data"][0]
+    assert data["uuid"]["data"] == uuid, data["uuid"]
+    assert os.path.realpath(data["path"]["data"]) == os.path.realpath(tree_dir), data["path"]
+    assert data["version"]["data"] == numeric, data["version"]
+    assert data["state"]["data"] in NOT_ENABLED_STATES, data["state"]
+    assert data["hasUpdate"]["data"] is False, data["hasUpdate"]
+    print(f"shell info: uuid={uuid} path=verified version={numeric} "
+          f"state={data['state']['data']} hasUpdate=False")
+
+
+def sources(json_path, uuid):
+    """Validate the CLI sources view and print the one row for UUID, or 'absent'."""
+    data = json.loads(pathlib.Path(json_path).read_text())
+    assert data["format"] == "extstream-companion-sources" and data["version"] == 1
+    uuids = [source["uuid"] for source in data["sources"]]
+    assert uuids == sorted(uuids), uuids
+    row = next((source for source in data["sources"] if source["uuid"] == uuid), None)
+    if row is None:
+        print("absent")
+    else:
+        print(f"mode={row['mode']} state={row['state']} installed={row['installed_version']} "
+              f"available={row['available_version']}")
+
+
+def source_result(json_path, uuid, action):
+    data = json.loads(pathlib.Path(json_path).read_text())
+    assert data == {"format": "extstream-companion-source-action-result", "version": 1,
+                    "uuid": uuid, "action": action}, data
+    print(f"source-action result verified: {action} {uuid}")
+
+
+def read_token(path):
+    # Never echo the token: every failure message below is fixed text.
+    token = pathlib.Path(path).read_text().strip()
+    assert token and not any(ch.isspace() for ch in token), "CI token file is empty or malformed"
+    return token
+
+
+def github_json(api_path, token):
+    """One authenticated read-only GET to api.github.com; the token stays in memory only."""
+    request = urllib.request.Request(
+        GITHUB_API + api_path,
+        headers={"Accept": "application/vnd.github+json", "Authorization": "Bearer " + token,
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "extstream-packaged-ci"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())
+
+
+def expect(token_path, repository, uuid, manifest, out):
+    """Resolve the observed latest stable release and its unique compatible asset from GitHub directly.
+
+    This does not use the CLI under test. It fails on drafts, prereleases, a missing or
+    duplicate asset, or an unreadable digest; it never selects a fixed release.
+    """
+    owner, name = repository.split("/")
+    assert re.fullmatch(r"[A-Za-z0-9-]+", owner) and re.fullmatch(r"[A-Za-z0-9._-]+", name), "repository must be owner/name"
+    token = read_token(token_path)
+    base = f"/repos/{owner}/{name}"
+    repo = github_json(base, token)
+    assert repo["full_name"].lower() == f"{owner}/{name}".lower(), "repository name differs from the request"
+    assert repo["private"] is False, "repository is not public"
+    release = github_json(base + "/releases/latest", token)
+    assert release["draft"] is False and release["prerelease"] is False, "latest release is not a stable published release"
+    asset_name = f"{uuid}.shell-extension.zip"
+    matches = [item for item in release["assets"] if item["name"] == asset_name]
+    assert len(matches) == 1, f"expected exactly one {asset_name} asset, found {len(matches)}"
+    asset = matches[0]
+    assert asset["state"] == "uploaded", "compatible asset is not fully uploaded"
+    digest = asset.get("digest") or ""
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "compatible asset digest is missing or malformed"
+    version_name, numeric = expected_version(manifest)
+    expected = {
+        "uuid": uuid,
+        "repository_url": "https://github.com/" + repo["full_name"].lower(),
+        "repository_id": str(repo["id"]),
+        "owner_id": str(repo["owner"]["id"]),
+        "release_tag": release["tag_name"],
+        "release_id": str(release["id"]),
+        "asset_name": asset_name,
+        "asset_id": str(asset["id"]),
+        "digest": digest,
+        "canonical_version_name": version_name,
+        "canonical_version": numeric,
+    }
+    pathlib.Path(out).write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n")
+    print(f"expected release resolved: uuid={uuid} tag={expected['release_tag']} "
+          f"release_id={expected['release_id']} asset_id={expected['asset_id']}")
+
+
+def driver_info(busctl_json, uuid, tree_dir):
+    """An empty GetExtensionInfo dictionary is not a running driver: require uuid and path."""
+    entries = json.loads(pathlib.Path(busctl_json).read_text())["data"]
+    assert entries and entries[0], "GetExtensionInfo returned an empty dictionary"
+    data = entries[0]
+    assert data["uuid"]["data"] == uuid, data.get("uuid")
+    assert os.path.realpath(data["path"]["data"]) == os.path.realpath(tree_dir), data.get("path")
+    print(f"driver shell info verified: uuid={uuid} path=verified")
+
+
+def registry(state_path, uuid, expected_path, dash_dir, expectation):
+    """Exact registry row for the dash source; expectation is absent, notify or auto."""
+    # A registry that has never been written is an empty registry, not an error.
+    if os.path.lexists(state_path):
+        data = json.loads(pathlib.Path(state_path).read_bytes())
+    else:
+        data = {"sources": [], "automatic": []}
+    expected = json.loads(pathlib.Path(expected_path).read_text())
+    pending = [item for item in data.get("deliveries", [])
+               if uuid in (item["before"]["uuid"], item["target"]["uuid"])]
+    assert not pending, "a pending delivery is recorded for the dash source"
+    automatic = uuid in data.get("automatic", [])
+    rows = [row for row in data["sources"] if row["uuid"] == uuid]
+    if expectation == "absent":
+        assert not rows and not automatic, "dash source is still registered or automatic"
+        print("registry verified: dash source absent")
+        return
+    assert len(rows) == 1, f"expected one registry row, found {len(rows)}"
+    row = rows[0]
+    assert row["repository"] == {"repository_id": int(expected["repository_id"]),
+                                 "owner_id": int(expected["owner_id"]),
+                                 "url": expected["repository_url"]}, row["repository"]
+    assert row["asset_name"] == expected["asset_name"] and row["release_tag"] == expected["release_tag"]
+    accepted = {"release_id": int(expected["release_id"]), "asset_id": int(expected["asset_id"]),
+                "digest": expected["digest"]}
+    assert row["accepted_asset"] == accepted, row["accepted_asset"]
+    installed = row.get("installed")
+    assert installed is not None, "installed identity is missing"
+    assert os.path.realpath(installed["path"]) == os.path.realpath(dash_dir), installed["path"]
+    assert installed["asset"] == accepted, installed["asset"]
+    assert automatic == (expectation == "auto"), f"automatic={automatic} expected {expectation}"
+    print(f"registry verified: mode={expectation} accepted_asset=expected installed=accepted")
+
+
+def other_sources(json_path, uuid):
+    """Print the canonical JSON of every source row except UUID (stdin when the path is -)."""
+    text = sys.stdin.read() if json_path == "-" else pathlib.Path(json_path).read_text()
+    data = json.loads(text)
+    assert data["format"] == "extstream-companion-sources" and data["version"] == 1
+    rows = [row for row in data["sources"] if row["uuid"] != uuid]
+    print(json.dumps(rows, indent=2, sort_keys=True))
+
+
+def pending_absent(json_path, uuid):
+    data = json.loads(pathlib.Path(json_path).read_text())
+    assert not any(row["uuid"] == uuid for row in data["pending"]), "dash source has a pending delivery"
+    print("pending verified: none for dash source")
+
+
+def expected_tag(expected_path):
+    """Print the exact release tag resolved by `expect`; every installed-version check uses it."""
+    tag = json.loads(pathlib.Path(expected_path).read_text())["release_tag"]
+    assert isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9._+-]+", tag), "expected release tag is malformed"
+    print(tag)
+
+
+def main(argv):
+    command, args = argv[1], argv[2:]
+    if command == "tree":
+        tree(*args)
+    elif command == "snapshot":
+        print(snapshot(args[0]))
+    elif command == "info":
+        info(args[0], args[1], args[2], args[3])
+    elif command == "sources":
+        sources(args[0], args[1])
+    elif command == "source-result":
+        source_result(args[0], args[1], args[2])
+    elif command == "expect":
+        expect(*args)
+    elif command == "driver-info":
+        driver_info(*args)
+    elif command == "registry":
+        registry(*args)
+    elif command == "other-sources":
+        other_sources(*args)
+    elif command == "pending-absent":
+        pending_absent(*args)
+    elif command == "expected-tag":
+        expected_tag(*args)
+    else:
+        raise SystemExit(f"unknown command: {command}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

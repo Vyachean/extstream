@@ -44,6 +44,9 @@ install -m 0644 "$(dirname "$0")/gnome-scenario-setup.sh" \
 install -m 0644 "$(dirname "$0")/gnome-companion-source-fixture.py" \
     "$(dirname "$0")/gnome-companion-source-scenario.js" /home/extstream-ci/
 install -m 0755 "$(dirname "$0")/test-background-host.sh" /home/extstream-ci/background-host-test
+# Packaged companion UI phase: a separate PAM session with its own driver and verifier.
+install -m 0755 "$(dirname "$0")/test-gnome-packaged.sh" /home/extstream-ci/packaged-test
+install -m 0644 "$(dirname "$0")/gnome-packaged-driver.js" "$(dirname "$0")/gnome-packaged-verify.py" /home/extstream-ci/
 install -m 0644 "$(dirname "$0")/extstream-check.service" "$(dirname "$0")/extstream-check.timer" /home/extstream-ci/
 stop_user() {
     loginctl terminate-user extstream-ci || true
@@ -71,11 +74,11 @@ run_logged_unit() {
     return "$status"
 }
 graphical() {
-    local phase="$1" status=0
+    local phase="$1" script="${2:-graphical-test}" status=0
     run_logged_unit "extstream-graphical-$1" "$logs/registered-$1.txt" \
         --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=600 \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
-        /bin/bash /home/extstream-ci/graphical-test "$phase" || status=$?
+        /bin/bash "/home/extstream-ci/$script" "$phase" || status=$?
     local transcript="/home/extstream-ci/registered-$phase-test.log"
     if [[ -f "$transcript" ]]; then
         cat "$transcript" >> "$logs/registered-$phase.txt"
@@ -185,4 +188,7 @@ test "$graphical_before" = 0
 graphical after
 stop_user
 graphical again
+stop_user
+# After the registered phases: explicit packaged setup, one ordinary Shell restart and the real GTK-to-CLI UI.
+graphical packaged packaged-test
 stop_user

@@ -1,0 +1,242 @@
+"""Deterministic checks for the CI-only packaged phase observations (no network, no GNOME)."""
+import contextlib
+import importlib.util
+import io
+import json
+import pathlib
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("gnome_packaged_verify", HERE / "gnome-packaged-verify.py")
+verify = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verify)
+
+UUID = "dash-suggestions@vyachean.github.io"
+DIGEST = "sha256:" + "5b" * 32
+EXPECTED = {
+    "uuid": UUID,
+    "repository_url": "https://github.com/vyachean/gnome-extension-dash-suggestions",
+    "repository_id": "1001",
+    "owner_id": "2002",
+    "release_tag": "v9.9.9",
+    "release_id": "3003",
+    "asset_name": UUID + ".shell-extension.zip",
+    "asset_id": "4004",
+    "digest": DIGEST,
+    "canonical_version_name": "0.1.7",
+    "canonical_version": 1007,
+}
+
+
+def source_row(accepted=None):
+    accepted = accepted or {"release_id": 3003, "asset_id": 4004, "digest": DIGEST}
+    return {
+        "uuid": UUID,
+        "repository": {"repository_id": 1001, "owner_id": 2002,
+                       "url": EXPECTED["repository_url"]},
+        "asset_name": EXPECTED["asset_name"],
+        "release_tag": EXPECTED["release_tag"],
+        "accepted_asset": accepted,
+        "installed": {"path": "/unused", "fingerprint": DIGEST, "asset": accepted},
+    }
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        self.dash_dir = self.root / "dash"
+        self.dash_dir.mkdir()
+        self.expected_path = self.root / "expected.json"
+        self.expected_path.write_text(json.dumps(EXPECTED))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write_state(self, data):
+        path = self.root / "state.json"
+        path.write_text(json.dumps(data))
+        return path
+
+    def registry(self, data, expectation):
+        for row in data["sources"]:
+            if row.get("installed"):
+                row["installed"]["path"] = str(self.dash_dir)
+        state = self.write_state(data)
+        verify.registry(str(state), UUID, str(self.expected_path), str(self.dash_dir), expectation)
+
+
+class RegistryTest(Fixture):
+    def test_exact_notify_row_passes(self):
+        data = {"version": 1, "sources": [source_row()], "automatic": []}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.registry(data, "notify")
+
+    def test_exact_auto_row_passes(self):
+        data = {"version": 1, "sources": [source_row()], "automatic": [UUID]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.registry(data, "auto")
+
+    def test_absent_expectation_rejects_remaining_row(self):
+        data = {"version": 1, "sources": [source_row()], "automatic": []}
+        with self.assertRaises(AssertionError):
+            self.registry(data, "absent")
+
+    def test_wrong_accepted_digest_is_rejected(self):
+        other = "sha256:" + "00" * 32
+        data = {"version": 1, "sources": [source_row({"release_id": 3003, "asset_id": 4004, "digest": other})],
+                "automatic": []}
+        with self.assertRaises(AssertionError):
+            self.registry(data, "notify")
+
+    def test_installed_asset_must_equal_accepted_asset(self):
+        row = source_row()
+        row["installed"]["asset"] = {"release_id": 3003, "asset_id": 9999, "digest": DIGEST}
+        with self.assertRaises(AssertionError):
+            self.registry({"version": 1, "sources": [row], "automatic": []}, "notify")
+
+    def test_automatic_permission_must_match_checkpoint(self):
+        data = {"version": 1, "sources": [source_row()], "automatic": [UUID]}
+        with self.assertRaises(AssertionError):
+            self.registry(data, "notify")
+
+    def test_pending_delivery_for_dash_is_rejected(self):
+        delivery = {"before": source_row(), "target": source_row(), "candidate": DIGEST, "delivered": DIGEST}
+        data = {"version": 1, "sources": [source_row()], "automatic": [], "deliveries": [delivery]}
+        with self.assertRaises(AssertionError):
+            self.registry(data, "notify")
+
+    def test_absent_source_passes_when_no_row(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.registry({"version": 1, "sources": [], "automatic": []}, "absent")
+
+    def test_never_written_registry_counts_as_absent(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.registry(str(self.root / "missing-state.json"), UUID, str(self.expected_path),
+                            str(self.dash_dir), "absent")
+        with self.assertRaises(AssertionError):
+            verify.registry(str(self.root / "missing-state.json"), UUID, str(self.expected_path),
+                            str(self.dash_dir), "notify")
+
+
+class DriverInfoTest(Fixture):
+    def write_busctl(self, entries):
+        path = self.root / "info.json"
+        path.write_text(json.dumps({"type": "a{sv}", "data": entries}))
+        return str(path)
+
+    def test_empty_dictionary_is_not_a_driver(self):
+        with self.assertRaises(AssertionError):
+            verify.driver_info(self.write_busctl([{}]), UUID, str(self.dash_dir))
+
+    def test_wrong_uuid_is_rejected(self):
+        entry = {"uuid": {"type": "s", "data": "other@example.org"},
+                 "path": {"type": "s", "data": str(self.dash_dir)}}
+        with self.assertRaises(AssertionError):
+            verify.driver_info(self.write_busctl([entry]), UUID, str(self.dash_dir))
+
+    def test_matching_uuid_and_path_pass(self):
+        entry = {"uuid": {"type": "s", "data": UUID}, "path": {"type": "s", "data": str(self.dash_dir)}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.driver_info(self.write_busctl([entry]), UUID, str(self.dash_dir))
+
+
+class ExpectedTagTest(Fixture):
+    def test_tag_comes_from_resolved_file_not_a_fixed_release(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify.expected_tag(str(self.expected_path))
+        self.assertEqual(out.getvalue(), "v9.9.9\n")
+        self.assertNotIn("v0.1.7", out.getvalue())
+
+    def test_malformed_tag_is_refused(self):
+        bad = dict(EXPECTED, release_tag="v9 bad")
+        self.expected_path.write_text(json.dumps(bad))
+        with self.assertRaises(AssertionError):
+            verify.expected_tag(str(self.expected_path))
+
+
+class OtherSourcesTest(Fixture):
+    def test_only_other_rows_are_printed(self):
+        other = {"uuid": "other@example.org", "url": "https://github.com/a/b", "mode": "notify",
+                 "installed_version": "1", "available_version": None, "state": "installed"}
+        mine = dict(other, uuid=UUID)
+        path = self.root / "sources.json"
+        path.write_text(json.dumps({"format": "extstream-companion-sources", "version": 1,
+                                    "sources": [other, mine]}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify.other_sources(str(path), UUID)
+        self.assertEqual(json.loads(out.getvalue()), [other])
+
+
+class ExpectTest(Fixture):
+    def manifest(self):
+        path = self.root / "Cargo.toml"
+        path.write_text('[package]\nversion = "0.1.7"\n')
+        return str(path)
+
+    def token(self):
+        path = self.root / "token"
+        path.write_text("ghs_fixture_value\n")
+        return str(path)
+
+    def fake_github(self, release_overrides=None, assets=None):
+        asset = {"id": 4004, "name": UUID + ".shell-extension.zip", "state": "uploaded", "digest": DIGEST}
+        release = {"id": 3003, "tag_name": "v9.9.9", "draft": False, "prerelease": False,
+                   "assets": assets if assets is not None else [asset]}
+        release.update(release_overrides or {})
+        repo = {"id": 1001, "full_name": "Vyachean/gnome-extension-dash-suggestions", "private": False,
+                "owner": {"id": 2002}}
+
+        def get(api_path, token):
+            self.assertEqual(token, "ghs_fixture_value")
+            return repo if api_path.endswith("gnome-extension-dash-suggestions") else release
+        return get
+
+    def run_expect(self, get):
+        out = self.root / "out.json"
+        with mock.patch.object(verify, "github_json", side_effect=get):
+            verify.expect(self.token(), "Vyachean/gnome-extension-dash-suggestions", UUID,
+                          self.manifest(), str(out))
+        return json.loads(out.read_text())
+
+    def test_resolves_exact_identities_as_strings(self):
+        resolved = self.run_expect(self.fake_github())
+        self.assertEqual(resolved["release_id"], "3003")
+        self.assertEqual(resolved["asset_id"], "4004")
+        self.assertEqual(resolved["repository_id"], "1001")
+        self.assertEqual(resolved["owner_id"], "2002")
+        self.assertEqual(resolved["digest"], DIGEST)
+        self.assertEqual(resolved["repository_url"], EXPECTED["repository_url"])
+        self.assertEqual(resolved["canonical_version"], 1007)
+
+    def test_prerelease_is_refused(self):
+        with self.assertRaises(AssertionError):
+            self.run_expect(self.fake_github({"prerelease": True}))
+
+    def test_draft_is_refused(self):
+        with self.assertRaises(AssertionError):
+            self.run_expect(self.fake_github({"draft": True}))
+
+    def test_duplicate_compatible_asset_is_refused(self):
+        asset = {"id": 4004, "name": UUID + ".shell-extension.zip", "state": "uploaded", "digest": DIGEST}
+        with self.assertRaises(AssertionError):
+            self.run_expect(self.fake_github(assets=[asset, dict(asset, id=4005)]))
+
+    def test_missing_digest_is_refused(self):
+        asset = {"id": 4004, "name": UUID + ".shell-extension.zip", "state": "uploaded", "digest": None}
+        with self.assertRaises(AssertionError):
+            self.run_expect(self.fake_github(assets=[asset]))
+
+    def test_token_with_whitespace_is_refused(self):
+        path = self.root / "bad-token"
+        path.write_text("ghs bad\n")
+        with self.assertRaises(AssertionError):
+            verify.read_token(str(path))
+
+
+if __name__ == "__main__":
+    unittest.main()

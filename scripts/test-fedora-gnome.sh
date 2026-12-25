@@ -32,6 +32,7 @@ python3 scripts/companion_bundle.py --root "$PWD" validate "$root/seed/companion
 cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-registered.sh \
     scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
     scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \
+    scripts/test-gnome-packaged.sh scripts/gnome-packaged-driver.js scripts/gnome-packaged-verify.py \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config

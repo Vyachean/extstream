@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# CI-only packaged companion phase in the PAM-registered Wayland fixture, run
+# after the registered before/after/again phases. It uses the real compiled
+# $HOME/extstream and the companion.zip staged beside it. The canonical companion
+# is installed only by explicit `extstream setup`; the test-only driver extension
+# imports the installed canonical prefs.js and drives its real GTK widgets. Shell
+# is restarted for ordinary next startup. This phase is not run locally.
+set -Eeuo pipefail
+umask 077
+test "$(id -un)" = extstream-ci
+test "$HOME" = /home/extstream-ci
+phase="$1"
+test "$phase" = packaged
+# Keep the transcript and failing command even when the service exits early.
+exec > "$HOME/registered-$phase-test.log" 2>&1
+shell_pid=""
+handoff="$HOME/.config/extstream-packaged"
+shell_log="$HOME/packaged-shell.log"
+stop_shell() {
+    if [[ -n "$shell_pid" ]]; then
+        kill "$shell_pid" 2>/dev/null || true
+        wait "$shell_pid" 2>/dev/null || true
+        shell_pid=""
+    fi
+}
+on_exit() {
+    status=$?
+    trap - EXIT
+    stop_shell
+    if ((status != 0)); then
+        printf 'Packaged fixture failed: status=%s\n' "$status" >&2
+        test ! -e "$handoff/failed" || { printf 'Driver failure: '; cat "$handoff/failed"; } >&2
+        tail -n 200 "$shell_log" >&2 || true
+        journalctl --user -b --since '-10 minutes' -n 160 --no-pager -o cat >&2 || true
+    fi
+    exit "$status"
+}
+trap on_exit EXIT
+trap 'printf "Packaged fixture command failed: line=%s command=%s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+loginctl show-session "${XDG_SESSION_ID:?}" -p Type -p Remote -p User
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Type --value)" = wayland
+test "$(loginctl show-session "$XDG_SESSION_ID" -p Remote --value)" = no
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_DIRS=/usr/share
+test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
+export GNOME_SHELL_SESSION_MODE=user LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
+export WAYLAND_DISPLAY=extstream-packaged
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+# The CI token is never exported here: it reaches only the driver and its CLI children.
+dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
+
+verify="$HOME/gnome-packaged-verify.py"
+driver_template="$HOME/gnome-packaged-driver.js"
+test -r "$verify" && test -r "$driver_template"
+test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
+( cd "$HOME" && sha256sum -c companion.zip.sha256 )
+test -s "$HOME/.extstream-ci-token"
+canonical_uuid=extstream@vyachean.github.io
+driver_uuid=extstream-packaged-driver@example.org
+dash_uuid=dash-suggestions@vyachean.github.io
+dash_repository=Vyachean/gnome-extension-dash-suggestions
+manifest=/var/tmp/extstream-ci/Cargo.toml
+extensions="$XDG_DATA_HOME/gnome-shell/extensions"
+companion_dir="$extensions/$canonical_uuid"
+companion_state="$XDG_DATA_HOME/extstream-companion-install"
+driver_dir="$extensions/$driver_uuid"
+dash_dir="$extensions/$dash_uuid"
+registry_dir="$XDG_STATE_HOME/extstream"
+registry="$registry_dir/state.json"
+work="$HOME/packaged-work"
+
+test ! -e "$dash_dir" || { echo "Dash-suggestions tree already exists before the phase" >&2; exit 1; }
+rm -rf -- "$handoff" "$work"
+mkdir -p "$handoff" "$work"
+
+# Resolve the observed latest stable release and its unique compatible asset directly from GitHub,
+# independently of the CLI under test. The driver and every later check compare against this file.
+python3 -I "$verify" expect "$HOME/.extstream-ci-token" "$dash_repository" "$dash_uuid" "$manifest" "$handoff/expected.json"
+# Every installed-version checkpoint below compares against this exact tag, never a fixed release.
+expected_tag="$(python3 -I "$verify" expected-tag "$handoff/expected.json")"
+test -n "$expected_tag"
+
+# The driver is a separate test UUID. Install it before Shell starts; its prefs
+# import the installed canonical prefs.js by absolute file URI and are not copied.
+mkdir -p "$driver_dir"
+cat > "$driver_dir/metadata.json" <<'JSON'
+{"uuid":"extstream-packaged-driver@example.org","name":"Extstream packaged UI driver","description":"CI-only driver for the packaged preferences phase","shell-version":["51"],"version":1}
+JSON
+cat > "$driver_dir/extension.js" <<'JS'
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+export default class PackagedDriverExtension extends Extension {
+    enable() {}
+    disable() {}
+}
+JS
+python3 -I - "$driver_template" "$driver_dir/prefs.js" "$companion_dir/prefs.js" "$companion_dir" "$HOME/.extstream-ci-token" <<'PY'
+import json, os, pathlib, sys
+template, output, canonical_prefs, canonical_dir, token_path = sys.argv[1:6]
+# Plain file URI: the canonical path is a fixed, unencoded directory name.
+uri = 'file://' + os.path.realpath(canonical_prefs)
+replacements = {
+    '__CANONICAL_PREFS_URI__': uri,
+    '__CANONICAL_DIR__': json.dumps(os.path.realpath(canonical_dir)),
+    '__CI_TOKEN_PATH__': json.dumps(os.path.realpath(token_path)),
+}
+text = pathlib.Path(template).read_text()
+for key, value in replacements.items():
+    assert text.count(key) == 1, key
+    text = text.replace(key, value)
+assert not any(key in text for key in replacements)
+pathlib.Path(output).write_text(text)
+PY
+chmod 0644 "$driver_dir/metadata.json" "$driver_dir/extension.js" "$driver_dir/prefs.js"
+
+start_shell() {
+    (umask 022; exec gnome-shell --wayland --headless --virtual-monitor 1024x768 --wayland-display="$WAYLAND_DISPLAY") >> "$shell_log" 2>&1 &
+    shell_pid=$!
+    local attempt
+    for ((attempt=0; attempt<60; attempt++)); do
+        kill -0 "$shell_pid"
+        # An empty GetExtensionInfo dictionary is not a loaded driver: require its uuid and installed path.
+        if shell_info "$driver_uuid" > "$work/shell-info-driver.json" 2>/dev/null &&
+            python3 -I "$verify" driver-info "$work/shell-info-driver.json" "$driver_uuid" "$driver_dir" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 2
+    done
+    echo "GNOME Shell did not expose the driver extension" >&2
+    return 1
+}
+
+shell_info() {
+    busctl --user --timeout=3s --auto-start=no --json=short call org.gnome.Shell /org/gnome/Shell \
+        org.gnome.Shell.Extensions GetExtensionInfo s "$1"
+}
+
+settings_snapshot() {
+    gsettings get org.gnome.shell enabled-extensions
+    gsettings get org.gnome.shell disabled-extensions
+    gsettings get org.gnome.shell disable-user-extensions
+}
+
+timer_state() {
+    systemctl --user show extstream-check.timer -p ActiveState -p UnitFileState
+}
+
+# Everything that must survive a source action unchanged: canonical companion bytes and receipt,
+# settings, the background timer and every source other than the dash test source.
+unrelated_snapshot() {
+    python3 -I "$verify" snapshot "$companion_dir"
+    python3 -I "$verify" snapshot "$companion_state"
+    settings_snapshot
+    timer_state
+    "$HOME/extstream" sources --json | python3 -I "$verify" other-sources - "$dash_uuid"
+}
+
+# First Shell: no packaged companion is present yet. Start it so the real CLI
+# can run its Shell-aware lifecycle checks, then install through explicit setup.
+start_shell
+if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
+    "$HOME/extstream" unsetup > "$HOME/packaged-unsetup-before.log" 2>&1
+    grep -F 'Companion removed from' "$HOME/packaged-unsetup-before.log"
+fi
+test ! -e "$companion_dir"
+"$HOME/extstream" setup > "$HOME/packaged-setup.log" 2>&1
+grep -F 'Companion installed at' "$HOME/packaged-setup.log"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+systemctl --user disable --now extstream-check.timer
+systemctl --user stop extstream-check.service
+stop_shell
+
+# Ordinary next startup: GNOME discovers the canonical companion during its normal scan.
+start_shell
+shell_info "$canonical_uuid" > "$work/shell-info-opened.json"
+python3 -I "$verify" info "$work/shell-info-opened.json" "$canonical_uuid" "$companion_dir" "$manifest"
+test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
+python3 -I "$verify" snapshot "$companion_dir" > "$work/companion-baseline.txt"
+python3 -I "$verify" snapshot "$companion_state" > "$work/companion-state-baseline.txt"
+python3 -I "$verify" snapshot "$registry" > "$work/registry-baseline.txt"
+unrelated_snapshot > "$work/unrelated-baseline.txt"
+
+prefs_status="$work/prefs-status"
+launch_driver_preferences() {
+    rm -f "$prefs_status"
+    (command_status=0; gnome-extensions prefs "$driver_uuid" >"$HOME/packaged-prefs.stdout.log" 2>"$HOME/packaged-prefs.stderr.log" || command_status=$?; printf '%s\n' "$command_status" > "$prefs_status") &
+}
+launch_driver_preferences
+
+wait_checkpoint() {
+    local name="$1" attempt
+    for ((attempt=0; attempt<300; attempt++)); do
+        if [[ -e "$handoff/checkpoint-$name" ]]; then
+            return 0
+        fi
+        if [[ -e "$handoff/failed" ]]; then
+            printf 'Driver failed before checkpoint %s: ' "$name" >&2
+            cat "$handoff/failed" >&2
+            return 1
+        fi
+        kill -0 "$shell_pid" 2>/dev/null || { echo "Shell exited before checkpoint $name" >&2; return 1; }
+        sleep 1
+    done
+    echo "Timed out waiting for checkpoint $name" >&2
+    return 1
+}
+
+ack() { printf '%s\n' "$1" > "$handoff/ack-$1"; }
+
+check_sources() {
+    "$HOME/extstream" sources --json > "$work/sources-$1.json"
+    python3 -I "$verify" sources "$work/sources-$1.json" "$dash_uuid"
+}
+
+check_unrelated_state() {
+    unrelated_snapshot | cmp - "$work/unrelated-baseline.txt"
+}
+
+check_pending() {
+    "$HOME/extstream" pending --json > "$work/pending-$1.json"
+    if ! python3 -I "$verify" pending-absent "$work/pending-$1.json" "$dash_uuid"; then
+        echo "Pending verification failed at checkpoint $1; bounded pending output follows:" >&2
+        head -c 4096 "$work/pending-$1.json" >&2
+        return 1
+    fi
+}
+
+# Doctor's own exit status is recorded, not gated: only the exact identity line for this UUID is asserted.
+check_doctor_identity() {
+    "$HOME/extstream" doctor "$dash_uuid" > "$work/doctor-$1.txt" 2>&1 || true
+    grep -Fx 'Installed identity: matches recorded local fingerprint' "$work/doctor-$1.txt"
+}
+
+check_registry() {
+    if ! python3 -I "$verify" registry "$registry" "$dash_uuid" "$handoff/expected.json" "$dash_dir" "$2"; then
+        echo "Registry verification failed at checkpoint $1; bounded registry state follows (first 4096 bytes):" >&2
+        head -c 4096 "$registry" >&2 2>/dev/null || echo "registry file is absent" >&2
+        return 1
+    fi
+}
+
+handle_checkpoint() {
+    case "$1" in
+        opened)
+            test "$(check_sources opened)" = absent
+            check_unrelated_state
+            test ! -e "$dash_dir"
+            check_registry opened absent
+            check_pending opened
+            ;;
+        previewed)
+            # Preview must not change the source list, the registry or the installed tree.
+            python3 -I "$verify" snapshot "$registry" | cmp - "$work/registry-baseline.txt"
+            test "$(check_sources previewed)" = absent
+            test ! -e "$dash_dir"
+            check_unrelated_state
+            ;;
+        added-notify)
+            test "$(check_sources added-notify)" = "mode=notify state=installed installed=$expected_tag available=None"
+            test -d "$dash_dir"
+            python3 -I "$verify" snapshot "$dash_dir" > "$work/dash-after-add.txt"
+            check_doctor_identity added-notify
+            check_registry added-notify notify
+            check_pending added-notify
+            test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$dash_uuid"
+            check_unrelated_state
+            ;;
+        auto)
+            test "$(check_sources auto)" = "mode=auto state=installed installed=$expected_tag available=None"
+            python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/dash-after-add.txt"
+            check_registry auto auto
+            check_pending auto
+            check_unrelated_state
+            ;;
+        stale-ready)
+            # Real CLI change while the UI review holds the previous (auto) state.
+            "$HOME/extstream" source-action "$dash_uuid" notify --preview-json > "$work/flip-preview.json"
+            "$HOME/extstream" source-action "$dash_uuid" notify --apply-json < "$work/flip-preview.json" > "$work/flip-result.json"
+            python3 -I "$verify" source-result "$work/flip-result.json" "$dash_uuid" notify
+            test "$(check_sources stale-ready)" = "mode=notify state=installed installed=$expected_tag available=None"
+            check_registry stale-ready notify
+            # The state the refused stale apply must leave untouched: registry directory, installed tree and unrelated state.
+            python3 -I "$verify" snapshot "$registry_dir" > "$work/stale-registry-dir.txt"
+            python3 -I "$verify" snapshot "$dash_dir" > "$work/stale-dash.txt"
+            unrelated_snapshot > "$work/stale-unrelated.txt"
+            check_unrelated_state
+            ;;
+        stale-refused)
+            # The stale UI apply must be refused: the resulting state is the CLI's, with no second mutation.
+            test "$(check_sources stale-refused)" = "mode=notify state=installed installed=$expected_tag available=None"
+            python3 -I "$verify" snapshot "$registry_dir" | cmp - "$work/stale-registry-dir.txt"
+            python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/stale-dash.txt"
+            unrelated_snapshot | cmp - "$work/stale-unrelated.txt"
+            check_registry stale-refused notify
+            check_doctor_identity stale-refused
+            check_unrelated_state
+            ;;
+        auto-again)
+            test "$(check_sources auto-again)" = "mode=auto state=installed installed=$expected_tag available=None"
+            python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/dash-after-add.txt"
+            check_registry auto-again auto
+            check_pending auto-again
+            check_unrelated_state
+            ;;
+        notify-revoked)
+            test "$(check_sources notify-revoked)" = "mode=notify state=installed installed=$expected_tag available=None"
+            python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/dash-after-add.txt"
+            check_registry notify-revoked notify
+            check_doctor_identity notify-revoked
+            check_pending notify-revoked
+            check_unrelated_state
+            ;;
+        removed)
+            # Stop tracking removes the registry row only; installed files and settings stay byte for byte.
+            test "$(check_sources removed)" = absent
+            python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/dash-after-add.txt"
+            check_registry removed absent
+            check_pending removed
+            check_unrelated_state
+            python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+            ;;
+        *)
+            echo "Unknown checkpoint: $1" >&2
+            return 1
+            ;;
+    esac
+}
+
+for name in opened previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed; do
+    wait_checkpoint "$name"
+    handle_checkpoint "$name"
+    ack "$name"
+    echo "Packaged checkpoint passed: $name"
+done
+
+for ((attempt=0; attempt<300; attempt++)); do
+    if [[ -e "$handoff/done" ]]; then
+        break
+    fi
+    if [[ -e "$handoff/failed" ]]; then
+        printf 'Driver failed after checkpoints: ' >&2
+        cat "$handoff/failed" >&2
+        exit 1
+    fi
+    sleep 1
+done
+test -e "$handoff/done"
+for ((attempt=0; attempt<60; attempt++)); do
+    if [[ -s "$prefs_status" ]]; then
+        break
+    fi
+    sleep 1
+done
+test "$(cat "$prefs_status")" = 0
+# The driver's dash row is removed; the canonical companion and settings must be unchanged after the whole UI sequence.
+check_unrelated_state
+test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
+stop_shell
+touch "$HOME/registered-$phase-passed"
+echo "Packaged companion UI phase passed: uuid=$canonical_uuid driver=$driver_uuid dash=$dash_uuid"
