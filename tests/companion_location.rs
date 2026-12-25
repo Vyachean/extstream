@@ -308,3 +308,62 @@ fn resolution_and_reads_create_or_change_nothing() {
 
     assert_eq!(tree(&scratch.0), before);
 }
+
+#[test]
+fn root_equivalent_home_alias_resolves_the_canonical_manual_package() {
+    // `alias` stands for /home -> /var/home: a lexical HOME that differs from the
+    // canonical executable path but names the same trusted real home.
+    let scratch = Scratch::new("alias");
+    let (executable, package) = manual_layout(&scratch);
+    symlink(scratch.path("home"), scratch.path("alias")).unwrap();
+    let alias = scratch.path("alias");
+
+    let installation = companion_location::resolve(&executable, Some(&alias), VERSION).unwrap();
+    assert_eq!(installation.distribution(), Distribution::Manual);
+    assert_eq!(installation.executable(), executable);
+    assert_eq!(installation.package(), package);
+    let data = companion_location::read_package(installation.package()).unwrap();
+    assert_eq!(data, FIXTURE);
+}
+
+#[test]
+fn root_equivalent_home_alias_never_falls_back_to_an_adjacent_package() {
+    let scratch = Scratch::new("alias-refuse");
+    let (executable, package) = manual_layout(&scratch);
+    scratch.file("home/.local/bin/companion.zip", FIXTURE, 0o644);
+    symlink(scratch.path("home"), scratch.path("alias")).unwrap();
+    let alias = scratch.path("alias");
+    let versioned = format!("home/.local/share/extstream-package/companion-{VERSION}.zip");
+
+    // Missing versioned package: the adjacent ZIP must not be used.
+    fs::remove_file(&package).unwrap();
+    let error = companion_location::resolve(&executable, Some(&alias), VERSION).unwrap_err();
+    assert!(error.message().contains("missing"), "{error}");
+
+    // Group-writable versioned package is refused.
+    scratch.file(&versioned, FIXTURE, 0o664);
+    assert!(companion_location::resolve(&executable, Some(&alias), VERSION).is_err());
+
+    // Symlinked versioned package is refused even when its target is valid.
+    fs::remove_file(&package).unwrap();
+    let real = scratch.file("elsewhere.zip", FIXTURE, 0o644);
+    symlink(&real, &package).unwrap();
+    assert!(companion_location::resolve(&executable, Some(&alias), VERSION).is_err());
+    fs::remove_file(&package).unwrap();
+
+    // Without a matching canonical HOME, an executable at .local/bin never
+    // silently becomes an unpacked install beside a ZIP.
+    assert!(companion_location::resolve(&executable, None, VERSION).is_err());
+    let other = scratch.dir("other-home");
+    assert!(companion_location::resolve(&executable, Some(&other), VERSION).is_err());
+
+    // Executable paths spelled through the alias, or via a symlinked leaf, are refused.
+    assert!(
+        companion_location::resolve(&alias.join(".local/bin/extstream"), Some(&alias), VERSION)
+            .is_err()
+    );
+    let linked = scratch.path("linked/.local/bin/extstream");
+    scratch.dir("linked/.local/bin");
+    symlink(&executable, &linked).unwrap();
+    assert!(companion_location::resolve(&linked, Some(&scratch.path("home")), VERSION).is_err());
+}

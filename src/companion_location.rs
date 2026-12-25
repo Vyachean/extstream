@@ -83,13 +83,22 @@ pub fn resolve(
         )));
     }
 
-    let manual = match home {
+    // HOME may be an alias such as /home -> /var/home; the canonical directory
+    // is the only one compared with the canonical executable. Its ancestry is
+    // then validated like any other trusted path.
+    let manual = match home.and_then(|home| fs::canonicalize(home).ok()) {
         Some(home) if home.join(MANUAL_EXECUTABLE) == executable => {
-            check_chain(home, Leaf::Directory)?;
+            check_chain(&home, Leaf::Directory)?;
             Some(
                 home.join(MANUAL_PACKAGE_DIR)
                     .join(format!("companion-{version}.zip")),
             )
+        }
+        _ if executable.ends_with(MANUAL_EXECUTABLE) => {
+            return Err(CompanionError::new(format!(
+                "{} is at a manual-install location that does not match the canonical HOME; refusing to use an adjacent package",
+                executable.display()
+            )));
         }
         _ => None,
     };

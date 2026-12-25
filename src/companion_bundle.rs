@@ -525,7 +525,8 @@ mod tests {
         assert_eq!(metadata.version_name, VERSION);
         assert_eq!(metadata.version, 1_003_001);
         assert_eq!(metadata.uuid, "extstream@vyachean.github.io");
-        assert_eq!(metadata.shell_version, ["51"]);
+        let template: Metadata = serde_json::from_slice(METADATA_TEMPLATE).unwrap();
+        assert_eq!(metadata.shell_version, template.shell_version);
     }
 
     #[test]
