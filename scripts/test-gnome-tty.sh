@@ -35,6 +35,8 @@ install -m 0755 "$2" /home/extstream-ci/host-test
 install -m 0755 "$(dirname "$0")/test-gnome-registered.sh" /home/extstream-ci/graphical-test
 install -m 0644 "$(dirname "$0")/gnome-scenario-setup.sh" \
     "$(dirname "$0")/gnome-scenario-delivery.sh" /home/extstream-ci/
+install -m 0644 "$(dirname "$0")/gnome-companion-source-fixture.py" \
+    "$(dirname "$0")/gnome-companion-source-scenario.js" /home/extstream-ci/
 install -m 0755 "$(dirname "$0")/test-background-host.sh" /home/extstream-ci/background-host-test
 install -m 0644 "$(dirname "$0")/extstream-check.service" "$(dirname "$0")/extstream-check.timer" /home/extstream-ci/
 stop_user() {

@@ -1,6 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {applyInstall, previewInstall, readView, validateExecutable, validatePreview, validateResponse, _setDeadlineForTests, _testStaleOwnerRelease} from './client.js';
+import {applyInstall, applySourceAction, previewInstall, previewSourceAction, readView, validateExecutable, validatePreview, validateResponse, validateSourceActionPreview, _setDeadlineForTests, _testStaleOwnerRelease} from './client.js';
 import {eligibleNotifications} from './poll.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
@@ -243,8 +243,125 @@ try {
     GLib.file_set_contents(writable, '#!/bin/sh\nexit 0\n');
     Gio.File.new_for_path(writable).set_attribute_uint32('unix::mode', 0o100777, Gio.FileQueryInfoFlags.NONE, null);
     rejected(() => validateExecutable(writable), 'unsafe ownership or permissions');
+    // Typed source-action preview/apply protocol.
+    const sourceUuid = 'sample@example.org';
+    const sourceMarker = `${dir}/source-spawned`;
+    const sourceLog = `${dir}/source-log`;
+    const sourcePreviewValue = (action, overrides = {}) => ({format: 'extstream-companion-source-action-preview', version: 1,
+        uuid: sourceUuid, action, repository_url: 'https://github.com/owner/repo', repository_id: '123', owner_id: '456',
+        release_tag: 'v2', release_id: '789', asset_id: '790', digest: `sha256:${'a'.repeat(64)}`,
+        current_mode: 'auto', verified_baseline: true, pending: false, has_previous: false, restrictions: [],
+        warning: action === 'auto' ? 'Future compatible verified stable updates may be delivered without prompts.' : '',
+        state_binding: `sha256:${'b'.repeat(64)}`, ...overrides});
+    const setChild = body => {
+        GLib.file_set_contents(executable, `#!/usr/bin/python3\n${body}\n`);
+        Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    };
+    const readText = path => new TextDecoder().decode(GLib.file_get_contents(path)[1]);
+    const trusted = action => validateSourceActionPreview(JSON.stringify(sourcePreviewValue(action)), sourceUuid, action);
+    const resultJson = (action, overrides = {}) => JSON.stringify({format: 'extstream-companion-source-action-result', version: 1, uuid: sourceUuid, action, ...overrides});
+    const expectFailure = async (thunk, fragment) => {
+        try { await thunk(); }
+        catch (error) { assert(String(error).includes(fragment), `Unexpected source action error: ${error}`); return; }
+        throw new Error(`Expected source action rejection containing ${fragment}`);
+    };
+    for (const action of ['notify', 'auto', 'remove']) {
+        const preview = trusted(action);
+        assert(Object.isFrozen(preview) && Object.isFrozen(preview.restrictions) && preview.action === action, `${action} source preview was not immutable`);
+    }
+    const restrictedRemove = validateSourceActionPreview(JSON.stringify(sourcePreviewValue('remove', {pending: true, restrictions: ['pending delivery blocks source removal']})), sourceUuid, 'remove');
+    assert(restrictedRemove.restrictions.length === 1, 'source restriction was not preserved');
+    const missingWarning = sourcePreviewValue('notify'); delete missingWarning.warning;
+    const sourceInvalid = [
+        missingWarning,
+        {...sourcePreviewValue('notify'), extra: true},
+        sourcePreviewValue('notify', {version: 2}),
+        sourcePreviewValue('notify', {format: 'other'}),
+        sourcePreviewValue('notify', {pending: 'no'}),
+        sourcePreviewValue('notify', {has_previous: null}),
+        sourcePreviewValue('notify', {restrictions: 'none'}),
+        sourcePreviewValue('notify', {restrictions: [1]}),
+        sourcePreviewValue('notify', {current_mode: 'remove'}),
+        sourcePreviewValue('notify', {release_tag: ''}),
+        sourcePreviewValue('notify', {repository_id: '0'}),
+        sourcePreviewValue('notify', {asset_id: 790}),
+        sourcePreviewValue('notify', {digest: 'a'.repeat(64)}),
+        sourcePreviewValue('notify', {state_binding: 'sha256:zz'}),
+        sourcePreviewValue('notify', {repository_url: 'https://github.com/Owner/repo'}),
+        sourcePreviewValue('notify', {warning: null}),
+        sourcePreviewValue('notify', {uuid: 'other@example.org'}),
+        sourcePreviewValue('auto'),
+    ];
+    for (const value of sourceInvalid) rejected(() => validateSourceActionPreview(JSON.stringify(value), sourceUuid, 'notify'), '');
+    rejected(() => validateSourceActionPreview(JSON.stringify(sourcePreviewValue('notify')).replace('"version":1', '"version":1,"version":1'), sourceUuid, 'notify'), 'duplicate');
+    rejected(() => validateSourceActionPreview(JSON.stringify(sourcePreviewValue('notify')), sourceUuid, 'remove'), '');
+    // Invalid input and explicit cancellation must not spawn the executable.
+    if (GLib.file_test(sourceMarker, GLib.FileTest.EXISTS)) GLib.unlink(sourceMarker);
+    setChild(`open('${sourceMarker}','w').write('spawned')\nprint('{}')`);
+    await expectFailure(() => previewSourceAction(executable, 'bad uuid', 'notify'), 'valid UUID');
+    await expectFailure(() => previewSourceAction(executable, sourceUuid, 'unknown'), 'valid UUID');
+    await expectFailure(() => previewSourceAction(executable, sourceUuid, 'remove '), 'valid UUID');
+    await expectFailure(() => applySourceAction(executable, {...trusted('notify')}), 'immutable validated preview');
+    await expectFailure(() => applySourceAction(executable, restrictedRemove), 'restricts this source action');
+    const preCancelledSource = new Gio.Cancellable(); preCancelledSource.cancel();
+    await expectFailure(() => previewSourceAction(executable, sourceUuid, 'notify', preCancelledSource), 'cancelled');
+    await expectFailure(() => applySourceAction(executable, trusted('notify'), preCancelledSource), 'cancelled');
+    assert(!GLib.file_test(sourceMarker, GLib.FileTest.EXISTS), 'invalid, restricted, or cancelled source action spawned the executable');
+    // Valid previews are fixed argv and immutable; apply records exact argv and reviewed bytes.
+    for (const action of ['notify', 'auto', 'remove']) {
+        setChild(`import json,sys\nopen('${sourceLog}','w').write(json.dumps(sys.argv[1:]))\nsys.stdout.write(${JSON.stringify(JSON.stringify(sourcePreviewValue(action)))})`);
+        const preview = await previewSourceAction(executable, sourceUuid, action);
+        assert(Object.isFrozen(preview) && preview.action === action, `${action} preview from child was not immutable`);
+        assert(JSON.stringify(JSON.parse(readText(sourceLog))) === JSON.stringify(['source-action', sourceUuid, action, '--preview-json']), `${action} preview argv was not fixed`);
+    }
+    setChild(`import json,sys\nopen('${sourceLog}','w').write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}))\nsys.stdout.write(json.dumps({'format': 'extstream-companion-source-action-result', 'version': 1, 'uuid': sys.argv[2], 'action': sys.argv[3]}))`);
+    for (const action of ['notify', 'auto', 'remove']) {
+        const result = await applySourceAction(executable, trusted(action));
+        assert(result.format === 'extstream-companion-source-action-result' && result.uuid === sourceUuid && result.action === action, `${action} apply result rejected`);
+        const log = JSON.parse(readText(sourceLog));
+        assert(JSON.stringify(log.argv) === JSON.stringify(['source-action', sourceUuid, action, '--apply-json']), `${action} apply argv was not fixed`);
+        assert(log.stdin === `${JSON.stringify(sourcePreviewValue(action))}\n`, `${action} apply did not send exact reviewed preview bytes`);
+    }
+    // Wrong, extra, missing, malformed, or mismatched results are uncertain and never retried.
+    const notify = trusted('notify');
+    for (const body of [
+        resultJson('notify', {uuid: 'other@example.org'}),
+        resultJson('auto'),
+        resultJson('notify', {extra: true}),
+        resultJson('notify', {version: 2}),
+        `{"format":"extstream-companion-source-action-result","version":1,"uuid":"${sourceUuid}"}`,
+        '{',
+    ]) {
+        setChild(`import sys\nsys.stdin.read()\nsys.stdout.write(${JSON.stringify(body)})`);
+        await expectFailure(() => applySourceAction(executable, notify), 'uncertain');
+    }
+    setChild(`import sys\nsys.stdin.read()\nsys.stderr.write('Source state changed; review the action again')\nsys.exit(1)`);
+    try { await applySourceAction(executable, notify); throw new Error('CLI refusal was accepted'); }
+    catch (error) { assert(String(error).includes('Source state changed') && !String(error).includes('uncertain'), 'source CLI refusal was not a plain definitive diagnostic'); }
+    setChild(`import sys\nsys.stdout.write('x' * (257 * 1024))`);
+    await expectFailure(() => previewSourceAction(executable, sourceUuid, 'notify'), '256 KiB');
+    setChild(`import sys\nsys.stdout.write('{')`);
+    await expectFailure(() => previewSourceAction(executable, sourceUuid, 'notify'), 'malformed');
+    // Timeouts: read is terminated; mutation keeps the slot until the child settles.
+    _setDeadlineForTests(150);
+    setChild(`import time\ntime.sleep(5)`);
+    await expectFailure(() => previewSourceAction(executable, sourceUuid, 'notify'), 'timed out');
+    setChild(`import sys,time\nsys.stdin.read()\ntime.sleep(0.8)\nsys.stdout.write(${JSON.stringify(resultJson('notify'))})`);
+    await expectFailure(() => applySourceAction(executable, notify), 'uncertain');
+    await expectFailure(() => previewSourceAction(executable, sourceUuid, 'notify'), 'already in progress');
+    await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 900, () => { resolve(); return GLib.SOURCE_REMOVE; }));
+    _setDeadlineForTests(30_000);
+    // In-flight preview holds the shared slot and cancellation settles it.
+    const midFlight = new Gio.Cancellable();
+    setChild(`import time\ntime.sleep(30)`);
+    const pendingPreview = previewSourceAction(executable, sourceUuid, 'notify', midFlight);
+    await expectFailure(() => readView(executable, 'sources'), 'already in progress');
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { midFlight.cancel(); return GLib.SOURCE_REMOVE; });
+    await expectFailure(() => pendingPreview, 'cancelled');
+    setChild(`import sys\nsys.stdout.write(${JSON.stringify(JSON.stringify(sourcePreviewValue('notify')))})`);
+    assert((await previewSourceAction(executable, sourceUuid, 'notify')).action === 'notify', 'slot remained busy after cancelled source preview');
 } finally {
-    for (const name of ['link', 'argv', 'pre-cancelled-spawn', 'completed', 'extstream-fixture', 'not-executable', 'writable-executable']) GLib.unlink(`${dir}/${name}`);
+    for (const name of ['link', 'argv', 'pre-cancelled-spawn', 'completed', 'extstream-fixture', 'not-executable', 'writable-executable', 'source-spawned', 'source-log']) GLib.unlink(`${dir}/${name}`);
     GLib.rmdir(dir);
 }
 print('companion client fixture passed');
