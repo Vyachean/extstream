@@ -23,6 +23,9 @@ const DRIVER_UUID = 'extstream-packaged-driver@example.org';
 const CANONICAL_UUID = 'extstream@vyachean.github.io';
 const DASH_UUID = 'dash-suggestions@vyachean.github.io';
 const DASH_INPUT = 'https://github.com/Vyachean/gnome-extension-dash-suggestions';
+// Synthetic D1b sources seeded by the compiled host fixture; never enabled and never added through the UI.
+const RESTRICTION_PENDING_UUID = 'extstream-restriction-pending@example.org';
+const RESTRICTION_PREVIOUS_UUID = 'extstream-restriction-previous@example.org';
 const TOKEN_ENV = 'EXTSTREAM_GITHUB_TOKEN';
 const EXPECTED_KEYS = [
     'uuid', 'repository_url', 'repository_id', 'owner_id', 'release_tag', 'release_id',
@@ -106,6 +109,41 @@ async function runScenario(production, window, expected) {
         await until(`${action} result`, () => refreshed() && production._sourceReview === null);
         check(production._sourceReviewStatus.get_label().includes(expectedText),
             `${action} status lacked "${expectedText}": ${production._sourceReviewStatus.get_label()}`);
+    };
+    const chooseFor = async (uuid, action) => {
+        production._dropdowns[rowIndex(uuid)].set_selected(ACTION_INDEX[action]);
+        await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview !== null &&
+            production._sourceReview.uuid === uuid && production._sourceReview.action === action);
+    };
+    // A denied action: the review shows exactly the backend restriction, confirm stays disabled, an
+    // attempted confirm changes nothing, and cancellation clears the review without a mutation.
+    const deniedReview = async (uuid, action, restriction, name, flags) => {
+        await chooseFor(uuid, action);
+        const reviewed = production._sourceReview;
+        check(JSON.stringify(reviewed.restrictions) === JSON.stringify([restriction]),
+            `${action} restrictions differ: ${JSON.stringify(reviewed.restrictions)}`);
+        check(reviewed.pending === flags.pending && reviewed.has_previous === flags.hasPrevious,
+            `${action} flags differ: pending=${reviewed.pending} has_previous=${reviewed.has_previous}`);
+        const lines = production._sourceReviewLabel.get_label().split('\n');
+        check(lines.includes(`Restrictions: - ${restriction}`),
+            `${action} review lacks the restriction line`);
+        check(lines.includes(`Pending delivery: ${flags.pending ? 'yes' : 'no'}`) &&
+            lines.includes(`Previous tree recorded: ${flags.hasPrevious ? 'yes' : 'no'}`),
+            `${action} review displays the wrong pending or previous flags`);
+        check(!production._sourceConfirm.get_sensitive(), `${action} confirm is sensitive while restricted`);
+        check(production._sourceReviewStatus.get_label() === 'Extstream restricts this action. Confirm is unavailable.',
+            `${action} status differs: ${production._sourceReviewStatus.get_label()}`);
+        production._sourceConfirm.emit('clicked');
+        check(production._sourceReview === reviewed, `${action} attempted confirm changed the review`);
+        check(production._sourceReviewStatus.get_label() ===
+            'Extstream restricts this action. Confirm is unavailable until the restriction is resolved.',
+            `${action} attempted confirm status differs: ${production._sourceReviewStatus.get_label()}`);
+        await checkpoint(name);
+        check(production._sourceCancel.get_sensitive(), `${action} cancel is unavailable for a restricted review`);
+        production._sourceCancel.emit('clicked');
+        await until(`${action} cancellation`, () => idle() && production._sourceReview === null);
+        check(production._sourceReviewStatus.get_label() === 'Source review cancelled. No source action was applied.',
+            `${action} cancellation status differs: ${production._sourceReviewStatus.get_label()}`);
     };
     const checkpoint = async name => {
         write(`checkpoint-${name}`, name);
@@ -209,6 +247,26 @@ async function runScenario(production, window, expected) {
     await confirmSource('remove', 'Tracking stopped; installed files kept');
     await until('removed row', () => refreshed() && !rowTitles().includes(DASH_UUID));
     await checkpoint('removed');
+
+    // D1b: the Shell seeds two harmless synthetic sources with real pending and previous states at
+    // this checkpoint. Denied actions must show the exact backend restriction, keep confirm disabled,
+    // and an attempted confirm must be inert. Allowed notify is shown without a denial.
+    await checkpoint('restrictions-seeded');
+    await until('synthetic restriction rows', () => refreshed() &&
+        rowTitles().includes(RESTRICTION_PENDING_UUID) && rowTitles().includes(RESTRICTION_PREVIOUS_UUID));
+    const pendingFlags = {pending: true, hasPrevious: false};
+    const previousFlags = {pending: false, hasPrevious: true};
+    await deniedReview(RESTRICTION_PENDING_UUID, 'auto', 'pending delivery blocks automatic mode', 'restrictions-pending-auto', pendingFlags);
+    await deniedReview(RESTRICTION_PENDING_UUID, 'remove', 'pending delivery blocks source removal', 'restrictions-pending-remove', pendingFlags);
+    await chooseFor(RESTRICTION_PENDING_UUID, 'notify');
+    const allowed = production._sourceReview;
+    check(allowed.restrictions.length === 0 && allowed.pending === true && allowed.has_previous === false &&
+        allowed.current_mode === 'notify', `pending notify review differs: ${JSON.stringify(allowed)}`);
+    check(production._sourceConfirm.get_sensitive(), 'allowed notify confirm is not sensitive');
+    production._sourceCancel.emit('clicked');
+    await until('notify review cancellation', () => idle() && production._sourceReview === null);
+    await checkpoint('restrictions-pending-notify');
+    await deniedReview(RESTRICTION_PREVIOUS_UUID, 'remove', 'recorded previous tree blocks source removal', 'restrictions-previous-remove', previousFlags);
 }
 
 // The driver fails closed: any error is written as a fixed handoff message, and the

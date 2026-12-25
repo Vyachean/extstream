@@ -680,6 +680,340 @@ fn host_native_delivery_fingerprint() {
     }
 }
 
+const RESTRICTION_PENDING_UUID: &str = "extstream-restriction-pending@example.org";
+const RESTRICTION_PREVIOUS_UUID: &str = "extstream-restriction-previous@example.org";
+
+// Harmless synthetic package for the packaged restriction fixture. Its code is an empty class and
+// the fixture never enables it; only metadata and one data file differ between versions.
+fn restriction_package(uuid: &ExtensionUuid, version: u32) -> Vec<u8> {
+    let metadata = format!(
+        r#"{{"uuid":"{uuid}","name":"CI restriction fixture","description":"Local fixture, never enabled","shell-version":["51"],"version":{version}}}"#
+    );
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        ("metadata.json", metadata.into_bytes()),
+        (
+            "extension.js",
+            b"export default class RestrictionFixture {}\n".to_vec(),
+        ),
+        (
+            "prefs.js",
+            b"export default class RestrictionFixturePrefs {}\n".to_vec(),
+        ),
+        (
+            "assets/data",
+            format!("restriction fixture {version}\n").into_bytes(),
+        ),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+// Prepare through the production path and move the verified candidate to the fixed target.
+fn restriction_place(
+    uuid: &ExtensionUuid,
+    bytes: &[u8],
+    workspace: PathBuf,
+    target: &std::path::Path,
+) -> Sha256Digest {
+    use extstream::prepare::fingerprint_installed;
+    assert!(!target.exists());
+    let package = prepare(
+        bytes,
+        digest(bytes),
+        uuid,
+        51,
+        &workspace,
+        target.parent().unwrap(),
+    )
+    .unwrap();
+    fs::rename(&package.candidate, target).unwrap();
+    Sha256Digest::from_bytes(fingerprint_installed(target).unwrap())
+}
+
+fn restriction_source(
+    uuid: &ExtensionUuid,
+    repository_id: u64,
+    release_tag: &str,
+    accepted_asset: extstream::source::AssetIdentity,
+    installed: Option<extstream::state::InstalledIdentity>,
+    previous: Option<extstream::state::InstalledIdentity>,
+) -> extstream::state::Source {
+    use extstream::source::RepositoryIdentity;
+    use extstream::state::Source;
+    let owner = uuid.as_str().split('@').next().unwrap();
+    Source {
+        uuid: uuid.clone(),
+        repository: RepositoryIdentity {
+            repository_id: repository_id.try_into().unwrap(),
+            owner_id: (repository_id + 1).try_into().unwrap(),
+            url: format!("https://github.com/test/{owner}").parse().unwrap(),
+        },
+        asset_name: format!("{uuid}.shell-extension.zip"),
+        release_tag: release_tag.into(),
+        accepted_asset,
+        installed,
+        previous,
+    }
+}
+
+// Replace one registry record atomically in its own directory, as production writers do. The caller
+// holds the registry lock. The temporary file is created in the same directory, synced, renamed over
+// the record and the directory is synced, so a concurrent reader sees either the old or the new record.
+fn replace_registry_record(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = path.parent().unwrap();
+    let temp = directory.join("state.json.tmp");
+    if temp.exists() {
+        fs::remove_file(&temp).unwrap();
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs::rename(&temp, path).unwrap();
+    fs::File::open(directory).unwrap().sync_all().unwrap();
+}
+
+// Read-only check run at every D1b checkpoint: the installed trees and the real previous backup must
+// still fingerprint exactly to the identities recorded in the seed manifest (which mirror the registry).
+#[test]
+#[ignore = "disposable packaged GNOME restriction fixture only"]
+fn host_packaged_restriction_check() {
+    use extstream::gnome;
+    use extstream::state::Source;
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(home.join("packaged-restrictions-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["format"], "extstream-packaged-restriction-seed");
+    assert_eq!(manifest["version"], 1);
+    let pending: Source = serde_json::from_value(manifest["sources"]["pending"].clone()).unwrap();
+    let previous: Source = serde_json::from_value(manifest["sources"]["previous"].clone()).unwrap();
+
+    let pending_installed = pending.installed.as_ref().unwrap();
+    // Read-only inspection after the pending candidate is published: the clear-gate layout refuses
+    // official pending, so use the bookkeeping layout (same canonical paths, no clear requirement).
+    let pending_layout = gnome::ExtensionPaths::resolve(&pending.uuid)
+        .unwrap()
+        .bookkeeping_layout(&pending.uuid)
+        .unwrap();
+    assert_eq!(pending_installed.path, pending_layout.destination);
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&pending_installed.path).unwrap()),
+        pending_installed.fingerprint
+    );
+
+    let previous_installed = previous.installed.as_ref().unwrap();
+    let previous_layout = gnome::ExtensionPaths::resolve(&previous.uuid)
+        .unwrap()
+        .bookkeeping_layout(&previous.uuid)
+        .unwrap();
+    assert_eq!(previous_installed.path, previous_layout.destination);
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&previous_installed.path).unwrap()),
+        previous_installed.fingerprint
+    );
+
+    // The real previous backup is the managed workspace's `previous` tree; it must exist as a directory
+    // and fingerprint exactly to the seeded previous identity.
+    let backup = previous.previous.as_ref().unwrap();
+    let backup_path = previous_layout.previous(&previous.uuid);
+    assert!(fs::symlink_metadata(&backup_path).unwrap().is_dir());
+    assert_eq!(
+        Sha256Digest::from_bytes(fingerprint_installed(&backup_path).unwrap()),
+        backup.fingerprint
+    );
+    println!("Packaged restriction trees match the seeded identities");
+}
+
+// Seed the packaged D1b restriction states through the compiled prepare, publish and reconcile
+// helpers. Only the two synthetic source rows are added to existing registry state; unrelated rows
+// are preserved. Nothing is enabled, and the manifest records the exact rows and pending record.
+#[test]
+#[ignore = "disposable packaged GNOME restriction fixture only"]
+fn host_packaged_restriction_seed() {
+    use extstream::delivery::{self, DeliveryStatus};
+    use extstream::gnome;
+    use extstream::source::AssetIdentity;
+    use extstream::state::{InstalledIdentity, PendingDelivery, Registry};
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let state_file =
+        PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap()).join("extstream/state.json");
+    let pending_uuid: ExtensionUuid = RESTRICTION_PENDING_UUID.parse().unwrap();
+    let previous_uuid: ExtensionUuid = RESTRICTION_PREVIOUS_UUID.parse().unwrap();
+    let registry = Registry::open_default_write().unwrap();
+    // Hold the existing registry lock from the first read through the merge, publish and reconcile.
+    let guard = registry.transaction().unwrap();
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert!(
+        registry
+            .list()
+            .unwrap()
+            .iter()
+            .all(|source| source.uuid != pending_uuid && source.uuid != previous_uuid),
+        "restriction fixture UUIDs already exist"
+    );
+
+    // Pending source: installed v1, with a verified v2 candidate published through the real queue.
+    let pending_paths = gnome::ExtensionPaths::resolve(&pending_uuid).unwrap();
+    let pending_layout = pending_paths.installation_layout(&pending_uuid).unwrap();
+    pending_layout.allocate(&pending_uuid).unwrap();
+    let pending_v1 = restriction_package(&pending_uuid, 1);
+    let pending_v2 = restriction_package(&pending_uuid, 2);
+    let accepted_pending_v1 = AssetIdentity {
+        release_id: 101.try_into().unwrap(),
+        asset_id: 201.try_into().unwrap(),
+        digest: digest(&pending_v1),
+    };
+    let accepted_pending_v2 = AssetIdentity {
+        release_id: 102.try_into().unwrap(),
+        asset_id: 202.try_into().unwrap(),
+        digest: digest(&pending_v2),
+    };
+    let installed_pending = restriction_place(
+        &pending_uuid,
+        &pending_v1,
+        home.join("packaged-restriction-pending-v1"),
+        &pending_layout.destination,
+    );
+    let pending_source = restriction_source(
+        &pending_uuid,
+        11,
+        "v1",
+        accepted_pending_v1,
+        Some(InstalledIdentity {
+            path: pending_layout.destination.clone(),
+            fingerprint: installed_pending,
+            asset: Some(accepted_pending_v1),
+        }),
+        None,
+    );
+
+    // Previous source: installed v1, with the exact v0 tree recorded as its previous backup.
+    let previous_paths = gnome::ExtensionPaths::resolve(&previous_uuid).unwrap();
+    let previous_layout = previous_paths.installation_layout(&previous_uuid).unwrap();
+    previous_layout.allocate(&previous_uuid).unwrap();
+    let previous_v0 = restriction_package(&previous_uuid, 0);
+    let previous_v1 = restriction_package(&previous_uuid, 1);
+    let accepted_previous_v0 = AssetIdentity {
+        release_id: 110.try_into().unwrap(),
+        asset_id: 210.try_into().unwrap(),
+        digest: digest(&previous_v0),
+    };
+    let accepted_previous_v1 = AssetIdentity {
+        release_id: 111.try_into().unwrap(),
+        asset_id: 211.try_into().unwrap(),
+        digest: digest(&previous_v1),
+    };
+    let installed_previous = restriction_place(
+        &previous_uuid,
+        &previous_v1,
+        home.join("packaged-restriction-previous-v1"),
+        &previous_layout.destination,
+    );
+    let backup_previous = restriction_place(
+        &previous_uuid,
+        &previous_v0,
+        home.join("packaged-restriction-previous-v0"),
+        &previous_layout.previous(&previous_uuid),
+    );
+    let previous_source = restriction_source(
+        &previous_uuid,
+        21,
+        "v1",
+        accepted_previous_v1,
+        Some(InstalledIdentity {
+            path: previous_layout.destination.clone(),
+            fingerprint: installed_previous,
+            asset: Some(accepted_previous_v1),
+        }),
+        Some(InstalledIdentity {
+            path: previous_layout.destination.clone(),
+            fingerprint: backup_previous,
+            asset: Some(accepted_previous_v0),
+        }),
+    );
+
+    // The pending candidate is prepared under the pending queue exactly as the native fixture does.
+    let pending_dir = pending_layout.allocate_pending(&pending_uuid).unwrap();
+    let staged = prepare(
+        &pending_v2,
+        digest(&pending_v2),
+        &pending_uuid,
+        51,
+        &pending_layout.staging(&pending_uuid),
+        pending_dir.parent().unwrap(),
+    )
+    .unwrap();
+    let mut target = pending_source.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset = accepted_pending_v2;
+    let record = PendingDelivery {
+        before: pending_source.clone(),
+        target,
+        candidate: Sha256Digest::from_bytes(staged.fingerprint),
+        delivered: Sha256Digest::from_bytes(fingerprint_delivery(&staged.candidate).unwrap()),
+    };
+
+    // Add only the two synthetic rows under the held lock; every unrelated registry row and key is kept as stored.
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    let object = state.as_object_mut().unwrap();
+    for key in ["sources", "automatic", "deliveries"] {
+        object.entry(key).or_insert_with(|| serde_json::json!([]));
+    }
+    let sources = object.get_mut("sources").unwrap().as_array_mut().unwrap();
+    sources.push(serde_json::to_value(&pending_source).unwrap());
+    sources.push(serde_json::to_value(&previous_source).unwrap());
+    replace_registry_record(&state_file, &serde_json::to_vec_pretty(&state).unwrap());
+
+    assert_eq!(
+        delivery::status(&pending_layout, &record).unwrap(),
+        DeliveryStatus::Prepared
+    );
+    delivery::publish(&guard, &pending_layout, &record).unwrap();
+    assert_eq!(
+        delivery::reconcile(&guard, &pending_layout, &record).unwrap(),
+        DeliveryStatus::Pending
+    );
+    assert_eq!(
+        registry.pending_delivery(&pending_uuid).unwrap(),
+        Some(record.clone())
+    );
+    drop(guard);
+    let rows = registry.list().unwrap();
+    assert!(rows.contains(&pending_source) && rows.contains(&previous_source));
+
+    let manifest = serde_json::json!({
+        "format": "extstream-packaged-restriction-seed",
+        "version": 1,
+        "pending_uuid": RESTRICTION_PENDING_UUID,
+        "previous_uuid": RESTRICTION_PREVIOUS_UUID,
+        "sources": {"pending": pending_source, "previous": previous_source},
+        "pending_delivery": record,
+    });
+    fs::write(
+        home.join("packaged-restrictions-manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    println!("Packaged restriction fixture seeded without enabling synthetic extensions");
+}
+
 #[test]
 #[ignore = "disposable registered GNOME mover failure fixture only"]
 fn host_native_mover_failure() {
