@@ -14,16 +14,19 @@
 //! workspace, and on the destination's filesystem. It holds `receipt.json` (the
 //! committed identity of the installed tree, with exact per-member lengths and
 //! SHA-256 digests), `stage.json` (the ownership record of the staging slot,
-//! written before the candidate exists), `intent.json` (the journal of one
+//! written before the candidate exists and bound to the new build before any
+//! rename), `intent.json` (the journal of one
 //! transition, present only while it is in progress) and a `candidate`
 //! directory: the tree being built, or the displaced old tree after an exchange
 //! or removal.
 //!
 //! Recognition. A live tree is the companion only when a valid receipt names
 //! the same destination, the tree has exactly the seven fixed names with safe
-//! owner, mode (0644 files) and link count, and its fingerprint equals the
-//! receipt. Nothing else, including an existing tree without a receipt, is
-//! adopted or replaced.
+//! owner, mode (0644 files) and link count, its fingerprint equals the receipt,
+//! and every member matches the receipt's exact name, length and SHA-256.
+//! Nothing else, including an existing tree without a receipt, is adopted or
+//! replaced. Reconcile applies the same exact check to the old and new trees
+//! before any rename or deletion.
 //!
 //! Ownership. Only content that matches a recorded identity is ever deleted. A
 //! candidate is owned when a stage record or an intent names it and every
@@ -455,7 +458,8 @@ fn current(scope: &Scope) -> Result<Current, CompanionError> {
             scope.destination.display()
         ))),
         (Some(digest), Some(receipt)) => {
-            if digest == receipt.tree.tree_sha256 && shape(&scope.destination)? == Shape::Full {
+            if digest == receipt.tree.tree_sha256 && exact_tree(&scope.destination, &receipt.tree)?
+            {
                 Ok(Current::Recognized(receipt))
             } else {
                 Err(CompanionError::new(format!(
@@ -485,7 +489,7 @@ fn require_clear(scope: &Scope) -> Result<(), CompanionError> {
     match pending_in(scope)? {
         Pending::Clear => Ok(()),
         Pending::Staging | Pending::Transition => Err(CompanionError::new(
-            "A recorded companion install or removal is pending; recover it under the registry lock, then run the preflight again",
+            "A recorded companion install or removal is pending; rerun the explicit companion setup or unsetup to complete or discard it, then retry",
         )),
     }
 }
@@ -532,7 +536,29 @@ fn install_step(scope: &Scope, intent: &Intent) -> Result<(), CompanionError> {
     let old = intent.old.as_ref();
     let live = observe_live(&scope.destination)?;
     let receipt = read_receipt(scope)?.map(|receipt| receipt.tree);
+    let stage = read_stage(scope)?;
     if live == Some(new.tree_sha256) {
+        if !exact_tree(&scope.destination, new)? {
+            return Err(conflict(
+                "the installed tree does not match the recorded install",
+            ));
+        }
+        let staged = match &stage {
+            Some(stage) if stage.build == new.build => true,
+            Some(_) => {
+                return Err(conflict(
+                    "the staging record does not match the recorded install",
+                ));
+            }
+            // Stage is removed only after the new receipt is committed and the
+            // displaced candidate has been cleaned up.
+            None => false,
+        };
+        if !staged && (receipt.as_ref() != Some(new) || !candidate_absent(scope)?) {
+            return Err(conflict(
+                "the staging record is missing before the install completed",
+            ));
+        }
         if receipt.as_ref() != Some(new) {
             if receipt.as_ref() != old {
                 return Err(conflict(
@@ -541,17 +567,19 @@ fn install_step(scope: &Scope, intent: &Intent) -> Result<(), CompanionError> {
             }
             return write_receipt(scope, new);
         }
-        match old {
-            Some(old) => remove_owned(&scope.candidate(), &old.build.members)?,
-            None => {
-                if !candidate_absent(scope)? {
-                    return Err(conflict(
-                        "unexpected staging content remains after the install",
-                    ));
+        if staged {
+            match old {
+                Some(old) => remove_owned(&scope.candidate(), &old.build.members)?,
+                None => {
+                    if !candidate_absent(scope)? {
+                        return Err(conflict(
+                            "unexpected staging content remains after the install",
+                        ));
+                    }
                 }
             }
+            remove_stage(scope)?;
         }
-        remove_stage(scope)?;
         return remove_intent(scope);
     }
     if live != old.map(|tree| tree.tree_sha256) || receipt.as_ref() != old {
@@ -559,7 +587,17 @@ fn install_step(scope: &Scope, intent: &Intent) -> Result<(), CompanionError> {
             "the installed tree does not match the recorded transition",
         ));
     }
-    if !full_candidate(scope, new)? {
+    if let Some(old) = old
+        && !exact_tree(&scope.destination, old)?
+    {
+        return Err(conflict("the installed tree does not match its receipt"));
+    }
+    if !matches!(&stage, Some(stage) if stage.build == new.build) {
+        return Err(conflict(
+            "the staging record does not match the recorded install",
+        ));
+    }
+    if !exact_tree(&scope.candidate(), new)? {
         return Err(conflict("the staged tree is missing or changed"));
     }
     move_tree(
@@ -576,11 +614,20 @@ fn remove_step(scope: &Scope, intent: &Intent) -> Result<(), CompanionError> {
         .old
         .as_ref()
         .ok_or_else(|| invalid_record("intent"))?;
+    // A removal never writes a stage record, so any present one is unrelated.
+    if read_stage(scope)?.is_some() {
+        return Err(conflict(
+            "an unrelated staging record is present during removal",
+        ));
+    }
     let live = observe_live(&scope.destination)?;
     let receipt = read_receipt(scope)?.map(|receipt| receipt.tree);
     match live {
         Some(digest) if digest == old.tree_sha256 => {
-            if receipt.as_ref() != Some(old) || !candidate_absent(scope)? {
+            if receipt.as_ref() != Some(old)
+                || !candidate_absent(scope)?
+                || !exact_tree(&scope.destination, old)?
+            {
                 return Err(conflict("the installed tree does not match the removal"));
             }
             move_tree(
@@ -790,14 +837,13 @@ fn candidate_absent(scope: &Scope) -> Result<bool, CompanionError> {
     Ok(shape(&scope.candidate())? == Shape::Missing)
 }
 
-/// The candidate is the complete tree: every member exact and the fingerprint
-/// equal to the recorded digest.
-fn full_candidate(scope: &Scope, tree: &Tree) -> Result<bool, CompanionError> {
-    let path = scope.candidate();
-    if owned_members(&path, &tree.build.members)? != Owned::Full {
+/// Exact identity of one complete tree: every member matches its recorded name,
+/// length and digest, and the aggregate fingerprint equals the recorded digest.
+fn exact_tree(path: &Path, tree: &Tree) -> Result<bool, CompanionError> {
+    if owned_members(path, &tree.build.members)? != Owned::Full {
         return Ok(false);
     }
-    Ok(observe_tree(&path).map_err(to_error)? == Some(tree.tree_sha256))
+    Ok(observe_tree(path).map_err(to_error)? == Some(tree.tree_sha256))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1659,7 +1705,7 @@ mod tests {
         let before = snapshot(&state_dir(&ctx));
         assert_eq!(pending(&ctx).unwrap(), Pending::Staging);
         let error = preflight_install(&ctx, &exe).unwrap_err();
-        assert!(error.to_string().contains("recover"), "{error}");
+        assert!(error.to_string().contains("setup"), "{error}");
         assert_eq!(snapshot(&state_dir(&ctx)), before);
         recover(&ctx).unwrap();
         assert_eq!(pending(&ctx).unwrap(), Pending::Clear);
@@ -1676,7 +1722,7 @@ mod tests {
         assert!(install_or_refresh(&ctx, &bundle, &second).is_err());
         assert_eq!(pending(&ctx).unwrap(), Pending::Transition);
         let error = preflight_install(&ctx, &second).unwrap_err();
-        assert!(error.to_string().contains("recover"), "{error}");
+        assert!(error.to_string().contains("setup"), "{error}");
         recover(&ctx).unwrap();
         assert_eq!(pending(&ctx).unwrap(), Pending::Clear);
         assert_eq!(preflight_install(&ctx, &second).unwrap(), Plan::Refresh);
@@ -1847,6 +1893,160 @@ mod tests {
             assert!(!live_tree(&ctx).exists(), "{point}");
             assert_eq!(names(&state_dir(&ctx)), Vec::<String>::new(), "{point}");
             assert_eq!(remove(&ctx).unwrap(), Plan::Absent);
+        }
+    }
+
+    #[test]
+    fn member_identity_mismatch_with_unchanged_aggregate_is_refused_before_any_move() {
+        let bundle = bundle();
+        for label in ["hash", "len"] {
+            let sandbox = Sandbox::new("member-identity");
+            let ctx = context(&sandbox);
+            let exe = installation(&sandbox, "a", "1.3.1");
+            install_or_refresh(&ctx, &bundle, &exe).unwrap();
+            let scope = scope(&ctx);
+            // A syntactically valid receipt whose aggregate still matches the live tree.
+            let mut tree = read_receipt(&scope).unwrap().unwrap().tree;
+            let member = &mut tree.build.members[0];
+            match label {
+                "hash" => member.sha256 = digest_of(b"not the member"),
+                _ => member.len += 1,
+            }
+            write_receipt(&scope, &tree).unwrap();
+            let second = installation(&sandbox, "b", "1.3.1");
+            let live_before = snapshot(&scope.destination);
+            let state_before = snapshot(&scope.state);
+            assert!(
+                preflight_install(&ctx, &second).is_err(),
+                "{label} preflight"
+            );
+            assert!(
+                install_or_refresh(&ctx, &bundle, &second).is_err(),
+                "{label} install"
+            );
+            assert!(preflight_remove(&ctx).is_err(), "{label} preflight remove");
+            assert!(remove(&ctx).is_err(), "{label} remove");
+            assert_eq!(snapshot(&scope.destination), live_before, "{label} live");
+            assert_eq!(snapshot(&scope.state), state_before, "{label} state");
+            assert!(!scope.candidate().exists(), "{label} candidate");
+        }
+    }
+
+    #[test]
+    fn staging_record_mismatch_is_refused_before_the_first_rename() {
+        let bundle = bundle();
+        for (label, refresh) in [("fresh", false), ("refresh", true)] {
+            for variant in ["mismatched", "malformed"] {
+                let sandbox = Sandbox::new("stage-mismatch");
+                let ctx = context(&sandbox);
+                if refresh {
+                    let first = installation(&sandbox, "a", "1.3.1");
+                    install_or_refresh(&ctx, &bundle, &first).unwrap();
+                }
+                let second = installation(&sandbox, "b", "1.3.1");
+                // The journal is durable, the stage and the new candidate exist, nothing moved yet.
+                crate::faults::arm("intent-dir-sync");
+                assert!(
+                    install_or_refresh(&ctx, &bundle, &second).is_err(),
+                    "{label}"
+                );
+                assert!(crate::faults::consumed(), "{label} not reached");
+                let scope = scope(&ctx);
+                match variant {
+                    "mismatched" => {
+                        let mut build = read_stage(&scope).unwrap().unwrap().build;
+                        build.package_version = "1.3.0".to_owned();
+                        write_stage(&scope, &build).unwrap();
+                    }
+                    _ => fs::write(scope.state.join(STAGE), b"{\"format\":\"other\"}").unwrap(),
+                }
+                let live_before = snapshot(&scope.destination);
+                let state_before = snapshot(&scope.state);
+                let context_label = format!("{label} {variant}");
+                assert!(
+                    install_or_refresh(&ctx, &bundle, &second).is_err(),
+                    "{context_label} install"
+                );
+                assert!(remove(&ctx).is_err(), "{context_label} remove");
+                assert!(recover(&ctx).is_err(), "{context_label} recover");
+                assert_eq!(
+                    snapshot(&scope.destination),
+                    live_before,
+                    "{context_label} live"
+                );
+                assert_eq!(
+                    snapshot(&scope.state),
+                    state_before,
+                    "{context_label} state"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn committed_refresh_with_a_bad_stage_record_keeps_the_displaced_candidate() {
+        let bundle = bundle();
+        for variant in ["mismatched", "malformed", "missing"] {
+            let sandbox = Sandbox::new("stage-committed");
+            let ctx = context(&sandbox);
+            let first = installation(&sandbox, "a", "1.3.1");
+            install_or_refresh(&ctx, &bundle, &first).unwrap();
+            let second = installation(&sandbox, "b", "1.3.1");
+            // The new tree and receipt are committed; the displaced tree is still the candidate.
+            crate::faults::arm("companion-tree-remove");
+            assert!(install_or_refresh(&ctx, &bundle, &second).is_err());
+            assert!(crate::faults::consumed());
+            let scope = scope(&ctx);
+            match variant {
+                "mismatched" => {
+                    let mut build = read_stage(&scope).unwrap().unwrap().build;
+                    build.package_version = "1.3.0".to_owned();
+                    write_stage(&scope, &build).unwrap();
+                }
+                "malformed" => fs::write(scope.state.join(STAGE), b"not json").unwrap(),
+                _ => fs::remove_file(scope.state.join(STAGE)).unwrap(),
+            }
+            let live_before = snapshot(&scope.destination);
+            let state_before = snapshot(&scope.state);
+            assert!(
+                install_or_refresh(&ctx, &bundle, &second).is_err(),
+                "{variant} install"
+            );
+            assert!(remove(&ctx).is_err(), "{variant} remove");
+            assert_eq!(snapshot(&scope.destination), live_before, "{variant} live");
+            assert_eq!(snapshot(&scope.state), state_before, "{variant} state");
+        }
+    }
+
+    #[test]
+    fn removal_refuses_an_unrelated_staging_record_before_any_move() {
+        let bundle = bundle();
+        for variant in ["mismatched", "malformed"] {
+            let sandbox = Sandbox::new("remove-stage");
+            let ctx = context(&sandbox);
+            let exe = installation(&sandbox, "a", "1.3.1");
+            install_or_refresh(&ctx, &bundle, &exe).unwrap();
+            crate::faults::arm("intent-dir-sync");
+            assert!(remove(&ctx).is_err());
+            assert!(crate::faults::consumed());
+            let scope = scope(&ctx);
+            match variant {
+                "mismatched" => {
+                    let mut build = read_receipt(&scope).unwrap().unwrap().tree.build;
+                    build.package_version = "1.3.0".to_owned();
+                    write_stage(&scope, &build).unwrap();
+                }
+                _ => fs::write(scope.state.join(STAGE), b"not json").unwrap(),
+            }
+            let live_before = snapshot(&scope.destination);
+            let state_before = snapshot(&scope.state);
+            assert!(remove(&ctx).is_err(), "{variant} remove");
+            assert!(
+                install_or_refresh(&ctx, &bundle, &exe).is_err(),
+                "{variant} install"
+            );
+            assert_eq!(snapshot(&scope.destination), live_before, "{variant} live");
+            assert_eq!(snapshot(&scope.state), state_before, "{variant} state");
         }
     }
 }
