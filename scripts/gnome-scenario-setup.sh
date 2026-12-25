@@ -528,6 +528,14 @@ PY
     # the packaged phase above bound it to the ordinary $HOME/extstream. Remove exactly
     # the recognized companion and scheduling through that ordinary CLI while its
     # executable still exists. Unrelated state must stay unchanged.
+    # D2-owned comment-only drop-in. The migration fixture above removed its own
+    # drop-in, so seed a fresh one and pin its checksum for every later D2 phase.
+    # Source never inspects drop-ins, so only preservation is asserted here.
+    d2_dropin="$migration_units/extstream-check.service.d/d2-owned.conf"
+    mkdir -p "$migration_units/extstream-check.service.d"
+    printf '# D2-owned fixture drop-in\n' > "$d2_dropin"
+    sha256sum "$d2_dropin" > "$HOME/native-d2-dropin.sha256"
+    d2_dropin_check() { d2_stage "drop-in preserved after $1"; sha256sum -c "$HOME/native-d2-dropin.sha256"; }
     d2_stage clean-integration-unsetup
     unrelated_clean=$(unrelated_observe)
     d2_run clean-unsetup "$HOME/native-distinct-clean-unsetup.log" "$HOME/extstream" unsetup
@@ -538,13 +546,14 @@ PY
     test ! -e "$migration_units/extstream-check.service"
     test ! -e "$migration_units/extstream-check.timer"
     test "$(unrelated_observe)" = "$unrelated_clean"
-    sha256sum -c "$HOME/native-migration-dropin.sha256"
+    d2_dropin_check clean-unsetup
     # 1. Predecessor: the candidate CLI at its canonical keg path installs the recognized
     # companion and scheduling under the stable launcher from the clean integration.
     d2_run predecessor-install "$HOME/native-distinct-predecessor.log" scenario_cli "$launcher" setup
     d2_grep "$HOME/native-distinct-predecessor.log" -F 'Companion installed at'
     companion_expect_exact "$cellar/$predecessor_version/bin/extstream" "$cellar/$predecessor_version/share/extstream/companion.zip" "$predecessor_version"
     test "$(unrelated_observe)" = "$unrelated_clean"
+    d2_dropin_check predecessor-install
     systemctl --user cat extstream-check.service > "$HOME/native-distinct-unit.txt"
     grep -F "$launcher" "$HOME/native-distinct-unit.txt"
     # Installed client before cleanup: the predecessor config names the keg about to be removed.
@@ -611,6 +620,7 @@ PY
     mv "$HOME/distinct-receipt.aside" "$companion_state/receipt.json"
     cmp "$HOME/distinct-receipt.good" "$companion_state/receipt.json"
     test "$(distinct_observe)" = "$pre_receipt"
+    d2_dropin_check refusals
     # 4. Explicit refresh from the current version: exact tree, receipt and launcher path.
     unrelated_before=$(unrelated_observe)
     d2_run upgrade-refresh "$HOME/native-distinct-refresh.log" scenario_cli "$launcher" setup
@@ -621,6 +631,7 @@ PY
         exit 1
     fi
     test "$(unrelated_observe)" = "$unrelated_before"
+    d2_dropin_check refresh
     test "$(systemctl --user is-enabled extstream-check.timer)" = enabled
     systemctl --user cat extstream-check.service > "$HOME/native-distinct-unit.txt"
     grep -F "$launcher" "$HOME/native-distinct-unit.txt"
@@ -639,6 +650,7 @@ PY
     scenario_cli "$launcher" setup > "$HOME/native-distinct-repeat.log" 2>&1
     grep -F 'Companion already current' "$HOME/native-distinct-repeat.log"
     test "$(companion_tree_observe)" = "$before"
+    d2_dropin_check repeat
     # 5. Safe unsetup through the same launcher, then restore the canonical candidate.
     systemctl --user stop extstream-check.service
     scenario_cli "$launcher" unsetup > "$HOME/native-distinct-unsetup.log" 2>&1
@@ -649,6 +661,11 @@ PY
     test ! -e "$migration_units/extstream-check.service"
     test ! -e "$migration_units/extstream-check.timer"
     test "$(unrelated_observe)" = "$unrelated_before"
+    d2_dropin_check final-unsetup
+    # Baseline cleanup: remove only the D2 fixture's drop-in and the directory this
+    # phase created (rmdir refuses anything else), before ordinary restoration.
+    rm "$d2_dropin"
+    rmdir "$migration_units/extstream-check.service.d"
     rm -rf "$cellar" "$launcher"
     "$HOME/extstream" setup > "$HOME/native-distinct-restored.log" 2>&1
     grep -F 'Companion installed at' "$HOME/native-distinct-restored.log"
