@@ -53,7 +53,7 @@ impl ExtensionPaths {
         Self::from_environment(uuid, user.as_deref(), home.as_deref(), system.as_deref())
     }
 
-    fn from_environment(
+    pub(crate) fn from_environment(
         uuid: &ExtensionUuid,
         user: Option<&OsStr>,
         home: Option<&OsStr>,
@@ -341,6 +341,42 @@ impl ExtensionPaths {
         uuid: &ExtensionUuid,
     ) -> Result<InstallationLayout, DiagnosticError> {
         self.checked_layout(uuid, false)
+    }
+
+    /// Resolve a private lifecycle directory beside the trusted user XDG data
+    /// base. Missing directories are not created. The result must not be an
+    /// alias, must be disjoint from every GNOME scan root and must not overlap
+    /// the source registry directory passed in.
+    pub(crate) fn private_state_directory(
+        &self,
+        name: &str,
+        registry: &Path,
+    ) -> Result<PathBuf, DiagnosticError> {
+        if nix::unistd::geteuid().is_root() {
+            return Err(DiagnosticError::new("Extstream must not run as root"));
+        }
+        let base = self
+            .user
+            .ancestors()
+            .nth(3)
+            .ok_or(DiagnosticError::new("Unexpected user extension path"))?;
+        let base = checked_directory(base, true)?;
+        if !fs::symlink_metadata(&base).is_ok_and(|meta| {
+            trusted_directory(&meta) && meta.uid() == nix::unistd::geteuid().as_raw()
+        }) {
+            return Err(DiagnosticError::new(
+                "Expected existing user-owned XDG data home",
+            ));
+        }
+        let directory = checked_directory(&base.join(name), false)?;
+        check_outside_extension_paths(&directory, &base, &self.system)?;
+        let registry = registry_directory(registry)?;
+        if overlap(&directory, &registry) {
+            return Err(DiagnosticError::new(
+                "Companion state overlaps the source registry",
+            ));
+        }
+        Ok(directory)
     }
 
     fn checked_layout(
