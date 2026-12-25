@@ -89,7 +89,7 @@ launch_populated_preferences() {
     while :; do
         rm -f "$status_file"
         (command_status=0; gnome-extensions prefs "$uuid" >"$stdout_file" 2>"$stderr_file" || command_status=$?; printf '%s\n' "$command_status" > "$status_file") &
-        for ((attempt=0; attempt<45; attempt++)); do
+        for ((attempt=0; attempt<90; attempt++)); do
             if [[ -e "$failed" ]]; then break; fi
             if [[ -e "$started" && -e "$mapped" && -e "$closed" && -e "$status_file" ]] &&
                 grep -Fxq ui-slow-apply-single-invocation "$complete" 2>/dev/null; then break; fi
@@ -171,10 +171,12 @@ if [[ "$phase" == before ]]; then
     test_state="$HOME/extstream-companion-fixture-state"
     rm -f "$HOME/extstream-companion-ui-argv" "$HOME/extstream-companion-ui-stdin" \
         "$HOME/extstream-companion-apply-count" "$HOME/extstream-companion-fixture-scenario" \
-        "$HOME/extstream-companion-slow-preview-reached"
+        "$HOME/extstream-companion-slow-preview-reached" \
+        "$HOME/extstream-companion-source-calls.jsonl" "$HOME/extstream-companion-source-scenario"
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
+if test "${1:-}" = source-action; then exec python3 "$HOME/extstream-companion-source-fixture.py" "$@"; fi
 if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
   state=$(cat "$HOME/extstream-companion-fixture-state")
   case "$state" in
@@ -219,6 +221,10 @@ SH
     chmod 0755 "$test_binary"
     test "$(realpath -e "$test_binary")" = "$test_binary"
     bash "$seed_dir/companion/render-dev-fixture.sh" "$test_binary" "$fixture_dir"
+    # Source-action CLI fixture (records every call) and its shared GTK scenario module.
+    cp "$seed_dir/scripts/gnome-companion-source-fixture.py" "$HOME/extstream-companion-source-fixture.py"
+    cp "$seed_dir/scripts/gnome-companion-source-scenario.js" "$fixture_dir/gnome-companion-source-scenario.js"
+    chmod 0644 "$HOME/extstream-companion-source-fixture.py" "$fixture_dir/gnome-companion-source-scenario.js"
     python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
@@ -308,11 +314,13 @@ PY
         "$XDG_CONFIG_HOME/extstream-companion-populated-mapped" \
         "$XDG_CONFIG_HOME/extstream-companion-populated-closed" \
         "$XDG_CONFIG_HOME/extstream-companion-populated-phase" \
+        "$XDG_CONFIG_HOME/extstream-companion-populated-source" \
         "$XDG_CONFIG_HOME/extstream-companion-populated-command-status"
     cat > "$fixture_dir/prefs.js" <<'JS'
 import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import ProductionPreferences from './prefs-production.js';
+import {runSourceScenario} from './gnome-companion-source-scenario.js';
 
 const config = GLib.get_user_config_dir();
 const marker = GLib.build_filenamev([config, 'extstream-companion-populated']);
@@ -342,7 +350,7 @@ export default class FixturePreferences extends ExtensionPreferences {
             return GLib.SOURCE_REMOVE;
         };
         window.connect('unmap', () => {
-            if (GLib.file_test(marker, GLib.FileTest.EXISTS) && phase === 19)
+            if (GLib.file_test(marker, GLib.FileTest.EXISTS) && phase === 21)
                 GLib.file_set_contents(closedMarker, 'populated-fixture-unmapped-after-completion\n');
             else
                 GLib.file_set_contents(marker + '.failed', 'phase ' + phase + ': preferences window unmapped before successful completion\n');
@@ -584,7 +592,13 @@ export default class FixturePreferences extends ExtensionPreferences {
                     if (window.get_deletable() !== true)
                         throw new Error('prior deletable value was not restored after apply settled');
                     GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
-                    window.close();
+                    // Source-action controls run after the add flow, in the same real window.
+                    phase = 20;
+                    runSourceScenario({production, window, home}).then(calls => {
+                        GLib.file_set_contents(marker + '-source', `ui-source-scenario-complete\nsource-calls-${calls}\n`);
+                        phase = 21;
+                        window.close();
+                    }).catch(error => fail(error));
                     return GLib.SOURCE_REMOVE;
                 }
                 if (GLib.get_monotonic_time() - started > 25_000_000)
@@ -1306,6 +1320,8 @@ PY
     launch_populated_preferences "$fixture_uuid"
     grep -Fx ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"
     grep -Fx populated-fixture-unmapped-after-completion "$XDG_CONFIG_HOME/extstream-companion-populated-closed"
+    grep -Fx ui-source-scenario-complete "$XDG_CONFIG_HOME/extstream-companion-populated-source"
+    grep -Fx source-calls-24 "$XDG_CONFIG_HOME/extstream-companion-populated-source"
     grep -Fx 'phase 19' "$XDG_CONFIG_HOME/extstream-companion-populated-phase"
     sleep 1
     printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n' |

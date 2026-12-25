@@ -28,6 +28,9 @@ function normalizeUrl(value) {
     if (!match) throw new Error('Enter a GitHub repository URL such as https://github.com/owner/repository.');
     return `https://github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}`;
 }
+function sourceSnapshot(row) {
+    return JSON.stringify([row.url, row.mode, row.installed_version, row.available_version, row.state]);
+}
 function sourceDetail(row) {
     const value = item => item === null ? 'Unknown' : plain(item);
     return `URL: ${row.url}\nMode: ${row.mode}\nInstalled version: ${value(row.installed_version)}\nAvailable version: ${value(row.available_version)}\nState: ${row.state}`;
@@ -66,6 +69,8 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._review = null;
         this._sourceReview = null;
         this._sourceReviewDropdown = null;
+        this._sourceReviewSnapshot = null;
+        this._snapshots = new Map();
         this._rows = [];
         this._dropdowns = [];
         this._refreshQueued = false;
@@ -91,7 +96,11 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
 
         this._addGroup = new Adw.PreferencesGroup({title: 'Add source', description: 'Preview the exact release before choosing how updates may be delivered.'});
         this._url = new Gtk.Entry({placeholder_text: 'https://github.com/owner/repository', hexpand: true, activates_default: false});
-        this._url.connect('changed', () => this._invalidateReview());
+        this._url.connect('changed', () => {
+            // A changed add target must not leave a source review on screen that no longer matches the add flow.
+            if (this._sourceReview !== null) this._clearSourceReview('Repository URL changed. Choose the source action again to review it.');
+            this._invalidateReview();
+        });
         const entryRow = new Adw.ActionRow({title: 'GitHub repository URL'});
         entryRow.add_suffix(this._url);
         entryRow.set_activatable_widget(this._url);
@@ -184,6 +193,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
     _forgetSourceReview(message) {
         this._sourceReview = null;
         this._sourceReviewDropdown = null;
+        this._sourceReviewSnapshot = null;
         this._sourceReviewLabel.set_label(DEFAULT_SOURCE_REVIEW);
         this._sourceReviewStatus.set_label(message);
         this._syncSourceControls();
@@ -254,14 +264,16 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         }
     }
 
-    _createSourceRow(row) {
+    _createSourceRow(row, selectedAction = null) {
         const item = new Adw.ActionRow({use_markup: false});
         item.set_title(row.uuid);
         item.set_subtitle(sourceDetail(row));
         item.set_title_lines(1);
         item.set_subtitle_lines(6);
         item.set_tooltip_text(sourceDetail(row));
-        const dropdown = new Gtk.DropDown({model: Gtk.StringList.new(SOURCE_ACTION_CHOICES.map(choice => choice.label)), selected: 0, valign: Gtk.Align.CENTER, sensitive: !this._busy});
+        // The initial selection is set before the change handler is connected, so rebinding never previews.
+        const selected = Math.max(0, SOURCE_ACTION_CHOICES.findIndex(choice => choice.action === selectedAction));
+        const dropdown = new Gtk.DropDown({model: Gtk.StringList.new(SOURCE_ACTION_CHOICES.map(choice => choice.label)), selected, valign: Gtk.Align.CENTER, sensitive: !this._busy});
         item.add_suffix(dropdown);
         dropdown.connect('notify::selected', () => this._sourceChoiceChanged(row.uuid, dropdown));
         return {row: item, dropdown};
@@ -281,12 +293,22 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             try {
                 const rows = await readView(executablePath, 'sources', cancellable);
                 if (this._closed || cancellable.is_cancelled()) return;
-                const replacements = rows.map(row => this._createSourceRow(row));
+                // Keep a review only when its exact target still has the snapshot that was reviewed.
+                const reviewed = this._sourceReview;
+                const reviewedIndex = reviewed === null ? -1 : rows.findIndex(row => row.uuid === reviewed.uuid);
+                const keepReview = reviewedIndex >= 0 && sourceSnapshot(rows[reviewedIndex]) === this._sourceReviewSnapshot;
+                const replacements = rows.map((row, index) => this._createSourceRow(row, keepReview && index === reviewedIndex ? reviewed.action : null));
                 for (const item of this._rows) this._group.remove(item);
                 this._rows = replacements.map(item => item.row);
                 this._dropdowns = replacements.map(item => item.dropdown);
+                this._snapshots = new Map(rows.map(row => [row.uuid, sourceSnapshot(row)]));
+                if (reviewed !== null) {
+                    if (keepReview) this._sourceReviewDropdown = replacements[reviewedIndex].dropdown;
+                    else this._forgetSourceReview('Source changed or is no longer tracked since review. Review the action again; nothing was applied.');
+                }
                 this._status.set_label(rows.length === 0 ? 'No tracked extensions.' : `${rows.length} tracked ${rows.length === 1 ? 'extension' : 'extensions'}`);
                 for (const item of this._rows) this._group.add(item);
+                this._syncSourceControls();
             } catch (error) {
                 if (!this._closed && !cancellable.is_cancelled()) this._status.set_label(`Could not refresh tracked sources. ${plain(error.message ?? error)}`);
             }
@@ -296,6 +318,12 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
     async _previewSourceAction(uuid, action, dropdown) {
         if (this._busy || this._closed) {
             dropdown.set_selected(0);
+            return;
+        }
+        const snapshot = this._snapshots.get(uuid);
+        if (snapshot === undefined) {
+            dropdown.set_selected(0);
+            this._sourceReviewStatus.set_label('This source is no longer tracked. Refresh sources before reviewing it.');
             return;
         }
         this._clearReview('');
@@ -308,6 +336,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 const preview = await previewSourceAction(executablePath, uuid, action, cancellable);
                 if (this._closed || cancellable.is_cancelled()) return;
                 this._sourceReview = preview;
+                this._sourceReviewSnapshot = snapshot;
                 this._sourceReviewDropdown = dropdown;
                 this._sourceReviewLabel.set_label(sourceReviewText(preview));
                 this._sourceReviewStatus.set_label(preview.restrictions.length > 0 ? 'Extstream restricts this action. Confirm is unavailable.' : 'Review the identity above, then confirm to apply exactly this action.');
@@ -315,6 +344,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             } catch (error) {
                 if (!this._closed && !cancellable.is_cancelled()) {
                     this._sourceReview = null;
+                    this._sourceReviewSnapshot = null;
                     this._sourceReviewLabel.set_label(DEFAULT_SOURCE_REVIEW);
                     this._sourceReviewStatus.set_label(`Source action preview refused or failed. No source was changed. ${plain(error.message ?? error)}`);
                     this._syncSourceControls();
@@ -325,6 +355,8 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
     }
 
     async _applySourceAction() {
+        // An inert or duplicate confirm event while an operation is running must not start another mutation.
+        if (this._busy || this._closed) return;
         const reviewed = this._sourceReview;
         if (!reviewed) {
             this._sourceReviewStatus.set_label('Choose a source action and review it before confirming.');
