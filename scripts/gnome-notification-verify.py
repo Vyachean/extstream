@@ -83,12 +83,64 @@ def matching_notifications(notifications):
 
 
 def observer_count(observer_path):
-    """Print `matching sequence has_update version` for the stock update notification from the observer."""
+    """Print `matching created maximum sequence has_update version` from the observer.
+
+    `matching` is the stock notifications present now, `created` the cumulative unique stock notification
+    objects the observer saw (its `notification-added` signal plus sampling), and `maximum` the largest
+    matching count in any single sample. Always matching <= maximum <= created.
+    """
     data = load_json(observer_path)
-    count = len(matching_notifications(data["notifications"]))
-    assert count <= data["count"] == len(data["notifications"]), "observer count is inconsistent"
+    matching = len(matching_notifications(data["notifications"]))
+    created, maximum = data["created"], data["maximum"]
+    assert matching <= maximum <= created, \
+        f"observer counts are inconsistent: matching={matching} maximum={maximum} created={created}"
+    assert matching <= data["count"] == len(data["notifications"]), "observer count is inconsistent"
     has_update = {True: 1, False: 0, None: -1}[data.get("hasUpdate")]
-    print(f"{count} {data['sequence']} {has_update} {data.get('version')}")
+    print(f"{matching} {created} {maximum} {data['sequence']} {has_update} {data.get('version')}")
+
+
+def single_row(registry_value, uuid):
+    rows = [row for row in registry_value["sources"] if row["uuid"] == uuid]
+    assert len(rows) == 1, f"expected one registry row for {uuid}, found {len(rows)}"
+    return rows[0]
+
+
+def target_identity(baseline_path, post_path, publication_path, target_uuid):
+    """After the applied phase the target row carries exactly the published v2 identity; no delivery remains."""
+    publication = load_json(publication_path)
+    assert publication["format"] == "extstream-packaged-notification-publish" and publication["version"] == 1
+    assert publication["uuid"] == target_uuid
+    record = publication["pending_delivery"]
+    assert record["before"]["uuid"] == target_uuid
+    before, after = load_json(baseline_path), load_json(post_path)
+    old, row, target = single_row(before, target_uuid), single_row(after, target_uuid), record["target"]
+    assert row["release_tag"] == target["release_tag"] == "v2", f"release_tag={row['release_tag']}"
+    assert row["accepted_asset"] == target["accepted_asset"], "accepted identity differs from the published record"
+    assert row["installed"] is not None and row["installed"]["asset"] == target["accepted_asset"], \
+        "installed identity differs from the published record"
+    assert row["installed"]["path"] == old["installed"]["path"], "installed path changed"
+    assert row["installed"]["fingerprint"] != old["installed"]["fingerprint"], "installed tree did not change"
+    assert not any(item["before"]["uuid"] == target_uuid for item in after.get("deliveries", [])), \
+        "a pending delivery for the target remains"
+    print(f"target identity verified: uuid={target_uuid} installed=v2 matches the published record; no pending")
+
+
+def without_target(registry_value, uuid):
+    value = dict(registry_value)
+    value["sources"] = [row for row in registry_value["sources"] if row["uuid"] != uuid]
+    if "deliveries" in value:
+        value["deliveries"] = [item for item in value["deliveries"] if item["before"]["uuid"] != uuid]
+    return value
+
+
+def registry_except_target(baseline_path, post_path, target_uuid):
+    """The raw registry after the applied phase equals the pre-publish registry except the target row and record."""
+    before = without_target(load_json(baseline_path), target_uuid)
+    after = without_target(load_json(post_path), target_uuid)
+    assert set(before) == set(after), f"registry keys differ: {sorted(set(before) ^ set(after))}"
+    for key in sorted(before):
+        assert before[key] == after[key], f"registry key {key} changed outside the target"
+    print("registry verified: unchanged outside the target row and its pending record")
 
 
 def parse_gvariant_list(text):
@@ -163,6 +215,10 @@ def main(argv):
         target_info(*args)
     elif command == "observer-count":
         observer_count(*args)
+    elif command == "target-identity":
+        target_identity(*args)
+    elif command == "registry-except-target":
+        registry_except_target(*args)
     elif command == "enabled-list":
         enabled_list(*args)
     elif command == "watch-opens":

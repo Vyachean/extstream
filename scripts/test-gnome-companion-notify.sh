@@ -68,6 +68,10 @@ test -x "$HOME/host-test"
 canonical_uuid=extstream@vyachean.github.io
 target_uuid=extstream-notification-5c@example.org
 observer_uuid=extstream-notification-observer-5c@example.org
+dash_uuid=dash-suggestions@vyachean.github.io
+# D1b synthetic sources from the packaged phase (never enabled); their trees must not change in this phase.
+restriction_pending=extstream-restriction-pending@example.org
+restriction_previous=extstream-restriction-previous@example.org
 extensions="$XDG_DATA_HOME/gnome-shell/extensions"
 companion_dir="$extensions/$canonical_uuid"
 companion_state="$XDG_DATA_HOME/extstream-companion-install"
@@ -104,19 +108,60 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const TARGET_UUID = 'extstream-notification-5c@example.org';
+const STOCK_TITLE = 'Extension Updates Available';
+const STOCK_BODY = 'Extension updates are ready to be installed';
+const STOCK_APPS = ['org.gnome.Extensions.desktop', 'com.mattjakeman.ExtensionManager.desktop'];
 
+// Counting (passive, test-only). GNOME Shell 51 js/ui/messageTray.js Source.addNotification emits
+// 'notification-added' with the new notification object, so every creation of a stock notification is counted
+// once, even if it is later removed or replaced. A WeakSet keeps each object counted once. Each 100 ms sample also
+// observes the objects still listed, for sources connected late. An object created and removed between two
+// samples is counted only through the signal. `maximum` is the largest number of stock notifications present in
+// any single sample.
 export default class NotificationObserver5c extends Extension {
     enable() {
         const result = GLib.get_home_dir() + '/notification-observer.json';
         const temporary = result + '.tmp';
+        const seen = new WeakSet();
+        this._handlers = [];
         let sequence = 0;
+        let created = 0;
+        let maximum = 0;
+        const isStock = (source, notification) =>
+            notification.title === STOCK_TITLE && notification.body === STOCK_BODY &&
+            STOCK_APPS.includes(source._app?.get_id() ?? null);
+        const observe = (source, notification) => {
+            if (isStock(source, notification) && !seen.has(notification)) {
+                seen.add(notification);
+                created++;
+            }
+        };
+        const connectSource = source => {
+            if (typeof source.connect !== 'function')
+                return;
+            this._handlers.push([source, source.connect('notification-added',
+                (_emitter, notification) => observe(source, notification))]);
+        };
+        this._handlers.push([Main.messageTray, Main.messageTray.connect('source-added',
+            (_tray, source) => connectSource(source))]);
+        for (const source of Main.messageTray._sources)
+            connectSource(source);
         this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-            const notifications = [...Main.messageTray._sources].flatMap(source => (source.notifications ?? []).map(notification => ({
-                title: notification.title, body: notification.body,
-                appId: source._app?.get_id() ?? null, appName: source.title ?? null,
-            })));
+            const notifications = [];
+            let current = 0;
+            for (const source of Main.messageTray._sources) {
+                const appId = source._app?.get_id() ?? null;
+                for (const notification of source.notifications ?? []) {
+                    observe(source, notification);
+                    if (isStock(source, notification))
+                        current++;
+                    notifications.push({title: notification.title, body: notification.body,
+                        appId, appName: source.title ?? null});
+                }
+            }
+            maximum = Math.max(maximum, current);
             const extension = Main.extensionManager.lookup(TARGET_UUID);
-            const value = {sequence: ++sequence, count: notifications.length, notifications,
+            const value = {sequence: ++sequence, count: notifications.length, notifications, created, maximum,
                 version: extension?.metadata?.version ?? null, hasUpdate: extension?.hasUpdate ?? null};
             GLib.file_set_contents(temporary, JSON.stringify(value) + '\n');
             GLib.rename(temporary, result);
@@ -127,6 +172,9 @@ export default class NotificationObserver5c extends Extension {
         if (this._timer)
             GLib.Source.remove(this._timer);
         this._timer = 0;
+        for (const [emitter, id] of this._handlers ?? [])
+            emitter.disconnect(id);
+        this._handlers = [];
     }
 }
 JS
@@ -175,12 +223,18 @@ timer_state() {
 }
 
 # Everything that must survive the notification sequence: canonical companion bytes and receipt, settings,
-# the background timer and every source other than the target.
+# the background timer and state, the dash source, the D1b synthetic trees, and every source other than the target.
 unrelated_snapshot() {
     python3 -I "$verify" snapshot "$companion_dir"
     python3 -I "$verify" snapshot "$companion_state"
     settings_snapshot
     timer_state
+    python3 -I "$verify" snapshot "$registry_dir/background.json"
+    python3 -I "$verify" snapshot "$extensions/$dash_uuid"
+    python3 -I "$verify" snapshot "$extensions/$restriction_pending"
+    python3 -I "$verify" snapshot "$extensions/$restriction_previous"
+    python3 -I "$verify" snapshot "$XDG_DATA_HOME/gnome-shell/extension-updates/$restriction_pending"
+    python3 -I "$verify" snapshot "$XDG_DATA_HOME/extstream/$restriction_previous/previous"
     "$HOME/extstream" sources --json | python3 -I "$verify" other-sources - "$target_uuid"
 }
 
@@ -194,9 +248,18 @@ opens() {
     cat "$work/opens-count"
 }
 
-# Observer state: `matching sequence has_update version`. Matching counts only the stock update notification.
+# Observer state: `matching created maximum sequence has_update version`. Only stock update notifications count.
 observer_state() {
     python3 -I "$notify_verify" observer-count "$observer_result"
+}
+
+# Cumulative evidence since the zero baseline: exactly $1 unique stock notification ever created, and at most
+# $2 present in any sample. Leaves the observer's latest fields in observed_* variables.
+expect_created() {
+    read -r observed_matching observed_created observed_maximum observed_sequence observed_has_update _ <<< "$(observer_state)"
+    test "$observed_created" = "$1"
+    test "$observed_maximum" = "$2"
+    test "$observed_matching" -le "$2"
 }
 
 # True only when GNOME Shell reports the target at exactly this version and hasUpdate, and never enabled.
@@ -250,10 +313,13 @@ for ((attempt=0; attempt<30; attempt++)); do
     sleep 1
 done
 test "$observer_ready" = true
-read -r baseline_matching baseline_sequence baseline_has_update baseline_version <<< "$(observer_state)"
+read -r baseline_matching baseline_created baseline_maximum baseline_sequence baseline_has_update baseline_version <<< "$(observer_state)"
+test "$baseline_matching" = 0
+test "$baseline_created" = 0
+test "$baseline_maximum" = 0
 test "$baseline_has_update" = 0
 test "$baseline_version" = 1
-echo "Notification baseline: matching=$baseline_matching sequence=$baseline_sequence target=v1 hasUpdate=False"
+echo "Notification baseline: matching=0 created=0 maximum=0 target=v1 hasUpdate=False"
 
 # Publish v2 while this Shell session is live. The companion is still disabled, so nothing can notify yet.
 "$HOME/host-test" --ignored --exact host_packaged_notification_publish --nocapture > "$HOME/packaged-notification-publish.log" 2>&1
@@ -268,7 +334,7 @@ EXTSTREAM_NOTIFICATION_PHASE=published "$HOME/host-test" --ignored --exact host_
     > "$work/check-published.log" 2>&1
 grep -F 'Packaged notification trees match the published phase' "$work/check-published.log"
 python3 -I "$verify" snapshot "$registry_dir" > "$work/registry-dir-published.txt"
-test "$(observer_state | cut -d ' ' -f 1)" = "$baseline_matching"
+expect_created 0 0
 target_is 1 false
 echo "Notification published: target=v1 installed, v2 pending, companion disabled"
 
@@ -289,38 +355,42 @@ echo "Companion enabled: immediate registry read observed"
 # Wait for the production companion's notification, bounded to several poll intervals.
 notified=false
 for ((attempt=0; attempt<150; attempt++)); do
-    read -r matching _ has_update _ <<< "$(observer_state)"
-    if ((matching > baseline_matching + 1)); then
-        echo "Duplicate native update notification observed: matching=$matching" >&2
+    read -r matching created maximum _ has_update _ <<< "$(observer_state)"
+    if ((created > 1 || maximum > 1)); then
+        echo "Duplicate native update notification observed: created=$created maximum=$maximum" >&2
         exit 1
     fi
-    if ((matching == baseline_matching + 1)) && ((has_update == 1)) && target_is 1 true; then
+    if ((created == 1)) && ((maximum == 1)) && ((matching == 1)) && ((has_update == 1)) && target_is 1 true; then
         notified=true
         break
     fi
     sleep 1
 done
 test "$notified" = true
-read -r notified_matching notified_sequence _ _ <<< "$(observer_state)"
-echo "Native notification observed once: matching=$notified_matching target=v1 hasUpdate=True"
+expect_created 1 1
+notified_sequence=$observed_sequence
+echo "Native notification observed once: created=1 maximum=1 target=v1 hasUpdate=True"
 
-# Stable window: at least two further 60-second poll intervals with the target already flagged. Count the
-# companion's registry reads, the observer's own progress and the unchanged notification count.
+# Stable window: one interval longer than the 60-second companion timer, with no CLI or registry read from this
+# script. The companion must read the registry at least once here; the registry counter is not per poll, so the
+# re-enable window below repeats the check on a separate interval.
 stable_start=$(opens)
+stable_started=$(date +%s)
 sleep 130
 stable_end=$(opens)
-if ((stable_end - stable_start < 2)); then
-    echo "Companion poll evidence insufficient in stable window: reads=$((stable_end - stable_start))" >&2
+stable_ended=$(date +%s)
+test "$((stable_ended - stable_started))" -gt 60
+if ((stable_end - stable_start < 1)); then
+    echo "Companion poll evidence missing in stable window: reads=$((stable_end - stable_start))" >&2
     exit 1
 fi
-read -r stable_matching stable_sequence stable_has_update _ <<< "$(observer_state)"
-test "$stable_matching" = "$((baseline_matching + 1))"
-test "$stable_has_update" = 1
-test "$stable_sequence" -gt "$notified_sequence"
+expect_created 1 1
+test "$observed_has_update" = 1
+test "$observed_sequence" -gt "$notified_sequence"
 target_is 1 true
 python3 -I "$verify" snapshot "$registry_dir" | cmp - "$work/registry-dir-published.txt"
 python3 -I "$verify" snapshot "$target_dir" | cmp - "$work/target-baseline.txt"
-echo "Stable window: companion registry reads=$((stable_end - stable_start)); notification count unchanged"
+echo "Stable window: companion registry reads=$((stable_end - stable_start)) over ${stable_started}..${stable_ended}; created=1 maximum=1"
 
 # Explicit disable: no companion read may occur while disabled (after a short settling period).
 set_enabled "+$observer_uuid"
@@ -328,34 +398,39 @@ sleep 5
 disabled_start=$(opens)
 sleep 70
 test "$(opens)" = "$disabled_start"
-read -r disabled_matching _ disabled_has_update _ <<< "$(observer_state)"
-test "$disabled_matching" = "$((baseline_matching + 1))"
-test "$disabled_has_update" = 1
+expect_created 1 1
+test "$observed_has_update" = 1
 
 # Explicit re-enable: an immediate read, then periodic reads; the existing hasUpdate suppresses any duplicate alert.
-reenable_start=$(opens)
+reenable_before=$(opens)
 set_enabled "+$observer_uuid" "+$canonical_uuid"
 reenable_read=false
 for ((attempt=0; attempt<15; attempt++)); do
-    if (($(opens) > reenable_start)); then
+    if (($(opens) > reenable_before)); then
         reenable_read=true
         break
     fi
     sleep 1
 done
 test "$reenable_read" = true
+# Let the immediate read's processes finish, so the window below starts with no CLI or registry read in flight.
+sleep 5
+reenable_start=$(opens)
+reenable_started=$(date +%s)
 sleep 120
-if (($(opens) - reenable_start < 2)); then
-    echo "Companion poll evidence insufficient after re-enable" >&2
+reenable_end=$(opens)
+reenable_ended=$(date +%s)
+test "$((reenable_ended - reenable_started))" -gt 60
+if ((reenable_end - reenable_start < 1)); then
+    echo "Companion poll evidence missing in re-enable window: reads=$((reenable_end - reenable_start))" >&2
     exit 1
 fi
-read -r final_matching _ final_has_update _ <<< "$(observer_state)"
-test "$final_matching" = "$((baseline_matching + 1))"
-test "$final_has_update" = 1
+expect_created 1 1
+test "$observed_has_update" = 1
 target_is 1 true
 python3 -I "$verify" snapshot "$registry_dir" | cmp - "$work/registry-dir-published.txt"
 python3 -I "$verify" snapshot "$target_dir" | cmp - "$work/target-baseline.txt"
-echo "Disable and re-enable: no companion read while disabled; no duplicate native notification after re-enable"
+echo "Disable and re-enable: no companion read while disabled; re-enable window reads=$((reenable_end - reenable_start)); created=1 maximum=1"
 
 # Restore the recorded settings before the ordinary restart: the companion and observer return to baseline.
 set_enabled
@@ -377,6 +452,8 @@ python3 -I "$notify_verify" target-info "$work/target-info-poll.json" "$target_u
 EXTSTREAM_NOTIFICATION_PHASE=applied "$HOME/host-test" --ignored --exact host_packaged_notification_check --nocapture \
     > "$work/check-applied.log" 2>&1
 grep -F 'Packaged notification trees match the applied phase' "$work/check-applied.log"
+# Direct compiled production helper (delivery::reconcile). This is NOT the companion or the CLI reconciling: the
+# ordinary Shell startup above applied the files, and this helper only records the exact applied identity.
 "$HOME/host-test" --ignored --exact host_packaged_notification_reconcile --nocapture > "$HOME/packaged-notification-reconcile.log" 2>&1
 grep -F 'Packaged notification delivery reconciled to installed v2' "$HOME/packaged-notification-reconcile.log"
 "$HOME/extstream" pending --json > "$work/pending-applied.json"
@@ -384,6 +461,8 @@ python3 -I "$notify_verify" pending-none "$work/pending-applied.json"
 "$HOME/extstream" sources --json > "$work/sources-applied.json"
 test "$(python3 -I "$verify" sources "$work/sources-applied.json" "$target_uuid")" = \
     "mode=notify state=installed installed=v2 available=None"
+python3 -I "$notify_verify" target-identity "$work/registry-baseline.json" "$registry" "$publication" "$target_uuid"
+python3 -I "$notify_verify" registry-except-target "$work/registry-baseline.json" "$registry" "$target_uuid"
 python3 -I "$verify" snapshot "$companion_dir" | cmp - "$work/companion-baseline.txt"
 python3 -I "$verify" snapshot "$companion_state" | cmp - "$work/companion-state-baseline.txt"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$cargo_manifest"

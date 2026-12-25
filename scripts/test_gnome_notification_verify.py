@@ -156,9 +156,12 @@ class TargetInfoTests(unittest.TestCase):
                 run_quietly(verify.target_info, path, UUID, self.tree, "1", "false")
 
 
-def observer_result(sequence, notifications, has_update=False, version=1):
+def observer_result(sequence, notifications, has_update=False, version=1, created=None, maximum=None):
+    current = sum(1 for item in notifications if item == STOCK)
     return {"sequence": sequence, "count": len(notifications), "notifications": notifications,
-            "version": version, "hasUpdate": has_update}
+            "version": version, "hasUpdate": has_update,
+            "created": current if created is None else created,
+            "maximum": current if maximum is None else maximum}
 
 
 STOCK = {"title": verify.NOTIFICATION_TITLE, "body": verify.NOTIFICATION_BODY,
@@ -168,18 +171,37 @@ STOCK = {"title": verify.NOTIFICATION_TITLE, "body": verify.NOTIFICATION_BODY,
 class ObserverCountTests(unittest.TestCase):
     def test_counts_only_the_stock_update_notification(self):
         with tempfile.TemporaryDirectory() as directory:
+            other = {"title": "Other", "body": "x", "appId": "org.gnome.Extensions.desktop"}
             path = write_json(directory, "observer.json", observer_result(
-                7, [STOCK, {"title": "Other", "body": "x", "appId": "org.gnome.Extensions.desktop"}],
-                has_update=True))
-            self.assertEqual(run_quietly(verify.observer_count, path), "1 7 1 1\n")
+                7, [STOCK, other], has_update=True))
+            self.assertEqual(run_quietly(verify.observer_count, path), "1 1 1 7 1 1\n")
             path = write_json(directory, "none.json", observer_result(8, [], has_update=None, version=None))
-            self.assertEqual(run_quietly(verify.observer_count, path), "0 8 -1 None\n")
+            self.assertEqual(run_quietly(verify.observer_count, path), "0 0 0 8 -1 None\n")
 
     def test_stock_title_from_unknown_app_is_not_counted(self):
         with tempfile.TemporaryDirectory() as directory:
             foreign = dict(STOCK, appId="example.desktop")
-            path = write_json(directory, "observer.json", observer_result(3, [foreign]))
-            self.assertEqual(run_quietly(verify.observer_count, path), "0 3 0 1\n")
+            path = write_json(directory, "observer.json", observer_result(3, [foreign], created=0, maximum=0))
+            self.assertEqual(run_quietly(verify.observer_count, path), "0 0 0 3 0 1\n")
+
+    def test_removed_or_replaced_notification_keeps_cumulative_count(self):
+        # One stock notification was created, then removed before the checkpoint: the cumulative count keeps it.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_json(directory, "observer.json", observer_result(9, [], created=1, maximum=1))
+            self.assertEqual(run_quietly(verify.observer_count, path), "0 1 1 9 0 1\n")
+            # Replacement: the first object is gone and a second is present; created shows two ever existed.
+            path = write_json(directory, "replaced.json", observer_result(10, [STOCK], created=2, maximum=1))
+            self.assertEqual(run_quietly(verify.observer_count, path), "1 2 1 10 0 1\n")
+
+    def test_rejects_inconsistent_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cases = [observer_result(1, [STOCK], created=0, maximum=1),
+                     observer_result(2, [], created=1, maximum=2),
+                     observer_result(3, [STOCK], created=1, maximum=0)]
+            for index, case in enumerate(cases):
+                path = write_json(directory, f"bad-{index}.json", case)
+                with self.assertRaises(AssertionError):
+                    run_quietly(verify.observer_count, path)
 
 
 class EnabledListTests(unittest.TestCase):
@@ -199,6 +221,75 @@ class EnabledListTests(unittest.TestCase):
                          "['b@x', 'c@x']\n")
         with self.assertRaises(SystemExit):
             run_quietly(verify.enabled_list, self.baseline, "*c@x")
+
+
+V2_ASSET = {"release_id": 302, "asset_id": 402, "digest": "sha256:" + "66" * 32}
+V2_RECORD = dict(RECORD, target=dict(RECORD["target"], accepted_asset=V2_ASSET))
+APPLIED = dict(SOURCE, release_tag="v2", accepted_asset=V2_ASSET,
+               installed={"path": SOURCE["installed"]["path"], "fingerprint": "sha256:" + "77" * 32,
+                          "asset": V2_ASSET})
+
+
+class TargetIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = self.temp.name
+        self.baseline = write_json(self.dir, "baseline.json", registry([OTHER, SOURCE]))
+        self.publication = write_json(self.dir, "publish.json",
+                                      {"format": "extstream-packaged-notification-publish", "version": 1,
+                                       "uuid": UUID, "pending_delivery": V2_RECORD})
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def check(self, post_value):
+        post = write_json(self.dir, "post.json", post_value)
+        return run_quietly(verify.target_identity, self.baseline, post, self.publication, UUID)
+
+    def test_accepts_applied_identity_without_pending(self):
+        self.assertIn("target identity verified", self.check(registry([OTHER, APPLIED])))
+
+    def test_rejects_pending_or_identity_mismatch(self):
+        cases = [
+            registry([OTHER, APPLIED], deliveries=[V2_RECORD]),                      # still pending
+            registry([OTHER, dict(APPLIED, release_tag="v1")]),                     # wrong release
+            registry([OTHER, dict(APPLIED, accepted_asset=SOURCE["accepted_asset"])]),  # accepted differs
+            registry([OTHER, dict(APPLIED, installed=dict(APPLIED["installed"], asset=None))]),
+            registry([OTHER, dict(APPLIED, installed=dict(APPLIED["installed"], fingerprint=SOURCE["installed"]["fingerprint"]))]),
+            registry([OTHER, dict(APPLIED, installed=None)]),
+        ]
+        for case in cases:
+            with self.assertRaises(AssertionError):
+                self.check(case)
+
+
+class RegistryExceptTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = self.temp.name
+        self.baseline = write_json(self.dir, "baseline.json", registry([OTHER, SOURCE], automatic=["kept@x"]))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def check(self, post_value):
+        post = write_json(self.dir, "post.json", post_value)
+        return run_quietly(verify.registry_except_target, self.baseline, post, UUID)
+
+    def test_accepts_only_the_target_row_changing(self):
+        self.assertIn("unchanged outside", self.check(registry([OTHER, APPLIED], automatic=["kept@x"])))
+
+    def test_rejects_unrelated_row_permission_delivery_or_key_change(self):
+        cases = [
+            registry([dict(OTHER, changed=1), APPLIED], automatic=["kept@x"]),
+            registry([OTHER, APPLIED], automatic=["kept@x", "new@x"]),
+            registry([OTHER, APPLIED], automatic=["kept@x"],
+                     deliveries=[dict(RECORD, before=dict(OTHER))]),
+            registry([OTHER, APPLIED], automatic=["kept@x"], extra_key=1),
+        ]
+        for case in cases:
+            with self.assertRaises(AssertionError):
+                self.check(case)
 
 
 @unittest.skipUnless(platform.system() == "Linux", "inotify is Linux-only")
