@@ -37,12 +37,20 @@ test -s "$4" && test -s "$5"
 (cd "$(dirname "$4")" && sha256sum -c "$(basename "$5")")
 install -o extstream-ci -g extstream-ci -m 0644 "$4" /home/extstream-ci/companion.zip
 install -o extstream-ci -g extstream-ci -m 0644 "$5" /home/extstream-ci/companion.zip.sha256
+# Test-only distinct-version overlay for the Cellar refresh phase; never a release.
+test -s "$6" && test -s "$7" && test -s "$8"
+(cd "$(dirname "$7")" && sha256sum -c "$(basename "$8")")
+install -o extstream-ci -g extstream-ci -m 0755 "$6" /home/extstream-ci/extstream-overlay
+install -o extstream-ci -g extstream-ci -m 0644 "$7" /home/extstream-ci/companion-overlay.zip
+install -o extstream-ci -g extstream-ci -m 0644 "$8" /home/extstream-ci/companion-overlay.zip.sha256
 # Test a PAM-registered compositor of the same account as the tty.
 install -m 0755 "$(dirname "$0")/test-gnome-registered.sh" /home/extstream-ci/graphical-test
 install -m 0644 "$(dirname "$0")/gnome-scenario-setup.sh" \
     "$(dirname "$0")/gnome-scenario-delivery.sh" /home/extstream-ci/
 install -m 0644 "$(dirname "$0")/gnome-companion-source-fixture.py" \
     "$(dirname "$0")/gnome-companion-source-scenario.js" /home/extstream-ci/
+# Companion D2 installed-client driver: rendered per phase by gnome-scenario-setup.sh.
+install -m 0644 "$(dirname "$0")/gnome-companion-installed-client.js" /home/extstream-ci/
 install -m 0755 "$(dirname "$0")/test-background-host.sh" /home/extstream-ci/background-host-test
 # Packaged companion UI phase: a separate PAM session with its own driver and verifier.
 install -m 0755 "$(dirname "$0")/test-gnome-packaged.sh" /home/extstream-ci/packaged-test

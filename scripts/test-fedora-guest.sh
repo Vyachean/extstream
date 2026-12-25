@@ -64,5 +64,10 @@ gjs -m "$RUNNER_TEMP/companion/test-client.js"
 test -s "$seed/github-token"
 install -m 0644 "$seed/companion.zip" "$seed/companion.zip.sha256" "$RUNNER_TEMP/"
 (cd "$RUNNER_TEMP" && sha256sum -c companion.zip.sha256)
+# Test-only distinct-version overlay: verified by identity before any account uses it.
+install -m 0755 "$seed/extstream-overlay" "$RUNNER_TEMP/extstream-overlay"
+install -m 0644 "$seed/companion-overlay.zip" "$seed/companion-overlay.zip.sha256" "$RUNNER_TEMP/"
+(cd "$RUNNER_TEMP" && sha256sum -c companion-overlay.zip.sha256)
 bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token" \
-    "$RUNNER_TEMP/companion.zip" "$RUNNER_TEMP/companion.zip.sha256"
+    "$RUNNER_TEMP/companion.zip" "$RUNNER_TEMP/companion.zip.sha256" \
+    "$RUNNER_TEMP/extstream-overlay" "$RUNNER_TEMP/companion-overlay.zip" "$RUNNER_TEMP/companion-overlay.zip.sha256"

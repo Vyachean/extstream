@@ -20,6 +20,10 @@ cp --reflink=auto -- "$base_image" "$root/$image"
 qemu-img resize "$root/$image" 20G
 install -m 0755 "$1" "$root/seed/extstream"
 install -m 0755 "$2" "$root/seed/host-test"
+# Test-only distinct-version overlay (CLI and exact bundle) for the Cellar refresh phase.
+test -x "$3" && test -s "$4"
+install -m 0755 "$3" "$root/seed/extstream-overlay"
+install -m 0644 "$4" "$root/seed/companion-overlay.zip"
 cp -R companion "$root/seed/companion"
 cp Cargo.toml "$root/seed/Cargo.toml"
 # Render the packaged companion from the checked sources and this Cargo version,
@@ -29,11 +33,13 @@ cp Cargo.toml "$root/seed/Cargo.toml"
 python3 scripts/companion_bundle.py --root "$PWD" render "$root/seed/companion.zip"
 python3 scripts/companion_bundle.py --root "$PWD" validate "$root/seed/companion.zip"
 (cd "$root/seed" && sha256sum companion.zip > companion.zip.sha256)
+(cd "$root/seed" && sha256sum companion-overlay.zip > companion-overlay.zip.sha256)
 cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-registered.sh \
     scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
     scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \
     scripts/test-gnome-packaged.sh scripts/gnome-packaged-driver.js scripts/gnome-packaged-verify.py \
     scripts/test-gnome-companion-notify.sh scripts/gnome-notification-verify.py \
+    scripts/gnome-companion-installed-client.js \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config
