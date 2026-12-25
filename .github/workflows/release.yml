@@ -144,10 +144,18 @@ jobs:
         with:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
+      # Ubuntu 22.04 ships Python 3.10, but scripts/companion_bundle.py needs
+      # tomllib (3.11+). Provision 3.12 so every Python call in this job uses it.
+      - name: Provision Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
       - name: Native locked build and test
         env:
           ARCH: ${{ matrix.arch }}
         run: |
+          python3 --version
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(uname -m)" = "$ARCH"
           rustup toolchain install 1.89.0 --profile minimal
