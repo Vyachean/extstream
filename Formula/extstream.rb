@@ -2,23 +2,23 @@
 class Extstream < Formula
   desc "Independent extension updater for GNOME"
   homepage "https://github.com/Vyachean/extstream"
-  version "1.3.1"
+  version "1.4.0"
   license "MIT"
   depends_on :linux
 
   on_intel do
-    url "https://github.com/Vyachean/extstream/releases/download/v1.3.1/extstream-1.3.1-linux-x86_64.tar.gz"
-    sha256 "69c7b2862c693b71b897d8ed084d60ef502dd5738394c430304a60a6d761e45a"
+    url "https://github.com/Vyachean/extstream/releases/download/v1.4.0/extstream-1.4.0-linux-x86_64.tar.gz"
+    sha256 "f7d9053723f5edf8663da1234169be7b384e2229b9ff827bb3450980a64913f7"
   end
 
   on_arm do
-    url "https://github.com/Vyachean/extstream/releases/download/v1.3.1/extstream-1.3.1-linux-aarch64.tar.gz"
-    sha256 "513284fddbfd02df4e67cbfe5aab702b384edc2cda619b5971635344df67b4e0"
+    url "https://github.com/Vyachean/extstream/releases/download/v1.4.0/extstream-1.4.0-linux-aarch64.tar.gz"
+    sha256 "9b1f6512e8eef99f7382d359eda6ac9850c602a38c8ac950eefc641cd94d7014"
   end
 
   def install
     bin.install "extstream"
-    pkgshare.install "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", "README.md"
+    pkgshare.install "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", "README.md", "companion.zip"
   end
 
   test do
