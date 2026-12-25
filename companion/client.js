@@ -9,6 +9,11 @@ const RESULT_FORMAT = 'extstream-companion-install-result';
 const PREVIEW_FIELDS = ['format', 'version', 'repository_url', 'repository_id', 'owner_id', 'uuid', 'display_name', 'release_tag', 'release_id', 'asset_name', 'asset_id', 'digest', 'gnome_major', 'registered_only', 'existing_mode', 'available_modes'];
 let activeOwner = null;
 const reviewedPreviews = new WeakSet();
+const SOURCE_ACTION_PREVIEW_FORMAT = 'extstream-companion-source-action-preview';
+const SOURCE_ACTION_RESULT_FORMAT = 'extstream-companion-source-action-result';
+const SOURCE_ACTION_PREVIEW_FIELDS = ['format', 'version', 'uuid', 'action', 'repository_url', 'repository_id', 'owner_id', 'release_tag', 'release_id', 'asset_id', 'digest', 'current_mode', 'verified_baseline', 'pending', 'has_previous', 'restrictions', 'warning', 'state_binding'];
+const SOURCE_ACTIONS = ['notify', 'auto', 'remove'];
+const reviewedSourceActions = new WeakSet();
 let deadlineMs = DEADLINE_MS;
 
 function validUuid(value) {
@@ -250,6 +255,59 @@ export async function applyInstall(executablePath, preview, requestedMode, exter
     } catch (error) {
         if (error.definitiveCliDiagnosis) throw error;
         throw new Error(`${cleanError(error.message ?? error)} Installation outcome may be uncertain; do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.`);
+    }
+}
+
+function sha256Digest(value) { return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value); }
+
+export function validateSourceActionPreview(raw, expectedUuid, expectedAction) {
+    const data = parseJson(raw);
+    if (!data || Array.isArray(data) || Object.keys(data).length !== SOURCE_ACTION_PREVIEW_FIELDS.length || SOURCE_ACTION_PREVIEW_FIELDS.some(key => !Object.hasOwn(data, key)))
+        reject('Extstream returned an invalid source action preview schema.');
+    if (data.format !== SOURCE_ACTION_PREVIEW_FORMAT || data.version !== 1 || !validUuid(expectedUuid) || data.uuid !== expectedUuid ||
+        !SOURCE_ACTIONS.includes(expectedAction) || data.action !== expectedAction || !validUrl(data.repository_url) ||
+        !validId(data.repository_id) || !validId(data.owner_id) || typeof data.release_tag !== 'string' || data.release_tag.length === 0 ||
+        !validId(data.release_id) || !validId(data.asset_id) || !sha256Digest(data.digest) || !mode(data.current_mode) ||
+        typeof data.verified_baseline !== 'boolean' || typeof data.pending !== 'boolean' || typeof data.has_previous !== 'boolean' ||
+        !Array.isArray(data.restrictions) || data.restrictions.some(item => typeof item !== 'string') ||
+        typeof data.warning !== 'string' || !sha256Digest(data.state_binding))
+        reject('Extstream returned an invalid source action preview.');
+    const reviewed = freezeDeep(data);
+    reviewedSourceActions.add(reviewed);
+    return reviewed;
+}
+
+function validateSourceActionResult(raw, preview) {
+    const data = parseJson(raw);
+    const fields = ['format', 'version', 'uuid', 'action'];
+    if (!data || Array.isArray(data) || Object.keys(data).length !== fields.length || fields.some(key => !Object.hasOwn(data, key)) ||
+        data.format !== SOURCE_ACTION_RESULT_FORMAT || data.version !== 1 || data.uuid !== preview.uuid || data.action !== preview.action)
+        reject('Extstream returned an invalid or mismatched source action result. Source state may be uncertain; inspect with extstream list and extstream doctor.');
+    return data;
+}
+
+export async function previewSourceAction(executablePath, uuid, action, externalCancellable = null) {
+    if (!validUuid(uuid) || !SOURCE_ACTIONS.includes(action)) reject('Source action requires a valid UUID and notify, auto, or remove.');
+    if (externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
+    return validateSourceActionPreview(await run(executablePath, ['source-action', uuid, action, '--preview-json'], externalCancellable), uuid, action);
+}
+
+export async function applySourceAction(executablePath, preview, externalCancellable = null) {
+    if (!preview || !reviewedSourceActions.has(preview) || !Object.isFrozen(preview) || !Object.isFrozen(preview.restrictions) ||
+        !SOURCE_ACTION_PREVIEW_FIELDS.every(key => Object.hasOwn(preview, key)))
+        reject('Source action preview must be the immutable validated preview returned by previewSourceAction.');
+    if (externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
+    const validated = validateSourceActionPreview(JSON.stringify(preview), preview.uuid, preview.action);
+    if (validated.restrictions.length > 0)
+        reject(`Extstream restricts this source action: ${validated.restrictions.map(cleanError).join('; ')}. Review the source again after resolving the restriction.`);
+    const input = new TextEncoder().encode(`${JSON.stringify(validated)}\n`);
+    if (input.length > MAX_BYTES) reject('Source action preview exceeds the 256 KiB limit.');
+    try {
+        const stdout = await run(executablePath, ['source-action', validated.uuid, validated.action, '--apply-json'], externalCancellable, input, true);
+        return validateSourceActionResult(stdout, validated);
+    } catch (error) {
+        if (error.definitiveCliDiagnosis) throw error;
+        throw new Error(`${cleanError(error.message ?? error)} Source action outcome may be uncertain; do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.`);
     }
 }
 
