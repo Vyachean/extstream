@@ -292,6 +292,49 @@ class RegistryExceptTargetTests(unittest.TestCase):
                 self.check(case)
 
 
+def without_automatic(value):
+    return {key: item for key, item in value.items() if key != "automatic"}
+
+
+class RegistryExceptTargetDefaultTests(unittest.TestCase):
+    """Absent `automatic` and explicit [] are one default; nonempty permission consent is never normalized."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = self.temp.name
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def check(self, baseline_value, post_value):
+        baseline = write_json(self.dir, "baseline.json", baseline_value)
+        post = write_json(self.dir, "post.json", post_value)
+        return run_quietly(verify.registry_except_target, baseline, post, UUID)
+
+    def test_accepts_absent_versus_explicit_empty_automatic_in_either_direction(self):
+        present_empty = registry([OTHER, SOURCE])
+        absent = without_automatic(registry([OTHER, SOURCE]))
+        self.assertIn("unchanged outside", self.check(absent, registry([OTHER, APPLIED])))
+        self.assertIn("unchanged outside", self.check(present_empty, without_automatic(registry([OTHER, APPLIED]))))
+        self.assertIn("unchanged outside", self.check(absent, without_automatic(registry([OTHER, APPLIED]))))
+        self.assertIn("unchanged outside", self.check(present_empty, registry([OTHER, APPLIED])))
+
+    def test_rejects_lost_or_granted_unrelated_permission(self):
+        kept = registry([OTHER, SOURCE], automatic=["kept@x"])
+        cases = [
+            (kept, without_automatic(registry([OTHER, APPLIED]))),                  # lost: key absent
+            (kept, registry([OTHER, APPLIED], automatic=[])),                       # lost: explicit empty
+            (without_automatic(registry([OTHER, SOURCE])), registry([OTHER, APPLIED], automatic=["kept@x"])),
+            (registry([OTHER, SOURCE]), registry([OTHER, APPLIED], automatic=["kept@x"])),  # granted
+            (kept, registry([OTHER, APPLIED], automatic=["kept@x", "new@x"])),      # granted in addition
+            (registry([OTHER, SOURCE], automatic=["a@x", "b@x"]),
+             registry([OTHER, APPLIED], automatic=["a@x"])),                        # partial loss
+        ]
+        for baseline_value, post_value in cases:
+            with self.assertRaises(AssertionError):
+                self.check(baseline_value, post_value)
+
+
 @unittest.skipUnless(platform.system() == "Linux", "inotify is Linux-only")
 class WatchOpensTests(unittest.TestCase):
     def test_counts_direct_child_opens_and_ignores_none(self):

@@ -133,10 +133,22 @@ def without_target(registry_value, uuid):
     return value
 
 
+def without_empty_automatic(registry_value):
+    """Drop an explicitly empty `automatic` list: the canonical registry omits it (serde skip when empty).
+
+    Absent and [] are the same known default. A nonempty list is kept, so any grant or loss of permission
+    still differs in the key set or in the list comparison.
+    """
+    value = dict(registry_value)
+    if value.get("automatic", None) == []:
+        del value["automatic"]
+    return value
+
+
 def registry_except_target(baseline_path, post_path, target_uuid):
     """The raw registry after the applied phase equals the pre-publish registry except the target row and record."""
-    before = without_target(load_json(baseline_path), target_uuid)
-    after = without_target(load_json(post_path), target_uuid)
+    before = without_empty_automatic(without_target(load_json(baseline_path), target_uuid))
+    after = without_empty_automatic(without_target(load_json(post_path), target_uuid))
     assert set(before) == set(after), f"registry keys differ: {sorted(set(before) ^ set(after))}"
     for key in sorted(before):
         assert before[key] == after[key], f"registry key {key} changed outside the target"
