@@ -105,6 +105,37 @@ pub fn verify(bytes: &[u8]) -> Result<VerifiedBundle, CompanionError> {
     verify_as(bytes, env!("CARGO_PKG_VERSION"))
 }
 
+/// Verify the accepted 1.3.1 package fixture. Test builds only; production
+/// reaches packages solely through [`verify`].
+#[cfg(test)]
+pub(crate) fn verify_fixture_for_tests() -> Result<VerifiedBundle, CompanionError> {
+    verify_as(
+        include_bytes!("../tests/fixtures/companion-1.3.1.zip"),
+        "1.3.1",
+    )
+}
+
+/// A predecessor-version bundle built from the compiled sources, for tests
+/// that need a real earlier installation. Test builds only; it is never used
+/// to validate a package.
+#[cfg(test)]
+pub(crate) fn synthetic_for_tests(version: &str) -> Result<VerifiedBundle, CompanionError> {
+    let metadata = render_metadata(&expected_metadata(version)?)?;
+    let mut files = Vec::with_capacity(FILES.len());
+    for name in FILES {
+        let data = if name == METADATA {
+            Cow::Owned(metadata.clone())
+        } else {
+            Cow::Borrowed(compiled(name).ok_or_else(|| CompanionError::new("Unknown member"))?)
+        };
+        files.push((name, data));
+    }
+    Ok(VerifiedBundle {
+        version: version.to_owned(),
+        files,
+    })
+}
+
 fn verify_as(bytes: &[u8], version: &str) -> Result<VerifiedBundle, CompanionError> {
     if bytes.len() > MAX_BUNDLE_BYTES {
         return Err(CompanionError::new(

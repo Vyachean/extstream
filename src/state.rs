@@ -995,52 +995,59 @@ impl Registry {
     // The appropriate state or background lock serializes each file. Only known private temporary
     // files can be removed; the intent target must be absent before creation.
     fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), StateError> {
-        if bytes.len() as u64 >= MAX_BYTES {
-            return Err(StateError::Invalid("Registry record exceeds size limit"));
-        }
-        let target = self.directory.join(name);
-        let temp = self.directory.join(format!("{name}.tmp"));
-        if check_file(&temp)? {
-            fs::remove_file(&temp)?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        #[cfg(test)]
-        crate::faults::hit(if name == "intent.json" {
-            "intent-write"
-        } else {
-            "state-write"
-        })?;
-        file.write_all(bytes)?;
-        file.write_all(b"\n")?;
-        #[cfg(test)]
-        crate::faults::hit(if name == "intent.json" {
-            "intent-file-sync"
-        } else {
-            "state-file-sync"
-        })?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(test)]
-        crate::faults::hit(if name == "intent.json" {
-            "intent-rename"
-        } else {
-            "state-rename"
-        })?;
-        fs::rename(&temp, &target)?;
-        #[cfg(test)]
-        crate::faults::hit(if name == "intent.json" {
-            "intent-dir-sync"
-        } else {
-            "state-dir-sync"
-        })?;
-        File::open(&self.directory)
-            .and_then(|directory| directory.sync_all())
-            .map_err(StateError::Durability)?;
-        Ok(())
+        write_private_file(&self.directory, name, bytes)
+    }
+}
+
+/// Atomically replace one private record in a directory whose caller already
+/// serializes writers. Only the fixed `<name>.tmp` file is removed before
+/// creation; the target changes by rename after a file sync, and the directory
+/// is synced last. A crash before rename leaves the previous record intact.
+pub(crate) fn write_private_file(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), StateError> {
+    if bytes.len() as u64 >= MAX_BYTES {
+        return Err(StateError::Invalid("Registry record exceeds size limit"));
+    }
+    let target = directory.join(name);
+    let temp = directory.join(format!("{name}.tmp"));
+    if check_file(&temp)? {
+        fs::remove_file(&temp)?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    #[cfg(test)]
+    crate::faults::hit(&format!("{}-write", record_fault_prefix(name)))?;
+    file.write_all(bytes)?;
+    file.write_all(b"\n")?;
+    #[cfg(test)]
+    crate::faults::hit(&format!("{}-file-sync", record_fault_prefix(name)))?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(test)]
+    crate::faults::hit(&format!("{}-rename", record_fault_prefix(name)))?;
+    fs::rename(&temp, &target)?;
+    #[cfg(test)]
+    crate::faults::hit(&format!("{}-dir-sync", record_fault_prefix(name)))?;
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(StateError::Durability)?;
+    Ok(())
+}
+
+// Fault-injection names for the records written by `write_private_file`.
+#[cfg(test)]
+fn record_fault_prefix(name: &str) -> &'static str {
+    match name {
+        "intent.json" => "intent",
+        "receipt.json" => "receipt",
+        "stage.json" => "stage",
+        _ => "state",
     }
 }
 
@@ -1360,7 +1367,7 @@ impl RegistryTransaction<'_> {
     }
 }
 
-fn read_private(path: &Path) -> Result<Option<Vec<u8>>, StateError> {
+pub(crate) fn read_private(path: &Path) -> Result<Option<Vec<u8>>, StateError> {
     if !check_file(path)? {
         return Ok(None);
     }
