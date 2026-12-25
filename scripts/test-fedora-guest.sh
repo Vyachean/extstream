@@ -62,4 +62,7 @@ install -m 0644 "$seed/companion/render-dev-fixture.sh" \
 install -m 0644 "$seed/Cargo.toml" "$RUNNER_TEMP/Cargo.toml"
 gjs -m "$RUNNER_TEMP/companion/test-client.js"
 test -s "$seed/github-token"
-bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token"
+install -m 0644 "$seed/companion.zip" "$seed/companion.zip.sha256" "$RUNNER_TEMP/"
+(cd "$RUNNER_TEMP" && sha256sum -c companion.zip.sha256)
+bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token" \
+    "$RUNNER_TEMP/companion.zip" "$RUNNER_TEMP/companion.zip.sha256"

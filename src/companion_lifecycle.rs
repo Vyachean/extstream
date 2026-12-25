@@ -45,6 +45,9 @@ fn install_then_schedule() -> Result<(), Failure> {
 
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
+    // Scheduling files may change between the first check and the lock. Repeat
+    // the read-only check before any companion recovery or installation.
+    setup::scheduling_preflight()?;
     refuse_registry_conflicts(&registry, &uuid)?;
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &destination)?;
@@ -76,9 +79,9 @@ fn install_then_schedule() -> Result<(), Failure> {
 /// Remove scheduling, then the recognized companion. Extension data, settings
 /// and the registry stay. The package is not needed for removal.
 pub(super) fn explicit_unsetup() -> Result<(), Failure> {
-    if gnome::graphical_major()? != 51 {
-        return Err("Integration management requires GNOME 51 Wayland".into());
-    }
+    // Read-only scheduling check first: a competing or customized integration
+    // refuses before any companion recovery can mutate anything.
+    setup::removal_check()?;
     let uuid = companion_uuid()?;
     let paths = ExtensionPaths::resolve(&uuid)?;
     let destination = paths.installation_layout(&uuid)?.destination;
@@ -88,6 +91,7 @@ pub(super) fn explicit_unsetup() -> Result<(), Failure> {
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &destination)?;
     let ctx = Context::from_environment()?;
+    refuse_unknown_companion_before_recovery(&ctx)?;
     recover_companion(&ctx)?;
     // Refuse an unknown or tampered companion before pausing any schedule.
     companion_install::preflight_remove(&ctx)?;
@@ -122,6 +126,15 @@ fn recover_companion(ctx: &Context) -> Result<(), Failure> {
     Ok(())
 }
 
+/// With no recorded work, an unknown or tampered companion is refused before
+/// recovery runs. Recorded work is left to recovery, which checks each step.
+fn refuse_unknown_companion_before_recovery(ctx: &Context) -> Result<(), Failure> {
+    if companion_install::pending(ctx)? == Pending::Clear {
+        companion_install::preflight_remove(ctx)?;
+    }
+    Ok(())
+}
+
 /// The fixed companion UUID must not be a tracked source or have recorded work.
 fn refuse_registry_conflicts(registry: &Registry, uuid: &ExtensionUuid) -> Result<(), Failure> {
     if registry.list()?.iter().any(|source| source.uuid == *uuid) {
@@ -136,11 +149,13 @@ fn refuse_registry_conflicts(registry: &Registry, uuid: &ExtensionUuid) -> Resul
     Ok(())
 }
 
-/// A source workspace or staging slot for the companion UUID is recovery ownership.
+/// A source workspace, staging slot or previous tree for the companion UUID is
+/// recovery ownership of a tracked source, not companion state.
 fn refuse_workspace_conflicts(paths: &ExtensionPaths, uuid: &ExtensionUuid) -> Result<(), Failure> {
     let layout = paths.installation_layout(uuid)?;
     layout.check_workspace(uuid)?;
     mutation::require_empty_staging(&layout.staging(uuid))?;
+    companion_install::check_previous_absent(paths, uuid)?;
     Ok(())
 }
 
@@ -149,7 +164,8 @@ fn refuse_shell_conflicts(uuid: &ExtensionUuid, destination: &Path) -> Result<()
 }
 
 /// An absent report is clean. A report on any other path, a system copy, or a
-/// pending update is refused: the change could not be verified by a restart.
+/// pending or unknown update state is refused: the change could not be verified
+/// by a restart.
 fn check_shell_report(
     running: Option<&RunningExtension>,
     destination: &Path,
@@ -157,7 +173,8 @@ fn check_shell_report(
     let Some(info) = running else {
         return Ok(());
     };
-    if info.system || info.path.as_path() != destination || info.pending_update == Some(true) {
+    // Only a known "no pending update" is accepted; unknown state is refused.
+    if info.system || info.path.as_path() != destination || info.pending_update != Some(false) {
         return Err("GNOME Shell reports the companion UUID on an unexpected path or with a pending update; resolve it at the next Shell restart, then retry".into());
     }
     Ok(())
@@ -218,6 +235,8 @@ mod tests {
                 Some(true),
             ),
             report("/home/u/other/x", false, None),
+            // Unknown pending state at the recognized destination is not clean.
+            report("/home/u/.local/share/gnome-shell/extensions/x", false, None),
         ] {
             assert!(
                 check_shell_report(Some(&info), destination).is_err(),

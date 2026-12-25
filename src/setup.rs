@@ -701,6 +701,16 @@ pub(super) fn scheduling_preflight() -> Result<(), Box<dyn std::error::Error>> {
     scheduling().map(|_| ())
 }
 
+/// Read-only scheduling-removal check for explicit unsetup. It refuses a
+/// competing or customized integration before any companion recovery can run.
+pub(super) fn removal_check() -> Result<(), Box<dyn std::error::Error>> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Integration management requires GNOME 51 Wayland".into());
+    }
+    let integration = integration_paths()?;
+    removal_preflight(&integration).map(|_| ())
+}
+
 fn configure_approved(mode: SetupMode, details: bool) -> Result<(), Box<dyn std::error::Error>> {
     if gnome::graphical_major()? != 51 {
         return Err("Update scheduling currently requires GNOME 51 Wayland".into());
