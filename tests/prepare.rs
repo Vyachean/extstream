@@ -1014,6 +1014,309 @@ fn host_packaged_restriction_seed() {
     println!("Packaged restriction fixture seeded without enabling synthetic extensions");
 }
 
+// Packaged 5c notification target: a harmless, never-enabled synthetic extension. The version 1 tree is
+// installed through the production prepare path while GNOME Shell is stopped; the v2 candidate is
+// published later, while a Shell session is live, through the same publish helper the CLI uses.
+const NOTIFICATION_UUID: &str = "extstream-notification-5c@example.org";
+
+fn notification_package(uuid: &ExtensionUuid, version: u32) -> Vec<u8> {
+    let metadata = format!(
+        r#"{{"uuid":"{uuid}","name":"CI notification fixture","description":"Local fixture, never enabled","shell-version":["51"],"version":{version}}}"#
+    );
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        ("metadata.json", metadata.into_bytes()),
+        (
+            "extension.js",
+            b"export default class NotificationFixture {}\n".to_vec(),
+        ),
+        (
+            "assets/data",
+            format!("notification fixture {version}\n").into_bytes(),
+        ),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn read_notification_json(home: &std::path::Path, name: &str) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(home.join(name)).unwrap()).unwrap()
+}
+
+// Seed the installed v1 target while Shell is stopped. Only one synthetic row is merged under the held
+// registry lock; nothing is enabled and no delivery is recorded.
+#[test]
+#[ignore = "disposable packaged GNOME notification fixture only"]
+fn host_packaged_notification_seed() {
+    use extstream::gnome;
+    use extstream::source::AssetIdentity;
+    use extstream::state::{InstalledIdentity, Registry};
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let state_file =
+        PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap()).join("extstream/state.json");
+    let uuid: ExtensionUuid = NOTIFICATION_UUID.parse().unwrap();
+    let registry = Registry::open_default_write().unwrap();
+    let guard = registry.transaction().unwrap();
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert!(
+        registry
+            .list()
+            .unwrap()
+            .iter()
+            .all(|source| source.uuid != uuid),
+        "notification fixture UUID already exists"
+    );
+    assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+
+    let paths = gnome::ExtensionPaths::resolve(&uuid).unwrap();
+    let layout = paths.installation_layout(&uuid).unwrap();
+    layout.allocate(&uuid).unwrap();
+    let v1 = notification_package(&uuid, 1);
+    let accepted_v1 = AssetIdentity {
+        release_id: 301.try_into().unwrap(),
+        asset_id: 401.try_into().unwrap(),
+        digest: digest(&v1),
+    };
+    let installed = restriction_place(
+        &uuid,
+        &v1,
+        home.join("packaged-notification-v1"),
+        &layout.destination,
+    );
+    let source = restriction_source(
+        &uuid,
+        31,
+        "v1",
+        accepted_v1,
+        Some(InstalledIdentity {
+            path: layout.destination.clone(),
+            fingerprint: installed,
+            asset: Some(accepted_v1),
+        }),
+        None,
+    );
+
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    let object = state.as_object_mut().unwrap();
+    for key in ["sources", "automatic", "deliveries"] {
+        object.entry(key).or_insert_with(|| serde_json::json!([]));
+    }
+    object
+        .get_mut("sources")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::to_value(&source).unwrap());
+    replace_registry_record(&state_file, &serde_json::to_vec_pretty(&state).unwrap());
+    drop(guard);
+    assert!(registry.list().unwrap().contains(&source));
+    assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+
+    let manifest = serde_json::json!({
+        "format": "extstream-packaged-notification-seed",
+        "version": 1,
+        "uuid": NOTIFICATION_UUID,
+        "source": source,
+    });
+    fs::write(
+        home.join("packaged-notification-manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    println!("Packaged notification target seeded without enabling it");
+}
+
+// Publish the verified v2 candidate through the production prepare, publish and reconcile helpers under
+// the registry lock. The target must still be the exact seeded v1 row; Shell may be running.
+#[test]
+#[ignore = "disposable packaged GNOME notification fixture only"]
+fn host_packaged_notification_publish() {
+    use extstream::delivery::{self, DeliveryStatus};
+    use extstream::gnome;
+    use extstream::source::AssetIdentity;
+    use extstream::state::{PendingDelivery, Registry, Source};
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let manifest = read_notification_json(&home, "packaged-notification-manifest.json");
+    assert_eq!(manifest["format"], "extstream-packaged-notification-seed");
+    assert_eq!(manifest["version"], 1);
+    let source: Source = serde_json::from_value(manifest["source"].clone()).unwrap();
+    let uuid = source.uuid.clone();
+    assert_eq!(uuid.as_str(), NOTIFICATION_UUID);
+
+    let registry = Registry::open_default_write().unwrap();
+    let guard = registry.transaction().unwrap();
+    assert!(registry.pending_intent().unwrap().is_none());
+    assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+    assert!(
+        registry.list().unwrap().contains(&source),
+        "seeded notification row differs"
+    );
+
+    let layout = gnome::ExtensionPaths::resolve(&uuid)
+        .unwrap()
+        .bookkeeping_layout(&uuid)
+        .unwrap();
+    let pending_dir = layout.allocate_pending(&uuid).unwrap();
+    let v2 = notification_package(&uuid, 2);
+    let accepted_v2 = AssetIdentity {
+        release_id: 302.try_into().unwrap(),
+        asset_id: 402.try_into().unwrap(),
+        digest: digest(&v2),
+    };
+    let staged = prepare(
+        &v2,
+        digest(&v2),
+        &uuid,
+        51,
+        &layout.staging(&uuid),
+        pending_dir.parent().unwrap(),
+    )
+    .unwrap();
+    let mut target = source.clone();
+    target.release_tag = "v2".into();
+    target.accepted_asset = accepted_v2;
+    let record = PendingDelivery {
+        before: source.clone(),
+        target,
+        candidate: Sha256Digest::from_bytes(staged.fingerprint),
+        delivered: Sha256Digest::from_bytes(fingerprint_delivery(&staged.candidate).unwrap()),
+    };
+    assert_eq!(
+        delivery::status(&layout, &record).unwrap(),
+        DeliveryStatus::Prepared
+    );
+    delivery::publish(&guard, &layout, &record).unwrap();
+    assert_eq!(
+        delivery::reconcile(&guard, &layout, &record).unwrap(),
+        DeliveryStatus::Pending
+    );
+    assert_eq!(
+        registry.pending_delivery(&uuid).unwrap(),
+        Some(record.clone())
+    );
+    drop(guard);
+
+    let publication = serde_json::json!({
+        "format": "extstream-packaged-notification-publish",
+        "version": 1,
+        "uuid": NOTIFICATION_UUID,
+        "pending_delivery": record,
+    });
+    fs::write(
+        home.join("packaged-notification-publish.json"),
+        serde_json::to_vec_pretty(&publication).unwrap(),
+    )
+    .unwrap();
+    println!("Packaged notification candidate published to the native queue");
+}
+
+// Read-only observation of the installed tree and the native queue at each phase. The phase is taken from
+// EXTSTREAM_NOTIFICATION_PHASE: `published` (v1 installed, v2 pending) or `applied` (GNOME applied v2).
+#[test]
+#[ignore = "disposable packaged GNOME notification fixture only"]
+fn host_packaged_notification_check() {
+    use extstream::delivery::{self, DeliveryStatus};
+    use extstream::gnome;
+    use extstream::state::{PendingDelivery, Source};
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let phase = std::env::var("EXTSTREAM_NOTIFICATION_PHASE").unwrap();
+    let manifest = read_notification_json(&home, "packaged-notification-manifest.json");
+    let publication = read_notification_json(&home, "packaged-notification-publish.json");
+    assert_eq!(
+        publication["format"],
+        "extstream-packaged-notification-publish"
+    );
+    let source: Source = serde_json::from_value(manifest["source"].clone()).unwrap();
+    let record: PendingDelivery =
+        serde_json::from_value(publication["pending_delivery"].clone()).unwrap();
+    let uuid = source.uuid.clone();
+    let layout = gnome::ExtensionPaths::resolve(&uuid)
+        .unwrap()
+        .bookkeeping_layout(&uuid)
+        .unwrap();
+    let installed = source.installed.as_ref().unwrap();
+    assert_eq!(installed.path, layout.destination);
+    match phase.as_str() {
+        "published" => {
+            assert_eq!(
+                delivery::status(&layout, &record).unwrap(),
+                DeliveryStatus::Pending
+            );
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                installed.fingerprint
+            );
+            println!("Packaged notification trees match the published phase");
+        }
+        "applied" => {
+            assert_eq!(
+                delivery::status(&layout, &record).unwrap(),
+                DeliveryStatus::Applied
+            );
+            assert_eq!(
+                Sha256Digest::from_bytes(fingerprint_delivery(&layout.destination).unwrap()),
+                record.delivered
+            );
+            assert_ne!(
+                Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap()),
+                installed.fingerprint
+            );
+            println!("Packaged notification trees match the applied phase");
+        }
+        other => panic!("unknown notification phase: {other}"),
+    }
+}
+
+// Lock-held production reconciliation after the ordinary Shell restart. Records the exact applied
+// installed identity and clears the durable pending record; it never mutates extension files.
+#[test]
+#[ignore = "disposable packaged GNOME notification fixture only"]
+fn host_packaged_notification_reconcile() {
+    use extstream::delivery::{self, DeliveryStatus};
+    use extstream::gnome;
+    use extstream::state::{PendingDelivery, Registry};
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(home, PathBuf::from("/home/extstream-ci"));
+    let publication = read_notification_json(&home, "packaged-notification-publish.json");
+    let record: PendingDelivery =
+        serde_json::from_value(publication["pending_delivery"].clone()).unwrap();
+    let uuid = record.before.uuid.clone();
+    let layout = gnome::ExtensionPaths::resolve(&uuid)
+        .unwrap()
+        .bookkeeping_layout(&uuid)
+        .unwrap();
+    let registry = Registry::open_default_write().unwrap();
+    let guard = registry.transaction().unwrap();
+    assert_eq!(
+        delivery::reconcile(&guard, &layout, &record).unwrap(),
+        DeliveryStatus::Applied
+    );
+    assert!(registry.pending_delivery(&uuid).unwrap().is_none());
+    let row = registry
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.uuid == uuid)
+        .unwrap();
+    assert_eq!(row.release_tag, "v2");
+    assert_eq!(
+        row.installed.as_ref().unwrap().fingerprint,
+        Sha256Digest::from_bytes(fingerprint_installed(&layout.destination).unwrap())
+    );
+    drop(guard);
+    println!("Packaged notification delivery reconciled to installed v2");
+}
+
 #[test]
 #[ignore = "disposable registered GNOME mover failure fixture only"]
 fn host_native_mover_failure() {

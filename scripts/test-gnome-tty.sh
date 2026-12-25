@@ -47,6 +47,9 @@ install -m 0755 "$(dirname "$0")/test-background-host.sh" /home/extstream-ci/bac
 # Packaged companion UI phase: a separate PAM session with its own driver and verifier.
 install -m 0755 "$(dirname "$0")/test-gnome-packaged.sh" /home/extstream-ci/packaged-test
 install -m 0644 "$(dirname "$0")/gnome-packaged-driver.js" "$(dirname "$0")/gnome-packaged-verify.py" /home/extstream-ci/
+# Companion notification phase: real packaged companion, observer and compiled host helpers; runs after packaged.
+install -m 0755 "$(dirname "$0")/test-gnome-companion-notify.sh" /home/extstream-ci/notification-test
+install -m 0644 "$(dirname "$0")/gnome-notification-verify.py" /home/extstream-ci/
 install -m 0644 "$(dirname "$0")/extstream-check.service" "$(dirname "$0")/extstream-check.timer" /home/extstream-ci/
 stop_user() {
     loginctl terminate-user extstream-ci || true
@@ -74,9 +77,9 @@ run_logged_unit() {
     return "$status"
 }
 graphical() {
-    local phase="$1" script="${2:-graphical-test}" status=0
+    local phase="$1" script="${2:-graphical-test}" runtime="${3:-600}" status=0
     run_logged_unit "extstream-graphical-$1" "$logs/registered-$1.txt" \
-        --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec=600 \
+        --uid=extstream-ci --property=PAMName=login --property=RuntimeMaxSec="$runtime" \
         --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SESSION_CLASS=user \
         /bin/bash "/home/extstream-ci/$script" "$phase" || status=$?
     local transcript="/home/extstream-ci/registered-$phase-test.log"
@@ -191,4 +194,8 @@ graphical again
 stop_user
 # After the registered phases: explicit packaged setup, one ordinary Shell restart and the real GTK-to-CLI UI.
 graphical packaged packaged-test
+stop_user
+# After the packaged UI phase: the packaged companion is explicitly enabled and notifies once for a verified
+# synthetic v2 candidate, then applies it at the next ordinary Shell startup. Runtime covers ~8 bounded minutes.
+graphical notification notification-test 1200
 stop_user
