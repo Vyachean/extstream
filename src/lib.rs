@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod background;
+pub mod companion_bundle;
+pub mod companion_location;
 pub mod delivery;
 pub mod github;
 pub mod gnome;

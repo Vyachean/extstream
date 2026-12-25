@@ -328,6 +328,12 @@ class CompanionBundleTest(unittest.TestCase):
         self.assertEqual(render_bundle(self.root), self.bundle)
         self.assertRejected(with_metadata(self.bundle, lambda m: m.update({"shell-version": ["51", "51"]})))
 
+    def test_rust_verifier_fixture_is_the_current_canonical_render(self):
+        # The Rust verifier tests load this committed 1.3.1 package. Pin the version so a
+        # routine release bump does not fail here; source drift still must regenerate it.
+        fixture = REPO / "tests" / "fixtures" / "companion-1.3.1.zip"
+        self.assertEqual(fixture.read_bytes(), render_bundle(make_root(self.tmp / "pinned", "1.3.1")))
+
     def test_cli_validate_reports_failure_without_success(self):
         output = self.tmp / "candidate.zip"
         self.assertEqual(main(["--root", str(self.root), "render", str(output)]), 0)
