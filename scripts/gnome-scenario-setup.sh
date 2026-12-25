@@ -470,6 +470,48 @@ PY
     companion_client_read() {
         /usr/bin/timeout --kill-after=2s 60s /usr/bin/gjs -m "$HOME/companion-client-driver.js" "$1" "$2"
     }
+    # Stage diagnostics: name each D2 step before it runs, and on failure print a
+    # bounded tail of the captured output (no xtrace, no secrets in these logs).
+    d2_stage() { echo "D2 stage: $*"; }
+    d2_dump() {
+        local file
+        for file in "$@"; do
+            echo "--- $(basename "$file") (last 4000 bytes) ---"
+            if test -f "$file"; then tail -c 4000 "$file"; echo; else echo "(missing)"; fi
+            echo "--- end $(basename "$file") ---"
+        done
+    }
+    # d2_run LABEL LOG COMMAND...: capture stdout and stderr, dump them on failure.
+    d2_run() {
+        local label="$1" log="$2"
+        shift 2
+        d2_stage "$label"
+        if ! "$@" > "$log" 2>&1; then
+            d2_dump "$log"
+            echo "D2 stage failed: $label"
+            return 1
+        fi
+    }
+    # d2_grep LOG GREP_ARGS...: a failing expectation prints the log it checked.
+    d2_grep() {
+        local log="$1"
+        shift
+        if ! grep "$@" "$log"; then
+            d2_dump "$log"
+            echo "D2 expectation failed: grep $* in $(basename "$log")"
+            return 1
+        fi
+    }
+    # d2_client LABEL OUT ERR PHASE EXE: a successful installed-client read.
+    d2_client() {
+        local label="$1" out="$2" err="$3" phase="$4" exe="$5"
+        d2_stage "$label"
+        if ! companion_client_read "$phase" "$exe" > "$out" 2> "$err"; then
+            d2_dump "$err" "$out"
+            echo "D2 stage failed: $label"
+            return 1
+        fi
+    }
     # The installed client's sources and pending views must equal the real CLI's rows.
     client_view_matches_cli() {
         python3 -I - "$1" "$2" "$3" <<'PY'
@@ -482,20 +524,37 @@ PY
     }
     systemctl --user disable --now extstream-check.timer || true
     systemctl --user stop extstream-check.service || true
-    # 1. Predecessor: the candidate CLI at its canonical keg path takes over the tree.
-    unrelated_before=$(unrelated_observe)
-    scenario_cli "$launcher" setup > "$HOME/native-distinct-predecessor.log" 2>&1
-    grep -F 'Companion refreshed at' "$HOME/native-distinct-predecessor.log"
+    # Clean integration. Setup refuses a different launcher's recognized scheduling, and
+    # the packaged phase above bound it to the ordinary $HOME/extstream. Remove exactly
+    # the recognized companion and scheduling through that ordinary CLI while its
+    # executable still exists. Unrelated state must stay unchanged.
+    d2_stage clean-integration-unsetup
+    unrelated_clean=$(unrelated_observe)
+    d2_run clean-unsetup "$HOME/native-distinct-clean-unsetup.log" "$HOME/extstream" unsetup
+    d2_grep "$HOME/native-distinct-clean-unsetup.log" -F 'Companion removed from'
+    d2_grep "$HOME/native-distinct-clean-unsetup.log" -F 'Scheduling integration removed'
+    test ! -e "$companion_dir"
+    test ! -e "$companion_state/receipt.json"
+    test ! -e "$migration_units/extstream-check.service"
+    test ! -e "$migration_units/extstream-check.timer"
+    test "$(unrelated_observe)" = "$unrelated_clean"
+    sha256sum -c "$HOME/native-migration-dropin.sha256"
+    # 1. Predecessor: the candidate CLI at its canonical keg path installs the recognized
+    # companion and scheduling under the stable launcher from the clean integration.
+    d2_run predecessor-install "$HOME/native-distinct-predecessor.log" scenario_cli "$launcher" setup
+    d2_grep "$HOME/native-distinct-predecessor.log" -F 'Companion installed at'
     companion_expect_exact "$cellar/$predecessor_version/bin/extstream" "$cellar/$predecessor_version/share/extstream/companion.zip" "$predecessor_version"
-    test "$(unrelated_observe)" = "$unrelated_before"
+    test "$(unrelated_observe)" = "$unrelated_clean"
     systemctl --user cat extstream-check.service > "$HOME/native-distinct-unit.txt"
     grep -F "$launcher" "$HOME/native-distinct-unit.txt"
     # Installed client before cleanup: the predecessor config names the keg about to be removed.
     companion_client_driver
     predecessor_exe=$(canonical_path "$cellar/$predecessor_version/bin/extstream")
-    companion_client_read before "$predecessor_exe" > "$HOME/native-distinct-client-before.json" 2> "$HOME/native-distinct-client-before.err"
+    d2_client client-before-read "$HOME/native-distinct-client-before.json" "$HOME/native-distinct-client-before.err" before "$predecessor_exe"
+    d2_stage cli-views-before
     scenario_cli "$launcher" sources --json > "$HOME/native-distinct-cli-sources-before.json"
     scenario_cli "$launcher" pending --json > "$HOME/native-distinct-cli-pending-before.json"
+    d2_stage client-view-before
     client_view_matches_cli "$HOME/native-distinct-client-before.json" "$HOME/native-distinct-cli-sources-before.json" "$HOME/native-distinct-cli-pending-before.json"
     systemctl --user disable --now extstream-check.timer
     systemctl --user stop extstream-check.service
@@ -505,19 +564,26 @@ PY
     test ! -e "$cellar/$predecessor_version/bin/extstream"
     # Installed client after removal: the stale config must refuse by itself, with no
     # fallback to the launcher or PATH. Setup is run again below; nothing else changes.
+    d2_stage client-stale-read
     companion_client_read stale "$predecessor_exe" > "$HOME/native-distinct-client-stale.log" 2> "$HOME/native-distinct-client-stale.err"
     cat "$HOME/native-distinct-client-stale.log"
-    grep -F 'missing or inaccessible' "$HOME/native-distinct-client-stale.log"
+    d2_grep "$HOME/native-distinct-client-stale.log" -F 'missing or inaccessible'
+    d2_grep "$HOME/native-distinct-client-stale.log" -F 'Run extstream setup again'
     # The installed companion still names the removed keg: its client refuses that path.
     grep -F "$cellar/$predecessor_version/bin/extstream" "$companion_dir/config.js"
     # 3. Refusals with the new executable must change nothing (tree, settings, schedule).
     distinct_refuses() {
         local label="$1" pattern="$2" log="$HOME/native-distinct-$1.log"
+        d2_stage "refusal-$label"
         if scenario_cli "$launcher" setup > "$log" 2>&1; then
             echo "Unexpected distinct-version setup with $label"
             exit 1
         fi
-        grep -E -- "$pattern" "$log"
+        if ! grep -E -- "$pattern" "$log"; then
+            d2_dump "$log"
+            echo "D2 expectation failed: refusal-$label pattern $pattern"
+            return 1
+        fi
     }
     before=$(distinct_observe)
     mv "$cellar/$overlay_version/share/extstream/companion.zip" "$HOME/distinct-companion.aside"
@@ -547,8 +613,8 @@ PY
     test "$(distinct_observe)" = "$pre_receipt"
     # 4. Explicit refresh from the current version: exact tree, receipt and launcher path.
     unrelated_before=$(unrelated_observe)
-    scenario_cli "$launcher" setup > "$HOME/native-distinct-refresh.log" 2>&1
-    grep -F 'Companion refreshed at' "$HOME/native-distinct-refresh.log"
+    d2_run upgrade-refresh "$HOME/native-distinct-refresh.log" scenario_cli "$launcher" setup
+    d2_grep "$HOME/native-distinct-refresh.log" -F 'Companion refreshed at'
     companion_expect_exact "$cellar/$overlay_version/bin/extstream" "$cellar/$overlay_version/share/extstream/companion.zip" "$overlay_version"
     if grep -F "$cellar/$predecessor_version/bin/extstream" "$companion_dir/config.js" > /dev/null; then
         echo "Refreshed companion still names the removed predecessor keg"
@@ -562,9 +628,11 @@ PY
     # same real client reads through it. Its views must equal the real CLI's rows.
     companion_client_driver
     overlay_exe=$(canonical_path "$cellar/$overlay_version/bin/extstream")
-    companion_client_read fresh "$overlay_exe" > "$HOME/native-distinct-client-fresh.json" 2> "$HOME/native-distinct-client-fresh.err"
+    d2_client client-fresh-read "$HOME/native-distinct-client-fresh.json" "$HOME/native-distinct-client-fresh.err" fresh "$overlay_exe"
+    d2_stage cli-views-fresh
     scenario_cli "$launcher" sources --json > "$HOME/native-distinct-cli-sources-fresh.json"
     scenario_cli "$launcher" pending --json > "$HOME/native-distinct-cli-pending-fresh.json"
+    d2_stage client-view-fresh
     client_view_matches_cli "$HOME/native-distinct-client-fresh.json" "$HOME/native-distinct-cli-sources-fresh.json" "$HOME/native-distinct-cli-pending-fresh.json"
     # Repeated setup on the new tree is idempotent.
     before=$(companion_tree_observe)
