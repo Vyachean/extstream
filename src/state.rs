@@ -1046,6 +1046,7 @@ fn record_fault_prefix(name: &str) -> &'static str {
     match name {
         "intent.json" => "intent",
         "receipt.json" => "receipt",
+        "stage.json" => "stage",
         _ => "state",
     }
 }
