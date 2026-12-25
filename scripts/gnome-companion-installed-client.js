@@ -8,8 +8,9 @@
 //   fresh:  the refreshed config after explicit setup; the client reads again
 // Arguments: <phase> <absolute expected executable path>. The driver prints one
 // JSON object (sources and pending, as the client validated them) for before and
-// fresh. It exercises only the installed client, not GTK preferences or Shell
-// notifications, which have their own phases.
+// fresh. Stdout is written only with print (one line per phase, no console prefix);
+// failures go to stderr with printerr. It exercises only the installed client, not
+// GTK preferences or Shell notifications, which have their own phases.
 import System from 'system';
 import {executablePath} from '__CANONICAL_CONFIG_URI__';
 import {readView} from '__CANONICAL_CLIENT_URI__';
@@ -32,18 +33,18 @@ async function main() {
         }
         check(message !== null, 'Stale installed client read unexpectedly succeeded');
         check(message.includes('missing or inaccessible'), `Stale installed client gave an unexpected refusal: ${message}`);
-        console.log(`Stale installed client refused: ${message}`);
+        print(`Stale installed client refused: ${message}`);
         return;
     }
     const sources = await readView(executablePath, 'sources');
     const pending = await readView(executablePath, 'pending');
-    console.log(JSON.stringify({sources, pending}));
+    print(JSON.stringify({sources, pending}));
 }
 
 try {
     await main();
     System.exit(0);
 } catch (error) {
-    console.error(`Installed client driver failed: ${error.message ?? error}`);
+    printerr(`Installed client driver failed: ${error.message ?? error}`);
     System.exit(1);
 }

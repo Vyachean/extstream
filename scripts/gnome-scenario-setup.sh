@@ -513,13 +513,41 @@ PY
         fi
     }
     # The installed client's sources and pending views must equal the real CLI's rows.
+    # Arguments: client-json cli-sources-json cli-pending-json client-stderr. On any
+    # failure (empty, non-JSON, wrong shape or unequal rows) every input is named with
+    # its byte size and a bounded repr of its first bytes, and the client's stderr too.
     client_view_matches_cli() {
-        python3 -I - "$1" "$2" "$3" <<'PY'
+        python3 -I - "$1" "$2" "$3" "$4" <<'PY'
 import json, pathlib, sys
-client, sources, pending = (json.loads(pathlib.Path(path).read_text(encoding='utf-8')) for path in sys.argv[1:4])
-assert client["sources"] == sources["sources"], "installed client sources differ from the CLI"
-assert client["pending"] == pending["pending"], "installed client pending differs from the CLI"
-print("installed client view matches the CLI:", len(client["sources"]), "sources,", len(client["pending"]), "pending")
+LIMIT = 2000
+paths, stderr_path = sys.argv[1:4], sys.argv[4]
+def show(path):
+    data = pathlib.Path(path).read_bytes()
+    print(f"--- {pathlib.Path(path).name}: {len(data)} bytes ---", file=sys.stderr)
+    print(repr(data[:LIMIT]), file=sys.stderr)
+    if len(data) > LIMIT:
+        print(f"... {len(data) - LIMIT} more bytes not shown", file=sys.stderr)
+    print("--- end ---", file=sys.stderr)
+def fail(message):
+    for path in paths:
+        show(path)
+    show(stderr_path)
+    print("installed client view check failed:", message, file=sys.stderr)
+    sys.exit(1)
+try:
+    client, sources, pending = (json.loads(pathlib.Path(path).read_text(encoding='utf-8')) for path in paths)
+except (OSError, ValueError) as error:
+    fail(f"an input is not exactly one JSON document: {error}")
+try:
+    client_sources, client_pending = client["sources"], client["pending"]
+    cli_sources, cli_pending = sources["sources"], pending["pending"]
+except (KeyError, TypeError) as error:
+    fail(f"an input lacks its sources or pending rows: {error!r}")
+if client_sources != cli_sources:
+    fail("installed client sources differ from the CLI")
+if client_pending != cli_pending:
+    fail("installed client pending differs from the CLI")
+print("installed client view matches the CLI:", len(client_sources), "sources,", len(client_pending), "pending")
 PY
     }
     systemctl --user disable --now extstream-check.timer || true
@@ -564,7 +592,7 @@ PY
     scenario_cli "$launcher" sources --json > "$HOME/native-distinct-cli-sources-before.json"
     scenario_cli "$launcher" pending --json > "$HOME/native-distinct-cli-pending-before.json"
     d2_stage client-view-before
-    client_view_matches_cli "$HOME/native-distinct-client-before.json" "$HOME/native-distinct-cli-sources-before.json" "$HOME/native-distinct-cli-pending-before.json"
+    client_view_matches_cli "$HOME/native-distinct-client-before.json" "$HOME/native-distinct-cli-sources-before.json" "$HOME/native-distinct-cli-pending-before.json" "$HOME/native-distinct-client-before.err"
     systemctl --user disable --now extstream-check.timer
     systemctl --user stop extstream-check.service
     # 2. Upgrade: relink the launcher to the new keg, then remove the old keg explicitly.
@@ -573,11 +601,14 @@ PY
     test ! -e "$cellar/$predecessor_version/bin/extstream"
     # Installed client after removal: the stale config must refuse by itself, with no
     # fallback to the launcher or PATH. Setup is run again below; nothing else changes.
-    d2_stage client-stale-read
-    companion_client_read stale "$predecessor_exe" > "$HOME/native-distinct-client-stale.log" 2> "$HOME/native-distinct-client-stale.err"
+    # The stale driver prints its refusal on stdout and exits 0; failure to print the
+    # expected marker dumps both captured streams.
+    d2_stale_expect() {
+        d2_grep "$1" -F 'missing or inaccessible' && d2_grep "$1" -F 'Run extstream setup again' || { d2_dump "$2"; return 1; }
+    }
+    d2_client client-stale-read "$HOME/native-distinct-client-stale.log" "$HOME/native-distinct-client-stale.err" stale "$predecessor_exe"
     cat "$HOME/native-distinct-client-stale.log"
-    d2_grep "$HOME/native-distinct-client-stale.log" -F 'missing or inaccessible'
-    d2_grep "$HOME/native-distinct-client-stale.log" -F 'Run extstream setup again'
+    d2_stale_expect "$HOME/native-distinct-client-stale.log" "$HOME/native-distinct-client-stale.err"
     # The installed companion still names the removed keg: its client refuses that path.
     grep -F "$cellar/$predecessor_version/bin/extstream" "$companion_dir/config.js"
     # 3. Refusals with the new executable must change nothing (tree, settings, schedule).
@@ -644,7 +675,7 @@ PY
     scenario_cli "$launcher" sources --json > "$HOME/native-distinct-cli-sources-fresh.json"
     scenario_cli "$launcher" pending --json > "$HOME/native-distinct-cli-pending-fresh.json"
     d2_stage client-view-fresh
-    client_view_matches_cli "$HOME/native-distinct-client-fresh.json" "$HOME/native-distinct-cli-sources-fresh.json" "$HOME/native-distinct-cli-pending-fresh.json"
+    client_view_matches_cli "$HOME/native-distinct-client-fresh.json" "$HOME/native-distinct-cli-sources-fresh.json" "$HOME/native-distinct-cli-pending-fresh.json" "$HOME/native-distinct-client-fresh.err"
     # Repeated setup on the new tree is idempotent.
     before=$(companion_tree_observe)
     scenario_cli "$launcher" setup > "$HOME/native-distinct-repeat.log" 2>&1
