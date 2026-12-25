@@ -80,6 +80,9 @@ mkdir -p "$handoff" "$work"
 # Resolve the observed latest stable release and its unique compatible asset directly from GitHub,
 # independently of the CLI under test. The driver and every later check compare against this file.
 python3 -I "$verify" expect "$HOME/.extstream-ci-token" "$dash_repository" "$dash_uuid" "$manifest" "$handoff/expected.json"
+# Every installed-version checkpoint below compares against this exact tag, never a fixed release.
+expected_tag="$(python3 -I "$verify" expected-tag "$handoff/expected.json")"
+test -n "$expected_tag"
 
 # The driver is a separate test UUID. Install it before Shell starts; its prefs
 # import the installed canonical prefs.js by absolute file URI and are not copied.
@@ -219,7 +222,11 @@ check_unrelated_state() {
 
 check_pending() {
     "$HOME/extstream" pending --json > "$work/pending-$1.json"
-    python3 -I "$verify" pending-absent "$work/pending-$1.json" "$dash_uuid"
+    if ! python3 -I "$verify" pending-absent "$work/pending-$1.json" "$dash_uuid"; then
+        echo "Pending verification failed at checkpoint $1; bounded pending output follows:" >&2
+        head -c 4096 "$work/pending-$1.json" >&2
+        return 1
+    fi
 }
 
 # Doctor's own exit status is recorded, not gated: only the exact identity line for this UUID is asserted.
@@ -229,7 +236,11 @@ check_doctor_identity() {
 }
 
 check_registry() {
-    python3 -I "$verify" registry "$registry" "$dash_uuid" "$handoff/expected.json" "$dash_dir" "$2"
+    if ! python3 -I "$verify" registry "$registry" "$dash_uuid" "$handoff/expected.json" "$dash_dir" "$2"; then
+        echo "Registry verification failed at checkpoint $1; bounded registry state follows (first 4096 bytes):" >&2
+        head -c 4096 "$registry" >&2 2>/dev/null || echo "registry file is absent" >&2
+        return 1
+    fi
 }
 
 handle_checkpoint() {
@@ -249,7 +260,7 @@ handle_checkpoint() {
             check_unrelated_state
             ;;
         added-notify)
-            test "$(check_sources added-notify)" = "mode=notify state=installed installed=v0.1.7 available=None"
+            test "$(check_sources added-notify)" = "mode=notify state=installed installed=$expected_tag available=None"
             test -d "$dash_dir"
             python3 -I "$verify" snapshot "$dash_dir" > "$work/dash-after-add.txt"
             check_doctor_identity added-notify
@@ -259,7 +270,7 @@ handle_checkpoint() {
             check_unrelated_state
             ;;
         auto)
-            test "$(check_sources auto)" = "mode=auto state=installed installed=v0.1.7 available=None"
+            test "$(check_sources auto)" = "mode=auto state=installed installed=$expected_tag available=None"
             python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/dash-after-add.txt"
             check_registry auto auto
             check_pending auto
@@ -270,7 +281,7 @@ handle_checkpoint() {
             "$HOME/extstream" source-action "$dash_uuid" notify --preview-json > "$work/flip-preview.json"
             "$HOME/extstream" source-action "$dash_uuid" notify --apply-json < "$work/flip-preview.json" > "$work/flip-result.json"
             python3 -I "$verify" source-result "$work/flip-result.json" "$dash_uuid" notify
-            test "$(check_sources stale-ready)" = "mode=notify state=installed installed=v0.1.7 available=None"
+            test "$(check_sources stale-ready)" = "mode=notify state=installed installed=$expected_tag available=None"
             check_registry stale-ready notify
             # The state the refused stale apply must leave untouched: registry directory, installed tree and unrelated state.
             python3 -I "$verify" snapshot "$registry_dir" > "$work/stale-registry-dir.txt"
@@ -280,7 +291,7 @@ handle_checkpoint() {
             ;;
         stale-refused)
             # The stale UI apply must be refused: the resulting state is the CLI's, with no second mutation.
-            test "$(check_sources stale-refused)" = "mode=notify state=installed installed=v0.1.7 available=None"
+            test "$(check_sources stale-refused)" = "mode=notify state=installed installed=$expected_tag available=None"
             python3 -I "$verify" snapshot "$registry_dir" | cmp - "$work/stale-registry-dir.txt"
             python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/stale-dash.txt"
             unrelated_snapshot | cmp - "$work/stale-unrelated.txt"
@@ -289,14 +300,14 @@ handle_checkpoint() {
             check_unrelated_state
             ;;
         auto-again)
-            test "$(check_sources auto-again)" = "mode=auto state=installed installed=v0.1.7 available=None"
+            test "$(check_sources auto-again)" = "mode=auto state=installed installed=$expected_tag available=None"
             python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/dash-after-add.txt"
             check_registry auto-again auto
             check_pending auto-again
             check_unrelated_state
             ;;
         notify-revoked)
-            test "$(check_sources notify-revoked)" = "mode=notify state=installed installed=v0.1.7 available=None"
+            test "$(check_sources notify-revoked)" = "mode=notify state=installed installed=$expected_tag available=None"
             python3 -I "$verify" snapshot "$dash_dir" | cmp - "$work/dash-after-add.txt"
             check_registry notify-revoked notify
             check_doctor_identity notify-revoked

@@ -242,6 +242,13 @@ def pending_absent(json_path, uuid):
     print("pending verified: none for dash source")
 
 
+def expected_tag(expected_path):
+    """Print the exact release tag resolved by `expect`; every installed-version check uses it."""
+    tag = json.loads(pathlib.Path(expected_path).read_text())["release_tag"]
+    assert isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9._+-]+", tag), "expected release tag is malformed"
+    print(tag)
+
+
 def main(argv):
     command, args = argv[1], argv[2:]
     if command == "tree":
@@ -264,6 +271,8 @@ def main(argv):
         other_sources(*args)
     elif command == "pending-absent":
         pending_absent(*args)
+    elif command == "expected-tag":
+        expected_tag(*args)
     else:
         raise SystemExit(f"unknown command: {command}")
 

@@ -75,13 +75,14 @@ function readExpected() {
     return expected;
 }
 
-// The canonical installed metadata, with the path GNOME provides for installed extensions.
+// The canonical installed metadata, with the path and the dir Gio.File GNOME provides for installed extensions.
+// ExtensionPreferences reads metadata.dir as a Gio.File, so a path string alone is not enough.
 function readCanonicalMetadata(expected) {
     const metadata = JSON.parse(readText(GLib.build_filenamev([CANONICAL_DIR, 'metadata.json'])));
     check(metadata.uuid === CANONICAL_UUID, 'canonical metadata uuid differs');
     check(metadata['version-name'] === expected.canonical_version_name && metadata.version === expected.canonical_version,
         'canonical metadata version differs from the installed package');
-    return {...metadata, path: CANONICAL_DIR};
+    return {...metadata, path: CANONICAL_DIR, dir: Gio.File.new_for_path(CANONICAL_DIR)};
 }
 
 async function runScenario(production, window, expected) {

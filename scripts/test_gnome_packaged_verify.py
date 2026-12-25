@@ -143,6 +143,21 @@ class DriverInfoTest(Fixture):
             verify.driver_info(self.write_busctl([entry]), UUID, str(self.dash_dir))
 
 
+class ExpectedTagTest(Fixture):
+    def test_tag_comes_from_resolved_file_not_a_fixed_release(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify.expected_tag(str(self.expected_path))
+        self.assertEqual(out.getvalue(), "v9.9.9\n")
+        self.assertNotIn("v0.1.7", out.getvalue())
+
+    def test_malformed_tag_is_refused(self):
+        bad = dict(EXPECTED, release_tag="v9 bad")
+        self.expected_path.write_text(json.dumps(bad))
+        with self.assertRaises(AssertionError):
+            verify.expected_tag(str(self.expected_path))
+
+
 class OtherSourcesTest(Fixture):
     def test_only_other_rows_are_printed(self):
         other = {"uuid": "other@example.org", "url": "https://github.com/a/b", "mode": "notify",
