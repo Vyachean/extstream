@@ -1,23 +1,33 @@
 // CI-only driver for the packaged companion native phase. It is a separate test
 // extension whose preferences entry point imports the canonical installed
-// prefs.js by absolute file URI and instantiates the real ProductionPreferences.
-// It drives the actual GTK widgets (text entry, buttons, dropdowns) through their
-// signals and never calls backend methods or reconstructs reviewed JSON. It pauses
-// at named checkpoints so test-gnome-packaged.sh can inspect the real CLI state.
+// prefs.js by absolute file URI and instantiates the real ProductionPreferences
+// with the canonical installed metadata. It drives the actual GTK widgets (text
+// entry, buttons, dropdowns) through their signals and never calls backend methods
+// or reconstructs reviewed JSON. It pauses at named checkpoints so
+// test-gnome-packaged.sh can inspect the real CLI state.
+//
+// Credential: the CI token is read from its 0600 file and placed only in this
+// preferences process's environment, which the CLI children it spawns inherit. It
+// is removed when the scenario ends, and it is never written to the handoff, the
+// D-Bus or Shell environment, argv or a trace.
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
-// Rendered by test-gnome-packaged.sh to the canonical installed prefs.js URI.
+// Rendered by test-gnome-packaged.sh to the canonical installed prefs.js URI and
+// to JSON string literals for the canonical directory and the token file path.
 import ProductionPreferences from '__CANONICAL_PREFS_URI__';
 
+const CANONICAL_DIR = __CANONICAL_DIR__;
+const CI_TOKEN_PATH = __CI_TOKEN_PATH__;
+const DRIVER_UUID = 'extstream-packaged-driver@example.org';
+const CANONICAL_UUID = 'extstream@vyachean.github.io';
 const DASH_UUID = 'dash-suggestions@vyachean.github.io';
 const DASH_INPUT = 'https://github.com/Vyachean/gnome-extension-dash-suggestions';
-const DASH_CANONICAL = 'https://github.com/vyachean/gnome-extension-dash-suggestions';
-// Observed public stable release, pinned by its exact identities. Repository and owner IDs are read from the preview.
-const DASH_TAG = 'v0.1.7';
-const DASH_RELEASE_ID = '496617469';
-const DASH_ASSET = 'dash-suggestions@vyachean.github.io.shell-extension.zip';
-const DASH_ASSET_ID = '936806513';
-const DASH_DIGEST = 'sha256:5b34c6991fee6208d38ff2479f7ece25bd8c0f71193de7db8c9be3f5fb97aed2';
+const TOKEN_ENV = 'EXTSTREAM_GITHUB_TOKEN';
+const EXPECTED_KEYS = [
+    'uuid', 'repository_url', 'repository_id', 'owner_id', 'release_tag', 'release_id',
+    'asset_name', 'asset_id', 'digest', 'canonical_version_name', 'canonical_version',
+];
 // Dropdown indexes from SOURCE_ACTION_CHOICES in companion/prefs.js.
 const ACTION_INDEX = {notify: 1, auto: 2, remove: 3};
 const HANDOFF = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-packaged']);
@@ -26,6 +36,11 @@ function handoffPath(name) { return GLib.build_filenamev([HANDOFF, name]); }
 function exists(name) { return GLib.file_test(handoffPath(name), GLib.FileTest.EXISTS); }
 function write(name, text) { GLib.file_set_contents(handoffPath(name), `${text}\n`); }
 function check(condition, message) { if (!condition) throw new Error(message); }
+function readText(path) {
+    const [ok, bytes] = GLib.file_get_contents(path);
+    check(ok, `unreadable file: ${path}`);
+    return new TextDecoder().decode(bytes);
+}
 function sleep(ms) {
     return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
         resolve();
@@ -41,7 +56,35 @@ async function until(description, predicate, timeoutMs = 120_000) {
     }
 }
 
-async function runScenario(production, window) {
+// Read the token only after the file's mode is confirmed; the value is never logged.
+function readCredential() {
+    const info = Gio.File.new_for_path(CI_TOKEN_PATH).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null);
+    check((info.get_attribute_uint32('unix::mode') & 0o777) === 0o600, 'CI token file is not mode 0600');
+    const token = readText(CI_TOKEN_PATH).trim();
+    check(token.length > 0 && !/\s/.test(token), 'CI token file is empty or malformed');
+    return token;
+}
+
+// The shell resolved these from the latest stable GitHub release before the UI started.
+function readExpected() {
+    const expected = JSON.parse(readText(handoffPath('expected.json')));
+    for (const key of EXPECTED_KEYS)
+        check(expected[key] !== undefined && expected[key] !== null && `${expected[key]}`.length > 0,
+            `expected identity lacks ${key}`);
+    check(expected.uuid === DASH_UUID, 'expected identity is for another UUID');
+    return expected;
+}
+
+// The canonical installed metadata, with the path GNOME provides for installed extensions.
+function readCanonicalMetadata(expected) {
+    const metadata = JSON.parse(readText(GLib.build_filenamev([CANONICAL_DIR, 'metadata.json'])));
+    check(metadata.uuid === CANONICAL_UUID, 'canonical metadata uuid differs');
+    check(metadata['version-name'] === expected.canonical_version_name && metadata.version === expected.canonical_version,
+        'canonical metadata version differs from the installed package');
+    return {...metadata, path: CANONICAL_DIR};
+}
+
+async function runScenario(production, window, expected) {
     const idle = () => !production._busy;
     const refreshed = () => idle() && production._refreshIdle === 0 && !production._refreshQueued;
     const rowTitles = () => production._rows.map(row => row.get_title());
@@ -68,8 +111,13 @@ async function runScenario(production, window) {
         await until(`shell acknowledgement for ${name}`, () => exists(`ack-${name}`), 240_000);
     };
 
+    // A mapped, visible window whose initial refresh completed successfully. An empty GetExtensionInfo
+    // or an unmapped window is not evidence of the preferences UI.
+    await until('mapped preferences window', () => window.get_mapped() && window.get_visible());
     await until('initial source refresh', () => idle() && production._status.get_label() !== 'Loading tracked sources…');
-    check(window.get_visible() && window.get_mapped(), 'preferences window is not mapped');
+    const initialStatus = production._status.get_label();
+    check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions\.|\d+ tracked extensions?)$/.test(initialStatus),
+        `initial source refresh failed: ${initialStatus}`);
     check(!rowTitles().includes(DASH_UUID), 'dash-suggestions is already tracked');
     await checkpoint('opened');
 
@@ -77,8 +125,8 @@ async function runScenario(production, window) {
     production._url.set_text(DASH_INPUT);
     production._previewButton.emit('clicked');
     await until('first preview', () => idle() && production._review !== null);
-    check(production._url.get_text() === DASH_CANONICAL, `URL was not normalized: ${production._url.get_text()}`);
-    production._url.set_text(`${DASH_CANONICAL}/`);
+    check(production._url.get_text() === expected.repository_url, `URL was not normalized: ${production._url.get_text()}`);
+    production._url.set_text(`${expected.repository_url}/`);
     check(production._review === null && !production._applyButton.get_sensitive(), 'URL change kept the review');
     production._url.set_text(DASH_INPUT);
     production._previewButton.emit('clicked');
@@ -87,20 +135,34 @@ async function runScenario(production, window) {
     check(production._review === null && !production._applyButton.get_sensitive(), 'cancel kept the review');
     check(!rowTitles().includes(DASH_UUID), 'cancelled preview added a source');
 
-    // Preview the exact observed release; no source is added until an explicit mode is confirmed.
+    // Preview the resolved release; every displayed identity must equal the expectation line by line.
     production._previewButton.emit('clicked');
     await until('final preview', () => idle() && production._review !== null);
     const review = production._review;
-    check(review.uuid === DASH_UUID && review.release_tag === DASH_TAG && review.release_id === DASH_RELEASE_ID,
-        `preview release identity differs: ${review.uuid} ${review.release_tag} ${review.release_id}`);
-    check(review.asset_name === DASH_ASSET && review.asset_id === DASH_ASSET_ID && review.digest === DASH_DIGEST,
-        `preview asset identity differs: ${review.asset_name} ${review.asset_id} ${review.digest}`);
-    check(review.repository_url === DASH_CANONICAL && /^[0-9]+$/.test(review.repository_id) &&
-        /^[0-9]+$/.test(review.owner_id), 'preview repository identity is malformed');
+    const same = (actual, wanted, name) =>
+        check(`${actual}` === `${wanted}`, `preview ${name} differs: ${actual} != ${wanted}`);
+    check(review.uuid === DASH_UUID, `preview UUID differs: ${review.uuid}`);
+    same(review.repository_url, expected.repository_url, 'repository URL');
+    same(review.repository_id, expected.repository_id, 'repository ID');
+    same(review.owner_id, expected.owner_id, 'owner ID');
+    same(review.release_tag, expected.release_tag, 'release tag');
+    same(review.release_id, expected.release_id, 'release ID');
+    same(review.asset_name, expected.asset_name, 'asset name');
+    same(review.asset_id, expected.asset_id, 'asset ID');
+    same(review.digest, expected.digest, 'digest');
     check(review.registered_only === false && review.existing_mode === null, 'preview reports prior state');
     check(!production._applyButton.get_sensitive(), 'apply was enabled before an explicit mode');
-    check(production._reviewLabel.get_label().includes(`Release: ${DASH_TAG} (ID ${DASH_RELEASE_ID})`),
-        'displayed release identity is missing');
+    const displayed = production._reviewLabel.get_label().split('\n');
+    for (const line of [
+        `Repository: ${expected.repository_url}`,
+        `Repository ID: ${expected.repository_id}`,
+        `Owner ID: ${expected.owner_id}`,
+        `UUID: ${DASH_UUID}`,
+        `Release: ${expected.release_tag} (ID ${expected.release_id})`,
+        `Asset: ${expected.asset_name} (ID ${expected.asset_id})`,
+        `Published digest: ${expected.digest}`,
+    ])
+        check(displayed.includes(line), `displayed review lacks "${line}"`);
     await checkpoint('previewed');
 
     // Explicit notify confirmation adds exactly one source through the real CLI.
@@ -108,7 +170,7 @@ async function runScenario(production, window) {
     production._applyButton.emit('clicked');
     await until('notify add', () => idle() && production._review === null && rowTitles().includes(DASH_UUID) && refreshed());
     check(subtitle(DASH_UUID).includes('Mode: notify'), 'added row is not notify mode');
-    check(production._reviewStatus.get_label().startsWith(`Added ${DASH_UUID} at ${DASH_TAG} with notify mode.`),
+    check(production._reviewStatus.get_label().startsWith(`Added ${DASH_UUID} at ${expected.release_tag} with notify mode.`),
         `add status mismatch: ${production._reviewStatus.get_label()}`);
     await checkpoint('added-notify');
 
@@ -148,17 +210,38 @@ async function runScenario(production, window) {
     await checkpoint('removed');
 }
 
+// The driver fails closed: any error is written as a fixed handoff message, and the
+// credential is removed from this process before the window closes.
+async function drive(window, production, expected) {
+    try {
+        write('driver-started', 'packaged preferences driver started');
+        await runScenario(production, window, expected);
+        write('done', 'packaged-ui-complete');
+    } catch (error) {
+        write('failed', `${error?.message ?? error}`);
+    } finally {
+        GLib.unsetenv(TOKEN_ENV);
+        window.close();
+    }
+}
+
 export default class PackagedDriverPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
-        const production = new ProductionPreferences(this.metadata);
-        production.fillPreferencesWindow(window);
-        write('driver-started', 'packaged preferences driver started');
-        runScenario(production, window).then(() => {
-            write('done', 'packaged-ui-complete');
-            window.close();
-        }).catch(error => {
+        let production;
+        let expected;
+        try {
+            check(this.metadata?.uuid === DRIVER_UUID, 'driver metadata uuid differs');
+            expected = readExpected();
+            // Scoped before the first refresh so every CLI child spawned by this window inherits it.
+            check(GLib.setenv(TOKEN_ENV, readCredential(), true), 'could not scope the CI credential to the preferences process');
+            production = new ProductionPreferences(readCanonicalMetadata(expected));
+            production.fillPreferencesWindow(window);
+        } catch (error) {
+            GLib.unsetenv(TOKEN_ENV);
             write('failed', `${error?.message ?? error}`);
             window.close();
-        });
+            return;
+        }
+        drive(window, production, expected);
     }
 }
