@@ -1372,3 +1372,18 @@ fn setup_failure_does_not_claim_scheduling_is_active() {
         assert!(!stdout.contains("Periodic updates configured."));
     }
 }
+
+#[test]
+fn unsetup_refuses_outside_a_graphical_session_before_any_change() {
+    let result = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("unsetup")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(!stderr.contains("Companion removed"));
+    assert!(!stderr.contains("Scheduling integration removed"));
+}

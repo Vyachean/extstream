@@ -14,6 +14,7 @@ use extstream::{background, github, package};
 
 mod checks;
 mod companion;
+mod companion_lifecycle;
 mod diagnostics;
 mod mutation;
 mod notification;
@@ -47,10 +48,10 @@ Check and update:
   extstream update --from UUID              (continue a stopped batch)
   extstream rollback <UUID> [--dry-run]      (offline local tty only)
   extstream check [UUID | --from UUID] [--wait-for-quota]
-  extstream setup
-  extstream resume
+  extstream setup                            (install/refresh bundled companion, then configure scheduling)
+  extstream resume                           (configure scheduling only; never touches the companion)
   extstream pause
-  extstream unsetup
+  extstream unsetup                          (remove companion and scheduling; keep extension data)
   extstream status
   extstream background-check [--interval-hours HOURS]
   extstream background-reset
@@ -85,6 +86,7 @@ Everyday workflows:
   extstream status                                  Show scheduled-check health
   extstream mode UUID <notify | auto>               Choose notification or automatic updates
   extstream pause | resume                         Pause or resume scheduled checks
+  extstream setup | unsetup                         Install or remove the GNOME companion and scheduling
   extstream remove UUID                             Stop tracking; keep extension files
 
 Use `extstream --help-all` for the full command list, diagnostics, recovery, import/export and verification.";
@@ -197,11 +199,10 @@ fn main() -> ExitCode {
             }
         }
         [arg] if arg == "background-reset" => run(background_reset()),
-        [arg] if arg == "setup" || arg == "resume" => {
-            run(setup::configure(setup::SetupMode::Resume))
-        }
+        [arg] if arg == "setup" => run(companion_lifecycle::explicit_setup()),
+        [arg] if arg == "resume" => run(setup::configure(setup::SetupMode::Resume)),
         [arg] if arg == "pause" => run(setup::pause(false)),
-        [arg] if arg == "unsetup" => run(setup::pause(true)),
+        [arg] if arg == "unsetup" => run(companion_lifecycle::explicit_unsetup()),
         [arg] if arg == "status" => run(setup::status()),
         [command, token] if command == "notification-update" => {
             run(notification::notification_update(token))

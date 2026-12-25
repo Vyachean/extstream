@@ -142,7 +142,7 @@ For interrupted native delivery, inspect `extstream doctor UUID`. A prepared pac
 
 ## 8. Notifications, portable configuration and removal
 
-Run `extstream status` to inspect local scheduling and recorded check outcomes; `extstream resume` (or `setup`) explicitly enables or resumes scheduling in GNOME 51 Wayland. Use `extstream mode UUID notify` or `extstream mode UUID auto` to select how a source is updated. Automatic delivery requires a verified installed baseline and explicit authorization; imported or legacy registrations are not automatically authorized. See the [background notifications guide](background-checks.md) for status, pause, resume and removal.
+Run `extstream status` to inspect local scheduling and recorded check outcomes; `extstream setup` installs or refreshes the bundled GNOME companion from the verified package, then explicitly enables or resumes scheduling in GNOME 51 Wayland; `extstream resume` configures scheduling only. Use `extstream mode UUID notify` or `extstream mode UUID auto` to select how a source is updated. Automatic delivery requires a verified installed baseline and explicit authorization; imported or legacy registrations are not automatically authorized. See the [background notifications guide](background-checks.md) for status, pause, resume and removal.
 
 Export a source-only list to a new file, or verify and import a previously exported list:
 
