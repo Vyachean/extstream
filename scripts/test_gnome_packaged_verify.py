@@ -172,6 +172,91 @@ class OtherSourcesTest(Fixture):
         self.assertEqual(json.loads(out.getvalue()), [other])
 
 
+PENDING_UUID = "extstream-restriction-pending@example.org"
+PREVIOUS_UUID = "extstream-restriction-previous@example.org"
+
+
+def restriction_row(uuid, asset_id):
+    accepted = {"release_id": asset_id * 10, "asset_id": asset_id, "digest": DIGEST}
+    return {
+        "uuid": uuid,
+        "repository": {"repository_id": asset_id, "owner_id": asset_id + 1,
+                       "url": "https://github.com/test/" + uuid.split("@")[0]},
+        "asset_name": uuid + ".shell-extension.zip",
+        "release_tag": "v1",
+        "accepted_asset": accepted,
+        "installed": {"path": "/unused", "fingerprint": DIGEST, "asset": accepted},
+    }
+
+
+class RestrictionFixtureTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.pending = restriction_row(PENDING_UUID, 11)
+        self.previous = restriction_row(PREVIOUS_UUID, 21)
+        self.record = {"before": self.pending, "target": dict(self.pending, release_tag="v2"),
+                       "candidate": DIGEST, "delivered": DIGEST}
+        self.manifest = self.root / "manifest.json"
+        self.manifest.write_text(json.dumps({
+            "format": "extstream-packaged-restriction-seed", "version": 1,
+            "pending_uuid": PENDING_UUID, "previous_uuid": PREVIOUS_UUID,
+            "sources": {"pending": self.pending, "previous": self.previous},
+            "pending_delivery": self.record}))
+
+    def state(self, **changes):
+        data = {"version": 1, "sources": [self.pending, self.previous], "automatic": [],
+                "deliveries": [self.record]}
+        data.update(changes)
+        path = self.root / "state.json"
+        path.write_text(json.dumps(data))
+        return str(path)
+
+    def test_seeded_registry_passes(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.restriction_registry(self.state(), str(self.manifest))
+
+    def test_altered_previous_fingerprint_is_rejected(self):
+        previous = json.loads(json.dumps(self.previous))
+        previous["installed"]["fingerprint"] = "sha256:" + "00" * 32
+        with self.assertRaises(AssertionError):
+            verify.restriction_registry(self.state(sources=[self.pending, previous]), str(self.manifest))
+
+    def test_automatic_pending_source_is_rejected(self):
+        with self.assertRaises(AssertionError):
+            verify.restriction_registry(self.state(automatic=[PENDING_UUID]), str(self.manifest))
+
+    def test_missing_pending_record_is_rejected(self):
+        with self.assertRaises(AssertionError):
+            verify.restriction_registry(self.state(deliveries=[]), str(self.manifest))
+
+    def test_previous_source_with_delivery_is_rejected(self):
+        extra = dict(self.record, before=self.previous)
+        with self.assertRaises(AssertionError):
+            verify.restriction_registry(self.state(deliveries=[self.record, extra]), str(self.manifest))
+
+    def test_pending_entry_requires_exact_version(self):
+        path = self.root / "pending.json"
+        entry = {"uuid": PENDING_UUID, "version": "v2"}
+        path.write_text(json.dumps({"format": "extstream-companion-pending", "version": 1, "pending": [entry]}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.pending_entry(str(path), PENDING_UUID, "v2")
+        with self.assertRaises(AssertionError):
+            verify.pending_entry(str(path), PENDING_UUID, "v3")
+        with self.assertRaises(AssertionError):
+            verify.pending_entry(str(path), PREVIOUS_UUID, "v2")
+
+    def test_other_sources_excludes_every_fixture_uuid(self):
+        other = {"uuid": "other@example.org", "url": "https://github.com/a/b", "mode": "notify",
+                 "installed_version": "1", "available_version": None, "state": "installed"}
+        rows = [other] + [dict(other, uuid=uuid) for uuid in (UUID, PENDING_UUID, PREVIOUS_UUID)]
+        path = self.root / "sources.json"
+        path.write_text(json.dumps({"format": "extstream-companion-sources", "version": 1, "sources": rows}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify.other_sources(str(path), UUID, PENDING_UUID, PREVIOUS_UUID)
+        self.assertEqual(json.loads(out.getvalue()), [other])
+
+
 class ExpectTest(Fixture):
     def manifest(self):
         path = self.root / "Cargo.toml"

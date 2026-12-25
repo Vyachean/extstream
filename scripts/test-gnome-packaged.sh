@@ -72,6 +72,11 @@ dash_dir="$extensions/$dash_uuid"
 registry_dir="$XDG_STATE_HOME/extstream"
 registry="$registry_dir/state.json"
 work="$HOME/packaged-work"
+# D1b: harmless synthetic sources seeded by the compiled host fixture (never enabled). They are
+# excluded from unrelated-state checks and verified individually at each restriction checkpoint.
+restriction_pending=extstream-restriction-pending@example.org
+restriction_previous=extstream-restriction-previous@example.org
+restriction_manifest="$HOME/packaged-restrictions-manifest.json"
 
 test ! -e "$dash_dir" || { echo "Dash-suggestions tree already exists before the phase" >&2; exit 1; }
 rm -rf -- "$handoff" "$work"
@@ -150,13 +155,26 @@ timer_state() {
 }
 
 # Everything that must survive a source action unchanged: canonical companion bytes and receipt,
-# settings, the background timer and every source other than the dash test source.
+# settings, the background timer and every source other than the test sources.
 unrelated_snapshot() {
     python3 -I "$verify" snapshot "$companion_dir"
     python3 -I "$verify" snapshot "$companion_state"
     settings_snapshot
     timer_state
-    "$HOME/extstream" sources --json | python3 -I "$verify" other-sources - "$dash_uuid"
+    "$HOME/extstream" sources --json | python3 -I "$verify" other-sources - \
+        "$dash_uuid" "$restriction_pending" "$restriction_previous"
+}
+
+# D1b state that a denied review must leave untouched: the registry directory (registry and
+# background), the installed and native pending trees of the synthetic sources.
+restriction_registry_snapshot() {
+    python3 -I "$verify" snapshot "$registry_dir"
+}
+
+restriction_snapshot() {
+    python3 -I "$verify" snapshot "$extensions/$restriction_pending"
+    python3 -I "$verify" snapshot "$extensions/$restriction_previous"
+    python3 -I "$verify" snapshot "$XDG_DATA_HOME/gnome-shell/extension-updates/$restriction_pending"
 }
 
 # First Shell: no packaged companion is present yet. Start it so the real CLI
@@ -218,6 +236,24 @@ check_sources() {
 
 check_unrelated_state() {
     unrelated_snapshot | cmp - "$work/unrelated-baseline.txt"
+}
+
+# Exact D1b observations for the synthetic sources: mode, pending/previous state, accepted and installed
+# fingerprints in the registry, native pending queue entry, and unchanged trees, registry and unrelated state.
+check_restrictions() {
+    local name="$1"
+    "$HOME/extstream" sources --json > "$work/restriction-sources-$name.json"
+    test "$(python3 -I "$verify" sources "$work/restriction-sources-$name.json" "$restriction_pending")" = \
+        "mode=notify state=pending installed=v1 available=v2"
+    test "$(python3 -I "$verify" sources "$work/restriction-sources-$name.json" "$restriction_previous")" = \
+        "mode=notify state=installed installed=v1 available=None"
+    "$HOME/extstream" pending --json > "$work/restriction-pending-$name.json"
+    python3 -I "$verify" pending-entry "$work/restriction-pending-$name.json" "$restriction_pending" v2
+    python3 -I "$verify" pending-absent "$work/restriction-pending-$name.json" "$restriction_previous"
+    python3 -I "$verify" restriction-registry "$registry" "$restriction_manifest"
+    restriction_registry_snapshot | cmp - "$work/restriction-registry-baseline.txt"
+    restriction_snapshot | cmp - "$work/restriction-trees-baseline.txt"
+    check_unrelated_state
 }
 
 check_pending() {
@@ -323,6 +359,19 @@ handle_checkpoint() {
             check_unrelated_state
             python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
             ;;
+        restrictions-seeded)
+            # The compiled host fixture creates the synthetic states through the production prepare,
+            # publish and reconcile helpers; the driver only observes them through the real GTK controls.
+            "$HOME/host-test" --ignored --exact host_packaged_restriction_seed --nocapture > "$HOME/packaged-restriction-seed.log" 2>&1
+            grep -F 'Packaged restriction fixture seeded without enabling synthetic extensions' "$HOME/packaged-restriction-seed.log"
+            restriction_registry_snapshot > "$work/restriction-registry-baseline.txt"
+            restriction_snapshot > "$work/restriction-trees-baseline.txt"
+            check_restrictions restrictions-seeded
+            ;;
+        restrictions-pending-auto|restrictions-pending-remove|restrictions-pending-notify|restrictions-previous-remove)
+            # Preview, refused confirm and cancellation must leave every recorded state exactly as seeded.
+            check_restrictions "$1"
+            ;;
         *)
             echo "Unknown checkpoint: $1" >&2
             return 1
@@ -330,7 +379,8 @@ handle_checkpoint() {
     esac
 }
 
-for name in opened previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed; do
+for name in opened previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed \
+    restrictions-seeded restrictions-pending-auto restrictions-pending-remove restrictions-pending-notify restrictions-previous-remove; do
     wait_checkpoint "$name"
     handle_checkpoint "$name"
     ack "$name"

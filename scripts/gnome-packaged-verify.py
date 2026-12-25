@@ -227,19 +227,51 @@ def registry(state_path, uuid, expected_path, dash_dir, expectation):
     print(f"registry verified: mode={expectation} accepted_asset=expected installed=accepted")
 
 
-def other_sources(json_path, uuid):
-    """Print the canonical JSON of every source row except UUID (stdin when the path is -)."""
+def other_sources(json_path, *uuids):
+    """Print the canonical JSON of every source row not in UUIDS (stdin when the path is -)."""
     text = sys.stdin.read() if json_path == "-" else pathlib.Path(json_path).read_text()
     data = json.loads(text)
     assert data["format"] == "extstream-companion-sources" and data["version"] == 1
-    rows = [row for row in data["sources"] if row["uuid"] != uuid]
+    rows = [row for row in data["sources"] if row["uuid"] not in uuids]
     print(json.dumps(rows, indent=2, sort_keys=True))
 
 
 def pending_absent(json_path, uuid):
     data = json.loads(pathlib.Path(json_path).read_text())
-    assert not any(row["uuid"] == uuid for row in data["pending"]), "dash source has a pending delivery"
-    print("pending verified: none for dash source")
+    assert not any(row["uuid"] == uuid for row in data["pending"]), f"{uuid} has a pending delivery"
+    print(f"pending verified: none for uuid={uuid}")
+
+
+def pending_entry(json_path, uuid, version):
+    """Exactly one pending entry for UUID, at VERSION (the fixture's verified target)."""
+    data = json.loads(pathlib.Path(json_path).read_text())
+    assert data["format"] == "extstream-companion-pending" and data["version"] == 1
+    entries = [item for item in data["pending"] if item["uuid"] == uuid]
+    assert len(entries) == 1 and entries[0]["version"] == version, f"pending entries for {uuid}: {entries}"
+    print(f"pending verified: uuid={uuid} version={version}")
+
+
+def restriction_registry(state_path, manifest_path):
+    """Exact on-disk rows and pending record of the disposable restriction fixture.
+
+    The manifest is written by the Rust fixture from the same serialized registry values, so each
+    row and the single pending record must match byte-for-byte after JSON parsing. Notify rows must
+    not be automatic, and the previous-tree source must have no pending delivery.
+    """
+    manifest = json.loads(pathlib.Path(manifest_path).read_text())
+    assert manifest["format"] == "extstream-packaged-restriction-seed" and manifest["version"] == 1
+    data = json.loads(pathlib.Path(state_path).read_bytes())
+    pending_uuid, previous_uuid = manifest["pending_uuid"], manifest["previous_uuid"]
+    for key, uuid in (("pending", pending_uuid), ("previous", previous_uuid)):
+        rows = [row for row in data["sources"] if row["uuid"] == uuid]
+        assert len(rows) == 1 and rows[0] == manifest["sources"][key], f"registry row differs: {key}"
+        assert uuid not in data.get("automatic", []), f"{key} restriction source is automatic"
+    deliveries = data.get("deliveries", [])
+    assert [item for item in deliveries if item["before"]["uuid"] == pending_uuid] == [manifest["pending_delivery"]], \
+        "pending delivery differs from the seeded record"
+    assert not [item for item in deliveries if item["before"]["uuid"] == previous_uuid], \
+        "previous-tree source has a pending delivery"
+    print("restriction registry verified: pending and previous rows match the seeded fixture")
 
 
 def expected_tag(expected_path):
@@ -271,6 +303,10 @@ def main(argv):
         other_sources(*args)
     elif command == "pending-absent":
         pending_absent(*args)
+    elif command == "pending-entry":
+        pending_entry(*args)
+    elif command == "restriction-registry":
+        restriction_registry(*args)
     elif command == "expected-tag":
         expected_tag(*args)
     else:
