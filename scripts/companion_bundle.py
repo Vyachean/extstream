@@ -11,6 +11,7 @@ import argparse
 import io
 import json
 import os
+import re
 import stat
 import sys
 import tomllib
@@ -33,6 +34,9 @@ FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 UNIX_CREATE_SYSTEM = 3
 REGULAR_FILE_MODE = stat.S_IFREG | 0o644
 METADATA_NAME = "metadata.json"
+EXTENSION_UUID = "extstream@vyachean.github.io"
+# GNOME majors are decimal strings without a leading zero; future majors need no code change.
+GNOME_MAJOR = re.compile(r"[1-9][0-9]{1,2}")
 
 
 class BundleError(ValueError):
@@ -99,10 +103,22 @@ def read_sources(root):
     return sources
 
 
+def check_identity(metadata):
+    """Require the fixed extension UUID and a nonempty, unique list of GNOME major strings."""
+    if metadata.get("uuid") != EXTENSION_UUID:
+        raise BundleError("Companion metadata UUID is not the fixed extstream UUID")
+    shells = metadata.get("shell-version")
+    if (not isinstance(shells, list) or not shells
+            or not all(isinstance(major, str) and GNOME_MAJOR.fullmatch(major) for major in shells)
+            or len(set(shells)) != len(shells)):
+        raise BundleError("Companion metadata shell-version must be a nonempty unique list of GNOME major strings")
+
+
 def render_metadata(source, version, numeric):
     data = json.loads(source.decode("utf-8"))
     if not isinstance(data, dict):
         raise BundleError("companion/metadata.json must be a JSON object")
+    check_identity(data)
     data["version-name"] = version
     data["version"] = numeric
     return (json.dumps(data, indent=2) + "\n").encode("utf-8")
@@ -170,8 +186,9 @@ def validate_bundle_identity(data, version):
     """Structurally check a published bundle whose sources are not available.
 
     Published archives cannot be re-rendered without a checkout, so this checks the
-    fixed allowlist, null executable placeholder and exact release version only.
-    Candidate archives must instead use validate_bundle against checked-out sources.
+    fixed allowlist, null executable placeholder, extension UUID, GNOME majors and
+    exact release version only. Candidate archives must instead use validate_bundle
+    against checked-out sources.
     """
     _, numeric = numeric_version(version)
     entries = dict(_read_entries(data))
@@ -181,8 +198,10 @@ def validate_bundle_identity(data, version):
         metadata = json.loads(entries[METADATA_NAME].decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise BundleError("Published companion metadata is not JSON") from error
-    if (not isinstance(metadata, dict) or metadata.get("version-name") != version
-            or metadata.get("version") != numeric):
+    if not isinstance(metadata, dict):
+        raise BundleError("Published companion metadata must be a JSON object")
+    check_identity(metadata)
+    if metadata.get("version-name") != version or metadata.get("version") != numeric:
         raise BundleError("Published companion bundle version differs from the release version")
 
 

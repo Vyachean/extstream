@@ -8,9 +8,10 @@ python3 - "$root" <<'PYFIX'
 import hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 # 1.1.x and 1.3.1-or-earlier fixtures are historical; 1.4.x fixtures carry companion.zip.
-# 1.4.2 is missing it, 1.4.3 links it, 1.4.4 adds an unexpected member.
-companion_versions={"1.4.0","1.4.1","1.4.3","1.4.4"}
-for version in ("1.1.3", "1.1.4", "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4"):
+# 1.4.2 is missing it, 1.4.3 links it, 1.4.4 adds an unexpected member. 1.4.5 makes it a
+# hard link to another member, 1.4.6 a FIFO, and 1.4.7 repeats the regular member.
+companion_versions={"1.4.0","1.4.1","1.4.3","1.4.4","1.4.5","1.4.6","1.4.7"}
+for version in ("1.1.3", "1.1.4", "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7"):
   (base/"fixtures"/f"{version}.sums").write_text("")
   companion=f"companion bundle {version}\n".encode()
   (base/"fixtures"/f"{version}.companion").write_bytes(companion)
@@ -19,10 +20,16 @@ for version in ("1.1.3", "1.1.4", "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4"):
     files={"extstream":f"#!/bin/sh\necho extstream {version}\n".encode(), "LICENSE":f"license {version}\n".encode(), "THIRD-PARTY-LICENSES.txt":f"third party {version}\n".encode(), "BUILD-INFO.txt":f"version={version}\n".encode(), "README.md":f"package {version}\n".encode()}
     if version in companion_versions: files["companion.zip"]=companion
     if version=="1.4.4": files["extra.txt"]=b"unexpected\n"
+    entries=list(files.items())
+    if version=="1.4.7": entries.append(("companion.zip",companion))
     with tarfile.open(archive,"w:gz") as tar:
-      for name,data in files.items():
+      for name,data in entries:
         if name=="companion.zip" and version=="1.4.3":
           link=tarfile.TarInfo(name); link.type=tarfile.SYMTYPE; link.linkname="/etc/passwd"; tar.addfile(link); continue
+        if name=="companion.zip" and version=="1.4.5":
+          link=tarfile.TarInfo(name); link.type=tarfile.LNKTYPE; link.linkname="extstream"; tar.addfile(link); continue
+        if name=="companion.zip" and version=="1.4.6":
+          fifo=tarfile.TarInfo(name); fifo.type=tarfile.FIFOTYPE; fifo.mode=0o644; tar.addfile(fifo); continue
         item=tarfile.TarInfo(name); item.size=len(data); item.mode=0o755 if name=="extstream" else 0o644; tar.addfile(item,io.BytesIO(data))
     digest=hashlib.sha256(archive.read_bytes()).hexdigest()
     (base/"fixtures"/f"{version}.sums").open("a").write(f"{digest}  extstream-{version}-linux-{arch}.tar.gz\n")
@@ -136,8 +143,8 @@ cmp "$root/fixtures/1.4.0.companion" "$companion_dir/companion-1.4.0.zip"
 cmp "$root/fixtures/1.4.1.companion" "$companion_dir/companion-1.4.1.zip"
 no_staging
 snapshot "$root/companion-expected.sha256"
-# Missing, symlinked and extra members fail before any executable or package changes.
-for case_version in 1.4.2 1.4.3 1.4.4; do
+# Missing, symlinked, hard-linked, FIFO, duplicate and extra members fail before any executable or package changes.
+for case_version in 1.4.2 1.4.3 1.4.4 1.4.5 1.4.6 1.4.7; do
  expect_companion_failure "$case_version" upgrade no x86_64
  sha256sum -c "$root/companion-expected.sha256"
  test ! -e "$companion_dir/companion-$case_version.zip"

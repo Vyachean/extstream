@@ -145,6 +145,7 @@ check_companion_keg() {
     if [[ -f "$root/candidate/companion.zip" ]]; then
         test ! -L "$1/share/extstream/companion.zip"
         cmp "$root/candidate/companion.zip" "$1/share/extstream/companion.zip"
+        echo "Companion $version $arch $mode keg matches candidate sha256:$(sha256sum "$root/candidate/companion.zip" | cut -d' ' -f1)"
     fi
 }
 # Clean user-local install then replacement of an actual published binary.
