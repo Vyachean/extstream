@@ -24,6 +24,7 @@ cp -R companion "$root/seed/companion"
 cp Cargo.toml "$root/seed/Cargo.toml"
 cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-registered.sh \
     scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
+    scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config

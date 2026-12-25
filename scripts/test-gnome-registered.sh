@@ -176,7 +176,7 @@ if [[ "$phase" == before ]]; then
     cat > "$test_binary" <<'SH'
 #!/usr/bin/env bash
 set -eu
-if test "${1:-}" = source-action; then exec python3 "$HOME/extstream-companion-source-fixture.py" "$@"; fi
+if test "${1:-}" = source-action; then exec python3 "$HOME/gnome-companion-source-fixture.py" "$@"; fi
 if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
   state=$(cat "$HOME/extstream-companion-fixture-state")
   case "$state" in
@@ -221,10 +221,12 @@ SH
     chmod 0755 "$test_binary"
     test "$(realpath -e "$test_binary")" = "$test_binary"
     bash "$seed_dir/companion/render-dev-fixture.sh" "$test_binary" "$fixture_dir"
-    # Source-action CLI fixture (records every call) and its shared GTK scenario module.
-    cp "$seed_dir/scripts/gnome-companion-source-fixture.py" "$HOME/extstream-companion-source-fixture.py"
-    cp "$seed_dir/scripts/gnome-companion-source-scenario.js" "$fixture_dir/gnome-companion-source-scenario.js"
-    chmod 0644 "$HOME/extstream-companion-source-fixture.py" "$fixture_dir/gnome-companion-source-scenario.js"
+    # Source-action CLI fixture (records every call) and its shared GTK scenario module
+    # are installed in this disposable home by test-gnome-tty.sh from the CI seed.
+    test -r "$HOME/gnome-companion-source-fixture.py"
+    test -r "$HOME/gnome-companion-source-scenario.js"
+    cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/gnome-companion-source-scenario.js"
+    chmod 0644 "$fixture_dir/gnome-companion-source-scenario.js"
     python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
@@ -1321,9 +1323,16 @@ PY
     grep -Fx ui-slow-apply-single-invocation "$XDG_CONFIG_HOME/extstream-companion-populated"
     grep -Fx populated-fixture-unmapped-after-completion "$XDG_CONFIG_HOME/extstream-companion-populated-closed"
     grep -Fx ui-source-scenario-complete "$XDG_CONFIG_HOME/extstream-companion-populated-source"
-    grep -Fx source-calls-24 "$XDG_CONFIG_HOME/extstream-companion-populated-source"
+    grep -Fx source-calls-27 "$XDG_CONFIG_HOME/extstream-companion-populated-source"
     grep -Fx 'phase 19' "$XDG_CONFIG_HOME/extstream-companion-populated-phase"
     sleep 1
+    # Opaque fixture text must stay plain: a markup or Pango warning naming it is a failure.
+    journalctl --user -b --no-pager -o cat > "$HOME/registered-$phase-journal.txt"
+    test -s "$HOME/registered-$phase-journal.txt"
+    if grep -Ei 'opaque.*(markup|pango)|(markup|pango).*opaque' "$HOME/registered-$phase-journal.txt" "$HOME/registered-shell.log"; then
+        echo 'Preferences logged an opaque markup warning' >&2
+        exit 1
+    fi
     printf 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n' |
         cmp - "$XDG_CONFIG_HOME/extstream-companion-populated"
     test ! -e "$XDG_CONFIG_HOME/extstream-companion-populated.failed"

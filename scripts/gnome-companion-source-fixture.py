@@ -47,14 +47,32 @@ def binding(item):
     return 'sha256:' + hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
 
 
-restrictions = ['pending delivery blocks this source action'] if row['state'] == 'pending' and action in ('auto', 'remove') else []
+# Mirror src/companion.rs action_preview: flags, restrictions and warnings derive from the same state.
+verified = row['state'] == 'installed'
+pending = row['state'] == 'pending'
+has_previous = bool(row.get('has_previous', False))
+restrictions = []
+if action == 'auto' and pending:
+    restrictions.append('pending delivery blocks automatic mode')
+if action == 'auto' and not verified:
+    restrictions.append('automatic mode requires a verified installed baseline')
+if action == 'remove' and pending:
+    restrictions.append('pending delivery blocks source removal')
+if action == 'remove' and has_previous:
+    restrictions.append('recorded previous tree blocks source removal')
+if action == 'auto':
+    warning = 'Future compatible verified stable updates may be delivered without prompts. Extensions run user code. GNOME delivery is nontransactional and creates no new rollback backup.'
+elif action == 'remove':
+    warning = 'Removing this source stops tracking and keeps installed extension files. Revoking automatic permission affects future updates only.'
+else:
+    warning = ''
 preview = {
     'format': 'extstream-companion-source-action-preview', 'version': 1, 'uuid': uuid, 'action': action,
     'repository_url': row['url'], 'repository_id': '123', 'owner_id': '456',
     'release_tag': '<v1>&', 'release_id': '791', 'asset_id': '792',
     'digest': 'sha256:' + 'a' * 64, 'current_mode': row['mode'],
-    'verified_baseline': row['state'] == 'installed', 'pending': row['state'] == 'pending',
-    'has_previous': False, 'restrictions': restrictions, 'warning': '',
+    'verified_baseline': verified, 'pending': pending,
+    'has_previous': has_previous, 'restrictions': restrictions, 'warning': warning,
     'state_binding': binding(row),
 }
 if flag == '--preview-json':
