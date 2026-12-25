@@ -12,7 +12,7 @@ from pathlib import Path
 
 from companion_bundle import (
     BUNDLE_FILES, CONFIG_PLACEHOLDER, FIXED_TIME, MAX_BUNDLE_BYTES, BundleError,
-    bundle_version, main, render_bundle, validate_bundle,
+    bundle_version, main, render_bundle, validate_bundle, validate_bundle_identity,
 )
 from release import ARCHES
 
@@ -240,6 +240,25 @@ class CompanionBundleTest(unittest.TestCase):
         (self.root / "companion" / "prefs.js").write_bytes(b"x" * (256 * 1024 + 1))
         with self.assertRaises(BundleError):
             render_bundle(self.root)
+
+    def test_published_identity_rejects_wrong_version_config_and_compression(self):
+        validate_bundle_identity(self.bundle, "1.3.1")
+        for version in ("1.3.2", "1.3", "v1.3.1"):
+            with self.subTest(version=version), self.assertRaises(BundleError):
+                validate_bundle_identity(self.bundle, version)
+        entries = entries_of(self.bundle)
+        configured = rebuild([(name, b'export const executablePath = "/x";\n' if name == "config.js" else data)
+                              for name, data in entries])
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(configured, "1.3.1")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in entries:
+                archive.writestr(name, data)
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(buffer.getvalue(), "1.3.1")
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(self.bundle[:-1], "1.3.1")
 
     def test_cli_validate_reports_failure_without_success(self):
         output = self.tmp / "candidate.zip"

@@ -68,6 +68,10 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This proc
     esac
     dest="$HOME/.local/bin/extstream"
     package_dir="$HOME/.local/share/extstream-package"
+    # Releases through 1.3.1 predate companion.zip; later releases must include it.
+    companion_required=yes
+    if [ "$(printf '%s\n' 1.3.1 "$version" | sort -V | sed -n '1p')" = "$version" ]; then companion_required=no; fi
+    companion_dest="$package_dir/companion-$version.zip"
     case "$operation" in
         install)
             if [ -e "$dest" ] || [ -L "$dest" ]; then echo "$dest exists; inspect it and use operation=upgrade" >&2; exit 1; fi
@@ -89,7 +93,9 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This proc
         fi
     fi
     work=$(mktemp -d)
-    trap 'rm -rf -- "$work"' EXIT
+    staged=
+    companion_staged=
+    trap 'rm -rf -- "$work"; if [ -n "$staged" ]; then rm -f -- "$staged"; fi; if [ -n "$companion_staged" ]; then rm -f -- "$companion_staged"; fi' EXIT
     base="https://github.com/Vyachean/extstream/releases/download/v$version"
     archive="extstream-$version-linux-$arch.tar.gz"
     curl --fail --location --proto '=https' --tlsv1.2 "$base/$archive" -o "$work/$archive"
@@ -97,7 +103,15 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This proc
     cd "$work"
     matches=$(awk -v name="$archive" 'NF == 2 && ($2 == name || $2 == "*" name) {n++; line=$0} END {if (n == 1) print line; else exit 1}' "$work/SHA256SUMS") || { echo "Expected exactly one SHA256SUMS entry for $archive" >&2; exit 1; }
     printf '%s\n' "$matches" | sha256sum --check --strict
-    tar -xzf "$work/$archive" -C "$work" -- extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md
+    if [ "$companion_required" = yes ]; then
+        expected_members=$(printf '%s\n' extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md companion.zip | LC_ALL=C sort)
+        listed_members=$(tar -tzf "$work/$archive" | LC_ALL=C sort)
+        if [ "$listed_members" != "$expected_members" ]; then echo "$archive does not contain exactly the expected Extstream members" >&2; exit 1; fi
+        tar -xzf "$work/$archive" -C "$work" -- extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md companion.zip
+        if [ ! -f "$work/companion.zip" ] || [ -L "$work/companion.zip" ]; then echo 'companion.zip is not a regular archive member' >&2; exit 1; fi
+    else
+        tar -xzf "$work/$archive" -C "$work" -- extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md
+    fi
     if [ "$operation" = install ]; then
         for notice in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do
             if [ -e "$package_dir/$notice" ] || [ -L "$package_dir/$notice" ]; then
@@ -108,11 +122,22 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This proc
             fi
         done
     fi
+    if [ "$companion_required" = yes ] && { [ -e "$companion_dest" ] || [ -L "$companion_dest" ]; }; then
+        if [ ! -f "$companion_dest" ] || [ -L "$companion_dest" ] || ! cmp -s "$work/companion.zip" "$companion_dest"; then
+            echo "$companion_dest exists and does not match the verified package; inspect it and resolve manually" >&2
+            exit 1
+        fi
+    fi
     install -d -m 0755 "$HOME/.local/bin" "$package_dir"
     install -m 0644 "$work/"{LICENSE,THIRD-PARTY-LICENSES.txt,BUILD-INFO.txt,README.md} \
         "$package_dir/"
+    if [ "$companion_required" = yes ]; then
+        companion_staged=$(mktemp "$package_dir/.companion.XXXXXX")
+        install -m 0644 "$work/companion.zip" "$companion_staged"
+        mv -fT "$companion_staged" "$companion_dest"
+        companion_staged=
+    fi
     staged=$(mktemp "$HOME/.local/bin/.extstream.XXXXXX")
-    trap 'rm -rf -- "$work"; if [ -n "${staged:-}" ]; then rm -f -- "$staged"; fi' EXIT
     install -m 0755 "$work/extstream" "$staged"
     mv -fT "$staged" "$dest"
     staged=
@@ -120,7 +145,7 @@ Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This proc
 )
 ```
 
-The command prints the installed version. If it cannot find the executable afterward, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's login configuration and start a new login shell. Then run `extstream --version` and continue with [Quick start](#quick-start). For `operation=upgrade`, first stop other Extstream processes and any enabled timer/service, resolve pending recovery using the current executable, and save a private registry backup or source export. Set `recovery_confirmed=yes` only after completing those steps. The procedure verifies the archive before extraction, refreshes notices, and atomically replaces the executable at the same path using a unique same-directory staging file; a checksum failure leaves the old executable, notices and state unchanged. If a first install stops after writing some notices, rerun with `operation=install`: byte-identical regular notices from the verified package are accepted and missing notices are completed. Any differing, symlink or non-regular notice, or an existing executable, is preserved and requires inspection; do not delete files blindly. The manifest verifies integrity against the publisher's release; it does not independently authenticate the publisher. The procedure does not enable scheduling. Do not run as root.
+The command prints the installed version. If it cannot find the executable afterward, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's login configuration and start a new login shell. Then run `extstream --version` and continue with [Quick start](#quick-start). For `operation=upgrade`, first stop other Extstream processes and any enabled timer/service, resolve pending recovery using the current executable, and save a private registry backup or source export. Set `recovery_confirmed=yes` only after completing those steps. The procedure verifies the archive before extraction, refreshes notices, and atomically replaces the executable at the same path using a unique same-directory staging file; a checksum failure leaves the old executable, notices and state unchanged. If a first install stops after writing some notices, rerun with `operation=install`: byte-identical regular notices from the verified package are accepted and missing notices are completed. Any differing, symlink or non-regular notice, or an existing executable, is preserved and requires inspection; do not delete files blindly. The manifest verifies integrity against the publisher's release; it does not independently authenticate the publisher. The procedure does not enable scheduling. For a release after 1.3.1, the verified archive must contain exactly the Extstream members plus `companion.zip`; the procedure stores that package as `$HOME/.local/share/extstream-package/companion-$version.zip` before replacing the executable, keeps earlier versioned copies, and refuses a differing or non-regular existing copy. It does not install or activate the GNOME extension, and it does not check the package against source; a later setup stage does that before use. Do not run as root.
 
 For a browser-only or offline transfer, download `extstream-$version-linux-ARCH.tar.gz` and `SHA256SUMS` from the same exact [published release](https://github.com/Vyachean/extstream/releases) into a new private directory, where `ARCH` is `x86_64` or `aarch64` and the tag is `v` followed by the `version` shown above. In the procedure above, replace the two `curl` lines with `cp ./"$archive" "$work/$archive"` and `cp ./SHA256SUMS "$work/SHA256SUMS"`. Keep the exact-entry check and `sha256sum --check --strict`; do not extract until verification succeeds. This works without network access in the installation shell. The [user guide](docs/user-guide.md#9-upgrade-or-remove-extstream-itself) covers upgrades at the same path.
 

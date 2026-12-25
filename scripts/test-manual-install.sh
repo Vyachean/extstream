@@ -7,13 +7,22 @@ mkdir -p "$root/home" "$root/fixtures" "$root/bin"
 python3 - "$root" <<'PYFIX'
 import hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
-for version in ("1.1.3", "1.1.4"):
+# 1.1.x and 1.3.1-or-earlier fixtures are historical; 1.4.x fixtures carry companion.zip.
+# 1.4.2 is missing it, 1.4.3 links it, 1.4.4 adds an unexpected member.
+companion_versions={"1.4.0","1.4.1","1.4.3","1.4.4"}
+for version in ("1.1.3", "1.1.4", "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4"):
   (base/"fixtures"/f"{version}.sums").write_text("")
+  companion=f"companion bundle {version}\n".encode()
+  (base/"fixtures"/f"{version}.companion").write_bytes(companion)
   for arch in ("x86_64", "aarch64"):
     archive=base/"fixtures"/f"extstream-{version}-linux-{arch}.tar.gz"
+    files={"extstream":f"#!/bin/sh\necho extstream {version}\n".encode(), "LICENSE":f"license {version}\n".encode(), "THIRD-PARTY-LICENSES.txt":f"third party {version}\n".encode(), "BUILD-INFO.txt":f"version={version}\n".encode(), "README.md":f"package {version}\n".encode()}
+    if version in companion_versions: files["companion.zip"]=companion
+    if version=="1.4.4": files["extra.txt"]=b"unexpected\n"
     with tarfile.open(archive,"w:gz") as tar:
-      files={"extstream":f"#!/bin/sh\necho extstream {version}\n".encode(), "LICENSE":f"license {version}\n".encode(), "THIRD-PARTY-LICENSES.txt":f"third party {version}\n".encode(), "BUILD-INFO.txt":f"version={version}\n".encode(), "README.md":f"package {version}\n".encode()}
       for name,data in files.items():
+        if name=="companion.zip" and version=="1.4.3":
+          link=tarfile.TarInfo(name); link.type=tarfile.SYMTYPE; link.linkname="/etc/passwd"; tar.addfile(link); continue
         item=tarfile.TarInfo(name); item.size=len(data); item.mode=0o755 if name=="extstream" else 0o644; tar.addfile(item,io.BytesIO(data))
     digest=hashlib.sha256(archive.read_bytes()).hexdigest()
     (base/"fixtures"/f"{version}.sums").open("a").write(f"{digest}  extstream-{version}-linux-{arch}.tar.gz\n")
@@ -70,6 +79,7 @@ expect_failure path-command env HOME="$root/home" PATH="$root/otherpath:$root/bi
 test ! -e "$root/curl-called"
 run_installer 1.1.3 install no x86_64
 dest="$root/home/.local/bin/extstream"; notices="$root/home/.local/share/extstream-package"; test "$("$dest")" = 'extstream 1.1.3'
+test ! -e "$notices/companion-1.1.3.zip"
 rm -rf "$root/home/.local/bin" "$notices"; run_installer 1.1.3 install no aarch64; test "$("$dest")" = 'extstream 1.1.3'
 # Partial first install: one verified notice already exists and matching retry must finish.
 rm -f "$dest"; rm -rf "$notices"; mkdir -p "$notices"
@@ -106,4 +116,61 @@ done
 rm -rf "$root/negative-home"; mkdir -p "$root/negative-home"
 if env HOME="$root/negative-home" PATH="$root/bin:/usr/bin:/bin" FIXTURE_DIR="$root/fixtures" CURL_MARKER="$root/curl-called" FAKE_UID=1000 FAKE_ARCH=x86_64 FIXTURE_VERSION=1.1.3 DOWNLOAD_MODE=missing bash <(sed 's/^    version=.*/    version=1.1.3/' "$root/installer.sh"); then exit 1; fi
 test ! -e "$root/negative-home/.local/bin/extstream"
+
+# Later releases must place their verified companion as a versioned package file.
+companion_home="$root/companion-home"
+companion_dir="$companion_home/.local/share/extstream-package"
+companion_run(){ TEST_HOME="$companion_home" run_installer "$@"; }
+expect_companion_failure(){ if TEST_HOME="$companion_home" run_installer "$@"; then echo "companion case unexpectedly succeeded: $*" >&2; exit 1; fi; }
+snapshot(){ sha256sum "$companion_home/.local/bin/extstream" "$companion_dir"/* >"$1"; }
+no_staging(){ test -z "$(find "$companion_dir" "$companion_home/.local/bin" -maxdepth 1 -name '.*' -print)"; }
+rm -rf "$companion_home"; mkdir -p "$companion_home"
+companion_run 1.4.0 install no x86_64
+test "$("$companion_home/.local/bin/extstream")" = 'extstream 1.4.0'
+cmp "$root/fixtures/1.4.0.companion" "$companion_dir/companion-1.4.0.zip"
+no_staging
+companion_run 1.4.1 upgrade no x86_64
+test "$("$companion_home/.local/bin/extstream")" = 'extstream 1.4.1'
+# Predecessor package is preserved byte-for-byte beside the new versioned package.
+cmp "$root/fixtures/1.4.0.companion" "$companion_dir/companion-1.4.0.zip"
+cmp "$root/fixtures/1.4.1.companion" "$companion_dir/companion-1.4.1.zip"
+no_staging
+snapshot "$root/companion-expected.sha256"
+# Missing, symlinked and extra members fail before any executable or package changes.
+for case_version in 1.4.2 1.4.3 1.4.4; do
+ expect_companion_failure "$case_version" upgrade no x86_64
+ sha256sum -c "$root/companion-expected.sha256"
+ test ! -e "$companion_dir/companion-$case_version.zip"
+ no_staging
+done
+# Checksum failure on a companion-bearing archive preserves the predecessor too.
+expect_companion_failure 1.4.1 upgrade yes aarch64
+sha256sum -c "$root/companion-expected.sha256"
+# A differing or symlinked existing versioned package is a conflict, not an overwrite.
+mv "$companion_dir/companion-1.4.1.zip" "$root/companion-1.4.1.keep"
+printf 'other bundle\n' >"$companion_dir/companion-1.4.1.zip"
+snapshot "$root/conflict-expected.sha256"
+expect_companion_failure 1.4.1 upgrade no x86_64
+sha256sum -c "$root/conflict-expected.sha256"
+rm -f "$companion_dir/companion-1.4.1.zip"
+ln -s "$root/companion-1.4.1.keep" "$companion_dir/companion-1.4.1.zip"
+expect_companion_failure 1.4.1 upgrade no x86_64
+test -L "$companion_dir/companion-1.4.1.zip"
+rm -f "$companion_dir/companion-1.4.1.zip"
+mv "$root/companion-1.4.1.keep" "$companion_dir/companion-1.4.1.zip"
+# Retrying the identical verified package is accepted and keeps exact bytes.
+companion_run 1.4.1 upgrade no x86_64
+cmp "$root/fixtures/1.4.1.companion" "$companion_dir/companion-1.4.1.zip"
+sha256sum -c "$root/companion-expected.sha256"
+# A first install must not adopt an existing differing package for that version.
+conflict_home="$root/companion-conflict-home"
+mkdir -p "$conflict_home/.local/share/extstream-package"
+printf 'stale bundle\n' >"$conflict_home/.local/share/extstream-package/companion-1.4.0.zip"
+if TEST_HOME="$conflict_home" run_installer 1.4.0 install no x86_64; then echo 'install over stale package unexpectedly succeeded' >&2; exit 1; fi
+test ! -e "$conflict_home/.local/bin/extstream"
+grep -Fx 'stale bundle' "$conflict_home/.local/share/extstream-package/companion-1.4.0.zip"
+# The aarch64 archive carries identical companion bytes and installs the same package.
+arch_home="$root/companion-arm-home"
+TEST_HOME="$arch_home" run_installer 1.4.0 install no aarch64
+cmp "$root/fixtures/1.4.0.companion" "$arch_home/.local/share/extstream-package/companion-1.4.0.zip"
 echo 'README manual installer local fixture checks passed'
