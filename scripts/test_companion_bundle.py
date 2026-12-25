@@ -12,7 +12,7 @@ from pathlib import Path
 
 from companion_bundle import (
     BUNDLE_FILES, CONFIG_PLACEHOLDER, FIXED_TIME, MAX_BUNDLE_BYTES, BundleError,
-    bundle_version, main, render_bundle, validate_bundle,
+    bundle_version, main, render_bundle, validate_bundle, validate_bundle_identity,
 )
 from release import ARCHES
 
@@ -31,13 +31,18 @@ def make_root(directory, version="1.3.1"):
 
 
 def rebuild(entries):
-    """Build a ZIP from (ZipInfo-or-name, bytes) pairs; duplicates are allowed for tests."""
+    """Build a ZIP from (ZipInfo-or-name, bytes) pairs; duplicates are allowed for tests.
+
+    Names become canonical regular stored entries, so a rejection can only come from
+    the content or identity being tested, never from a zero external_attr container.
+    """
     buffer = io.BytesIO()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
             for target, data in entries:
-                archive.writestr(target, data)
+                info = canonical_info(target) if isinstance(target, str) else target
+                archive.writestr(info, data)
     return buffer.getvalue()
 
 
@@ -46,12 +51,40 @@ def entries_of(data):
         return [(info.filename, archive.read(info.filename)) for info in archive.infolist()]
 
 
+def with_metadata(bundle, mutate):
+    """Rebuild a bundle after mutating its metadata.json object in place."""
+    entries = []
+    for name, data in entries_of(bundle):
+        if name == "metadata.json":
+            metadata = json.loads(data)
+            mutate(metadata)
+            data = (json.dumps(metadata, indent=2) + "\n").encode()
+        entries.append((name, data))
+    return rebuild(entries)
+
+
 def canonical_info(name, mode=stat.S_IFREG | 0o644):
     info = zipfile.ZipInfo(name, date_time=FIXED_TIME)
     info.compress_type = zipfile.ZIP_STORED
     info.create_system = 3
     info.external_attr = mode << 16
     return info
+
+
+# Identity drift that a published or source-side check must reject, with the message fragment
+# that proves the identity rule (not the container rule) caused the rejection.
+IDENTITY_DRIFT = (
+    ("wrong uuid", lambda m: m.update(uuid="other@example.org"), "UUID"),
+    ("missing uuid", lambda m: m.pop("uuid"), "UUID"),
+    ("empty shell list", lambda m: m.update({"shell-version": []}), "shell-version"),
+    ("string shell", lambda m: m.update({"shell-version": "51"}), "shell-version"),
+    ("integer shell", lambda m: m.update({"shell-version": [51]}), "shell-version"),
+    ("duplicate shell", lambda m: m.update({"shell-version": ["51", "51"]}), "shell-version"),
+    ("dotted shell", lambda m: m.update({"shell-version": ["3.38"]}), "shell-version"),
+    ("leading zero shell", lambda m: m.update({"shell-version": ["051"]}), "shell-version"),
+    ("mixed invalid shell", lambda m: m.update({"shell-version": ["51", "x"]}), "shell-version"),
+    ("nested shell", lambda m: m.update({"shell-version": [["51"]]}), "shell-version"),
+)
 
 
 class CompanionBundleTest(unittest.TestCase):
@@ -171,7 +204,7 @@ class CompanionBundleTest(unittest.TestCase):
                                      if name == "poll.js" else (name, data) for name, data in entries]))
         self.assertRejected(rebuild([(name, data) for name, data in entries if name != "poll.js"]))
         self.assertRejected(rebuild([("companion/" + name, data) for name, data in entries]))
-        self.assertRejected(rebuild([(name.upper() if name == "LICENSE" else name, data)
+        self.assertRejected(rebuild([(name.lower() if name == "LICENSE" else name, data)
                                      for name, data in entries]))
 
     def test_entries_with_altered_payload_or_non_canonical_container_are_rejected(self):
@@ -240,6 +273,60 @@ class CompanionBundleTest(unittest.TestCase):
         (self.root / "companion" / "prefs.js").write_bytes(b"x" * (256 * 1024 + 1))
         with self.assertRaises(BundleError):
             render_bundle(self.root)
+
+    def test_published_identity_rejects_wrong_version_config_and_compression(self):
+        validate_bundle_identity(self.bundle, "1.3.1")
+        for version in ("1.3.2", "1.3", "v1.3.1"):
+            with self.subTest(version=version), self.assertRaises(BundleError):
+                validate_bundle_identity(self.bundle, version)
+        entries = entries_of(self.bundle)
+        configured = rebuild([(name, b'export const executablePath = "/x";\n' if name == "config.js" else data)
+                              for name, data in entries])
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(configured, "1.3.1")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in entries:
+                archive.writestr(name, data)
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(buffer.getvalue(), "1.3.1")
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(self.bundle[:-1], "1.3.1")
+
+    def test_published_identity_rejects_wrong_uuid_and_invalid_gnome_majors(self):
+        for label, change, fragment in IDENTITY_DRIFT:
+            with self.subTest(change=label), self.assertRaisesRegex(BundleError, fragment):
+                validate_bundle_identity(with_metadata(self.bundle, change), "1.3.1")
+
+    def test_published_identity_accepts_any_unique_valid_gnome_major_list(self):
+        for shells in (["51"], ["45", "46", "47", "48", "49", "50", "51"], ["52"], ["100"]):
+            with self.subTest(shells=shells):
+                bundle = with_metadata(self.bundle, lambda m, s=shells: m.update({"shell-version": s}))
+                validate_bundle_identity(bundle, "1.3.1")
+
+    def test_published_identity_rejects_tampered_version_and_config(self):
+        for label, change in (("version-name", lambda m: m.update({"version-name": "1.3.2"})),
+                              ("numeric version", lambda m: m.update({"version": 1003002}))):
+            with self.subTest(change=label), self.assertRaisesRegex(BundleError, "version differs"):
+                validate_bundle_identity(with_metadata(self.bundle, change), "1.3.1")
+        configured = rebuild([(name, b'export const executablePath = "/x";\n' if name == "config.js" else data)
+                              for name, data in entries_of(self.bundle)])
+        with self.assertRaisesRegex(BundleError, "configured executable path"):
+            validate_bundle_identity(configured, "1.3.1")
+
+    def test_source_identity_drift_fails_render_and_candidate_validation(self):
+        metadata = self.root / "companion" / "metadata.json"
+        original = metadata.read_text(encoding="utf-8")
+        for label, change, fragment in IDENTITY_DRIFT:
+            with self.subTest(change=label):
+                drifted = json.loads(original)
+                change(drifted)
+                metadata.write_text(json.dumps(drifted, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(BundleError, fragment):
+                    render_bundle(self.root)
+        metadata.write_text(original, encoding="utf-8")
+        self.assertEqual(render_bundle(self.root), self.bundle)
+        self.assertRejected(with_metadata(self.bundle, lambda m: m.update({"shell-version": ["51", "51"]})))
 
     def test_cli_validate_reports_failure_without_success(self):
         output = self.tmp / "candidate.zip"

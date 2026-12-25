@@ -11,6 +11,7 @@ on:
       - 'about.toml'
       - 'scripts/**'
       - 'contrib/**'
+      - 'companion/**'
       - 'Formula/**'
       - 'LICENSE'
       - 'README.md'
@@ -143,10 +144,18 @@ jobs:
         with:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
+      # Ubuntu 22.04 ships Python 3.10, but scripts/companion_bundle.py needs
+      # tomllib (3.11+). Provision 3.12 so every Python call in this job uses it.
+      - name: Provision Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
       - name: Native locked build and test
         env:
           ARCH: ${{ matrix.arch }}
         run: |
+          python3 --version
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(uname -m)" = "$ARCH"
           rustup toolchain install 1.89.0 --profile minimal
@@ -196,6 +205,9 @@ jobs:
         run: |
           install -m 0755 target/release/extstream package/extstream
           cp LICENSE package/
+          # Render the exact canonical companion bundle from checked-out sources (no dev executable config).
+          python3 scripts/companion_bundle.py --root . render package/companion.zip
+          python3 scripts/companion_bundle.py --root . validate package/companion.zip
           python3 - "$SOURCE_SHA" <<'PY'
           import sys
           from pathlib import Path
@@ -207,7 +219,7 @@ jobs:
           PY
           printf 'Version: %s\nCommit: %s\nArchitecture: %s\nRust: %s\n' "$VERSION" "$SOURCE_SHA" "$ARCH" "$(rustc +1.89.0 --version)" > package/BUILD-INFO.txt
           mkdir -p dist
-          tar -C package -czf "dist/extstream-$VERSION-linux-$ARCH.tar.gz" extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md
+          tar -C package -czf "dist/extstream-$VERSION-linux-$ARCH.tar.gz" extstream LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md companion.zip
           mkdir -p "$RUNNER_TEMP/release-smoke"
           tar -C "$RUNNER_TEMP/release-smoke" -xzf "dist/extstream-$VERSION-linux-$ARCH.tar.gz"
           test "$("$RUNNER_TEMP/release-smoke/extstream" --version)" = "extstream $VERSION"
@@ -236,7 +248,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           python3 -m unittest discover -s scripts -p 'test_*.py'
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
-          python3 scripts/release.py "$version" dist --commit "$SOURCE_SHA"
+          python3 scripts/release.py "$version" dist --commit "$SOURCE_SHA" --candidate-root "$PWD"
           (cd dist && sha256sum -c SHA256SUMS)
           ruby -c dist/extstream.rb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -272,7 +284,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(uname -m)" = "${{ matrix.arch }}"
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
-          bash scripts/test-release-install.sh "$version" "$SOURCE_SHA" "$PWD/dist"
+          bash scripts/test-release-install.sh "$version" "$SOURCE_SHA" "$PWD/dist" local "$PWD"
       - name: Verify and install the exact published Homebrew formula
         if: (github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/homebrew-v')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/homebrew-v'))
         env:
@@ -331,7 +343,7 @@ jobs:
           PREVIOUS_COMMIT: ${{ inputs.previous_commit }}
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "extstream"))')
-          python3 scripts/release.py "$version" dist --commit "$SOURCE_SHA"
+          python3 scripts/release.py "$version" dist --commit "$SOURCE_SHA" --candidate-root "$PWD"
           tag="v$version"
           tags=$(git ls-remote --tags --refs origin 'refs/tags/v*')
           status=$(printf '%s\n' "$tags" | python3 -c 'import sys; sys.path.insert(0,"scripts"); from release import version_status; print(version_status(sys.argv[1], sys.stdin.read()))' "$version")

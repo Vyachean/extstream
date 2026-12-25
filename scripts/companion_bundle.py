@@ -10,13 +10,15 @@ code and does not install anything.
 import argparse
 import io
 import json
+import os
+import re
 import stat
 import sys
 import tomllib
 import zipfile
 from pathlib import Path
 
-from release import version_number
+from versioning import version_number
 
 COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js")
 BUNDLE_FILES = COMPANION_FILES + ("LICENSE",)
@@ -32,6 +34,9 @@ FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 UNIX_CREATE_SYSTEM = 3
 REGULAR_FILE_MODE = stat.S_IFREG | 0o644
 METADATA_NAME = "metadata.json"
+EXTENSION_UUID = "extstream@vyachean.github.io"
+# GNOME majors are decimal strings without a leading zero; future majors need no code change.
+GNOME_MAJOR = re.compile(r"[1-9][0-9]{1,2}")
 
 
 class BundleError(ValueError):
@@ -46,25 +51,43 @@ def _lstat(path):
 
 
 def _read_regular(path):
+    """Read one allowlisted source; never allocate more than the source limit plus one byte."""
     if not stat.S_ISREG(_lstat(path).st_mode):
         raise BundleError(f"Companion source is not a regular file: {path.name}")
-    data = path.read_bytes()
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise BundleError(f"Missing or unreadable companion source: {path.name}") from error
+    with os.fdopen(descriptor, "rb") as handle:
+        # Re-check the opened object so a path swapped after lstat cannot be followed.
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise BundleError(f"Companion source is not a regular file: {path.name}")
+        data = handle.read(MAX_SOURCE_BYTES + 1)
     if len(data) > MAX_SOURCE_BYTES:
         raise BundleError(f"Companion source exceeds size limit: {path.name}")
     return data
+
+
+def numeric_version(value):
+    """Return (plain SemVer, GNOME numeric version) within deterministic bounds."""
+    try:
+        version = version_number(value)
+    except (TypeError, ValueError) as error:
+        raise BundleError("Expected a plain MAJOR.MINOR.PATCH version") from error
+    major, minor, patch = (int(part) for part in version.split("."))
+    if major > 999 or minor > 999 or patch > 999:
+        raise BundleError("Version exceeds deterministic metadata bounds")
+    return version, major * 1000000 + minor * 1000 + patch
 
 
 def bundle_version(root):
     """Return (SemVer, GNOME numeric version) from Cargo.toml within deterministic bounds."""
     try:
         manifest = tomllib.loads((Path(root) / "Cargo.toml").read_text(encoding="utf-8"))
-        version = version_number(manifest["package"]["version"])
+        value = manifest["package"]["version"]
     except (KeyError, TypeError, ValueError, tomllib.TOMLDecodeError) as error:
         raise BundleError("Cargo.toml has no plain MAJOR.MINOR.PATCH package version") from error
-    major, minor, patch = (int(part) for part in version.split("."))
-    if major > 999 or minor > 999 or patch > 999:
-        raise BundleError("Version exceeds deterministic metadata bounds")
-    return version, major * 1000000 + minor * 1000 + patch
+    return numeric_version(value)
 
 
 def read_sources(root):
@@ -80,10 +103,22 @@ def read_sources(root):
     return sources
 
 
+def check_identity(metadata):
+    """Require the fixed extension UUID and a nonempty, unique list of GNOME major strings."""
+    if metadata.get("uuid") != EXTENSION_UUID:
+        raise BundleError("Companion metadata UUID is not the fixed extstream UUID")
+    shells = metadata.get("shell-version")
+    if (not isinstance(shells, list) or not shells
+            or not all(isinstance(major, str) and GNOME_MAJOR.fullmatch(major) for major in shells)
+            or len(set(shells)) != len(shells)):
+        raise BundleError("Companion metadata shell-version must be a nonempty unique list of GNOME major strings")
+
+
 def render_metadata(source, version, numeric):
     data = json.loads(source.decode("utf-8"))
     if not isinstance(data, dict):
         raise BundleError("companion/metadata.json must be a JSON object")
+    check_identity(data)
     data["version-name"] = version
     data["version"] = numeric
     return (json.dumps(data, indent=2) + "\n").encode("utf-8")
@@ -108,32 +143,66 @@ def render_bundle(root):
     return data
 
 
-def validate_bundle(data, root):
-    """Raise BundleError unless data is exactly the canonical bundle for root's sources."""
+def _read_entries(data):
+    """Return (name, bytes) pairs after container, allowlist and stored-only checks."""
     if not isinstance(data, bytes):
         raise BundleError("Companion bundle must be bytes")
     if len(data) > MAX_BUNDLE_BYTES:
         raise BundleError("Companion bundle exceeds size limit")
-    expected = render_bundle(root)
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as error:
         raise BundleError("Companion bundle is not a valid ZIP archive") from error
     with archive:
         infos = archive.infolist()
-    names = [info.filename for info in infos]
-    if len(set(names)) != len(names):
-        raise BundleError("Companion bundle contains duplicate entries")
-    for info in infos:
-        mode = info.external_attr >> 16
-        if info.filename.endswith("/") or not stat.S_ISREG(mode):
-            raise BundleError(f"Companion bundle entry is not a regular file: {info.filename!r}")
-        if info.filename not in BUNDLE_FILES:
-            raise BundleError(f"Unexpected companion bundle entry: {info.filename!r}")
-    if names != list(BUNDLE_FILES):
-        raise BundleError("Companion bundle entries differ from the fixed allowlist")
-    if data != expected:
+        names = [info.filename for info in infos]
+        if len(set(names)) != len(names):
+            raise BundleError("Companion bundle contains duplicate entries")
+        for info in infos:
+            mode = info.external_attr >> 16
+            if info.filename.endswith("/") or not stat.S_ISREG(mode):
+                raise BundleError(f"Companion bundle entry is not a regular file: {info.filename!r}")
+            if info.filename not in BUNDLE_FILES:
+                raise BundleError(f"Unexpected companion bundle entry: {info.filename!r}")
+            # Canonical entries are stored; this also bounds every read below.
+            if info.compress_type != zipfile.ZIP_STORED or info.file_size > MAX_SOURCE_BYTES:
+                raise BundleError(f"Companion bundle entry is not canonical stored data: {info.filename!r}")
+        if names != list(BUNDLE_FILES):
+            raise BundleError("Companion bundle entries differ from the fixed allowlist")
+        try:
+            return [(info.filename, archive.read(info)) for info in infos]
+        except zipfile.BadZipFile as error:
+            raise BundleError("Companion bundle entry is corrupt") from error
+
+
+def validate_bundle(data, root):
+    """Raise BundleError unless data is exactly the canonical bundle for root's sources."""
+    _read_entries(data)
+    if data != render_bundle(root):
         raise BundleError("Companion bundle bytes differ from canonical rendering")
+
+
+def validate_bundle_identity(data, version):
+    """Structurally check a published bundle whose sources are not available.
+
+    Published archives cannot be re-rendered without a checkout, so this checks the
+    fixed allowlist, null executable placeholder, extension UUID, GNOME majors and
+    exact release version only. Candidate archives must instead use validate_bundle
+    against checked-out sources.
+    """
+    _, numeric = numeric_version(version)
+    entries = dict(_read_entries(data))
+    if entries["config.js"] != CONFIG_PLACEHOLDER:
+        raise BundleError("Published companion bundle has a configured executable path")
+    try:
+        metadata = json.loads(entries[METADATA_NAME].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BundleError("Published companion metadata is not JSON") from error
+    if not isinstance(metadata, dict):
+        raise BundleError("Published companion metadata must be a JSON object")
+    check_identity(metadata)
+    if metadata.get("version-name") != version or metadata.get("version") != numeric:
+        raise BundleError("Published companion bundle version differs from the release version")
 
 
 def main(argv=None):

@@ -7,9 +7,12 @@ version="${1:?version}"
 commit="${2:?commit}"
 dist="${3:?absolute artifact directory}"
 mode="${4:-local}"
+# An explicit absolute candidate checkout selects exact companion validation.
+# Published archives must not receive one; their shape follows the historical version.
+candidate="${5:-}"
 case "$mode" in
-    local) ;;
-    published) test "$version" != "0.1.0" ;;
+    local) test -n "$candidate" && test "${candidate:0:1}" = / && test -d "$candidate" || { echo "Local mode requires an absolute candidate checkout" >&2; exit 1; } ;;
+    published) test "$version" != "0.1.0" && test -z "$candidate" || { echo "Published mode requires a non-preview version and no candidate" >&2; exit 1; } ;;
     *) echo "Unknown installation test mode" >&2; exit 1 ;;
 esac
 arch="$(uname -m)"
@@ -31,16 +34,25 @@ curl --fail --silent --show-error --location --proto '=https' --proto-redir '=ht
 printf '%s  %s\n' "$preview_hash" "$root/preview/$old" | sha256sum -c -
 (cd "$dist" && sha256sum -c SHA256SUMS)
 # Verify exact archive identities before extraction or execution.
-PYTHONPATH=scripts python3 - "$root/preview/$old" "$preview_commit" "$dist/$new" "$version" "$commit" "$arch" <<'PY'
+PYTHONPATH=scripts python3 - "$root/preview/$old" "$preview_commit" "$dist/$new" "$version" "$commit" "$arch" "$candidate" <<'PY'
 import sys
 from pathlib import Path
 from release import validate_archive
-old, old_commit, new, version, commit, arch = sys.argv[1:]
+old, old_commit, new, version, commit, arch, candidate = sys.argv[1:]
 validate_archive(Path(old), "0.1.0", arch, old_commit)
-validate_archive(Path(new), version, arch, commit)
+validate_archive(Path(new), version, arch, commit, candidate_root=Path(candidate) if candidate else None)
 PY
 tar -xzf "$root/preview/$old" -C "$root/preview"
 tar -xzf "$dist/$new" -C "$root/candidate"
+if [[ -n "$candidate" ]]; then
+    # The candidate's companion must equal the canonical bundle rendered from the checked-out source.
+    PYTHONPATH=scripts python3 - "$root/candidate/companion.zip" "$candidate" <<'PY'
+import sys
+from pathlib import Path
+from companion_bundle import validate_bundle
+validate_bundle(Path(sys.argv[1]).read_bytes(), Path(sys.argv[2]))
+PY
+fi
 
 state="$root/state"
 run_cli() {
@@ -127,6 +139,14 @@ PY
     cmp "$root/before.json" "$state/extstream/state.json"
     test ! -e "$root/data"
     test ! -e "$state/extstream/intent.json"
+}
+# Installed Homebrew package must carry the exact archive companion bytes, never a symlink.
+check_companion_keg() {
+    if [[ -f "$root/candidate/companion.zip" ]]; then
+        test ! -L "$1/share/extstream/companion.zip"
+        cmp "$root/candidate/companion.zip" "$1/share/extstream/companion.zip"
+        echo "Companion $version $arch $mode keg matches candidate sha256:$(sha256sum "$root/candidate/companion.zip" | cut -d' ' -f1)"
+    fi
 }
 # Clean user-local install then replacement of an actual published binary.
 install -m 0755 "$root/candidate/extstream" "$root/bin/extstream"
@@ -237,6 +257,7 @@ brew upgrade "$qualified"
 brew test "$qualified"
 prefix="$(brew --prefix "$qualified")"
 check_candidate "$prefix/bin/extstream"
+check_companion_keg "$prefix"
 for file in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do
     cmp "$root/candidate/$file" "$prefix/share/extstream/$file"
 done
@@ -248,6 +269,7 @@ brew install "$qualified"
 brew test "$qualified"
 prefix="$(brew --prefix "$qualified")"
 cmp "$root/candidate/BUILD-INFO.txt" "$prefix/share/extstream/BUILD-INFO.txt"
+check_companion_keg "$prefix"
 run_cli "$prefix/bin/extstream" export > "$root/clean-export.json"
 python3 - "$root/clean-export.json" <<'PY'
 import json
@@ -292,6 +314,7 @@ PY
     check_candidate "$prefix/bin/extstream"
     cmp "$root/stable-export.json" "$root/export.json"
     cmp "$root/candidate/BUILD-INFO.txt" "$prefix/share/extstream/BUILD-INFO.txt"
+    check_companion_keg "$prefix"
     brew uninstall --force "$qualified"
     cmp "$root/before.json" "$state/extstream/state.json"
     echo "Homebrew v1.0.0 to $version upgrade preserved installed and backup registry identities ($arch, $mode URLs)"

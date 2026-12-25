@@ -9,15 +9,19 @@ from release import (
     ARCHES, REPOSITORY, REQUIRED_README_PATHS, asset_name, prepare,
     render_release_readme, validate_archive, validate_published_release,
     version_number, version_status, release_record, validate_uploaded_release,
-    created_release_record, MissingReleaseRecord,
+    created_release_record, MissingReleaseRecord, companion_shape, formula, published_index,
 )
+from companion_bundle import render_bundle, validate_bundle_identity
+from test_companion_bundle import make_root
 
 COMMIT = "a" * 40
 VERSION = "0.1.0"
+CANDIDATE = "1.3.1"
+REPO = Path(__file__).resolve().parents[1]
 
 
 def make_archive(path, arch, commit=COMMIT, machine=None, extra=None,
-                 version=VERSION, readme=b"Preview"):
+                 version=VERSION, readme=b"Preview", companion=None):
     if machine is None:
         machine = {"x86_64": 62, "aarch64": 183}[arch]
     binary = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
@@ -28,6 +32,8 @@ def make_archive(path, arch, commit=COMMIT, machine=None, extra=None,
         "README.md": readme,
         "BUILD-INFO.txt": f"Version: {version}\nCommit: {commit}\nArchitecture: {arch}\nRust: 1.89.0\n".encode(),
     }
+    if companion is not None:
+        contents["companion.zip"] = companion
     with tarfile.open(path, "w:gz") as archive:
         for name, data in contents.items():
             member = tarfile.TarInfo(name)
@@ -136,6 +142,121 @@ class ReleaseTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     prepare(VERSION, path, COMMIT)
                 self.assertFalse((path / "extstream.rb").exists())
+
+
+class CompanionReleaseTest(unittest.TestCase):
+    """Candidate and published companion shapes are distinct and exact."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.source = make_root(self.tmp / "source", CANDIDATE)
+        self.bundle = render_bundle(self.source)
+        self.readme = render_release_readme(REPO / "README.md", COMMIT).encode()
+        self.path = self.tmp / "archives"
+        self.path.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write_candidate(self, bundles=None, version=CANDIDATE, readme=None):
+        bundles = bundles or {}
+        for arch in ARCHES:
+            make_archive(self.path / asset_name(version, arch), arch, version=version,
+                         readme=readme or self.readme, companion=bundles.get(arch, self.bundle))
+
+    def test_candidate_formula_installs_companion_beside_notices(self):
+        self.write_candidate()
+        prepare(CANDIDATE, self.path, COMMIT, candidate_root=self.source)
+        text = (self.path / "extstream.rb").read_text()
+        self.assertIn('pkgshare.install "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", '
+                      '"README.md", "companion.zip"', text)
+        sums = (self.path / "SHA256SUMS").read_text()
+        for arch in ARCHES:
+            name = asset_name(CANDIDATE, arch)
+            self.assertIn(f"{hashlib.sha256((self.path / name).read_bytes()).hexdigest()}  {name}\n", sums)
+
+    def test_candidate_requires_companion_and_rejects_historical_shape(self):
+        make_archive(self.path / asset_name(CANDIDATE, "x86_64"), "x86_64", version=CANDIDATE, readme=self.readme)
+        archive = self.path / asset_name(CANDIDATE, "x86_64")
+        with self.assertRaises(ValueError):
+            validate_archive(archive, CANDIDATE, "x86_64", COMMIT, candidate_root=self.source)
+        # The same 1.3.1 archive without an explicit candidate remains a valid historical archive.
+        validate_archive(archive, CANDIDATE, "x86_64", COMMIT)
+        self.write_candidate()
+        with self.assertRaises(ValueError):
+            validate_archive(self.path / asset_name(CANDIDATE, "x86_64"), CANDIDATE, "x86_64", COMMIT)
+
+    def test_candidate_rejects_tampered_and_identity_mismatched_bundles(self):
+        tampered = bytearray(self.bundle)
+        tampered[100] ^= 0x01
+        self.write_candidate(bundles={"aarch64": bytes(tampered)})
+        with self.assertRaises(ValueError):
+            prepare(CANDIDATE, self.path, COMMIT, candidate_root=self.source)
+        self.assertFalse((self.path / "extstream.rb").exists())
+        # A checkout with a different Cargo version cannot validate this release's archives.
+        other = make_root(self.tmp / "other", "1.3.2")
+        self.write_candidate()
+        with self.assertRaises(ValueError):
+            prepare(CANDIDATE, self.path, COMMIT, candidate_root=other)
+        # Archives carrying a bundle rendered for another version must fail too.
+        self.write_candidate(bundles={arch: render_bundle(other) for arch in ARCHES})
+        with self.assertRaises(ValueError):
+            prepare(CANDIDATE, self.path, COMMIT, candidate_root=self.source)
+
+    def test_architectures_must_not_disagree_on_bundle_bytes(self):
+        # A second, separately valid source revision produces a different canonical bundle.
+        changed = make_root(self.tmp / "changed", CANDIDATE)
+        (changed / "LICENSE").write_text("Different license text\n")
+        self.write_candidate(bundles={"aarch64": render_bundle(changed)})
+        with self.assertRaises(ValueError):
+            prepare(CANDIDATE, self.path, COMMIT, candidate_root=self.source)
+
+    def test_published_companion_shape_validates_identity_without_source(self):
+        next_version = "1.4.0"
+        next_root = make_root(self.tmp / "next", next_version)
+        next_bundle = render_bundle(next_root)
+        self.write_candidate(bundles={arch: next_bundle for arch in ARCHES}, version=next_version)
+        prepare(next_version, self.path, COMMIT)
+        self.assertIn("companion.zip", (self.path / "extstream.rb").read_text())
+        validate_bundle_identity(next_bundle, next_version)
+        with self.assertRaises(ValueError):
+            validate_bundle_identity(self.bundle, next_version)
+        self.write_candidate(bundles={arch: self.bundle for arch in ARCHES}, version=next_version)
+        with self.assertRaises(ValueError):
+            prepare(next_version, self.path, COMMIT)
+
+    def test_formula_and_published_index_select_shape_by_historical_boundary(self):
+        hashes = {"x86_64": "a" * 64, "aarch64": "b" * 64}
+        self.assertFalse(companion_shape("1.3.1"))
+        self.assertTrue(companion_shape("1.3.2"))
+        self.assertNotIn("companion.zip", formula(CANDIDATE, hashes))
+        self.assertIn('"README.md", "companion.zip"', formula(CANDIDATE, hashes, companion=True))
+        for version, companion in ((CANDIDATE, False), ("1.4.0", True)):
+            expected = formula(version, hashes, companion=companion)
+            sums = "".join(f"{hashes[arch]}  {asset_name(version, arch)}\n" for arch in ARCHES)
+            digests = {asset_name(version, arch): "sha256:" + hashes[arch] for arch in ARCHES}
+            digests["SHA256SUMS"] = "sha256:" + hashlib.sha256(sums.encode("ascii")).hexdigest()
+            digests["extstream.rb"] = "sha256:" + hashlib.sha256(expected.encode("ascii")).hexdigest()
+            assets = [{"name": name, "state": "uploaded", "size": 1, "digest": digest}
+                      for name, digest in digests.items()]
+            release = {"tag_name": f"v{version}", "draft": False, "assets": assets}
+            self.assertEqual(published_index(version, release), (expected, sums))
+        # A historical formula must not validate a companion-shape published release.
+        stale = formula("1.4.0", hashes)
+        sums = "".join(f"{hashes[arch]}  {asset_name('1.4.0', arch)}\n" for arch in ARCHES)
+        digests = {asset_name("1.4.0", arch): "sha256:" + hashes[arch] for arch in ARCHES}
+        digests["SHA256SUMS"] = "sha256:" + hashlib.sha256(sums.encode("ascii")).hexdigest()
+        digests["extstream.rb"] = "sha256:" + hashlib.sha256(stale.encode("ascii")).hexdigest()
+        release = {"tag_name": "v1.4.0", "draft": False, "assets": [
+            {"name": name, "state": "uploaded", "size": 1, "digest": digest} for name, digest in digests.items()]}
+        with self.assertRaises(ValueError):
+            published_index("1.4.0", release)
+
+    def test_release_workflow_triggers_on_companion_sources(self):
+        text = (REPO / ".github" / "workflows" / "release.yml").read_text()
+        self.assertIn("      - 'companion/**'\n", text)
+        self.assertIn("--candidate-root", text)
 
 
 if __name__ == "__main__":
