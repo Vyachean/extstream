@@ -50,7 +50,7 @@ fn install_then_schedule() -> Result<(), Failure> {
     setup::scheduling_preflight()?;
     refuse_registry_conflicts(&registry, &uuid)?;
     refuse_workspace_conflicts(&paths, &uuid)?;
-    refuse_shell_conflicts(&uuid, &destination)?;
+    refuse_shell_conflicts(&uuid, &paths, &destination)?;
     let ctx = Context::from_environment()?;
     recover_companion(&ctx)?;
     companion_install::preflight_install(&ctx, &installation)?;
@@ -87,9 +87,12 @@ pub(super) fn explicit_unsetup() -> Result<(), Failure> {
     let destination = paths.installation_layout(&uuid)?.destination;
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
+    // Scheduling files may change between the first check and the lock. Repeat
+    // the read-only check before any companion recovery or removal.
+    setup::removal_check()?;
     refuse_registry_conflicts(&registry, &uuid)?;
     refuse_workspace_conflicts(&paths, &uuid)?;
-    refuse_shell_conflicts(&uuid, &destination)?;
+    refuse_shell_conflicts(&uuid, &paths, &destination)?;
     let ctx = Context::from_environment()?;
     refuse_unknown_companion_before_recovery(&ctx)?;
     recover_companion(&ctx)?;
@@ -159,22 +162,34 @@ fn refuse_workspace_conflicts(paths: &ExtensionPaths, uuid: &ExtensionUuid) -> R
     Ok(())
 }
 
-fn refuse_shell_conflicts(uuid: &ExtensionUuid, destination: &Path) -> Result<(), Failure> {
-    check_shell_report(gnome::running_extension(uuid)?.as_ref(), destination)
+/// Accept only the two paths validated for this fixed UUID: the lexical XDG
+/// extension path and the canonical installation destination. GNOME Shell may
+/// report either spelling of the same directory.
+fn refuse_shell_conflicts(
+    uuid: &ExtensionUuid,
+    paths: &ExtensionPaths,
+    destination: &Path,
+) -> Result<(), Failure> {
+    check_shell_report(
+        gnome::running_extension(uuid)?.as_ref(),
+        &[paths.user.as_path(), destination],
+    )
 }
 
-/// An absent report is clean. A report on any other path, a system copy, or a
-/// pending or unknown update state is refused: the change could not be verified
-/// by a restart.
+/// An absent report is clean. A report on any path other than the two accepted
+/// spellings, a system copy, or a pending or unknown update state is refused: the
+/// change could not be verified by a restart. The path is compared exactly and
+/// never canonicalized, so a renamed or symlinked directory is not accepted.
 fn check_shell_report(
     running: Option<&RunningExtension>,
-    destination: &Path,
+    accepted: &[&Path],
 ) -> Result<(), Failure> {
     let Some(info) = running else {
         return Ok(());
     };
+    let accepted_path = accepted.contains(&info.path.as_path());
     // Only a known "no pending update" is accepted; unknown state is refused.
-    if info.system || info.path.as_path() != destination || info.pending_update != Some(false) {
+    if info.system || !accepted_path || info.pending_update != Some(false) {
         return Err("GNOME Shell reports the companion UUID on an unexpected path or with a pending update; resolve it at the next Shell restart, then retry".into());
     }
     Ok(())
@@ -183,6 +198,10 @@ fn check_shell_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
+    use extstream::state::Source;
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
 
     fn report(path: &str, system: bool, pending: Option<bool>) -> RunningExtension {
@@ -197,52 +216,128 @@ mod tests {
         }
     }
 
+    /// The lexical XDG path and the canonical destination of one installation,
+    /// as the lifecycle derives them when HOME is an alias such as `/home/u`.
+    const LEXICAL: &str = "/home/u/.local/share/gnome-shell/extensions/x";
+    const CANONICAL: &str = "/var/home/u/.local/share/gnome-shell/extensions/x";
+
+    fn accepted() -> [&'static Path; 2] {
+        [Path::new(LEXICAL), Path::new(CANONICAL)]
+    }
+
     #[test]
     fn absent_shell_report_is_clean() {
-        assert!(
-            check_shell_report(
-                None,
-                Path::new("/home/u/.local/share/gnome-shell/extensions/x")
-            )
-            .is_ok()
-        );
+        assert!(check_shell_report(None, &accepted()).is_ok());
     }
 
     #[test]
-    fn shell_report_at_the_recognized_destination_is_accepted() {
-        let destination = Path::new("/home/u/.local/share/gnome-shell/extensions/x");
-        let info = report(
-            "/home/u/.local/share/gnome-shell/extensions/x",
-            false,
-            Some(false),
-        );
-        assert!(check_shell_report(Some(&info), destination).is_ok());
-    }
-
-    #[test]
-    fn unexpected_system_or_pending_shell_reports_are_refused() {
-        let destination = Path::new("/home/u/.local/share/gnome-shell/extensions/x");
-        for info in [
-            report("/usr/share/gnome-shell/extensions/x", false, Some(false)),
-            report(
-                "/home/u/.local/share/gnome-shell/extensions/x",
-                true,
-                Some(false),
-            ),
-            report(
-                "/home/u/.local/share/gnome-shell/extensions/x",
-                false,
-                Some(true),
-            ),
-            report("/home/u/other/x", false, None),
-            // Unknown pending state at the recognized destination is not clean.
-            report("/home/u/.local/share/gnome-shell/extensions/x", false, None),
-        ] {
+    fn shell_report_at_either_validated_spelling_is_accepted() {
+        for path in [LEXICAL, CANONICAL] {
+            let info = report(path, false, Some(false));
             assert!(
-                check_shell_report(Some(&info), destination).is_err(),
-                "{:?}",
-                info.path
+                check_shell_report(Some(&info), &accepted()).is_ok(),
+                "{path}"
             );
         }
+    }
+
+    #[test]
+    fn shell_report_matches_only_the_validated_spelling_of_the_destination() {
+        // A spelling is accepted only while it is in the accepted set, so the
+        // comparison is exact rather than a canonicalized match.
+        let lexical_only = [Path::new(LEXICAL)];
+        let canonical = report(CANONICAL, false, Some(false));
+        assert!(check_shell_report(Some(&canonical), &lexical_only).is_err());
+        let lexical = report(LEXICAL, false, Some(false));
+        assert!(check_shell_report(Some(&lexical), &[Path::new(CANONICAL)]).is_err());
+    }
+
+    #[test]
+    fn unexpected_path_system_or_pending_shell_reports_are_refused() {
+        for path in [LEXICAL, CANONICAL] {
+            for info in [
+                report("/usr/share/gnome-shell/extensions/x", false, Some(false)),
+                report(path, true, Some(false)),
+                report(path, false, Some(true)),
+                // Unknown pending state at a validated spelling is not clean.
+                report(path, false, None),
+            ] {
+                assert!(
+                    check_shell_report(Some(&info), &accepted()).is_err(),
+                    "{path} {:?}",
+                    info.path
+                );
+            }
+        }
+        // Other directories, renamed siblings and prefixes are refused.
+        for other in [
+            "/home/u/other/x",
+            "/var/home/u/other/x",
+            "/home/u/.local/share/gnome-shell/extensions/x-renamed",
+            "/var/home/u/.local/share/gnome-shell/extensions/x-renamed",
+        ] {
+            let info = report(other, false, Some(false));
+            assert!(
+                check_shell_report(Some(&info), &accepted()).is_err(),
+                "{other}"
+            );
+        }
+    }
+
+    fn temp_registry(name: &str) -> (Cleanup, Registry) {
+        let root =
+            std::env::temp_dir().join(format!("extstream-companion-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let registry = Registry::new(root.join("state/extstream")).unwrap();
+        (Cleanup(root), registry)
+    }
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn source(uuid: &str) -> Source {
+        Source {
+            uuid: uuid.parse().unwrap(),
+            repository: RepositoryIdentity {
+                repository_id: 3.try_into().unwrap(),
+                owner_id: 4.try_into().unwrap(),
+                url: "https://github.com/test/example".parse().unwrap(),
+            },
+            asset_name: "extension.zip".into(),
+            release_tag: "v1".into(),
+            accepted_asset: AssetIdentity {
+                release_id: 1.try_into().unwrap(),
+                asset_id: 2.try_into().unwrap(),
+                digest: Sha256Digest::from_bytes([1; 32]),
+            },
+            installed: None,
+            previous: None,
+        }
+    }
+
+    #[test]
+    fn registry_refuses_a_tracked_companion_uuid_without_mutation() {
+        let (_cleanup, registry) = temp_registry("registry-collision");
+        let companion = companion_uuid().unwrap();
+        let unrelated = source("other@example.org");
+        registry.add(unrelated).unwrap();
+        // An unrelated source is accepted and the registry is left unchanged.
+        let before = registry.list().unwrap();
+        refuse_registry_conflicts(&registry, &companion).unwrap();
+        assert_eq!(registry.list().unwrap(), before);
+
+        // A tracked source with the fixed companion UUID is refused, and the
+        // refusal does not change the registry.
+        registry.add(source(companion_install::UUID)).unwrap();
+        let before = registry.list().unwrap();
+        let error = refuse_registry_conflicts(&registry, &companion).unwrap_err();
+        assert!(error.to_string().contains("registered source"), "{error}");
+        assert_eq!(registry.list().unwrap(), before);
     }
 }
