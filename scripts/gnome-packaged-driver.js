@@ -35,6 +35,7 @@ const EXPECTED_KEYS = [
     'asset_name', 'asset_id', 'digest', 'canonical_version_name', 'canonical_version',
 ];
 const HANDOFF = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-packaged']);
+let themeProbe = 0;
 
 function handoffPath(name) { return GLib.build_filenamev([HANDOFF, name]); }
 function exists(name) { return GLib.file_test(handoffPath(name), GLib.FileTest.EXISTS); }
@@ -44,6 +45,11 @@ function readText(path) {
     const [ok, bytes] = GLib.file_get_contents(path);
     check(ok, `unreadable file: ${path}`);
     return new TextDecoder().decode(bytes);
+}
+function windowIsActive(window) {
+    const active = window.is_active;
+    check(typeof active === 'boolean', 'GTK window is_active property is not boolean');
+    return active;
 }
 function sleep(ms) {
     return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
@@ -99,7 +105,7 @@ async function runScenario(production, window, expected) {
             height: window.get_height(),
             mapped: window.get_mapped(),
             visible: window.get_visible(),
-            active: window.is_active(),
+            active: windowIsActive(window),
             page: production._activeSubpage === production._addNavigationPage ? 'add' :
                 production._activeSubpage === production._detailPage ? 'detail' : 'overview',
             selected_uuid: production._selectedSource?.uuid ?? null,
@@ -112,7 +118,7 @@ async function runScenario(production, window, expected) {
             probe: 'installed canonical prefs.js in the native GTK driver window',
         }));
     };
-    const themeProbe = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+    themeProbe = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
         if (exists('visual-theme-request')) {
             const requested = readText(handoffPath('visual-theme-request')).trim();
             const style = Adw.StyleManager.get_default();
@@ -208,6 +214,8 @@ async function runScenario(production, window, expected) {
             `${action} cancellation status differs: ${production._sourceReviewStatus.get_label()}`);
     };
     const checkpoint = async name => {
+        await until(`mapped active window for ${name}`, () =>
+            window.get_mapped() && window.get_visible() && windowIsActive(window));
         visualStateName = name;
         writeVisualState();
         write(`checkpoint-${name}`, name);
@@ -216,7 +224,8 @@ async function runScenario(production, window, expected) {
 
     // A mapped, visible window whose initial refresh completed successfully. An empty GetExtensionInfo
     // or an unmapped window is not evidence of the preferences UI.
-    await until('mapped preferences window', () => window.get_mapped() && window.get_visible());
+    await until('mapped active preferences window', () =>
+        window.get_mapped() && window.get_visible() && windowIsActive(window));
     await until('initial source refresh', () => idle() && production._status.get_label() !== 'Loading tracked sources…');
     const initialStatus = production._status.get_label();
     check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions.*|\d+ tracked extensions?)$/.test(initialStatus),
@@ -379,6 +388,10 @@ async function drive(window, production, expected) {
     } catch (error) {
         write('failed', `${error?.message ?? error}`);
     } finally {
+        if (themeProbe !== 0) {
+            GLib.source_remove(themeProbe);
+            themeProbe = 0;
+        }
         GLib.unsetenv(TOKEN_ENV);
         window.close();
     }
