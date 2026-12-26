@@ -93,6 +93,11 @@ capture_window() {
     mv "$handoff/capture-request.json.tmp" "$handoff/capture-request.json"
     for attempt in {1..2400}; do
         if [[ -e "$handoff/capture-done-$name" ]]; then break; fi
+        if [[ -e "$handoff/failed" ]]; then
+            printf 'Driver failed during capture %s: ' "$name" >&2
+            cat "$handoff/failed" >&2
+            return 1
+        fi
         sleep 0.1
     done
     test -e "$handoff/capture-done-$name"
@@ -486,7 +491,7 @@ handle_checkpoint() {
             check_registry removed absent
             check_pending removed
             check_unrelated_state
-            capture_window empty "$handoff/visual-state-removed.json"
+            capture_window_theme empty prefer-light "$handoff/visual-state-removed.json"
             python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
             ;;
         restrictions-seeded)
@@ -523,7 +528,7 @@ handle_checkpoint() {
     esac
 }
 
-for name in opened previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed \
+for name in opened url-invalid previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed \
     restrictions-seeded restrictions-overview restrictions-pending-auto restrictions-pending-remove restrictions-pending-notify restrictions-previous-remove; do
     wait_checkpoint "$name"
     handle_checkpoint "$name"
