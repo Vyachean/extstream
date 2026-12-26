@@ -215,6 +215,9 @@ export async function runSourceScenario({production, window, home}) {
     check(callCount() === 3, 'missing target caused a preview on refresh');
     writeRows(originalRows);
     await refresh();
+    check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, PENDING, CONFLICT, UNKNOWN, INSTALLED]),
+        're-added target did not preserve stable list ordering');
+    await setMode(INSTALLED, 'notify');
     await choose(INSTALLED, 'auto');
     writeRows(rowsChanged(INSTALLED, {url: 'https://github.com/test/installed-moved'}));
     await refresh();
@@ -273,7 +276,7 @@ export async function runSourceScenario({production, window, home}) {
     check(summary(INSTALLED).includes('Automatic updates') && rowTitles().length === 5, 'automatic confirm did not refresh target');
     await choose(CONFLICT, 'remove');
     await confirm(CONFLICT, 'remove', ['Tracking stopped; installed files kept']);
-    check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, INSTALLED, PENDING, UNKNOWN]), 'remove did not refresh list');
+    check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, PENDING, UNKNOWN, INSTALLED]), 'remove did not refresh list');
     check(production._status.get_visible() && production._status.get_label().includes('Tracking stopped; installed files kept'),
         'remove confirmation disappeared after returning to the list');
     check(production._status.get_label().includes('for conflict.') && !production._status.get_label().includes(CONFLICT),
