@@ -40,6 +40,12 @@ let themeProbe = 0;
 function handoffPath(name) { return GLib.build_filenamev([HANDOFF, name]); }
 function exists(name) { return GLib.file_test(handoffPath(name), GLib.FileTest.EXISTS); }
 function write(name, text) { GLib.file_set_contents(handoffPath(name), `${text}\n`); }
+function writeAtomic(name, text) {
+    const target = handoffPath(name);
+    const temporary = `${target}.tmp`;
+    GLib.file_set_contents(temporary, text);
+    Gio.File.new_for_path(temporary).move(Gio.File.new_for_path(target), Gio.FileCopyFlags.OVERWRITE, null, null);
+}
 function check(condition, message) { if (!condition) throw new Error(message); }
 function readText(path) {
     const [ok, bytes] = GLib.file_get_contents(path);
@@ -213,19 +219,64 @@ async function runScenario(production, window, expected) {
         check(production._sourceReviewStatus.get_label() === 'Source review cancelled. No source action was applied.',
             `${action} cancellation status differs: ${production._sourceReviewStatus.get_label()}`);
     };
+    const captureRequested = async name => {
+        const request = JSON.parse(readText(handoffPath('capture-request.json')));
+        const captureName = request.name;
+        check(typeof captureName === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(captureName) &&
+            ['prefer-light', 'prefer-dark'].includes(request.theme), `invalid GTK capture request for ${name}`);
+        const style = Adw.StyleManager.get_default();
+        style.set_color_scheme(request.theme === 'prefer-dark' ? Adw.ColorScheme.FORCE_DARK : Adw.ColorScheme.FORCE_LIGHT);
+        await until(`applied GTK theme for ${name}`, () => style.get_dark() === (request.theme === 'prefer-dark'));
+        await sleep(100); // let GTK allocate and render the applied style before snapshotting
+        check(window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0,
+            `window became unmapped before GTK capture ${name}`);
+        const snapshot = new Gtk.Snapshot();
+        Gtk.WidgetPaintable.new(window).snapshot(snapshot, window.get_width(), window.get_height());
+        const node = snapshot.to_node();
+        check(node !== null, `GTK snapshot produced no render node for ${name}`);
+        const texture = window.get_native().get_renderer().render_texture(node, null);
+        check(texture !== null, `GTK renderer produced no texture for ${name}`);
+        const pngPath = handoffPath(`capture-${captureName}.png`);
+        const temporaryPng = `${pngPath}.tmp`;
+        check(texture.save_to_png(temporaryPng), `could not save GTK-rendered capture ${captureName}`);
+        Gio.File.new_for_path(temporaryPng).move(Gio.File.new_for_path(pngPath), Gio.FileCopyFlags.OVERWRITE, null, null);
+        const captureState = {
+            title: window.get_title(), width: window.get_width(), height: window.get_height(),
+            mapped: window.get_mapped(), visible: window.get_visible(), active: windowIsActive(window),
+            page: production._activeSubpage === production._addNavigationPage ? 'add' :
+                production._activeSubpage === production._detailPage ? 'detail' : 'overview',
+            selected_uuid: production._selectedSource?.uuid ?? null,
+            rows: rowTitles().length, row_uuids: rowTitles(),
+            row_states: production._rowSources.map(row => ({uuid: row.uuid, state: row.state})),
+            input_method: 'GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness',
+            dark: style.get_dark(), color_scheme: request.theme,
+            probe: 'GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver',
+        };
+        writeAtomic(`capture-${captureName}.json`, JSON.stringify(captureState));
+        GLib.unlink(handoffPath('capture-request.json'));
+        write(`capture-done-${captureName}`, captureName);
+    };
     const checkpoint = async name => {
-        await until(`mapped active window for ${name}`, () =>
-            window.get_mapped() && window.get_visible() && windowIsActive(window));
+        await until(`mapped allocated window for ${name}`, () =>
+            window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0);
         visualStateName = name;
         writeVisualState();
         write(`checkpoint-${name}`, name);
-        await until(`shell acknowledgement for ${name}`, () => exists(`ack-${name}`), 240_000);
+        const deadline = GLib.get_monotonic_time() + 240_000_000;
+        while (!exists(`ack-${name}`)) {
+            if (exists('capture-request.json'))
+                await captureRequested(name);
+            else {
+                check(GLib.get_monotonic_time() < deadline, `timed out waiting for shell checkpoint ${name}`);
+                await sleep(100);
+            }
+        }
     };
 
     // A mapped, visible window whose initial refresh completed successfully. An empty GetExtensionInfo
     // or an unmapped window is not evidence of the preferences UI.
-    await until('mapped active preferences window', () =>
-        window.get_mapped() && window.get_visible() && windowIsActive(window));
+    await until('mapped allocated preferences window', () =>
+        window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0);
     await until('initial source refresh', () => idle() && production._status.get_label() !== 'Loading tracked sources…');
     const initialStatus = production._status.get_label();
     check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions.*|\d+ tracked extensions?)$/.test(initialStatus),

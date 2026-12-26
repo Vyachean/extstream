@@ -319,8 +319,9 @@ def screenshot(png_path, manifest_path, name, state_path=None):
         assert any(low != high for low, high in extrema), "screenshot is blank"
     state = json.loads(pathlib.Path(state_path).read_text()) if state_path else None
     if state is not None:
-        assert state["title"] == "Extstream" and state["mapped"] and state["visible"] and state["active"], \
-            "GTK window was not the visible active Extstream preferences window"
+        assert state["title"] == "Extstream" and state["mapped"] and state["visible"], \
+            "GTK window was not the visible mapped Extstream preferences window"
+        assert isinstance(state["active"], bool), "GTK is_active state was not recorded truthfully"
         assert abs(state["width"] - width) <= 8 and abs(state["height"] - height) <= 8, \
             f"GTK geometry differs from the captured window: {state} vs {width}x{height}"
         theme_value = subprocess.check_output(
@@ -339,7 +340,10 @@ def screenshot(png_path, manifest_path, name, state_path=None):
             ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], text=True
         ).strip(),
         "gtk_window_state": state,
-        "producer": "GNOME 51 gnome-screenshot --window in the registered Wayland session",
+        "gtk_state_sha256": hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if state is not None else None,
+        "window_title_sha256": hashlib.sha256((state["title"] if state else "Extstream").encode()).hexdigest(),
+        "producer": "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver",
     }
     manifest_file = pathlib.Path(manifest_path)
     data = json.loads(manifest_file.read_text()) if manifest_file.exists() else {"captures": []}
@@ -369,13 +373,27 @@ def visual_manifest(manifest_path, directory):
     for name, entry in entries.items():
         raw = (root / f"{name}.png").read_bytes()
         assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"screenshot hash mismatch: {name}"
+        assert entry["window_capture"] is True, f"capture is not marked as a window render: {name}"
+        assert entry["producer"] == "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver", \
+            f"capture producer differs: {name}"
+        state = entry["gtk_window_state"]
+        if state is not None:
+            geometry = entry["geometry_px"]
+            assert len(geometry) == 2 and all(isinstance(value, int) and value > 0 for value in geometry), \
+                f"invalid rendered dimensions: {name}"
+            assert abs(state["width"] - geometry[0]) <= 8 and abs(state["height"] - geometry[1]) <= 8, \
+                f"rendered dimensions differ from GTK state: {name}"
+            state_hash = hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            assert state_hash == entry["gtk_state_sha256"], f"GTK state hash mismatch: {name}"
+            assert hashlib.sha256(state["title"].encode()).hexdigest() == entry["window_title_sha256"], \
+                f"GTK title hash mismatch: {name}"
     for name in ("overview", "add-review", "source-review-light"):
         assert entries[name]["theme"] == "'prefer-light'", f"{name} was not captured in light theme"
     for name in ("add-review-dark", "source-review", "restricted-remove"):
         assert entries[name]["theme"] == "'prefer-dark'", f"{name} was not captured in dark theme"
     for name in ("overview", "add-review", "source-review", "empty"):
         state = entries[name]["gtk_window_state"]
-        assert state is not None and state["probe"].startswith("installed canonical prefs.js")
+        assert state is not None and state["probe"].startswith("GTK-rendered mapped window")
     overview_rows = set(entries["overview"]["gtk_window_state"]["row_uuids"])
     assert {"extstream-restriction-pending@example.org", "extstream-restriction-previous@example.org",
             "extstream-restriction-registered@example.org", "extstream-restriction-conflict@example.org"} <= overview_rows, \

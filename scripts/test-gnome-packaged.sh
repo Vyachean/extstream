@@ -87,13 +87,22 @@ rm -rf -- "$handoff" "$work" "$visual_dir"
 mkdir -p "$handoff" "$work" "$visual_dir"
 
 capture_window() {
-    local name="$1" state="${2:-}" path="$visual_dir/$1.png"
-    gnome-screenshot --window --file="$path"
+    local name="$1" state="${2:-}" theme="${3:-}" path="$visual_dir/$1.png"
+    if [[ -z "$theme" ]]; then theme="$(gsettings get org.gnome.desktop.interface color-scheme | tr -d "'")"; fi
+    printf '{"name":"%s","theme":"%s"}\n' "$name" "$theme" > "$handoff/capture-request.json.tmp"
+    mv "$handoff/capture-request.json.tmp" "$handoff/capture-request.json"
+    for attempt in {1..2400}; do
+        if [[ -e "$handoff/capture-done-$name" ]]; then break; fi
+        sleep 0.1
+    done
+    test -e "$handoff/capture-done-$name"
+    cp -- "$handoff/capture-$name.png" "$path"
     if [[ -n "$state" ]]; then
-        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name" "$state"
+        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name" "$handoff/capture-$name.json"
     else
-        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name"
+        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name" "$handoff/capture-$name.json"
     fi
+    rm -f -- "$handoff/capture-done-$name" "$handoff/capture-$name.png" "$handoff/capture-$name.json"
 }
 capture_window_theme() {
     local name="$1" theme="$2" state="${3:-}" original
@@ -106,7 +115,7 @@ capture_window_theme() {
         sleep 0.1
     done
     python3 -I "$verify" visual-theme "$state" "$theme"
-    capture_window "$name" "$state"
+    capture_window "$name" "$state" "$theme"
     gsettings set org.gnome.desktop.interface color-scheme "$original"
     trap - RETURN
 }

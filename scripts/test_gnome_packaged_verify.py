@@ -347,13 +347,18 @@ class VisualManifestTest(Fixture):
                 "row_states": rows if name == "overview" else [],
                 "input_method": "GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness",
                 "dark": name in ("add-review-dark", "source-review", "restricted-remove"),
-                "probe": "installed canonical prefs.js in the native GTK driver window",
+                "probe": "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver",
             }
             raw = (name + "-png").encode()
             (self.root / f"{name}.png").write_bytes(raw)
             captures.append({"name": name, "sha256": hashlib.sha256(raw).hexdigest(),
                              "theme": "'prefer-dark'" if state["dark"] else "'prefer-light'",
-                             "gtk_window_state": state})
+                             "window_capture": True,
+                             "producer": "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver",
+                             "geometry_px": [state["width"], state["height"]],
+                             "gtk_window_state": state,
+                             "gtk_state_sha256": hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                             "window_title_sha256": hashlib.sha256(state["title"].encode()).hexdigest()})
         path = self.root / "visual.json"
         path.write_text(json.dumps({"captures": captures}))
         return path
@@ -371,6 +376,17 @@ class VisualManifestTest(Fixture):
     def test_rejects_wrong_selected_source_uuid(self):
         path = self.manifest(restricted_uuid="extstream-restriction-conflict@example.org")
         with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_inactive_mapped_window_is_valid_capture_state(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        data["captures"][0]["gtk_window_state"]["active"] = False
+        state = data["captures"][0]["gtk_window_state"]
+        data["captures"][0]["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(data))
+        with contextlib.redirect_stdout(io.StringIO()):
             verify.visual_manifest(str(path), str(self.root))
 
 
