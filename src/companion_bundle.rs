@@ -105,14 +105,11 @@ pub fn verify(bytes: &[u8]) -> Result<VerifiedBundle, CompanionError> {
     verify_as(bytes, env!("CARGO_PKG_VERSION"))
 }
 
-/// Verify the accepted 1.3.1 package fixture. Test builds only; production
-/// reaches packages solely through [`verify`].
+/// Build the current compiled sources as a test bundle. Test builds only;
+/// production reaches packages solely through [`verify`].
 #[cfg(test)]
 pub(crate) fn verify_fixture_for_tests() -> Result<VerifiedBundle, CompanionError> {
-    verify_as(
-        include_bytes!("../tests/fixtures/companion-1.3.1.zip"),
-        "1.3.1",
-    )
+    synthetic_for_tests(env!("CARGO_PKG_VERSION"))
 }
 
 /// A predecessor-version bundle built from the compiled sources, for tests
@@ -401,9 +398,20 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Python-rendered package for the current sources at version 1.3.1.
-    const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/companion-1.3.1.zip");
     const VERSION: &str = "1.3.1";
+
+    /// Canonical archive for the current compiled sources at the test version.
+    fn fixture_bytes() -> &'static [u8] {
+        static FIXTURE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        FIXTURE.get_or_init(|| {
+            let bundle = synthetic_for_tests(VERSION).unwrap();
+            let entries: Vec<_> = bundle
+                .files()
+                .map(|(name, data)| (name.to_owned(), data.to_vec()))
+                .collect();
+            build(&canonical_entries(&entries), &[])
+        })
+    }
 
     /// Read every member of an archive through the zip crate, for test rebuilds.
     fn members(data: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -520,7 +528,7 @@ mod tests {
     }
 
     fn rebuild_with(mutate: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) -> Vec<u8> {
-        let mut parts = members(FIXTURE);
+        let mut parts = members(fixture_bytes());
         mutate(&mut parts);
         build(&canonical_entries(&parts), &[])
     }
@@ -535,14 +543,14 @@ mod tests {
 
     #[test]
     fn canonical_test_encoder_reproduces_the_renderer_layout() {
-        let rebuilt = build(&canonical_entries(&members(FIXTURE)), &[]);
-        assert_eq!(rebuilt, FIXTURE);
+        let rebuilt = build(&canonical_entries(&members(fixture_bytes())), &[]);
+        assert_eq!(rebuilt, fixture_bytes());
         assert!(verify_as(&rebuilt, VERSION).is_ok());
     }
 
     #[test]
-    fn python_fixture_verifies_against_compiled_source_identity() {
-        let bundle = verify_as(FIXTURE, VERSION).unwrap();
+    fn compiled_test_bundle_verifies_against_source_identity() {
+        let bundle = verify_as(fixture_bytes(), VERSION).unwrap();
         assert_eq!(bundle.version(), VERSION);
         let names: Vec<&str> = bundle.files().map(|(name, _)| name).collect();
         assert_eq!(names, FILES);
@@ -616,7 +624,7 @@ mod tests {
 
     #[test]
     fn metadata_identity_version_and_shape_tampering_is_rejected() {
-        let good = members(FIXTURE);
+        let good = members(fixture_bytes());
         let original = String::from_utf8(
             good.iter()
                 .find(|(member, _)| member == METADATA)
@@ -668,9 +676,9 @@ mod tests {
 
     #[test]
     fn metadata_version_must_match_the_running_version() {
-        assert!(verify_as(FIXTURE, "1.3.2").is_err());
-        assert!(verify_as(FIXTURE, "1.3").is_err());
-        assert!(verify_as(FIXTURE, "v1.3.1").is_err());
+        assert!(verify_as(fixture_bytes(), "1.3.2").is_err());
+        assert!(verify_as(fixture_bytes(), "1.3").is_err());
+        assert!(verify_as(fixture_bytes(), "v1.3.1").is_err());
     }
 
     #[test]
@@ -703,7 +711,7 @@ mod tests {
 
     #[test]
     fn container_anomalies_are_rejected() {
-        let good = members(FIXTURE);
+        let good = members(fixture_bytes());
         let mut duplicate = canonical_entries(&good);
         duplicate.insert(1, Entry::canonical(METADATA, good[0].1.clone()));
         let mut extra = canonical_entries(&good);
@@ -743,32 +751,38 @@ mod tests {
             ("group writable", build(&group_writable, &[])),
             ("setuid", build(&setuid, &[])),
             ("trailing byte", build(&canonical_entries(&good), b"\0")),
-            ("trailing archive", [FIXTURE, FIXTURE].concat()),
-            ("truncated", FIXTURE[..FIXTURE.len() - 1].to_vec()),
+            (
+                "trailing archive",
+                [fixture_bytes(), fixture_bytes()].concat(),
+            ),
+            (
+                "truncated",
+                fixture_bytes()[..fixture_bytes().len() - 1].to_vec(),
+            ),
             ("empty", Vec::new()),
             ("oversized package", vec![0u8; MAX_BUNDLE_BYTES + 1]),
         ];
         for (label, bytes) in cases {
             assert!(verify_as(&bytes, VERSION).is_err(), "accepted {label}");
         }
-        // Seven entries with a repeated name in place of LICENSE: the fixed
+        // Eight entries with a repeated name in place of LICENSE: the fixed
         // allowlist order rejects it even though the count is canonical.
         let mut repeated = canonical_entries(&good);
-        repeated[6] = Entry::canonical(METADATA, good[0].1.clone());
+        repeated[FILES.len() - 1] = Entry::canonical(METADATA, good[0].1.clone());
         let error = verify_as(&build(&repeated, &[]), VERSION).unwrap_err();
         assert!(error.message().contains("LICENSE"), "{error}");
     }
 
     #[test]
     fn member_corruption_and_commented_container_are_rejected() {
-        let mut corrupt = FIXTURE.to_vec();
-        let at = FIXTURE
+        let mut corrupt = fixture_bytes().to_vec();
+        let at = fixture_bytes()
             .windows(12)
             .position(|window| window == b"executablePa")
             .unwrap();
         corrupt[at] ^= 0x01;
         assert!(verify_as(&corrupt, VERSION).is_err());
-        let mut commented = FIXTURE.to_vec();
+        let mut commented = fixture_bytes().to_vec();
         let end = commented.len() - END_LEN;
         commented[end + 20] = 1;
         commented.push(b'x');

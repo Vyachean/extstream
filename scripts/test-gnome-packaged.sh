@@ -14,8 +14,10 @@ test "$phase" = packaged
 # Keep the transcript and failing command even when the service exits early.
 exec > "$HOME/registered-$phase-test.log" 2>&1
 shell_pid=""
+prefs_pid=""
 handoff="$HOME/.config/extstream-packaged"
 shell_log="$HOME/packaged-shell.log"
+visual_dir="$HOME/gnome-visual-artifacts"
 stop_shell() {
     if [[ -n "$shell_pid" ]]; then
         kill "$shell_pid" 2>/dev/null || true
@@ -23,16 +25,70 @@ stop_shell() {
         shell_pid=""
     fi
 }
+run_companion_lifecycle() {
+    local label="$1" expected="$2" log="$HOME/packaged-$1.log" status=0
+    shift 2
+    "$@" > "$log" 2>&1 || status=$?
+    if ((status == 0)) && ! grep -Fq -- "$expected" "$log"; then
+        status=1
+        echo "Companion lifecycle command completed without expected output: $label ($expected)" >&2
+    fi
+    if ((status != 0)); then
+        printf 'Companion lifecycle command failed: %s status=%s; bounded output follows:\n' "$label" "$status" >&2
+        tail -c 8192 "$log" >&2 || true
+        printf '\n' >&2
+        # This fixed-name, bounded log is copied out before the disposable account is removed.
+        if [[ -f "$log" && ! -L "$log" ]]; then
+            tail -c 65536 "$log" > "$visual_dir/$label.log"
+        fi
+        return "$status"
+    fi
+}
 on_exit() {
     status=$?
     trap - EXIT
-    stop_shell
     if ((status != 0)); then
         printf 'Packaged fixture failed: status=%s\n' "$status" >&2
         test ! -e "$handoff/failed" || { printf 'Driver failure: '; cat "$handoff/failed"; } >&2
+        mkdir -p "$visual_dir"
+        if [[ -d "$handoff" && -d "$visual_dir" ]]; then
+            for file in "$handoff"/capture-*.png "$handoff"/capture-*.png.tmp "$handoff"/capture-*.json "$handoff"/visual-state-*.json "$handoff"/driver-trace.jsonl "$handoff"/shell-trace.log "$handoff"/driver-heartbeat; do
+                [[ -f "$file" && ! -L "$file" ]] || continue
+                name="$(basename "$file")"
+                [[ "$(stat -c '%s' "$file")" -le 1048576 ]] || continue
+                case "$name" in
+                    capture-*.png) name="${name#capture-}" ;;
+                    capture-*.png.tmp) name=partial-capture.png ;;
+                    capture-*.json) name="${name#capture-}" ;;
+                    visual-state-*) name="state-${name#visual-state-}" ;;
+                    driver-trace.jsonl) name=driver-trace.jsonl ;;
+                    shell-trace.log) name=shell-trace.log ;;
+                    driver-heartbeat) name=driver-heartbeat.txt ;;
+                esac
+                cp -- "$file" "$visual_dir/$name"
+            done
+            [[ ! -f "$visual_dir/manifest.json" ]] || cp -- "$visual_dir/manifest.json" "$visual_dir/partial-manifest.json"
+        fi
+        if [[ -n "$prefs_pid" ]]; then
+            if kill -0 "$prefs_pid" 2>/dev/null; then echo 'Preferences launcher: alive at failure' >&2
+            else echo 'Preferences launcher: exited before failure' >&2; fi
+        else
+            echo 'Preferences launcher: not recorded' >&2
+        fi
+        if [[ -r "$handoff/driver-pid" ]]; then
+            driver_pid="$(cat "$handoff/driver-pid")"
+            if [[ "$driver_pid" =~ ^[0-9]+$ ]] && kill -0 "$driver_pid" 2>/dev/null; then
+                echo "GJS driver: pid=$driver_pid alive at failure" >&2
+            else
+                echo "GJS driver: pid=$driver_pid exited before failure" >&2
+            fi
+        else
+            echo 'GJS driver: no PID marker' >&2
+        fi
+        ps -eo pid,ppid,stat,etime,comm | awk '$5 == "extstream" || $5 == "gjs"'
         tail -n 200 "$shell_log" >&2 || true
-        journalctl --user -b --since '-10 minutes' -n 160 --no-pager -o cat >&2 || true
     fi
+    stop_shell
     exit "$status"
 }
 trap on_exit EXIT
@@ -59,6 +115,7 @@ test -r "$verify" && test -r "$driver_template"
 test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
 ( cd "$HOME" && sha256sum -c companion.zip.sha256 )
 test -s "$HOME/.extstream-ci-token"
+( cd "$HOME" && sha256sum -c companion-overlay.zip.sha256 )
 canonical_uuid=extstream@vyachean.github.io
 driver_uuid=extstream-packaged-driver@example.org
 dash_uuid=dash-suggestions@vyachean.github.io
@@ -76,15 +133,68 @@ work="$HOME/packaged-work"
 # excluded from unrelated-state checks and verified individually at each restriction checkpoint.
 restriction_pending=extstream-restriction-pending@example.org
 restriction_previous=extstream-restriction-previous@example.org
+restriction_registered=extstream-restriction-registered@example.org
+restriction_conflict=extstream-restriction-conflict@example.org
 restriction_manifest="$HOME/packaged-restrictions-manifest.json"
 
 test ! -e "$dash_dir" || { echo "Dash-suggestions tree already exists before the phase" >&2; exit 1; }
-rm -rf -- "$handoff" "$work"
-mkdir -p "$handoff" "$work"
+rm -rf -- "$handoff" "$work" "$visual_dir"
+mkdir -p "$handoff" "$work" "$visual_dir"
 
+capture_window() {
+    local name="$1" state="${2:-}" theme="${3:-}" path="$visual_dir/$1.png"
+    test "$theme" = prefer-light || test "$theme" = prefer-dark
+    printf '%s capture-request %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
+    printf '{"name":"%s","theme":"%s"}\n' "$name" "$theme" > "$handoff/capture-request.json.tmp"
+    mv "$handoff/capture-request.json.tmp" "$handoff/capture-request.json"
+    for attempt in {1..2400}; do
+        if [[ -e "$handoff/capture-done-$name" ]]; then break; fi
+        if [[ -e "$handoff/failed" ]]; then
+            printf 'Driver failed during capture %s: ' "$name" >&2
+            cat "$handoff/failed" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    test -e "$handoff/capture-done-$name"
+    cp -- "$handoff/capture-$name.png" "$path"
+    if [[ -n "$state" ]]; then
+        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name" "$handoff/capture-$name.json" "$theme"
+    else
+        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name" "$handoff/capture-$name.json" "$theme"
+    fi
+    rm -f -- "$handoff/capture-done-$name" "$handoff/capture-$name.png" "$handoff/capture-$name.json"
+    printf '%s capture-return %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
+}
+capture_window_theme() {
+    local name="$1" theme="$2" state="${3:-}"
+    # The driver forces the requested GTK theme for the snapshot and restores its
+    # prior StyleManager scheme before acknowledging capture. No recurring theme
+    # timer or process-wide gsettings change remains during later CLI mutations.
+    capture_window "$name" "$state" "$theme"
+}
+# Resolve metadata against the exact candidate overlay used by the installed CLI.
+candidate_version="$("$HOME/extstream-overlay" --version | sed -n 's/^extstream //p')"
+candidate_manifest="$work/overlay-Cargo.toml"
+python3 - "$manifest" "$candidate_manifest" "$candidate_version" <<'PYOVERLAY'
+import pathlib, re, sys
+source, output, candidate = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+text = source.read_text()
+match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', text, re.M)
+assert match, 'candidate Cargo.toml version is missing'
+major, minor, patch = map(int, match.groups())
+assert candidate == f'{major}.{minor}.{patch + 1}', 'candidate is not the exact next-patch overlay'
+start = text.index('[package]')
+end = text.find('\n[', start + 1)
+if end < 0: end = len(text)
+section = text[start:end]
+section, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{candidate}"', section, count=1)
+assert count == 1, 'could not update candidate package version'
+output.write_text(text[:start] + section + text[end:])
+PYOVERLAY
 # Resolve the observed latest stable release and its unique compatible asset directly from GitHub,
 # independently of the CLI under test. The driver and every later check compare against this file.
-python3 -I "$verify" expect "$HOME/.extstream-ci-token" "$dash_repository" "$dash_uuid" "$manifest" "$handoff/expected.json"
+python3 -I "$verify" expect "$HOME/.extstream-ci-token" "$dash_repository" "$dash_uuid" "$candidate_manifest" "$handoff/expected.json"
 # Every installed-version checkpoint below compares against this exact tag, never a fixed release.
 expected_tag="$(python3 -I "$verify" expected-tag "$handoff/expected.json")"
 test -n "$expected_tag"
@@ -154,6 +264,17 @@ timer_state() {
     systemctl --user show extstream-check.timer -p ActiveState -p UnitFileState
 }
 
+upgrade_state_snapshot() {
+    upgrade_data_snapshot
+    timer_state
+}
+
+upgrade_data_snapshot() {
+    python3 -I "$verify" snapshot "$registry"
+    python3 -I "$verify" snapshot "$registry_dir/background.json"
+    settings_snapshot
+}
+
 # Everything that must survive a source action unchanged: canonical companion bytes and receipt,
 # settings, the background timer and every source other than the test sources.
 unrelated_snapshot() {
@@ -162,7 +283,8 @@ unrelated_snapshot() {
     settings_snapshot
     timer_state
     "$HOME/extstream" sources --json | python3 -I "$verify" other-sources - \
-        "$dash_uuid" "$restriction_pending" "$restriction_previous"
+        "$dash_uuid" "$restriction_pending" "$restriction_previous" \
+        "$restriction_registered" "$restriction_conflict"
 }
 
 # D1b state that a denied review must leave untouched: the registry directory (registry and
@@ -177,6 +299,8 @@ restriction_snapshot() {
     python3 -I "$verify" snapshot "$XDG_DATA_HOME/gnome-shell/extension-updates/$restriction_pending"
     # The real previous backup: the managed workspace's `previous` tree (InstallationLayout::previous).
     python3 -I "$verify" snapshot "$XDG_DATA_HOME/extstream/$restriction_previous/previous"
+    python3 -I "$verify" snapshot "$extensions/$restriction_registered"
+    python3 -I "$verify" snapshot "$extensions/$restriction_conflict"
 }
 
 # Registry background state: the periodic checker's record, which the seed must leave byte for byte unchanged.
@@ -188,13 +312,47 @@ restriction_background_snapshot() {
 # can run its Shell-aware lifecycle checks, then install through explicit setup.
 start_shell
 if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
-    "$HOME/extstream" unsetup > "$HOME/packaged-unsetup-before.log" 2>&1
-    grep -F 'Companion removed from' "$HOME/packaged-unsetup-before.log"
+    run_companion_lifecycle unsetup-before 'Companion removed from' "$HOME/extstream" unsetup
 fi
 test ! -e "$companion_dir"
-"$HOME/extstream" setup > "$HOME/packaged-setup.log" 2>&1
-grep -F 'Companion installed at' "$HOME/packaged-setup.log"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+# Exercise the authentic predecessor and candidate through the same stable
+# launcher while each resolves to a distinct canonical Homebrew Cellar path.
+# The predecessor's receipt/tree is checked against its own source manifest.
+old_manifest="$HOME/v140/Cargo.toml"
+old_keg="$HOME/Cellar/extstream/1.4.0"
+stable_launcher="$HOME/extstream"
+ordinary_candidate="$HOME/extstream-ordinary"
+candidate_keg="$HOME/candidate-prefix/Cellar/extstream/$candidate_version"
+test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.0
+mkdir -p "$old_keg/bin" "$old_keg/share/extstream" "$candidate_keg/bin" "$candidate_keg/share/extstream"
+install -m 0755 "$HOME/extstream-v140" "$old_keg/bin/extstream"
+install -m 0644 "$HOME/companion-v140.zip" "$old_keg/share/extstream/companion.zip"
+install -m 0755 "$stable_launcher" "$ordinary_candidate"
+install -m 0755 "$HOME/extstream-overlay" "$candidate_keg/bin/extstream"
+install -m 0644 "$HOME/companion-overlay.zip" "$candidate_keg/share/extstream/companion.zip"
+systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
+ln -s "$old_keg/bin/extstream" "$HOME/extstream-old-link"
+mv -fT "$HOME/extstream-old-link" "$stable_launcher"
+export PATH="$HOME:$PATH"
+test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
+test "$("$stable_launcher" --version)" = 'extstream 1.4.0'
+run_companion_lifecycle v140-setup 'Companion installed at' "$stable_launcher" setup
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
+stop_shell
+start_shell
+systemctl --user stop extstream-check.timer extstream-check.service
+upgrade_state_snapshot > "$work/predecessor-state.txt"
+ln -s "$candidate_keg/bin/extstream" "$HOME/extstream-candidate-link"
+mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
+test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
+test "$("$stable_launcher" --version)" = "extstream $(sed -n 's/^version = "\([^"]*\)"/\1/p' "$candidate_manifest" | head -n 1)"
+rm -rf -- "$old_keg"
+test ! -e "$old_keg"
+run_companion_lifecycle candidate-setup 'Companion refreshed at' "$stable_launcher" setup
+systemctl --user stop extstream-check.timer extstream-check.service
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+upgrade_state_snapshot | cmp - "$work/predecessor-state.txt"
+stop_shell
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
 stop_shell
@@ -202,7 +360,7 @@ stop_shell
 # Ordinary next startup: GNOME discovers the canonical companion during its normal scan.
 start_shell
 shell_info "$canonical_uuid" > "$work/shell-info-opened.json"
-python3 -I "$verify" info "$work/shell-info-opened.json" "$canonical_uuid" "$companion_dir" "$manifest"
+python3 -I "$verify" info "$work/shell-info-opened.json" "$canonical_uuid" "$companion_dir" "$candidate_manifest"
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
 python3 -I "$verify" snapshot "$companion_dir" > "$work/companion-baseline.txt"
 python3 -I "$verify" snapshot "$companion_state" > "$work/companion-state-baseline.txt"
@@ -213,19 +371,49 @@ prefs_status="$work/prefs-status"
 launch_driver_preferences() {
     rm -f "$prefs_status"
     (command_status=0; gnome-extensions prefs "$driver_uuid" >"$HOME/packaged-prefs.stdout.log" 2>"$HOME/packaged-prefs.stderr.log" || command_status=$?; printf '%s\n' "$command_status" > "$prefs_status") &
+    prefs_pid=$!
 }
 launch_driver_preferences
 
 wait_checkpoint() {
     local name="$1" attempt
+    printf '%s checkpoint-wait-start %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
     for ((attempt=0; attempt<300; attempt++)); do
+        if [[ -s "$prefs_status" ]]; then
+            local command_status
+            command_status="$(cat "$prefs_status")"
+            if [[ "$command_status" != 0 ]]; then
+                printf 'Preferences launcher failed before checkpoint %s: status=' "$name" >&2
+                printf '%s\n' "$command_status" >&2
+                return 1
+            fi
+        fi
         if [[ -e "$handoff/checkpoint-$name" ]]; then
+            printf '%s checkpoint-wait-return %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
             return 0
         fi
         if [[ -e "$handoff/failed" ]]; then
             printf 'Driver failed before checkpoint %s: ' "$name" >&2
             cat "$handoff/failed" >&2
             return 1
+        fi
+        if [[ -s "$handoff/driver-pid" ]]; then
+            local driver_pid
+            driver_pid="$(cat "$handoff/driver-pid")"
+            if [[ "$driver_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$driver_pid" 2>/dev/null; then
+                echo "GJS driver exited before checkpoint $name (pid=$driver_pid)" >&2
+                [[ ! -s "$prefs_status" ]] || { printf 'Preferences command exit status: '; cat "$prefs_status"; } >&2
+                return 1
+            fi
+        fi
+        if [[ -s "$handoff/driver-heartbeat" ]]; then
+            local heartbeat now_us
+            heartbeat="$(cat "$handoff/driver-heartbeat")"
+            now_us="$(date +%s%6N)"
+            if [[ "$heartbeat" =~ ^[0-9]+$ && "$now_us" =~ ^[0-9]+$ ]] && (( now_us - heartbeat > 30000000 )); then
+                echo "GJS driver heartbeat stale before checkpoint $name; age=$(( (now_us - heartbeat) / 1000000 ))s" >&2
+                return 1
+            fi
         fi
         kill -0 "$shell_pid" 2>/dev/null || { echo "Shell exited before checkpoint $name" >&2; return 1; }
         sleep 1
@@ -234,11 +422,19 @@ wait_checkpoint() {
     return 1
 }
 
-ack() { printf '%s\n' "$1" > "$handoff/ack-$1"; }
+ack() {
+    printf '%s shell-ack-before %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
+    printf '%s\n' "$1" > "$handoff/ack-$1"
+    printf '%s shell-ack-after %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
+}
 
 check_sources() {
+    printf '%s cli-sources-start %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
     "$HOME/extstream" sources --json > "$work/sources-$1.json"
-    python3 -I "$verify" sources "$work/sources-$1.json" "$dash_uuid"
+    local result
+    result="$(python3 -I "$verify" sources "$work/sources-$1.json" "$dash_uuid")"
+    printf '%s cli-sources-return %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
+    printf '%s\n' "$result"
 }
 
 check_unrelated_state() {
@@ -302,12 +498,18 @@ handle_checkpoint() {
             check_registry opened absent
             check_pending opened
             ;;
+        url-invalid)
+            test "$(check_sources url-invalid)" = absent
+            check_unrelated_state
+            ;;
         previewed)
             # Preview must not change the source list, the registry or the installed tree.
             python3 -I "$verify" snapshot "$registry" | cmp - "$work/registry-baseline.txt"
             test "$(check_sources previewed)" = absent
             test ! -e "$dash_dir"
             check_unrelated_state
+            capture_window_theme add-review prefer-light "$handoff/visual-state-previewed.json"
+            capture_window_theme add-review-dark prefer-dark "$handoff/visual-state-previewed.json"
             ;;
         added-notify)
             test "$(check_sources added-notify)" = "mode=notify state=installed installed=$expected_tag available=None"
@@ -327,6 +529,10 @@ handle_checkpoint() {
             check_unrelated_state
             ;;
         stale-ready)
+            # Capture the retained real review before changing the backend state. The packaged driver
+            # has settled and paused only this window's periodic refresh for the handoff.
+            capture_window_theme source-review prefer-dark "$handoff/visual-state-stale-ready.json"
+            capture_window_theme source-review-light prefer-light "$handoff/visual-state-stale-ready.json"
             # Real CLI change while the UI review holds the previous (auto) state.
             "$HOME/extstream" source-action "$dash_uuid" notify --preview-json > "$work/flip-preview.json"
             "$HOME/extstream" source-action "$dash_uuid" notify --apply-json < "$work/flip-preview.json" > "$work/flip-result.json"
@@ -371,26 +577,36 @@ handle_checkpoint() {
             check_registry removed absent
             check_pending removed
             check_unrelated_state
-            python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+            capture_window_theme empty prefer-light "$handoff/visual-state-removed.json"
+            python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
             ;;
         restrictions-seeded)
             # Before the seed: the synthetic trees are absent, and the registry and background state are recorded.
-            test "$(restriction_snapshot)" = "$(printf 'absent\nabsent\nabsent\nabsent')"
+            test "$(restriction_snapshot)" = "$(printf 'absent\nabsent\nabsent\nabsent\nabsent\nabsent')"
             cp -- "$registry" "$work/restriction-state-pre-seed.json"
             restriction_background_snapshot > "$work/restriction-background-pre-seed.txt"
             # The compiled host fixture creates the synthetic states through the production prepare,
             # publish and reconcile helpers; the driver only observes them through the real GTK controls.
             "$HOME/host-test" --ignored --exact host_packaged_restriction_seed --nocapture > "$HOME/packaged-restriction-seed.log" 2>&1
-            grep -F 'Packaged restriction fixture seeded without enabling synthetic extensions' "$HOME/packaged-restriction-seed.log"
-            # The seed adds exactly the two synthetic rows and one pending record; background state is unchanged.
+            grep -F 'Packaged overview fixture seeded with pending, installed, registered and conflict rows; none enabled' "$HOME/packaged-restriction-seed.log"
+            # The seed adds four synthetic rows and one pending record; background state is unchanged.
             python3 -I "$verify" restriction-seed-delta "$work/restriction-state-pre-seed.json" "$registry" "$restriction_manifest"
             restriction_background_snapshot | cmp - "$work/restriction-background-pre-seed.txt"
             restriction_registry_snapshot > "$work/restriction-registry-baseline.txt"
             restriction_snapshot > "$work/restriction-trees-baseline.txt"
             check_restrictions restrictions-seeded
             ;;
-        restrictions-pending-auto|restrictions-pending-remove|restrictions-pending-notify|restrictions-previous-remove)
+        restrictions-overview)
+            "$HOME/extstream" sources --json > "$work/restrictions-sources.json"
+            python3 -I "$verify" source-state "$work/restrictions-sources.json" "$restriction_conflict" conflict
+            capture_window_theme overview prefer-light "$handoff/visual-state-restrictions-overview.json"
+            ;;
+        restrictions-pending-remove)
             # Preview, refused confirm and cancellation must leave every recorded state exactly as seeded.
+            check_restrictions "$1"
+            capture_window_theme restricted-remove prefer-dark "$handoff/visual-state-restrictions-pending-remove.json"
+            ;;
+        restrictions-pending-auto|restrictions-pending-notify|restrictions-previous-remove)
             check_restrictions "$1"
             ;;
         *)
@@ -400,8 +616,8 @@ handle_checkpoint() {
     esac
 }
 
-for name in opened previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed \
-    restrictions-seeded restrictions-pending-auto restrictions-pending-remove restrictions-pending-notify restrictions-previous-remove; do
+for name in opened url-invalid previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed \
+    restrictions-seeded restrictions-overview restrictions-pending-auto restrictions-pending-remove restrictions-pending-notify restrictions-previous-remove; do
     wait_checkpoint "$name"
     handle_checkpoint "$name"
     ack "$name"
@@ -427,11 +643,28 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 1
 done
 test "$(cat "$prefs_status")" = 0
-# After the last cancelled review and the driver's done marker, the complete D1b state must still be exactly as seeded.
+# After the last cancelled review and the driver's done marker, D1b remains exactly as seeded.
 check_restrictions final
 # The driver's dash row is removed; the canonical companion and settings must be unchanged after the whole UI sequence.
 check_unrelated_state
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
+python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
+# Keep the authentic Shell session available for both lifecycle operations below.
+upgrade_state_snapshot > "$work/post-D1-state.txt"
+upgrade_data_snapshot > "$work/post-D1-data.txt"
+run_companion_lifecycle candidate-unsetup 'Companion removed from' "$stable_launcher" unsetup
+systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
+upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
+install -m 0755 "$ordinary_candidate" "$HOME/.extstream-restore"
+mv -fT "$HOME/.extstream-restore" "$stable_launcher"
+rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
+run_companion_lifecycle restored-setup 'Companion installed at' "$stable_launcher" setup
+systemctl --user is-enabled --quiet extstream-check.timer
+systemctl --user is-active --quiet extstream-check.timer
+systemctl --user disable --now extstream-check.timer
+systemctl --user stop extstream-check.service
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$stable_launcher" "$HOME/companion.zip" "$manifest"
+upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 stop_shell
 touch "$HOME/registered-$phase-passed"
 echo "Packaged companion UI phase passed: uuid=$canonical_uuid driver=$driver_uuid dash=$dash_uuid"

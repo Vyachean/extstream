@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import stat
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -116,6 +117,15 @@ def sources(json_path, uuid):
     else:
         print(f"mode={row['mode']} state={row['state']} installed={row['installed_version']} "
               f"available={row['available_version']}")
+
+
+def source_state(json_path, uuid, expected):
+    data = json.loads(pathlib.Path(json_path).read_text())
+    assert data["format"] == "extstream-companion-sources" and data["version"] == 1
+    rows = [row for row in data["sources"] if row["uuid"] == uuid]
+    assert len(rows) == 1 and rows[0]["state"] == expected, \
+        f"expected CLI source state {expected} for {uuid}, got {rows}"
+    print(f"CLI source state verified: {uuid} state={expected}")
 
 
 def source_result(json_path, uuid, action):
@@ -281,15 +291,16 @@ def restriction_seed_delta(pre_path, post_path, manifest_path):
     before = json.loads(pathlib.Path(pre_path).read_bytes())
     after = json.loads(pathlib.Path(post_path).read_bytes())
     assert isinstance(before.get("sources"), list), "pre-seed registry has no sources list"
-    assert after["sources"] == before["sources"] + [manifest["sources"]["pending"], manifest["sources"]["previous"]], \
-        "seed changed registry rows other than adding the two synthetic rows"
+    added = [manifest["sources"][key] for key in ("pending", "previous", "registered", "conflict")]
+    assert after["sources"] == before["sources"] + added, \
+        "seed changed registry rows other than adding the four synthetic overview rows"
     assert after.get("automatic", []) == before.get("automatic", []), "seed changed automatic permissions"
     assert after.get("deliveries", []) == before.get("deliveries", []) + [manifest["pending_delivery"]], \
         "seed changed deliveries other than adding the one pending record"
     for key in set(before) | set(after):
         if key not in ("sources", "automatic", "deliveries"):
             assert before.get(key) == after.get(key), f"seed changed registry key {key}"
-    print("restriction seed delta verified: two rows and one pending record added")
+    print("overview seed delta verified: four rows and one pending record added")
 
 
 def expected_tag(expected_path):
@@ -297,6 +308,193 @@ def expected_tag(expected_path):
     tag = json.loads(pathlib.Path(expected_path).read_text())["release_tag"]
     assert isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9._+-]+", tag), "expected release tag is malformed"
     print(tag)
+
+
+VISUAL_THEMES = {
+    "overview": "prefer-light",
+    "add-review": "prefer-light",
+    "add-review-dark": "prefer-dark",
+    "source-review": "prefer-dark",
+    "source-review-light": "prefer-light",
+    "restricted-remove": "prefer-dark",
+    "empty": "prefer-light",
+}
+
+
+def verify_capture_theme(name, state, expected_theme):
+    assert expected_theme in ("prefer-light", "prefer-dark"), "unsupported expected screenshot theme"
+    assert name in VISUAL_THEMES and VISUAL_THEMES[name] == expected_theme, \
+        f"unexpected theme for screenshot {name}: {expected_theme}"
+    expected_dark = expected_theme == "prefer-dark"
+    assert state["dark"] is expected_dark and state["color_scheme"] == expected_theme, \
+        f"GTK StyleManager capture state differs from requested theme {expected_theme}: {state}"
+
+
+def screenshot(png_path, manifest_path, name, state_path, expected_theme):
+    """Decode a bounded GNOME window capture and record its exact native evidence."""
+    from PIL import Image, ImageStat
+    image_path = pathlib.Path(png_path)
+    raw = image_path.read_bytes()
+    assert 32 <= len(raw) <= 1_048_576, "screenshot is empty or exceeds the transfer bound"
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n"), "screenshot is not a PNG"
+    with Image.open(image_path) as image:
+        assert image.format == "PNG", "screenshot decoder did not identify PNG"
+        image.verify()
+    with Image.open(image_path) as image:
+        image = image.convert("RGB")
+        width, height = image.size
+        assert 300 <= width <= 2048 and 300 <= height <= 1600, f"unexpected window geometry: {image.size}"
+        extrema = ImageStat.Stat(image).extrema
+        assert any(low != high for low, high in extrema), "screenshot is blank"
+    state = json.loads(pathlib.Path(state_path).read_text())
+    assert state["title"] == "Extstream" and state["mapped"] and state["visible"], \
+        "GTK window was not the visible mapped Extstream preferences window"
+    assert isinstance(state["active"], bool), "GTK is_active state was not recorded truthfully"
+    assert abs(state["width"] - width) <= 8 and abs(state["height"] - height) <= 8, \
+        f"GTK geometry differs from the captured window: {state} vs {width}x{height}"
+    verify_capture_theme(name, state, expected_theme)
+    entry = {
+        "name": name,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "window_capture": True,
+        "window_title": "Extstream",
+        "geometry_px": [width, height],
+        "theme": "'" + state["color_scheme"] + "'",
+        "gtk_window_state": state,
+        "gtk_state_sha256": hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if state is not None else None,
+        "window_title_sha256": hashlib.sha256((state["title"] if state else "Extstream").encode()).hexdigest(),
+        "producer": "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver",
+    }
+    manifest_file = pathlib.Path(manifest_path)
+    data = json.loads(manifest_file.read_text()) if manifest_file.exists() else {"captures": []}
+    assert name not in {item["name"] for item in data["captures"]}, "duplicate screenshot name"
+    data["captures"].append(entry)
+    manifest_file.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    print(f"decoded nonblank native window screenshot: {name} {width}x{height} sha256:{entry['sha256']}")
+
+
+def visual_theme(state_path, expected):
+    """Wait for the real GTK style manager probe to observe the requested theme."""
+    state = json.loads(pathlib.Path(state_path).read_text())
+    expected_dark = expected == "prefer-dark"
+    assert state["dark"] is expected_dark, f"GTK StyleManager dark state is {state['dark']}, expected {expected_dark}"
+
+
+def visual_manifest(manifest_path, directory):
+    """Require the full visual-state set, exact hashes and both explicit themes."""
+    root = pathlib.Path(directory)
+    data = json.loads(pathlib.Path(manifest_path).read_text())
+    entries = {item["name"]: item for item in data["captures"]}
+    expected = {
+        "overview", "add-review", "add-review-dark", "source-review",
+        "source-review-light", "restricted-remove", "empty",
+    }
+    assert entries.keys() == expected, f"visual-state coverage differs: {sorted(entries)}"
+    for name, entry in entries.items():
+        raw = (root / f"{name}.png").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"screenshot hash mismatch: {name}"
+        assert entry["window_capture"] is True, f"capture is not marked as a window render: {name}"
+        assert entry["producer"] == "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver", \
+            f"capture producer differs: {name}"
+        state = entry["gtk_window_state"]
+        if state is not None:
+            geometry = entry["geometry_px"]
+            assert len(geometry) == 2 and all(isinstance(value, int) and value > 0 for value in geometry), \
+                f"invalid rendered dimensions: {name}"
+            assert abs(state["width"] - geometry[0]) <= 8 and abs(state["height"] - geometry[1]) <= 8, \
+                f"rendered dimensions differ from GTK state: {name}"
+            state_hash = hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            assert state_hash == entry["gtk_state_sha256"], f"GTK state hash mismatch: {name}"
+            assert hashlib.sha256(state["title"].encode()).hexdigest() == entry["window_title_sha256"], \
+                f"GTK title hash mismatch: {name}"
+    for name, expected_theme in VISUAL_THEMES.items():
+        assert entries[name]["theme"] == "'" + expected_theme + "'", \
+            f"{name} was not captured in expected {expected_theme} theme"
+        state = entries[name]["gtk_window_state"]
+        assert state is not None, f"{name} capture is missing GTK state"
+        verify_capture_theme(name, state, expected_theme)
+    for name in ("overview", "add-review", "source-review", "empty"):
+        state = entries[name]["gtk_window_state"]
+        assert state is not None and state["probe"].startswith("GTK-rendered mapped window")
+    overview_rows = set(entries["overview"]["gtk_window_state"]["row_uuids"])
+    assert {"extstream-restriction-pending@example.org", "extstream-restriction-previous@example.org",
+            "extstream-restriction-registered@example.org", "extstream-restriction-conflict@example.org"} <= overview_rows, \
+        "populated overview omitted pending, installed, registered or conflict representatives"
+    overview_states = {row["uuid"]: row["state"] for row in entries["overview"]["gtk_window_state"]["row_states"]}
+    assert overview_states["extstream-restriction-pending@example.org"] == "pending"
+    assert overview_states["extstream-restriction-previous@example.org"] == "installed"
+    assert overview_states["extstream-restriction-registered@example.org"] == "registered"
+    assert overview_states["extstream-restriction-conflict@example.org"] == "conflict"
+    overview = entries["overview"]["gtk_window_state"]
+    assert overview["root_page"]["mapped"] and overview["root_page"]["visible"] and \
+        overview["root_page"]["width"] > 0 and overview["root_page"]["height"] > 0, \
+        "overview root page was not mapped and allocated"
+    assert overview["root_group"]["mapped"] and overview["root_group"]["visible"] and \
+        overview["root_group"]["width"] > 0 and overview["root_group"]["height"] > 0, \
+        "tracked sources group was hidden or unallocated"
+    assert "Tracking stopped; installed files kept" not in overview["operation_feedback"], \
+        "overview retained stale removal feedback after unrelated sources were added"
+    row_widgets = {row["uuid"]: row for row in overview["row_widgets"]}
+    for uuid in ("extstream-restriction-pending@example.org", "extstream-restriction-previous@example.org",
+                 "extstream-restriction-registered@example.org", "extstream-restriction-conflict@example.org"):
+        row = row_widgets.get(uuid)
+        assert row and row["mapped"] and row["visible"] and row["width"] > 0 and row["height"] > 0, \
+            f"actual GTK source row is not mapped and allocated: {uuid}"
+        assert row["title"] and row["subtitle"], f"actual GTK source row lacks visible text: {uuid}"
+    assert len(overview["root_controls"]) == 2 and all(
+        control["mapped"] and control["visible"] and control["width"] > 0 and control["height"] > 0
+        for control in overview["root_controls"]), "overview Add or Refresh control is not mapped and allocated"
+    restricted = entries["restricted-remove"]["gtk_window_state"]
+    assert restricted["page"] == "detail" and restricted["selected_uuid"] == "extstream-restriction-pending@example.org", \
+        "restricted action capture is not the selected source detail page"
+    assert "GTK widget signals" in restricted["input_method"]
+    assert entries["empty"]["gtk_window_state"]["rows"] == 0, "empty state still had source rows"
+    empty = entries["empty"]["gtk_window_state"]
+    assert empty["root_page"]["mapped"] and empty["root_page"]["width"] > 0 and empty["root_page"]["height"] > 0 and \
+        empty["root_group"]["mapped"] and empty["root_group"]["visible"] and \
+        empty["root_group"]["width"] > 0 and empty["root_group"]["height"] > 0, \
+        "empty root page or group was not visible and mapped"
+    assert "No tracked extensions yet" in empty["empty_message"], "empty-state message was not visible in the GTK page"
+    assert "Tracking stopped; installed files kept" in empty["operation_feedback"], \
+        "empty page lost the immediate source-removal result"
+    assert len(empty["root_controls"]) == 2 and all(
+        control["mapped"] and control["visible"] and control["width"] > 0 and control["height"] > 0
+        for control in empty["root_controls"]), "empty-state Add or Refresh control is not mapped and allocated"
+    assert entries["add-review"]["gtk_window_state"]["page"] == "add"
+    assert entries["empty"]["gtk_window_state"]["page"] == "overview", "empty capture is not the mapped root page"
+    for name in ("add-review", "source-review", "restricted-remove"):
+        assert entries[name]["gtk_window_state"]["width"] == 420, f"{name} was not narrow-window evidence"
+    assert entries["overview"]["gtk_window_state"]["width"] >= 600, "overview was not captured at normal width"
+    assert entries["overview"]["gtk_window_state"]["page"] == "overview", "populated capture is not the mapped root page"
+    assert entries["overview"]["gtk_window_state"]["rows"] >= 4, "populated overview omitted representative source rows"
+    for name in ("add-review", "add-review-dark", "source-review", "restricted-remove"):
+        state = entries[name]["gtk_window_state"]
+        assert state["active_toast"] is False, f"{name} capture contains live toast feedback"
+        assert state["native_toolbar"] and state["native_toolbar"]["mapped"] and state["native_toolbar"]["width"] > 0, \
+            f"{name} has no mapped native ToolbarView"
+        assert state["native_header_bar"] and state["native_header_bar"]["mapped"] and \
+            state["native_header_bar"]["width"] > 0 and state["native_back_button"] is True and \
+            state["native_title_visible"] is True and state["navigation_page_title"], \
+            f"{name} has no mapped native HeaderBar back control"
+        assert state["page_content"] and state["page_content"]["mapped"] and state["page_content"]["visible"] and \
+            state["page_content"]["width"] > 0 and state["page_content"]["height"] > 0, \
+            f"{name} page content was not mapped and allocated"
+        assert state["visible_summary"] and len(state["visible_summary"]) < 180 and \
+            "CLI preview" not in state["visible_summary"], f"{name} has no concise human review summary"
+        assert state["technical_details"]["visible"] and not state["technical_details"]["expanded"] and \
+            state["technical_expanded"] is False, f"{name} technical details are hidden or expanded"
+        assert state["review_buttons"]["primary_visible"] and state["review_buttons"]["cancel_visible"], \
+            f"{name} has no contextual review and cancel controls"
+    for name in ("source-review", "restricted-remove"):
+        actions = entries[name]["gtk_window_state"]["detail_actions"]
+        assert actions and all(item["mapped"] and item["visible"] and item["width"] > 0 and item["height"] > 0
+                               for item in actions.values()), f"{name} detail actions are missing from the visible page"
+    for name in ("add-review", "source-review", "restricted-remove"):
+        state = entries[name]["gtk_window_state"]
+        assert state["page"] in ("add", "detail")
+    print("native visual manifest verified: populated overview, light/dark add and detail reviews, narrow and normal layouts, and empty root state")
 
 
 def main(argv):
@@ -309,6 +507,8 @@ def main(argv):
         info(args[0], args[1], args[2], args[3])
     elif command == "sources":
         sources(args[0], args[1])
+    elif command == "source-state":
+        source_state(args[0], args[1], args[2])
     elif command == "source-result":
         source_result(args[0], args[1], args[2])
     elif command == "expect":
@@ -329,6 +529,12 @@ def main(argv):
         restriction_seed_delta(*args)
     elif command == "expected-tag":
         expected_tag(*args)
+    elif command == "screenshot":
+        screenshot(*args)
+    elif command == "visual-theme":
+        visual_theme(*args)
+    elif command == "visual-manifest":
+        visual_manifest(*args)
     else:
         raise SystemExit(f"unknown command: {command}")
 

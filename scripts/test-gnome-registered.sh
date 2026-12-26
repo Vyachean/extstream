@@ -350,275 +350,166 @@ export default class FixturePreferences extends ExtensionPreferences {
         production.fillPreferencesWindow(window);
         GLib.file_set_contents(startedMarker, 'populated-fixture-started\n');
         window.connect('map', () => GLib.file_set_contents(mappedMarker, 'populated-fixture-mapped\n'));
-        const started = GLib.get_monotonic_time();
-        let phase = 0;
-        let markedPhase = -1;
-        let phase6Started = 0;
-        let negativeStarted = 0;
+        let phase = 'starting';
         const fail = error => {
-            GLib.file_set_contents(marker + '.failed', 'phase ' + phase + ': ' + String(error) + '\n');
-            // Never programmatically close during an active mutation; the failure marker is already durable.
+            GLib.file_set_contents(marker + '.failed', `phase ${phase}: ${String(error)}\n`);
+            GLib.file_set_contents(phaseMarker, `failed phase ${phase}\n`);
             if (!production._applying) window.close();
-            return GLib.SOURCE_REMOVE;
         };
         window.connect('unmap', () => {
-            if (GLib.file_test(marker, GLib.FileTest.EXISTS) && phase === 21)
+            if (GLib.file_test(marker + '.failed', GLib.FileTest.EXISTS)) return;
+            if (GLib.file_test(marker, GLib.FileTest.EXISTS) && phase === 'complete')
                 GLib.file_set_contents(closedMarker, 'populated-fixture-unmapped-after-completion\n');
             else
-                GLib.file_set_contents(marker + '.failed', 'phase ' + phase + ': preferences window unmapped before successful completion\n');
+                GLib.file_set_contents(marker + '.failed', `phase ${phase}: preferences window unmapped before successful completion\n`);
         });
-        const poll = () => {
-            try {
-                if (markedPhase !== phase) {
-                    markedPhase = phase;
-                    GLib.file_set_contents(phaseMarker, 'phase ' + phase + '\n');
-                }
-                if ((!window.get_visible() || !window.get_mapped()) &&
-                    GLib.get_monotonic_time() - started <= 25_000_000) return GLib.SOURCE_CONTINUE;
-                if (phase === 0 && production._rows.length === 5 &&
-                    production._status.get_label() === '5 tracked extensions') {
-                    const rows = production._rows;
-                    const titles = rows.map(row => row.get_title());
-                    if (titles.join('|') !== 'registered@example.org|installed@example.org|pending@example.org|conflict@example.org|unknown@example.org')
-                        throw new Error('populated UUIDs/order mismatch: ' + titles.join('|'));
-                    if (!contains(rows[0], 'Mode: notify') || !contains(rows[0], 'Installed version: Unknown') ||
-                        !contains(rows[0], 'Available version: Unknown') || !contains(rows[0], 'URL: https://github.com/test/registered') || !contains(rows[0], 'State: registered') ||
-                        !contains(rows[1], 'URL: https://github.com/test/installed') || !contains(rows[1], 'Mode: auto') || !contains(rows[1], 'Installed version: 1.0') || !contains(rows[1], 'Available version: Unknown') || !contains(rows[1], 'State: installed') ||
-                        !contains(rows[2], 'Installed version: 2.0') || !contains(rows[2], 'Available version: <b>&opaque</b>') || !contains(rows[2], 'URL: https://github.com/test/pending') || !contains(rows[2], 'Mode: notify') || !contains(rows[2], 'State: pending') ||
-                        !contains(rows[3], 'URL: https://github.com/test/conflict') || !contains(rows[3], 'Mode: auto') || !contains(rows[3], 'Installed version: Unknown') || !contains(rows[3], 'Available version: Unknown') || !contains(rows[3], 'State: conflict') || !contains(rows[4], 'URL: https://github.com/test/unknown') || !contains(rows[4], 'Mode: notify') || !contains(rows[4], 'Installed version: 3.0') || !contains(rows[4], 'Available version: Unknown') || !contains(rows[4], 'State: unknown'))
-                        throw new Error('row details mismatch');
-                    if (!rows[2].get_subtitle().includes('<b>&opaque</b>') ||
-                        !rows[2].get_tooltip_text().includes('<b>&opaque</b>'))
-                        throw new Error('opaque tag was altered in visible text or tooltip');
-                    if (rows[2].use_markup !== false || production._modeRow.use_markup !== false)
-                        throw new Error('untrusted preferences row text permits markup');
-                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
-                        throw new Error('apply enabled before explicit mode selection');
-                    production._url.set_text('https://github.com/owner/repo');
-                    production._previewButton.emit('clicked');
-                    phase = 10;
-                } else if (phase === 10 && !production._busy && production._review !== null) {
-                    if (production._applyButton.get_sensitive() || !production._reviewLabel.get_label().includes('Release: <v1>&'))
-                        throw new Error('literal release text or explicit mode gating failed');
-                    production._mode.set_selected(1);
-                    production._cancelReviewButton.emit('clicked');
-                    if (production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
-                        throw new Error('cancel review retained identity or mode');
-                    production._applyButton.emit('clicked');
-                    if (GLib.file_test(home + '/extstream-companion-apply-count', GLib.FileTest.EXISTS))
-                        throw new Error('cancelled review invoked apply');
-                    production._previewButton.emit('clicked');
-                    phase = 11;
-                } else if (phase === 11 && !production._busy && production._review !== null) {
-                    if (production._review.release_tag !== '<v1>&' || production._mode.get_selected() !== 0 ||
-                        production._applyButton.get_sensitive())
-                        throw new Error('second preview did not review expected release with no selected mode');
-                    production._mode.set_selected(2);
-                    if (!production._applyButton.get_sensitive())
-                        throw new Error('second review mode selection did not enable apply');
-                    production._url.set_text('https://github.com/changed/repository');
-                    if (production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
-                        throw new Error('URL edit retained reviewed identity or mode');
-                    if (GLib.file_test(home + '/extstream-companion-apply-count', GLib.FileTest.EXISTS))
-                        throw new Error('cancel/edit review invoked apply');
-                    GLib.file_set_contents(marker, 'populated-rows\n');
-                    writeState('failed');
-                    phase = 1;
-                    production._retry.emit('clicked');
-                } else if (phase === 1 && !production._busy && production._retry.get_sensitive() &&
-                    production._status.get_label().includes('command failed')) {
-                    if (production._rows.length !== 5 || production._rows[0].get_title() !== 'registered@example.org')
-                        throw new Error('failed refresh did not retain previous snapshot');
-                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\n');
-                    writeState('changed');
-                    phase = 2;
-                    production._retry.emit('clicked');
-                } else if (phase === 2 && production._rows.length === 1 &&
-                    production._rows[0].get_title() === 'replacement@example.org' &&
-                    production._status.get_label() === '1 tracked extension' && production._retry.get_sensitive()) {
-                    production._url.set_text(' HTTPS://GITHUB.COM/Owner/Repo/ ');
-                    production._previewButton.emit('clicked');
-                    phase = 3;
-                } else if (phase === 3 && !production._busy && production._review !== null) {
-                    if (production._url.get_text() !== 'https://github.com/owner/repo' ||
-                        !production._reviewLabel.get_label().includes('Release: <v1>& (ID 789)') ||
-                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
-                        throw new Error('canonical preview, literal release text, or initial apply gate failed');
-                    const [ok, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
-                    if (!ok || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--preview-json\n')
-                        throw new Error('preview argv did not contain canonical repository URL');
-                    production._mode.set_selected(1);
-                    if (!production._applyButton.get_sensitive()) throw new Error('explicit mode did not enable apply');
-                    production._applyButton.emit('clicked');
-                    phase = 4;
-                } else if (phase === 4 && !production._busy && production._rows.length === 1 &&
-                    production._rows[0].get_title() === 'literal@example.org' && production._status.get_label() === '1 tracked extension') {
-                    const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
-                    const [stdinOk, stdin] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
-                    const [previewOk, preview] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
-                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
-                    if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--apply-json\nnotify\n' ||
-                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
-                        !countOk || new TextDecoder().decode(count).trim() !== '1' ||
-                        !production._rows[0].get_subtitle().includes('Mode: notify') ||
-                        production._review !== null || production._mode.get_selected() !== 0 || production._applyButton.get_sensitive())
-                        throw new Error('apply argv/stdin, review clearing, or source refresh failed');
-                    production._previewButton.emit('clicked');
-                    phase = 5;
-                } else if (phase === 5 && !production._busy && production._review !== null) {
-                    production._mode.set_selected(2);
-                    if (!production._applyButton.get_sensitive()) throw new Error('automatic mode did not enable apply');
-                    production._applyButton.emit('clicked');
-                    phase6Started = GLib.get_monotonic_time();
-                    phase = 6;
-                } else if (phase === 6 && !production._busy && production._rows.length === 1 &&
-                    production._rows[0].get_title() === 'literal@example.org' && production._status.get_label() === '1 tracked extension') {
-                    if (!production._rows[0].get_subtitle().includes('Mode: auto')) {
-                        if (GLib.get_monotonic_time() - phase6Started > 5_000_000)
-                            throw new Error('timed out waiting for refreshed automatic-mode row; current subtitle: ' + production._rows[0].get_subtitle());
-                        return GLib.SOURCE_CONTINUE;
-                    }
-                    const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
-                    const [stdinOk, stdin] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
-                    const [previewOk, preview] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
-                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
-                    if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--apply-json\nauto\n' ||
-                        !stdinOk || !previewOk || new TextDecoder().decode(stdin) !== JSON.stringify(JSON.parse(new TextDecoder().decode(preview))) + '\n' ||
-                        !countOk || new TextDecoder().decode(count).trim() !== '2')
-                        throw new Error('automatic apply argv or exact preview stdin mismatch');
-                    writeState('applied:auto');
-                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'preview-refused');
-                    production._url.set_text('https://github.com/owner/repo');
-                    production._previewButton.emit('clicked');
-                    phase = 7;
-                } else if (phase === 7 && !production._busy && production._review === null &&
-                    production._reviewStatus.get_label().includes('fixture preview refused')) {
-                    if (production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
-                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
-                        throw new Error('refused preview changed rows or retained review/mode');
-                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'preview-malformed');
-                    production._previewButton.emit('clicked');
-                    phase = 8;
-                } else if (phase === 8 && !production._busy && production._review === null &&
-                    production._reviewStatus.get_label().includes('malformed JSON')) {
-                    if (production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
-                        production._applyButton.get_sensitive() || production._mode.get_selected() !== 0)
-                        throw new Error('malformed preview changed rows or retained review/mode');
-                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'identity-refused');
-                    production._previewButton.emit('clicked');
-                    phase = 9;
-                } else if (phase === 9 && !production._busy && production._review !== null) {
-                    production._mode.set_selected(1);
-                    production._applyButton.emit('clicked');
-                    phase = 12;
-                } else if (phase === 12 && !production._busy && production._review === null &&
-                    production._reviewStatus.get_label().includes('fixture changed identity refusal')) {
-                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
-                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
-                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
-                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org')
-                        throw new Error('identity refusal retained review/mode or lost prior row');
-                    const [countOk, count] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
-                    if (!countOk || new TextDecoder().decode(count).trim() !== '3') throw new Error('identity refusal apply count mismatch');
-                    production._applyButton.emit('clicked');
-                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '3')
-                        throw new Error('cleared identity allowed a retry without new preview');
-                    negativeStarted = 0;
-                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'partial-failed');
-                    production._previewButton.emit('clicked');
-                    phase = 13;
-                } else if (phase === 13 && !production._busy && production._review !== null) {
-                    production._mode.set_selected(2);
-                    production._applyButton.emit('clicked');
-                    phase = 14;
-                } else if (phase === 14 && !production._busy && production._review === null &&
-                    production._reviewStatus.get_label().includes('fixture partial install diagnostic')) {
-                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
-                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
-                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
-                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
-                        !production._reviewStatus.get_label().includes('Do not retry automatically'))
-                        throw new Error('partial failure state or diagnostic mismatch');
-                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '4')
-                        throw new Error('partial failure did not make exactly one apply attempt');
-                    negativeStarted = 0;
-                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'mismatch-result');
-                    production._previewButton.emit('clicked');
-                    phase = 15;
-                } else if (phase === 15 && !production._busy && production._review !== null) {
-                    production._mode.set_selected(1);
-                    production._applyButton.emit('clicked');
-                    phase = 16;
-                } else if (phase === 16 && !production._busy && production._review === null &&
-                    production._reviewStatus.get_label().includes('mismatched install result')) {
-                    if (negativeStarted === 0) { negativeStarted = GLib.get_monotonic_time(); return GLib.SOURCE_CONTINUE; }
-                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
-                    if (production._applyButton.get_sensitive() || production._mode.get_selected() !== 0 ||
-                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
-                        new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '5')
-                        throw new Error('mismatched result did not clear review and retain prior row');
-                    negativeStarted = 0;
-                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-preview');
-                    production._previewButton.emit('clicked');
-                    phase = 17;
-                    negativeStarted = GLib.get_monotonic_time();
-                } else if (phase === 17 && !production._reviewLabel.get_label().includes('Preview cancelled')) {
-                    if (GLib.get_monotonic_time() - negativeStarted > 25_000_000)
-                        throw new Error('slow preview did not reach cancellable state within 25 seconds');
-                    if (!production._busy || !production._cancelButton.get_sensitive() ||
-                        !GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS))
-                        return GLib.SOURCE_CONTINUE;
-                    production._cancelButton.emit('clicked');
-                    negativeStarted = GLib.get_monotonic_time();
-                } else if (phase === 17 && !production._busy) {
-                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
-                    if (production._review !== null || production._applyButton.get_sensitive() ||
-                        !production._reviewLabel.get_label().includes('Preview cancelled') ||
-                        production._rows.length !== 1 || production._rows[0].get_title() !== 'literal@example.org' ||
-                        new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '5')
-                        throw new Error('cancelled slow preview produced stale review or changed rows');
-                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-apply');
-                    production._previewButton.emit('clicked');
-                    phase = 18;
-                } else if (phase === 18 && !production._busy && production._review !== null) {
-                    production._mode.set_selected(2);
-                    production._applyButton.emit('clicked');
-                    if (production._busy !== true || production._cancelButton.get_sensitive() || production._applyButton.get_sensitive())
-                        throw new Error('slow apply remained cancellable or clickable');
-                    if (window.get_deletable() !== false)
-                        throw new Error('slow apply left the native close affordance enabled');
-                    if (!production._reviewStatus.get_label().startsWith('Installation in progress'))
-                        throw new Error('slow apply waiting status missing');
-                    const activeOperation = production._cancellable;
-                    production._applyButton.emit('clicked');
-                    if (production._cancellable !== activeOperation || production._busy !== true)
-                        throw new Error('duplicate apply replaced the active operation');
-                    phase = 19;
-                    negativeStarted = GLib.get_monotonic_time();
-                } else if (phase === 19 && !production._busy && production._rows[0]?.get_title() === 'literal@example.org' &&
-                    contains(production._rows[0], 'Mode: auto') &&
-                    production._reviewStatus.get_label().startsWith('Added literal@example.org at <v1>& with auto mode.')) {
-                    if (GLib.get_monotonic_time() - negativeStarted < 250_000) return GLib.SOURCE_CONTINUE;
-                    if (new TextDecoder().decode(GLib.file_get_contents(home + '/extstream-companion-apply-count')[1]).trim() !== '6')
-                        throw new Error('slow apply generated duplicate invocation');
-                    if (window.get_deletable() !== true)
-                        throw new Error('prior deletable value was not restored after apply settled');
-                    GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
-                    // Source-action controls run after the add flow, in the same real window.
-                    phase = 20;
-                    runSourceScenario({production, window, home}).then(calls => {
-                        GLib.file_set_contents(marker + '-source', `ui-source-scenario-complete\nsource-calls-${calls}\n`);
-                        phase = 21;
-                        window.close();
-                    }).catch(error => fail(error));
-                    return GLib.SOURCE_REMOVE;
-                }
-                if (GLib.get_monotonic_time() - started > 25_000_000)
-                    return fail('preferences scenario timeout at phase ' + phase);
-            } catch (error) { return fail(error); }
-            return GLib.SOURCE_CONTINUE;
+        const sleep = ms => new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { resolve(); return GLib.SOURCE_REMOVE; }));
+        const until = async (label, predicate, timeout = 25000) => {
+            const began = GLib.get_monotonic_time();
+            while (!predicate()) {
+                if (GLib.get_monotonic_time() - began > timeout * 1000) throw new Error(`timed out waiting for ${label}`);
+                await sleep(50);
+            }
         };
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+        const rows = () => production._rowSources.map(source => source.uuid);
+        const row = uuid => {
+            const index = rows().indexOf(uuid);
+            if (index < 0) throw new Error(`missing row ${uuid}; current rows: ${rows().join('|')}`);
+            return production._rows[index];
+        };
+        const root = async () => {
+            if (production._activeSubpage !== null) production._popSubpage();
+            await until('root page', () => production._activeSubpage === null);
+        };
+        const beginAdd = async () => {
+            await root(); production._addButton.emit('clicked');
+            await until('add page', () => production._activeSubpage === production._addNavigationPage);
+        };
+        const preview = async url => {
+            await beginAdd(); production._url.set_text(url); production._previewButton.emit('clicked');
+            await until('release preview', () => !production._busy && production._review !== null);
+        };
+        const count = () => {
+            const path = home + '/extstream-companion-apply-count';
+            if (!GLib.file_test(path, GLib.FileTest.EXISTS)) return '0';
+            const [ok, bytes] = GLib.file_get_contents(path);
+            if (!ok) throw new Error('cannot read existing apply counter');
+            return new TextDecoder().decode(bytes).trim();
+        };
+        const apply = async mode => {
+            (mode === 'auto' ? production._autoChoice : production._notifyChoice).set_active(true);
+            if (!production._applyButton.get_sensitive()) throw new Error(`explicit ${mode} choice did not enable apply`);
+            production._applyButton.emit('clicked');
+            await until('applied source row', () => !production._busy && rows().includes('literal@example.org'));
+        };
+        const assertLiteralInstallReview = () => {
+            const technical = 'UUID: literal@example.org\nRepository URL: https://github.com/owner/repo\nRepository ID: 123\nOwner ID: 456\nRelease tag: <v1>&\nRelease ID: 789\nAsset: asset.zip\nAsset ID: 790\nPublished digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nGNOME major: 51';
+            if (production._reviewLabel.get_label() !== '<name>& · <v1>&. New source.' || production._reviewLabel.get_use_markup() ||
+                production._reviewTechnicalText.get_label() !== technical || production._reviewTechnicalText.get_use_markup())
+                throw new Error('install review summary or literal technical identity mismatch');
+        };
+        (async () => {
+            try {
+                phase = 'mapped-populated-list';
+                await until('mapped populated preferences', () => window.get_visible() && window.get_mapped());
+                await until('populated list', () => !production._busy && rows().length === 5);
+                if (rows().join('|') !== 'registered@example.org|installed@example.org|pending@example.org|conflict@example.org|unknown@example.org')
+                    throw new Error('populated UUID/order mismatch: ' + rows().join('|'));
+                if (!/^5 tracked extensions?$/.test(production._status.get_label())) throw new Error('populated status mismatch: ' + production._status.get_label());
+                if (row('pending@example.org').get_subtitle() !== 'Update ready · <b>&opaque</b> · restart to apply')
+                    throw new Error('pending row summary is not concise literal text: ' + row('pending@example.org').get_subtitle());
+                await root(); row('pending@example.org').emit('activated');
+                await until('pending detail page', () => production._activeSubpage === production._detailPage && production._selectedSource?.uuid === 'pending@example.org');
+                if (production._detailPage.get_title() !== 'pending' || production._technicalExpander.get_expanded())
+                    throw new Error('source detail title or collapsed technical expander mismatch');
+                production._technicalExpander.set_expanded(true);
+                if (!production._technicalText.get_label().includes('UUID: pending@example.org') || !production._technicalText.get_label().includes('https://github.com/test/pending'))
+                    throw new Error('detail technical identity missing from expander');
+
+                phase = 'cancel-edit-no-apply';
+                await preview('https://github.com/owner/repo');
+                if (production._applyButton.get_sensitive()) throw new Error('review unexpectedly enabled apply before explicit choice');
+                production._reviewTechnical.set_expanded(true);
+                assertLiteralInstallReview();
+                production._notifyChoice.set_active(true); production._cancelReviewButton.emit('clicked'); production._applyButton.emit('clicked');
+                if (production._review !== null || production._applyButton.get_sensitive() || count() !== '0') throw new Error('cancelled review invoked apply or retained state');
+                await preview('https://github.com/owner/repo'); production._autoChoice.set_active(true);
+                production._url.set_text('https://github.com/changed/repository');
+                if (production._review !== null || production._applyButton.get_sensitive() || count() !== '0') throw new Error('URL edit retained review or invoked apply');
+
+                phase = 'refresh-error-retains-list';
+                writeState('failed'); await root(); production._retry.emit('clicked');
+                await until('failed refresh', () => !production._busy && production._status.get_label().includes('command failed'));
+                if (rows().length !== 5 || rows()[0] !== 'registered@example.org') throw new Error('failed refresh did not retain previous snapshot');
+                phase = 'refresh-replaces-list';
+                writeState('changed'); production._retry.emit('clicked');
+                await until('replacement list', () => !production._busy && rows().join('|') === 'replacement@example.org');
+                if (production._status.get_label() !== '1 tracked extension') throw new Error('replacement status mismatch');
+
+                phase = 'canonical-preview-notify';
+                await preview(' HTTPS://GITHUB.COM/Owner/Repo/ ');
+                if (production._url.get_text() !== 'https://github.com/owner/repo') throw new Error('preview URL was not canonicalized');
+                production._reviewTechnical.set_expanded(true);
+                assertLiteralInstallReview();
+                const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
+                if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--preview-json\n') throw new Error('preview argv mismatch');
+                await apply('notify');
+                if (!row('literal@example.org').get_subtitle().includes('Notify me')) throw new Error('notify choice was not reflected in the list');
+                const assertApply = expected => {
+                    const [aOk, a] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
+                    const [iOk, input] = GLib.file_get_contents(home + '/extstream-companion-ui-stdin');
+                    const [pOk, output] = GLib.file_get_contents(home + '/extstream-companion-preview.json');
+                    if (!aOk || !iOk || !pOk || count() !== String(expected) || new TextDecoder().decode(input) !== JSON.stringify(JSON.parse(new TextDecoder().decode(output))) + '\n')
+                        throw new Error(`apply ${expected} argv/stdin/count mismatch`);
+                };
+                assertApply(1);
+                phase = 'automatic-choice';
+                await preview('https://github.com/owner/repo'); await apply('auto'); assertApply(2); writeState('applied:auto');
+
+                phase = 'refused-and-malformed-preview';
+                for (const [scenario, text] of [['preview-refused', 'fixture preview refused'], ['preview-malformed', 'malformed JSON']]) {
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', scenario);
+                    await beginAdd(); production._url.set_text('https://github.com/owner/repo'); production._previewButton.emit('clicked');
+                    await until(scenario, () => !production._busy && production._review === null && production._reviewStatus.get_label().includes(text));
+                    if (!rows().includes('literal@example.org') || production._applyButton.get_sensitive()) throw new Error(scenario + ' altered rows or retained action');
+                }
+                phase = 'identity-partial-mismatch-refusals';
+                for (const [scenario, text, mode, expected] of [
+                    ['identity-refused', 'fixture changed identity refusal', 'notify', 3],
+                    ['partial-failed', 'fixture partial install diagnostic', 'auto', 4],
+                    ['mismatch-result', 'mismatched install result', 'notify', 5],
+                ]) {
+                    GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', scenario);
+                    await preview('https://github.com/owner/repo');
+                    (mode === 'auto' ? production._autoChoice : production._notifyChoice).set_active(true);
+                    production._applyButton.emit('clicked');
+                    await until(scenario + ' result', () => !production._busy && production._review === null && production._reviewStatus.get_label().includes(text));
+                    if (count() !== String(expected) || !rows().includes('literal@example.org') || !production._reviewStatus.get_label().includes('Do not retry automatically'))
+                        throw new Error(scenario + ' failed to retain prior row or suppress retry');
+                }
+                phase = 'slow-preview-cancel';
+                GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-preview');
+                await beginAdd(); production._url.set_text('https://github.com/owner/repo'); production._previewButton.emit('clicked');
+                await until('cancellable slow preview', () => production._busy && production._addCancelButton.get_visible() && production._addCancelButton.get_sensitive() && GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS));
+                production._addCancelButton.emit('clicked');
+                await until('cancelled slow preview', () => !production._busy && production._review === null && production._reviewLabel.get_label().includes('Preview cancelled'));
+                if (count() !== '5') throw new Error('cancelled slow preview invoked apply');
+
+                phase = 'slow-apply-single-invocation';
+                GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-apply');
+                await preview('https://github.com/owner/repo'); production._autoChoice.set_active(true); production._applyButton.emit('clicked');
+                if (window.get_deletable() !== false || production._cancelButton.get_sensitive() || production._addCancelButton.get_visible() || production._addCancelButton.get_sensitive() || production._applyButton.get_sensitive() || production._popSubpage() !== false) throw new Error('slow apply left controls active or navigation unguarded');
+                production._applyButton.emit('clicked');
+                await until('slow apply completion', () => !production._busy && rows().includes('literal@example.org') && row('literal@example.org').get_subtitle().includes('Automatic updates'));
+                if (count() !== '6' || window.get_deletable() !== true) throw new Error('slow apply duplicated or did not restore close');
+                GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
+                phase = 'source-actions';
+                const sourceCalls = await runSourceScenario({production, window, home});
+                GLib.file_set_contents(marker + '-source', `ui-source-scenario-complete\nsource-calls-${sourceCalls}\n`);
+                GLib.file_set_contents(phaseMarker, 'phase 19\n');
+                phase = 'complete'; window.close();
+            } catch (error) { fail(error); }
+        })();
     }
 }
 JS
@@ -651,21 +542,33 @@ export default class FixturePreferences extends ExtensionPreferences {
         const production = new ProductionPreferences(this.metadata);
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
+        let pollTimer = 0;
+        window.connect('close-request', () => {
+            if (pollTimer) GLib.Source.remove(pollTimer);
+            pollTimer = 0;
+            return false;
+        });
         const poll = () => {
+            const guidance = production._emptyGuidance;
+            const emptyText = 'No tracked extensions yet. Choose “Add extension…” to review a GitHub release.';
             if (window.get_visible() && window.get_mapped() &&
-                production._status?.get_label() === 'No tracked extensions.') {
+                production._status?.get_label() === '' &&
+                production._rows?.length === 0 && production._rowSources?.length === 0 &&
+                guidance?.get_visible() && guidance.get_mapped() && guidance.get_label() === emptyText) {
                 GLib.file_set_contents(marker + '-' + count, 'visible-empty-state-' + count + '\n');
+                pollTimer = 0;
                 window.close();
                 return GLib.SOURCE_REMOVE;
             }
             if (GLib.get_monotonic_time() - started > 20_000_000) {
                 GLib.file_set_contents(marker + '.failed', 'preferences window/status timeout\\n');
+                pollTimer = 0;
                 window.close();
                 return GLib.SOURCE_REMOVE;
             }
             return GLib.SOURCE_CONTINUE;
         };
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+        pollTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
     }
 }
 JS

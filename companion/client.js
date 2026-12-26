@@ -1,6 +1,35 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+export function sourceTitle(row) {
+    if (typeof row.display_name === 'string' && row.display_name.length > 0 &&
+        [...row.display_name].length <= 80 && /^[\p{L}\p{N} _.+()\-]+$/u.test(row.display_name))
+        return row.display_name;
+    const local = row.uuid.split('@', 1)[0];
+    return local || row.uuid;
+}
+
+function boundedText(value) {
+    if (value === null || value === undefined) return null;
+    const text = String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+    return [...text].length > 80 ? `${[...text].slice(0, 79).join('')}…` : text;
+}
+
+export function sourceSummary(row) {
+    const mode = row.mode === 'auto' ? 'Automatic updates' : 'Notify me';
+    if (row.state === 'pending')
+        return `Update ready · ${boundedText(row.available_version) ?? 'version unavailable'}${row.mode === 'auto' ? ' · restart may be needed' : ' · restart to apply'}`;
+    if (row.state === 'conflict') return `Needs attention · ${mode}`;
+    if (row.state === 'registered') return `Registered · ${mode}`;
+    if (row.state === 'unknown') return `Status unavailable · ${mode}`;
+    if (row.installed_version !== null) return `${boundedText(row.installed_version)} · ${mode}`;
+    return `Installed · ${mode}`;
+}
+
+export function sourceTechnicalDetails(row) {
+    return `UUID: ${row.uuid}\nRepository: ${row.url}\nMode: ${row.mode === 'auto' ? 'Automatic updates' : 'Notify me'}\nInstalled version: ${boundedText(row.installed_version) ?? 'Unknown'}\nAvailable version: ${boundedText(row.available_version) ?? 'None recorded'}\nState: ${row.state}`;
+}
+
 const MAX_BYTES = 256 * 1024;
 const DEADLINE_MS = 30_000;
 const URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/;
@@ -29,6 +58,9 @@ function validUrl(value) {
         owner.length >= 1 && owner.length <= 39 && !owner.startsWith('-') && !owner.endsWith('-') && !owner.includes('--') &&
         /^[A-Za-z0-9-]+$/.test(owner) && repository.length >= 1 && repository.length <= 100 && repository !== '.' &&
         repository !== '..' && !repository.toLowerCase().endsWith('.git') && /^[A-Za-z0-9_.-]+$/.test(repository);
+}
+export function isValidRepositoryUrl(value) {
+    return validUrl(value);
 }
 function reject(message) { throw new Error(message); }
 function releaseOwner(owner) { if (activeOwner === owner) activeOwner = null; }

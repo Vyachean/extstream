@@ -199,7 +199,7 @@ fn check_shell_report(
 mod tests {
     use super::*;
     use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
-    use extstream::state::Source;
+    use extstream::state::{Source, StateError};
     use std::fs::DirBuilder;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
@@ -285,12 +285,54 @@ mod tests {
     }
 
     fn temp_registry(name: &str) -> (Cleanup, Registry) {
-        let root =
-            std::env::temp_dir().join(format!("extstream-companion-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        static NEXT_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let nonce = NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "extstream-companion-{name}-{}-{nonce}",
+                std::process::id()
+            ));
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create isolated test root: {error}"),
+            }
+        };
         let registry = Registry::new(root.join("state/extstream")).unwrap();
         (Cleanup(root), registry)
+    }
+
+    fn retry_registry_busy<T>(mut operation: impl FnMut() -> Result<T, StateError>) -> T {
+        for attempt in 0..200 {
+            match operation() {
+                Ok(value) => return value,
+                Err(StateError::Busy) if attempt < 199 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("registry test operation failed: {error}"),
+            }
+        }
+        unreachable!("the final registry attempt returns or panics")
+    }
+
+    fn refuse_registry_conflicts_with_test_retry(
+        registry: &Registry,
+        uuid: &ExtensionUuid,
+    ) -> Result<(), Failure> {
+        for attempt in 0..200 {
+            match refuse_registry_conflicts(registry, uuid) {
+                Err(error)
+                    if error
+                        .downcast_ref::<StateError>()
+                        .is_some_and(|error| matches!(error, StateError::Busy))
+                        && attempt < 199 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the final refusal attempt returns")
     }
 
     struct Cleanup(PathBuf);
@@ -326,18 +368,18 @@ mod tests {
         let (_cleanup, registry) = temp_registry("registry-collision");
         let companion = companion_uuid().unwrap();
         let unrelated = source("other@example.org");
-        registry.add(unrelated).unwrap();
+        retry_registry_busy(|| registry.add(unrelated.clone()));
         // An unrelated source is accepted and the registry is left unchanged.
-        let before = registry.list().unwrap();
-        refuse_registry_conflicts(&registry, &companion).unwrap();
-        assert_eq!(registry.list().unwrap(), before);
+        let before = retry_registry_busy(|| registry.list());
+        refuse_registry_conflicts_with_test_retry(&registry, &companion).unwrap();
+        assert_eq!(retry_registry_busy(|| registry.list()), before);
 
         // A tracked source with the fixed companion UUID is refused, and the
         // refusal does not change the registry.
-        registry.add(source(companion_install::UUID)).unwrap();
-        let before = registry.list().unwrap();
-        let error = refuse_registry_conflicts(&registry, &companion).unwrap_err();
+        retry_registry_busy(|| registry.add(source(companion_install::UUID)));
+        let before = retry_registry_busy(|| registry.list());
+        let error = refuse_registry_conflicts_with_test_retry(&registry, &companion).unwrap_err();
         assert!(error.to_string().contains("registered source"), "{error}");
-        assert_eq!(registry.list().unwrap(), before);
+        assert_eq!(retry_registry_busy(|| registry.list()), before);
     }
 }

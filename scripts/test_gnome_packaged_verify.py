@@ -172,6 +172,21 @@ class OtherSourcesTest(Fixture):
         self.assertEqual(json.loads(out.getvalue()), [other])
 
 
+class SourceStateTest(Fixture):
+    def test_requires_one_exact_cli_state(self):
+        path = self.root / "sources.json"
+        row = {"uuid": "conflict@example.org", "state": "conflict"}
+        path.write_text(json.dumps({"format": "extstream-companion-sources", "version": 1, "sources": [row]}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify.source_state(str(path), row["uuid"], "conflict")
+        self.assertIn("state=conflict", out.getvalue())
+        with self.assertRaises(AssertionError):
+            verify.source_state(str(path), row["uuid"], "registered")
+        with self.assertRaises(AssertionError):
+            verify.source_state(str(path), "missing@example.org", "conflict")
+
+
 PENDING_UUID = "extstream-restriction-pending@example.org"
 PREVIOUS_UUID = "extstream-restriction-previous@example.org"
 
@@ -321,6 +336,166 @@ class ExpectTest(Fixture):
         path.write_text("ghs bad\n")
         with self.assertRaises(AssertionError):
             verify.read_token(str(path))
+
+
+class VisualManifestTest(Fixture):
+    def manifest(self, restricted_page="detail", restricted_uuid="extstream-restriction-pending@example.org"):
+        import hashlib
+        names = ("overview", "add-review", "add-review-dark", "source-review",
+                 "source-review-light", "restricted-remove", "empty")
+        rows = [
+            {"uuid": "extstream-restriction-pending@example.org", "state": "pending"},
+            {"uuid": "extstream-restriction-previous@example.org", "state": "installed"},
+            {"uuid": "extstream-restriction-registered@example.org", "state": "registered"},
+            {"uuid": "extstream-restriction-conflict@example.org", "state": "conflict"},
+        ]
+        captures = []
+        for name in names:
+            page = "overview" if name in ("overview", "empty") else "add" if name.startswith("add-") else "detail"
+            state = {
+                "title": "Extstream", "mapped": True, "visible": True, "active": True,
+                "width": 620 if name == "overview" else 420, "height": 680,
+                "page": restricted_page if name == "restricted-remove" else page,
+                "selected_uuid": restricted_uuid if name == "restricted-remove" else None,
+                "rows": 4 if name == "overview" else 0,
+                "row_uuids": [row["uuid"] for row in rows] if name == "overview" else [],
+                "row_states": rows if name == "overview" else [],
+                "root_page": {"mapped": True, "visible": True, "width": 620, "height": 600},
+                "root_group": {"mapped": True, "visible": True, "width": 600, "height": 560},
+                "empty_message": "No tracked extensions yet. Choose Add extension to review a GitHub release." if name == "empty" else "",
+                "operation_feedback": "Tracking stopped; installed files kept for Dash Suggestions." if name == "empty" else
+                    "4 tracked extensions" if name == "overview" else "",
+                "row_widgets": [{"uuid": row["uuid"], "mapped": True, "visible": True, "width": 580,
+                                 "height": 52, "title": row["uuid"].split("@")[0], "subtitle": row["state"]}
+                                for row in rows] if name == "overview" else [],
+                "root_controls": [{"mapped": True, "visible": True, "width": 120, "height": 32},
+                                  {"mapped": True, "visible": True, "width": 36, "height": 32}]
+                    if name in ("overview", "empty") else [],
+                "native_toolbar": {"mapped": True, "visible": True, "width": 420, "height": 680} if page in ("add", "detail") else None,
+                "native_header_bar": {"mapped": True, "visible": True, "width": 420, "height": 48} if page in ("add", "detail") else None,
+                "native_back_button": page in ("add", "detail"),
+                "native_title_visible": page in ("add", "detail"),
+                "navigation_page_title": "Add extension" if page == "add" else "CI source" if page == "detail" else None,
+                "page_content": {"mapped": True, "visible": True, "width": 420, "height": 600} if page in ("add", "detail") else None,
+                "visible_summary": "Verified release is ready for review." if page == "add" else
+                    "Notify mode asks before future deliveries." if page == "detail" else "",
+                "technical_details": {"visible": True, "expanded": False} if page in ("add", "detail") else None,
+                "review_buttons": {"primary_visible": True, "primary_sensitive": True, "cancel_visible": True}
+                    if page in ("add", "detail") else None,
+                "detail_actions": {key: {"mapped": True, "visible": True, "width": 400, "height": 48}
+                                   for key in ("notify", "automatic", "remove")} if page == "detail" else None,
+                "technical_expanded": False,
+                "active_toast": False,
+                "input_method": "GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness",
+                "dark": name in ("add-review-dark", "source-review", "restricted-remove"),
+                "color_scheme": "prefer-dark" if name in ("add-review-dark", "source-review", "restricted-remove") else "prefer-light",
+                "probe": "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver",
+            }
+            raw = (name + "-png").encode()
+            (self.root / f"{name}.png").write_bytes(raw)
+            captures.append({"name": name, "sha256": hashlib.sha256(raw).hexdigest(),
+                             "theme": "'prefer-dark'" if state["dark"] else "'prefer-light'",
+                             "window_capture": True,
+                             "producer": "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver",
+                             "geometry_px": [state["width"], state["height"]],
+                             "gtk_window_state": state,
+                             "gtk_state_sha256": hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                             "window_title_sha256": hashlib.sha256(state["title"].encode()).hexdigest()})
+        path = self.root / "visual.json"
+        path.write_text(json.dumps({"captures": captures}))
+        return path
+
+    def test_requires_actual_detail_identity_and_all_four_row_states(self):
+        path = self.manifest()
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_empty_capture_keeps_guidance_and_immediate_result_together(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        empty = next(item for item in data["captures"] if item["name"] == "empty")["gtk_window_state"]
+        self.assertIn("No tracked extensions yet", empty["empty_message"])
+        self.assertIn("Tracking stopped; installed files kept", empty["operation_feedback"])
+
+    def test_overview_rejects_stale_removal_feedback_after_repopulation(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        entry = next(item for item in data["captures"] if item["name"] == "overview")
+        overview = entry["gtk_window_state"]
+        overview["operation_feedback"] = "Tracking stopped; installed files kept for Dash Suggestions."
+        entry["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(overview, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_rejects_old_literal_page_title(self):
+        path = self.manifest(restricted_page="Extension details")
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_rejects_wrong_selected_source_uuid(self):
+        path = self.manifest(restricted_uuid="extstream-restriction-conflict@example.org")
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_inactive_mapped_window_is_valid_capture_state(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        data["captures"][0]["gtk_window_state"]["active"] = False
+        state = data["captures"][0]["gtk_window_state"]
+        data["captures"][0]["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(data))
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_manifest_checks_theme_for_every_required_capture_including_empty(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        empty = next(item for item in data["captures"] if item["name"] == "empty")
+        empty["theme"] = "'prefer-dark'"
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_overview_requires_actual_mapped_list_rows_and_controls(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        entry = next(item for item in data["captures"] if item["name"] == "overview")
+        overview = entry["gtk_window_state"]
+        overview["root_group"]["mapped"] = False
+        entry["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(overview, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_empty_capture_requires_visible_empty_message(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        entry = next(item for item in data["captures"] if item["name"] == "empty")
+        empty = entry["gtk_window_state"]
+        empty["empty_message"] = ""
+        entry["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(empty, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+
+class ScreenshotThemeTest(Fixture):
+    @mock.patch.object(verify.subprocess, "check_output", return_value="'default'")
+    def test_dark_capture_passes_while_desktop_scheme_is_unchanged(self, check_output):
+        state = {"dark": True, "color_scheme": "prefer-dark"}
+        verify.verify_capture_theme("add-review-dark", state, "prefer-dark")
+        check_output.assert_not_called()
+
+    def test_mismatched_capture_state_is_rejected(self):
+        with self.assertRaises(AssertionError):
+            verify.verify_capture_theme("add-review-dark", {"dark": False, "color_scheme": "prefer-dark"}, "prefer-dark")
+        with self.assertRaises(AssertionError):
+            verify.verify_capture_theme("add-review-dark", {"dark": True, "color_scheme": "prefer-light"}, "prefer-dark")
 
 
 if __name__ == "__main__":

@@ -595,6 +595,8 @@ struct SourcesEnvelope<'a> {
 #[derive(Serialize)]
 struct SourceRow<'a> {
     uuid: &'a ExtensionUuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
     url: &'a extstream::source::RepositoryUrl,
     mode: &'static str,
     installed_version: Option<&'a str>,
@@ -632,6 +634,15 @@ pub(super) fn sources_json() -> Result<(), Box<dyn std::error::Error>> {
         let auto = snapshot.automatic_updates(&source.uuid);
         rows.push(SourceRow {
             uuid: &source.uuid,
+            // Names are decorative and only exposed alongside a verified matching
+            // installed observation. Conflicts and pending rows keep their UUID.
+            display_name: if observation.state == "installed"
+                && observation.installed_version.is_some()
+            {
+                gnome::extension_name(source)
+            } else {
+                None
+            },
             url: &source.repository.url,
             mode: if auto { "auto" } else { "notify" },
             installed_version: observation.installed_version,

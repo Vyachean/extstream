@@ -2,6 +2,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {applyInstall, applySourceAction, previewInstall, previewSourceAction, readView, validateExecutable, validatePreview, validateResponse, validateSourceActionPreview, _setDeadlineForTests, _testStaleOwnerRelease} from './client.js';
 import {eligibleNotifications} from './poll.js';
+import {sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
 function rejected(fn, fragment) {
@@ -15,6 +16,31 @@ const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1,
 ]});
 const rows = validateResponse(valid, 'sources');
 assert(rows.length === 1 && rows[0].installed_version === null, 'nullable version did not survive');
+assert(sourceTitle(rows[0]) === 'sample' && sourceSummary(rows[0]).includes('Update ready · v2'), 'legacy source presentation is wrong');
+assert(sourceTechnicalDetails(rows[0]).includes('UUID: sample@example.org') &&
+    sourceTechnicalDetails(rows[0]).includes('Mode: Notify me') &&
+    sourceTechnicalDetails(rows[0]).includes('Available version: v2'), 'technical details lost UUID, mode, or version');
+for (const name of [undefined, null, '<b>unsafe</b>', `${'x'.repeat(81)}`]) {
+    const row = {uuid: 'demo@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: '1', available_version: null, state: 'installed'};
+    if (name !== undefined) row.display_name = name;
+    const source = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [row]});
+    const accepted = validateResponse(source, 'sources')[0];
+    assert(sourceTitle(accepted) === 'demo', 'absent or invalid decorative name did not use the safe UUID fallback');
+}
+const noCandidate = validateResponse(JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
+    {uuid: 'plain@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: 'v1', available_version: null, state: 'installed'},
+]}), 'sources')[0];
+assert(!sourceSummary(noCandidate).toLowerCase().includes('up to date'), 'absence of a known candidate was presented as up to date');
+assert(sourceSummary({...noCandidate, state: 'conflict'}).startsWith('Needs attention'), 'conflict was not presented as a warning');
+assert(sourceSummary({...noCandidate, state: 'registered', installed_version: null}).startsWith('Registered'), 'registered-only source was described as installed');
+const hostileVersion = sourceSummary({uuid: 'markup@example.org', url: 'https://github.com/owner/repo', mode: 'notify',
+    installed_version: null, available_version: `<b>${'v'.repeat(200)}</b>\nnext`, state: 'pending'});
+assert(hostileVersion.length <= 120 && !hostileVersion.includes('\n') && hostileVersion.includes('<b>'),
+    'version text was not bounded and preserved as plain text');
+const validNameRow = validateResponse(JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
+    {uuid: 'valid@example.org', display_name: 'Human Name (51)', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: null, available_version: null, state: 'registered'},
+]}), 'sources')[0];
+assert(sourceTitle(validNameRow) === 'Human Name (51)', 'bounded display name was not used for presentation');
 for (const uuid of ['_.-@.-_', 'a'.repeat(127) + '@' + 'b'.repeat(127)]) {
     const raw = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: [{uuid, version: '<b>v1</b>'}]});
     assert(validateResponse(raw, 'pending').length === 1, `valid UUID edge case rejected: ${uuid.length}`);
@@ -53,6 +79,15 @@ const emit = (pending, sources) => {
     for (const item of eligible) native.set(item.uuid, {hasUpdate: true});
     return eligible.map(item => item.uuid);
 };
+const invalidDecorativeName = {uuid: 'decorative@example.org', display_name: '<b>bad</b>',
+    url: 'https://github.com/owner/repo', mode: 'notify', installed_version: 'v1',
+    available_version: 'v2', state: 'pending'};
+const polledDecorativeRow = validateResponse(JSON.stringify({format: 'extstream-companion-sources', version: 1,
+    sources: [invalidDecorativeName]}), 'sources')[0];
+native.set(polledDecorativeRow.uuid, {hasUpdate: false});
+assert(sourceTitle(polledDecorativeRow) === 'decorative' &&
+    emit([pendingRow(polledDecorativeRow.uuid, 'v2')], [polledDecorativeRow]).length === 1,
+    'invalid decorative name blocked the safe source fallback or notification poll');
 const negatives = [pendingRow('unknown@example.org'), pendingRow('mismatch@example.org'),
     pendingRow('state@example.org')];
 assert(emit(negatives, [sourceRow('mismatch@example.org', 'v3'), sourceRow('state@example.org', 'v2', 'unknown')]).length === 0,
