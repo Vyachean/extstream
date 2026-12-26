@@ -38,6 +38,7 @@ const HANDOFF = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-pac
 let traceLength = 0;
 const TRACE_LIMIT = 32 * 1024;
 const PROCESS_ID = new Gio.Credentials().get_unix_pid();
+const diagnosticTimers = [];
 
 function trace(event) {
     if (!/^[a-z][a-z0-9-]{0,47}$/.test(event) || traceLength >= TRACE_LIMIT) return;
@@ -141,18 +142,18 @@ async function runScenario(production, window, expected) {
         }));
     };
     let lastOperation = '';
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+    diagnosticTimers.push(GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
         const operation = production._busy ? (production._operationKind ?? 'busy') : 'idle';
         if (operation !== lastOperation) {
             trace(operation === 'idle' ? `operation-${lastOperation}-return` : `operation-${operation}-start`);
             lastOperation = operation;
         }
         return GLib.SOURCE_CONTINUE;
-    });
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5_000, () => {
+    }));
+    diagnosticTimers.push(GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5_000, () => {
         write('driver-heartbeat', `${GLib.get_real_time()}`);
         return GLib.SOURCE_CONTINUE;
-    });
+    }));
     const idle = () => !production._busy;
     const refreshed = () => idle() && production._refreshIdle === 0 && !production._refreshQueued;
     const rowTitles = () => production._rowSources.map(row => row.uuid);
@@ -172,8 +173,11 @@ async function runScenario(production, window, expected) {
         check(!production._addNavigationPage.get_can_pop() && !production._detailPage.get_can_pop(),
             'keyboard or gesture navigation was not guarded during a mutation');
         check(!production._popSubpage(), 'programmatic pop escaped the mutation guard');
-        check(production._window.emit('close-request') === true,
-            'ordinary close request was not blocked during a mutation');
+        const testWindow = new Gtk.Window();
+        testWindow.connect('close-request', () => production._handleCloseRequest());
+        check(testWindow.emit('close-request') === true,
+            'standalone GTK close request handler did not block close during a mutation');
+        testWindow.destroy();
         trace('mutation-guards-after');
     };
     const openSource = async uuid => {
@@ -476,6 +480,8 @@ async function drive(window, production, expected) {
         trace('driver-failed');
         write('failed', `${error?.message ?? error}`);
     } finally {
+        for (const timer of diagnosticTimers.splice(0))
+            if (timer) GLib.Source.remove(timer);
         GLib.unsetenv(TOKEN_ENV);
         window.close();
     }

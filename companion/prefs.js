@@ -222,22 +222,24 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             this._refresh();
             return this._closed ? GLib.SOURCE_REMOVE : GLib.SOURCE_CONTINUE;
         });
-        window.connect('close-request', () => {
-            if (this._applying) {
-                this._status.set_label('An operation is still running. Wait for its result before closing this window.');
-                return true;
-            }
-            this._closed = true;
-            if (this._timer) GLib.Source.remove(this._timer);
-            this._timer = 0;
-            if (this._refreshIdle) GLib.Source.remove(this._refreshIdle);
-            this._refreshIdle = 0;
-            this._refreshQueued = false;
-            this._review = null;
-            this._sourceReview = null;
-            this._cancellable?.cancel();
-            return false;
-        });
+        window.connect('close-request', () => this._handleCloseRequest());
+    }
+
+    _handleCloseRequest() {
+        if (this._applying) {
+            this._status.set_label('An operation is still running. Wait for its result before closing this window.');
+            return true;
+        }
+        this._closed = true;
+        if (this._timer) GLib.Source.remove(this._timer);
+        this._timer = 0;
+        if (this._refreshIdle) GLib.Source.remove(this._refreshIdle);
+        this._refreshIdle = 0;
+        this._refreshQueued = false;
+        this._review = null;
+        this._sourceReview = null;
+        this._cancellable?.cancel();
+        return false;
     }
 
     _invalidateReview() {
@@ -386,8 +388,8 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         const mutating = kind === 'apply' || kind === 'source-apply';
         this._applying = mutating;
         // Disable the ordinary native close affordance before a mutation starts.
-        // This is not a host-lifetime guarantee: forced or programmatic close can
-        // still reach the host, so Rust state and doctor/list recovery remain authoritative.
+        // This is not a host-lifetime guarantee: GNOME can still end the
+        // preferences service independently, so Rust state and recovery remain authoritative.
         let restoreDeletable = null;
         if (mutating) {
             restoreDeletable = this._window.get_deletable();

@@ -116,7 +116,7 @@ import sys
 
 serial, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 required = {"overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "restricted-remove.png", "empty.png", "manifest.json"}
-allowed = required | {"partial-capture.png", "driver-trace.jsonl", "shell-trace.log", "driver-heartbeat.txt", "user-journal.txt", "partial-manifest.json"}
+allowed = required | {"partial-capture.png", "driver-trace.jsonl", "shell-trace.log", "driver-heartbeat.txt", "partial-manifest.json"}
 if serial.stat().st_size > 12 * 1024 * 1024:
     raise SystemExit("Dedicated visual stream exceeded its aggregate transfer bound")
 lines = serial.read_text(errors="strict").splitlines()

@@ -68,13 +68,6 @@ on_exit() {
         fi
         ps -eo pid,ppid,stat,etime,comm | awk '$5 == "extstream" || $5 == "gjs"'
         tail -n 200 "$shell_log" >&2 || true
-        sync_status=0
-        journalctl --user --sync >/dev/null 2>&1 || sync_status=$?
-        journal_status=0
-        journal_file="$visual_dir/user-journal.txt"
-        journalctl --user -b --since '-10 minutes' -n 160 --no-pager -o cat > "$journal_file" 2>&1 || journal_status=$?
-        echo "User journal sync exit status: $sync_status; collection exit status: $journal_status" >&2
-        cat "$journal_file" >&2 || true
     fi
     stop_shell
     exit "$status"
@@ -370,6 +363,15 @@ wait_checkpoint() {
     local name="$1" attempt
     printf '%s checkpoint-wait-start %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
     for ((attempt=0; attempt<300; attempt++)); do
+        if [[ -s "$prefs_status" ]]; then
+            local command_status
+            command_status="$(cat "$prefs_status")"
+            if [[ "$command_status" != 0 ]]; then
+                printf 'Preferences launcher failed before checkpoint %s: status=' "$name" >&2
+                printf '%s\n' "$command_status" >&2
+                return 1
+            fi
+        fi
         if [[ -e "$handoff/checkpoint-$name" ]]; then
             printf '%s checkpoint-wait-return %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
             return 0
@@ -396,11 +398,6 @@ wait_checkpoint() {
                 echo "GJS driver heartbeat stale before checkpoint $name; age=$(( (now_us - heartbeat) / 1000000 ))s" >&2
                 return 1
             fi
-        fi
-        if [[ -s "$prefs_status" ]] && [[ ! -e "$handoff/done" ]]; then
-            printf 'Preferences command exited before checkpoint %s: status=' "$name" >&2
-            cat "$prefs_status" >&2
-            return 1
         fi
         kill -0 "$shell_pid" 2>/dev/null || { echo "Shell exited before checkpoint $name" >&2; return 1; }
         sleep 1
