@@ -649,7 +649,7 @@ check_restrictions final
 check_unrelated_state
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
 python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
-stop_shell
+# Keep the authentic Shell session available for both lifecycle operations below.
 upgrade_state_snapshot > "$work/post-D1-state.txt"
 upgrade_data_snapshot > "$work/post-D1-data.txt"
 run_companion_lifecycle candidate-unsetup 'Companion removed from' "$stable_launcher" unsetup
@@ -659,7 +659,10 @@ install -m 0755 "$ordinary_candidate" "$HOME/.extstream-restore"
 mv -fT "$HOME/.extstream-restore" "$stable_launcher"
 rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
 run_companion_lifecycle restored-setup 'Companion installed at' "$stable_launcher" setup
-systemctl --user stop extstream-check.timer extstream-check.service
+systemctl --user is-enabled --quiet extstream-check.timer
+systemctl --user is-active --quiet extstream-check.timer
+systemctl --user disable --now extstream-check.timer
+systemctl --user stop extstream-check.service
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$stable_launcher" "$HOME/companion.zip" "$manifest"
 upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 stop_shell
