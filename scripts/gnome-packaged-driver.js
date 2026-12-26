@@ -195,6 +195,21 @@ async function runScenario(production, window, expected) {
     }));
     const idle = () => !production._busy;
     const refreshed = () => idle() && production._refreshIdle === 0 && !production._refreshQueued;
+    const pausePeriodicRefresh = async () => {
+        await until('periodic refresh to settle before stale handoff', refreshed);
+        check(production._timer !== 0, 'periodic refresh timer was already stopped');
+        GLib.Source.remove(production._timer);
+        production._timer = 0;
+        trace('stale-periodic-refresh-paused');
+    };
+    const resumePeriodicRefresh = () => {
+        check(production._timer === 0, 'periodic refresh timer was not paused');
+        production._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
+            production._refresh();
+            return production._closed ? GLib.SOURCE_REMOVE : GLib.SOURCE_CONTINUE;
+        });
+        trace('stale-periodic-refresh-resumed');
+    };
     const rowTitles = () => production._rowSources.map(row => row.uuid);
     const rowIndex = uuid => {
         const index = rowTitles().indexOf(uuid);
@@ -530,10 +545,12 @@ async function runScenario(production, window, expected) {
     await choose('notify', 'notify');
     check(production._sourceReview.current_mode === 'auto', 'stale review did not show current auto mode');
     production._sourceTechnical.set_expanded(false);
+    await pausePeriodicRefresh();
     await checkpoint('stale-ready');
     check(production._sourceReview !== null, 'stale review was lost before confirmation');
     production._sourceConfirm.emit('clicked');
     await until('stale refusal', () => idle() && refreshed() && production._sourceReview === null);
+    resumePeriodicRefresh();
     check(production._sourceReviewStatus.get_label().includes('Do not retry automatically'),
         `stale refusal not reported: ${production._sourceReviewStatus.get_label()}`);
     check(subtitle(DASH_UUID).includes('Notify me'), 'stale refusal did not refresh to the resulting state');

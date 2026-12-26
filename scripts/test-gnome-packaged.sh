@@ -513,6 +513,10 @@ handle_checkpoint() {
             check_unrelated_state
             ;;
         stale-ready)
+            # Capture the retained real review before changing the backend state. The packaged driver
+            # has settled and paused only this window's periodic refresh for the handoff.
+            capture_window_theme source-review prefer-dark "$handoff/visual-state-stale-ready.json"
+            capture_window_theme source-review-light prefer-light "$handoff/visual-state-stale-ready.json"
             # Real CLI change while the UI review holds the previous (auto) state.
             "$HOME/extstream" source-action "$dash_uuid" notify --preview-json > "$work/flip-preview.json"
             "$HOME/extstream" source-action "$dash_uuid" notify --apply-json < "$work/flip-preview.json" > "$work/flip-result.json"
@@ -524,8 +528,6 @@ handle_checkpoint() {
             python3 -I "$verify" snapshot "$dash_dir" > "$work/stale-dash.txt"
             unrelated_snapshot > "$work/stale-unrelated.txt"
             check_unrelated_state
-            capture_window_theme source-review prefer-dark "$handoff/visual-state-stale-ready.json"
-            capture_window_theme source-review-light prefer-light "$handoff/visual-state-stale-ready.json"
             ;;
         stale-refused)
             # The stale UI apply must be refused: the resulting state is the CLI's, with no second mutation.
