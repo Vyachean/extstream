@@ -426,10 +426,13 @@ systemctl --user show extstream-check.service -p Result --value | grep -Fx succe
 journalctl --user -b -u extstream-check.service --no-pager -o cat > "$service_log"
 journalctl --user -b -u extstream-check.service "_SYSTEMD_INVOCATION_ID=$service_invocation" --no-pager -o cat > "$HOME/packaged-background-migration.journal"
 grep -F 'Recognized GNOME companion refreshed from verified local package.' "$HOME/packaged-background-migration.journal"
-grep -F 'GitHub API authentication:' "$HOME/packaged-background-migration.journal"
 refresh_line="$(grep -nF 'Recognized GNOME companion refreshed from verified local package.' "$HOME/packaged-background-migration.journal" | head -n1 | cut -d: -f1)"
-source_line="$(grep -nF 'GitHub API authentication:' "$HOME/packaged-background-migration.journal" | head -n1 | cut -d: -f1)"
-test "$refresh_line" -lt "$source_line"
+# Depending on the fixture's source due timestamps, the normal source phase
+# either reports authentication before checking or reports that no source is
+# due. Both prove that the service continued after the local refresh.
+source_phase_line="$(grep -nE 'GitHub API authentication:|No background checks due or checks deferred; no network requests\.' "$HOME/packaged-background-migration.journal" | head -n1 | cut -d: -f1)"
+test -n "$source_phase_line"
+test "$refresh_line" -lt "$source_phase_line"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_identity_snapshot > "$work/post-background-identity.txt"
 upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"
@@ -458,9 +461,9 @@ mv -f -- "$work/metadata-before-refusal.json" "$refusal_file"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 
 # Exercise the installed desktop hook through systemd's XDG autostart
-# generator and graphical-session.target. Recreate a recognized v1.4.0 receipt,
-# pause scheduling, replace the stable launcher, and remove the old keg before
-# starting the generated autostart unit. No direct CLI invocation is used here.
+# generator and graphical-session.target. Recreate a recognized v1.4.0 receipt
+# while preserving the hook, pause scheduling, replace the stable launcher,
+# and remove the old keg before starting the generated autostart unit.
 legacy_keg="$brew_prefix/Cellar/extstream/1.4.0"
 mkdir -p "$legacy_keg/bin" "$legacy_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$legacy_keg/bin/extstream"
@@ -470,16 +473,23 @@ mv -fT "$HOME/extstream-old-link" "$stable_launcher"
 test "$(realpath -e "$stable_launcher")" = "$legacy_keg/bin/extstream"
 run_companion_lifecycle v140-reseed 'Companion refreshed at' "$stable_launcher" setup
 "$stable_launcher" pause
+test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 systemctl --user stop extstream-check.service
-systemctl --user is-enabled extstream-check.timer | grep -Fx disabled
-systemctl --user is-active extstream-check.timer | grep -Fx inactive
-# Exercise refresh-only as the documented dormant legacy bootstrap. It must
-# recreate the hook from a recognized receipt while keeping scheduling paused.
+test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+# A genuinely dormant legacy install has no hook. Remove it, replace the
+# predecessor launcher and keg, then bootstrap through the candidate command.
 rm -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
+mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
+rm -rf -- "$legacy_keg"
+test ! -e "$legacy_keg"
+test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 "$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion refreshed from verified local package.'
 test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-systemctl --user is-enabled extstream-check.timer | grep -Fx disabled
-systemctl --user is-active extstream-check.timer | grep -Fx inactive
+test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 # Ensure the GUI extension stays disabled through package refresh; login refresh
 # must not enable or otherwise change Shell extension settings.
 gnome-extensions disable "$canonical_uuid"
@@ -495,6 +505,7 @@ ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-ca
 mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
 rm -rf -- "$legacy_keg"
 test ! -e "$legacy_keg"
+test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 # A user-manager daemon reload runs systemd-xdg-autostart-generator. Locate
 # the generated app unit by its desktop-file stem, then pull it in through the
 # real XDG autostart target used by a graphical session.
