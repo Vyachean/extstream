@@ -442,27 +442,9 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
     _openSource(row) {
         if (this._activeSubpage === this._detailPage && this._selectedSource?.uuid === row.uuid) return;
         if (this._activeSubpage === this._addNavigationPage) return;
-        if (this._activeSubpage === this._detailPage) {
-            this._window.pop_subpage();
-            const openAfterPop = () => {
-                if (this._activeSubpage !== null) {
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
-                        openAfterPop();
-                        return GLib.SOURCE_REMOVE;
-                    });
-                    return;
-                }
-                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
-                    this._openSource(this._sourceRowsByUuid.get(row.uuid) ?? row);
-                    return GLib.SOURCE_REMOVE;
-                });
-            };
-            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                openAfterPop();
-                return GLib.SOURCE_REMOVE;
-            });
-            return;
-        }
+        // Row activation is only available from the list page. Callers must finish
+        // the native Back transition before activating another source row.
+        if (this._activeSubpage !== null) return;
         this._selectedSource = row;
         this._detailPage.set_title(sourceTitle(row));
         this._detailSummary.set_title(sourceTitle(row));

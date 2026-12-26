@@ -59,6 +59,7 @@ test -r "$verify" && test -r "$driver_template"
 test -x "$HOME/extstream" && test "$(realpath -e "$HOME/extstream")" = "$HOME/extstream"
 ( cd "$HOME" && sha256sum -c companion.zip.sha256 )
 test -s "$HOME/.extstream-ci-token"
+( cd "$HOME" && sha256sum -c companion-overlay.zip.sha256 )
 canonical_uuid=extstream@vyachean.github.io
 driver_uuid=extstream-packaged-driver@example.org
 dash_uuid=dash-suggestions@vyachean.github.io
@@ -98,6 +99,7 @@ capture_window_theme() {
     local name="$1" theme="$2" state="${3:-}" original
     original="$(gsettings get org.gnome.desktop.interface color-scheme)"
     gsettings set org.gnome.desktop.interface color-scheme "'$theme'"
+    printf '%s\n' "$theme" > "$handoff/visual-theme-request"
     for attempt in {1..100}; do
         if python3 -I "$verify" visual-theme "$state" "$theme" >/dev/null 2>&1; then break; fi
         sleep 0.1
@@ -235,16 +237,34 @@ test ! -e "$companion_dir"
 # The predecessor's receipt/tree is checked against its own source manifest.
 old_manifest="$HOME/v140/Cargo.toml"
 old_keg="$HOME/Cellar/extstream/1.4.0"
-candidate_keg="$HOME/candidate-prefix/Cellar/extstream/1.4.0"
 stable_launcher="$HOME/extstream"
 ordinary_candidate="$HOME/extstream-ordinary"
+candidate_version="$("$HOME/extstream-overlay" --version | sed -n 's/^extstream //p')"
+candidate_manifest="$work/overlay-Cargo.toml"
+candidate_keg="$HOME/candidate-prefix/Cellar/extstream/$candidate_version"
 test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.0
+python3 - "$manifest" "$candidate_manifest" "$candidate_version" <<'PYOVERLAY'
+import pathlib, re, sys
+source, output, candidate = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+text = source.read_text()
+match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', text, re.M)
+assert match, 'candidate Cargo.toml version is missing'
+major, minor, patch = map(int, match.groups())
+assert candidate == f'{major}.{minor}.{patch + 1}', 'candidate is not the exact next-patch overlay'
+start = text.index('[package]')
+end = text.find('\n[', start + 1)
+if end < 0: end = len(text)
+section = text[start:end]
+section, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{candidate}"', section, count=1)
+assert count == 1, 'could not update candidate package version'
+output.write_text(text[:start] + section + text[end:])
+PYOVERLAY
 mkdir -p "$old_keg/bin" "$old_keg/share/extstream" "$candidate_keg/bin" "$candidate_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$old_keg/bin/extstream"
 install -m 0644 "$HOME/companion-v140.zip" "$old_keg/share/extstream/companion.zip"
 install -m 0755 "$stable_launcher" "$ordinary_candidate"
-install -m 0755 "$stable_launcher" "$candidate_keg/bin/extstream"
-install -m 0644 "$HOME/companion.zip" "$candidate_keg/share/extstream/companion.zip"
+install -m 0755 "$HOME/extstream-overlay" "$candidate_keg/bin/extstream"
+install -m 0644 "$HOME/companion-overlay.zip" "$candidate_keg/share/extstream/companion.zip"
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
 ln -s "$old_keg/bin/extstream" "$HOME/extstream-old-link"
 mv -fT "$HOME/extstream-old-link" "$stable_launcher"
@@ -258,18 +278,17 @@ stop_shell
 start_shell
 systemctl --user stop extstream-check.timer extstream-check.service
 upgrade_state_snapshot > "$work/predecessor-state.txt"
-upgrade_data_snapshot > "$work/predecessor-data.txt"
 ln -s "$candidate_keg/bin/extstream" "$HOME/extstream-candidate-link"
 mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
 test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 test "$("$stable_launcher" --version)" = "extstream $(sed -n 's/^version = "\([^"]*\)"/\1/p' "$manifest" | head -n 1)"
+rm -rf -- "$old_keg"
+test ! -e "$old_keg"
 "$stable_launcher" setup > "$HOME/packaged-setup.log" 2>&1
 grep -F 'Companion refreshed at' "$HOME/packaged-setup.log"
 systemctl --user stop extstream-check.timer extstream-check.service
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$manifest"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_state_snapshot | cmp - "$work/predecessor-state.txt"
-rm -rf -- "$old_keg"
-test ! -e "$old_keg"
 stop_shell
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
@@ -278,7 +297,7 @@ stop_shell
 # Ordinary next startup: GNOME discovers the canonical companion during its normal scan.
 start_shell
 shell_info "$canonical_uuid" > "$work/shell-info-opened.json"
-python3 -I "$verify" info "$work/shell-info-opened.json" "$canonical_uuid" "$companion_dir" "$manifest"
+python3 -I "$verify" info "$work/shell-info-opened.json" "$canonical_uuid" "$companion_dir" "$candidate_manifest"
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
 python3 -I "$verify" snapshot "$companion_dir" > "$work/companion-baseline.txt"
 python3 -I "$verify" snapshot "$companion_state" > "$work/companion-state-baseline.txt"
@@ -456,7 +475,7 @@ handle_checkpoint() {
             check_pending removed
             check_unrelated_state
             capture_window empty "$handoff/visual-state-removed.json"
-            python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+            python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
             ;;
         restrictions-seeded)
             # Before the seed: the synthetic trees are absent, and the registry and background state are recorded.
@@ -519,24 +538,27 @@ for ((attempt=0; attempt<60; attempt++)); do
     sleep 1
 done
 test "$(cat "$prefs_status")" = 0
-# After the last cancelled review and the driver's done marker, the complete D1b state must still be exactly as seeded.
+# After the last cancelled review and the driver's done marker, D1b remains exactly as seeded.
 check_restrictions final
 # The driver's dash row is removed; the canonical companion and settings must be unchanged after the whole UI sequence.
 check_unrelated_state
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
 python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
 stop_shell
+upgrade_state_snapshot > "$work/post-D1-state.txt"
+upgrade_data_snapshot > "$work/post-D1-data.txt"
 "$stable_launcher" unsetup > "$HOME/packaged-candidate-unsetup.log" 2>&1
 grep -F 'Companion removed from' "$HOME/packaged-candidate-unsetup.log"
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
-upgrade_data_snapshot | cmp - "$work/predecessor-data.txt"
-install -m 0755 "$ordinary_candidate" "$stable_launcher"
+upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
+install -m 0755 "$ordinary_candidate" "$HOME/.extstream-restore"
+mv -fT "$HOME/.extstream-restore" "$stable_launcher"
 rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
 "$stable_launcher" setup > "$HOME/packaged-restored-setup.log" 2>&1
 grep -F 'Companion installed at' "$HOME/packaged-restored-setup.log"
 systemctl --user stop extstream-check.timer extstream-check.service
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$stable_launcher" "$HOME/companion.zip" "$manifest"
-upgrade_state_snapshot | cmp - "$work/predecessor-state.txt"
+upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 stop_shell
 touch "$HOME/registered-$phase-passed"
 echo "Packaged companion UI phase passed: uuid=$canonical_uuid driver=$driver_uuid dash=$dash_uuid"

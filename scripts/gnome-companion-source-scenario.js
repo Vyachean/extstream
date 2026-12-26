@@ -1,10 +1,6 @@
-// Test-only scenario for the native source-action controls. It is shared by the
-// GNOME registered-source fixture and the local GTK harness; it drives the real
-// production preferences object and asserts exact fixture call sequences.
+// Test-only native source-action scenario shared by GNOME CI and the GTK harness.
 import GLib from 'gi://GLib';
 
-// Dropdown indexes from SOURCE_ACTION_CHOICES in companion/prefs.js.
-const ACTION_INDEX = {notify: 1, auto: 2, remove: 3};
 const TIMEOUT_MS = 20_000;
 const REGISTERED = 'registered@example.org';
 const INSTALLED = 'installed@example.org';
@@ -12,35 +8,20 @@ const PENDING = 'pending@example.org';
 const CONFLICT = 'conflict@example.org';
 const UNKNOWN = 'unknown@example.org';
 const INITIAL_ROWS = [REGISTERED, INSTALLED, PENDING, CONFLICT, UNKNOWN];
-// Automatic mode is only reviewed for the verified installed row, which the CLI
-// fixture accepts; registered and unknown rows are restricted by the backend.
 const EXPECTED_CALLS = [
-    `${INSTALLED} auto --preview-json`,
-    `${INSTALLED} auto --preview-json`,
-    `${INSTALLED} notify --preview-json`,
-    `${INSTALLED} auto --preview-json`,
-    `${INSTALLED} notify --preview-json`,
-    `${REGISTERED} remove --preview-json`,
-    `${PENDING} auto --preview-json`,
-    `${PENDING} remove --preview-json`,
-    `${PENDING} notify --preview-json`,
-    `${PENDING} notify --apply-json`,
-    `${REGISTERED} auto --preview-json`,
-    `${INSTALLED} notify --preview-json`,
-    `${INSTALLED} notify --apply-json`,
-    `${INSTALLED} auto --preview-json`,
-    `${INSTALLED} auto --apply-json`,
-    `${CONFLICT} remove --preview-json`,
-    `${CONFLICT} remove --apply-json`,
-    `${UNKNOWN} notify --preview-json`,
-    `${UNKNOWN} notify --apply-json`,
-    `${PENDING} notify --preview-json`,
-    `${PENDING} notify --apply-json`,
-    `${INSTALLED} notify --preview-json`,
-    `${INSTALLED} notify --apply-json`,
-    `${INSTALLED} auto --preview-json`,
-    `${INSTALLED} auto --apply-json`,
-    `${INSTALLED} remove --preview-json`,
+    `${INSTALLED} auto --preview-json`, `${INSTALLED} auto --preview-json`,
+    `${INSTALLED} notify --preview-json`, `${INSTALLED} auto --preview-json`,
+    `${INSTALLED} notify --preview-json`, `${REGISTERED} remove --preview-json`,
+    `${PENDING} auto --preview-json`, `${PENDING} remove --preview-json`,
+    `${PENDING} notify --preview-json`, `${PENDING} notify --apply-json`,
+    `${REGISTERED} auto --preview-json`, `${INSTALLED} notify --preview-json`,
+    `${INSTALLED} notify --apply-json`, `${INSTALLED} auto --preview-json`,
+    `${INSTALLED} auto --apply-json`, `${CONFLICT} remove --preview-json`,
+    `${CONFLICT} remove --apply-json`, `${UNKNOWN} notify --preview-json`,
+    `${UNKNOWN} notify --apply-json`, `${PENDING} notify --preview-json`,
+    `${PENDING} notify --apply-json`, `${INSTALLED} notify --preview-json`,
+    `${INSTALLED} notify --apply-json`, `${INSTALLED} auto --preview-json`,
+    `${INSTALLED} auto --apply-json`, `${INSTALLED} remove --preview-json`,
     `${INSTALLED} remove --apply-json`,
 ];
 
@@ -50,17 +31,13 @@ function sleep(ms) {
         return GLib.SOURCE_REMOVE;
     }));
 }
-function check(condition, message) {
-    if (!condition) throw new Error(message);
-}
+function check(condition, message) { if (!condition) throw new Error(message); }
 function readText(path) {
     const [ok, bytes] = GLib.file_get_contents(path);
     check(ok, `cannot read ${path}`);
     return new TextDecoder().decode(bytes);
 }
-function sameJson(left, right) {
-    return JSON.stringify(JSON.parse(left)) === JSON.stringify(JSON.parse(right));
-}
+function sameJson(left, right) { return JSON.stringify(JSON.parse(left)) === JSON.stringify(JSON.parse(right)); }
 
 export async function runSourceScenario({production, window, home}) {
     const rowsPath = `${home}/extstream-companion-fixture-populated.json`;
@@ -69,219 +46,227 @@ export async function runSourceScenario({production, window, home}) {
     const callsPath = `${home}/extstream-companion-source-calls.jsonl`;
     const originalRows = JSON.parse(readText(rowsPath));
     const setScenario = value => GLib.file_set_contents(scenarioPath, `${value}\n`);
-    const writeRows = data => GLib.file_set_contents(rowsPath, `${JSON.stringify(data)}\n`);
-    const restoreRows = async () => {
-        writeRows(originalRows);
-        await refresh();
-    };
-    // Copies of the original snapshot with one row changed or removed, for refresh invalidation.
-    const rowsChanged = (uuid, changes) => {
-        const data = JSON.parse(JSON.stringify(originalRows));
-        Object.assign(data.sources.find(item => item.uuid === uuid), changes);
-        return data;
-    };
-    const rowsWithout = uuid => ({...originalRows, sources: originalRows.sources.filter(item => item.uuid !== uuid)});
+    const writeRows = value => GLib.file_set_contents(rowsPath, `${JSON.stringify(value)}\n`);
     const calls = () => GLib.file_test(callsPath, GLib.FileTest.EXISTS)
-        ? readText(callsPath).split('\n').filter(Boolean).map(line => JSON.parse(line))
-        : [];
+        ? readText(callsPath).split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
     const callSummary = () => calls().map(call => call.argv.slice(1).join(' '));
     const callCount = () => calls().length;
     const applyCount = () => calls().filter(call => call.argv[3] === '--apply-json').length;
     const idle = () => !production._busy;
+    const refreshDone = () => idle() && production._refreshIdle === 0 && !production._refreshQueued;
     const until = async (description, predicate) => {
         const started = GLib.get_monotonic_time();
         while (!predicate()) {
-            if (GLib.get_monotonic_time() - started > TIMEOUT_MS * 1000) throw new Error(`timed out waiting for ${description}`);
+            if (GLib.get_monotonic_time() - started > TIMEOUT_MS * 1000)
+                throw new Error(`timed out waiting for ${description}`);
             await sleep(50);
         }
     };
-    const rowTitles = () => production._rows.map(row => row.get_title());
-    const dropdownFor = uuid => {
+    const rowTitles = () => production._rowSources.map(row => row.uuid);
+    const rowFor = uuid => {
         const index = rowTitles().indexOf(uuid);
-        check(index >= 0, `row ${uuid} is missing`);
-        return production._dropdowns[index];
+        check(index >= 0, `row ${uuid} missing; current rows: ${rowTitles().join('|')}`);
+        return production._rows[index];
     };
-    const subtitleFor = uuid => production._rows[rowTitles().indexOf(uuid)].get_subtitle();
-    const refreshDone = () => idle() && production._refreshIdle === 0 && !production._refreshQueued;
-    const refresh = async () => {
-        production._retry.emit('clicked');
-        await until('refresh', refreshDone);
+    const summary = uuid => rowFor(uuid).get_subtitle();
+    const goRoot = async () => {
+        if (production._activeSubpage !== null) production._popSubpage();
+        await until('root list page', () => production._activeSubpage === null);
     };
+    const open = async uuid => {
+        if (production._activeSubpage === production._detailPage && production._selectedSource?.uuid === uuid) return;
+        await goRoot();
+        rowFor(uuid).emit('activated');
+        await until(`details for ${uuid}`, () => production._activeSubpage === production._detailPage &&
+            production._selectedSource?.uuid === uuid);
+    };
+    const actionButton = action => action === 'notify' ? production._detailNotify
+        : action === 'auto' ? production._detailAuto : production._detailRemove;
     const choose = async (uuid, action) => {
         const before = callCount();
-        dropdownFor(uuid).set_selected(ACTION_INDEX[action]);
-        await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview !== null &&
-            production._sourceReview.uuid === uuid && production._sourceReview.action === action);
-        check(callCount() === before + 1, `choosing ${action} for ${uuid} did not issue exactly one preview`);
+        await open(uuid);
+        actionButton(action).emit('clicked');
+        await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview?.uuid === uuid &&
+            production._sourceReview.action === action);
+        check(callCount() === before + 1, `choosing ${action} for ${uuid} did not issue one preview`);
     };
     const cancelReview = async () => {
         production._sourceCancel.emit('clicked');
         await until('review cleared', () => idle() && production._sourceReview === null);
     };
-    // Confirm, wait for exactly one apply and the following refresh, then check the status fragments.
+    const refresh = async () => {
+        // Periodic refresh runs while a detail page is open. Invoke that same
+        // production refresh path to exercise stale review invalidation without
+        // navigating away and cancelling the review first.
+        if (production._activeSubpage === production._detailPage && production._sourceReview !== null) {
+            production._refresh();
+            await until('detail source refresh', refreshDone);
+            return;
+        }
+        await goRoot();
+        production._retry.emit('clicked');
+        await until('source refresh', refreshDone);
+    };
     const confirm = async (uuid, action, fragments) => {
         const before = applyCount();
         production._sourceConfirm.emit('clicked');
         await until(`${action} apply for ${uuid}`, () => applyCount() === before + 1 && refreshDone());
-        check(production._sourceReview === null, `${action} apply left the review active`);
-        check(!production._sourceConfirm.get_sensitive(), `${action} apply left confirm enabled`);
-        for (const fragment of fragments) check(production._sourceReviewStatus.get_label().includes(fragment), `${action} status lacked "${fragment}"`);
+        check(production._sourceReview === null, `${action} apply left review active`);
+        for (const fragment of fragments)
+            check(production._sourceReviewStatus.get_label().includes(fragment), `${action} status lacked ${fragment}`);
     };
-    // A refresh that invalidates a review must clear it, select nothing and never retarget it.
     const invalidated = label => {
-        check(production._sourceReview === null && !production._sourceConfirm.get_sensitive(), `${label} kept its review`);
-        check(production._dropdowns.every(dropdown => dropdown.get_selected() === 0), `${label} left a stale selection`);
-        check(production._sourceReviewStatus.get_label().includes('Review the action again'), `${label} status is not a review-again message`);
+        check(production._sourceReview === null && !production._sourceConfirm.get_sensitive(), `${label} kept review`);
+        check(production._sourceReviewStatus.get_label().includes('Review the action again'), `${label} lacks review-again status`);
     };
+    const rowsChanged = (uuid, changes) => {
+        const value = JSON.parse(JSON.stringify(originalRows));
+        Object.assign(value.sources.find(row => row.uuid === uuid), changes);
+        return value;
+    };
+    const rowsWithout = uuid => ({...originalRows, sources: originalRows.sources.filter(row => row.uuid !== uuid)});
 
     setScenario('ok');
     GLib.file_set_contents(callsPath, '');
     GLib.file_set_contents(statePath, 'populated\n');
     await refresh();
     check(JSON.stringify(rowTitles()) === JSON.stringify(INITIAL_ROWS), `unexpected initial rows ${rowTitles().join('|')}`);
-    check(production._status.get_label() === '5 tracked extensions', 'populated status mismatch');
+    check(/^5 tracked extensions?$/.test(production._status.get_label()), `populated status: ${production._status.get_label()}`);
 
-    // Choice produces a review only; no mutation is issued. Installed is the verified baseline.
+    // The list stays concise; UUID, URL and versions are only in the source detail expander.
+    check(summary(REGISTERED) === 'Registered · Notify me', 'registered summary mismatch');
+    check(summary(INSTALLED) === '1.0 · Automatic updates', 'installed summary mismatch');
+    check(summary(PENDING).includes('Update ready') && !summary(PENDING).includes('https://') && !summary(PENDING).includes(PENDING),
+        'pending list summary exposes technical identity or is not concise');
+    check(summary(CONFLICT) === 'Needs attention · Automatic updates', 'conflict summary mismatch');
+    check(summary(UNKNOWN) === 'Status unavailable · Notify me', 'unknown summary mismatch');
+    for (const uuid of INITIAL_ROWS)
+        check(!summary(uuid).includes('https://') && !summary(uuid).includes('Mode:') && !summary(uuid).includes('State:'),
+            `${uuid} summary exposes technical details`);
+    await open(PENDING);
+    check(production._detailPage.get_title() === 'pending', `unexpected detail title: ${production._detailPage.get_title()}`);
+    check(!production._technicalExpander.get_expanded(), 'technical identity is expanded by default');
+    production._technicalExpander.set_expanded(true);
+    check(production._technicalText.get_label().includes(`UUID: ${PENDING}`) &&
+        production._technicalText.get_label().includes('https://github.com/test/pending'), 'technical identity is missing from expander');
+    production._technicalExpander.set_expanded(false);
+
     await choose(INSTALLED, 'auto');
-    const reviewText = production._sourceReviewLabel.get_label();
-    check(production._sourceConfirm.get_sensitive(), 'unrestricted review did not enable confirm');
-    check(reviewText.includes('Action: Apply automatically') && reviewText.includes('Accepted release: <v1>& (ID 791)') && reviewText.includes('Asset ID: 792'),
-        'review text lacked the literal release identity');
-    check(applyCount() === 0, 'choosing a source action mutated the source');
-
-    // Cancel clears the review; an inert confirm after cancel cannot mutate or re-enable.
+    check(production._sourceConfirm.get_sensitive(), 'verified installed action was unexpectedly restricted');
+    check(production._sourceReviewLabel.get_label().length < 180 &&
+        production._sourceReviewLabel.get_label().includes('future compatible verified releases'), 'source review summary is not concise');
+    production._sourceTechnical.set_expanded(true);
+    const reviewText = production._sourceTechnicalText.get_label();
+    check(reviewText.includes('Accepted release: <v1>& (ID 791)') && reviewText.includes('Asset ID: 792'),
+        'technical review omitted literal release identity');
+    check(applyCount() === 0, 'preview mutated the source');
     await cancelReview();
-    check(dropdownFor(INSTALLED).get_selected() === 0 && !production._sourceConfirm.get_sensitive(), 'cancel left selection or confirm enabled');
     production._sourceConfirm.emit('clicked');
     await sleep(100);
-    check(applyCount() === 0, 'inert confirm after cancel mutated the source');
+    check(applyCount() === 0, 'inert confirm after cancellation mutated source');
     await choose(INSTALLED, 'auto');
-
-    // Refresh rebinds the reviewed row without a new preview.
     await refresh();
-    const reviewedDropdown = dropdownFor(INSTALLED);
-    check(production._sourceReviewDropdown === reviewedDropdown, 'review still points at the disposed dropdown');
-    check(reviewedDropdown.get_selected() === ACTION_INDEX.auto && production._sourceConfirm.get_sensitive(), 'refresh lost reviewed action or confirm');
-    check(production._dropdowns.filter((_, index) => rowTitles()[index] !== INSTALLED).every(dropdown => dropdown.get_selected() === 0), 'refresh selected an unreviewed row');
+    check(production._sourceReview?.uuid === INSTALLED && production._sourceConfirm.get_sensitive(), 'refresh lost valid review');
     check(callCount() === 2, 'refresh issued a new preview');
 
-    // A changed available version invalidates the review instead of retargeting it.
     writeRows(rowsChanged(INSTALLED, {available_version: '9.9'}));
     await refresh();
     invalidated('changed version');
-    check(subtitleFor(INSTALLED).includes('Available version: 9.9'), 'changed row was not refreshed');
-    check(callCount() === 2, 'changed version issued a preview on refresh');
-    await restoreRows();
-
-    // A genuinely missing reviewed target invalidates the review and does not retarget it.
+    check(production._technicalText.get_label().includes('Available version: 9.9'), 'changed row details not refreshed');
+    check(callCount() === 2, 'changed version caused a preview on refresh');
+    writeRows(originalRows);
+    await refresh();
     await choose(INSTALLED, 'notify');
     writeRows(rowsWithout(INSTALLED));
     await refresh();
     invalidated('missing reviewed target');
-    check(!rowTitles().includes(INSTALLED) && rowTitles().length === 4, `missing target left rows ${rowTitles().join('|')}`);
-    check(callCount() === 3, 'missing reviewed target issued a preview on refresh');
-    await restoreRows();
-    check(rowTitles().length === 5, 'restoring the missing target did not restore the rows');
-
-    // A changed repository URL invalidates the review too, not only a changed version.
+    check(!rowTitles().includes(INSTALLED) && rowTitles().length === 4, 'missing target did not update the list');
+    check(callCount() === 3, 'missing target caused a preview on refresh');
+    writeRows(originalRows);
+    await refresh();
     await choose(INSTALLED, 'auto');
     writeRows(rowsChanged(INSTALLED, {url: 'https://github.com/test/installed-moved'}));
     await refresh();
     invalidated('changed repository URL');
-    check(subtitleFor(INSTALLED).includes('URL: https://github.com/test/installed-moved'), 'changed URL row was not refreshed');
-    check(callCount() === 4, 'changed URL issued a preview on refresh');
-    await restoreRows();
-    check(subtitleFor(INSTALLED).includes('URL: https://github.com/test/installed'), 'restored URL row was not refreshed');
+    check(production._technicalText.get_label().includes('installed-moved'), 'changed URL not shown in technical details');
+    check(callCount() === 4, 'changed URL caused a preview on refresh');
+    writeRows(originalRows);
+    await refresh();
 
-    // Switching rows or actions replaces the single review and resets the old row choice.
     await choose(INSTALLED, 'notify');
     await choose(REGISTERED, 'remove');
-    check(production._sourceReview.uuid === REGISTERED && production._sourceReviewDropdown === dropdownFor(REGISTERED), 'row switch kept the old review');
-    check(dropdownFor(INSTALLED).get_selected() === 0, 'row switch left the previous row selected');
+    check(production._sourceReview.uuid === REGISTERED, 'opening another detail retained the prior review');
     await cancelReview();
-
-    // Restrictions: pending auto/remove are refused; pending notify is allowed.
     await choose(PENDING, 'auto');
-    check(!production._sourceConfirm.get_sensitive() && production._sourceReviewStatus.get_label().includes('restricts'), 'pending auto was not restricted');
-    check(production._sourceReviewLabel.get_label().includes('pending delivery blocks automatic mode'), 'pending auto restriction text missing');
-    check(subtitleFor(PENDING).includes('<b>&opaque</b>'), 'opaque pending row text was altered');
+    check(!production._sourceConfirm.get_sensitive() && production._sourceReviewLabel.get_label().length < 180,
+        'pending automatic mode was not explicitly restricted');
+    check(production._sourceTechnicalText.get_label().includes('pending delivery blocks automatic mode'),
+        'pending restriction reason missing from technical review');
+    const beforeRestricted = applyCount();
     production._sourceConfirm.emit('clicked');
     await sleep(50);
-    check(applyCount() === 0, 'restricted confirm mutated the source');
+    check(applyCount() === beforeRestricted, 'restricted confirm mutated pending source');
     await choose(PENDING, 'remove');
     check(!production._sourceConfirm.get_sensitive(), 'pending remove was not restricted');
     await choose(PENDING, 'notify');
     check(production._sourceConfirm.get_sensitive(), 'pending notify was restricted');
-    await confirm(PENDING, 'notify', ['Notify mode set for pending@example.org']);
-    check(subtitleFor(PENDING).includes('Mode: notify'), 'pending notify changed the mode');
+    await confirm(PENDING, 'notify', ['Notify mode set']);
+    check(summary(PENDING).includes('Update ready'), 'pending notify lost its concise status');
 
-    // No verified baseline restricts automatic mode for a registered row with no pending delivery.
     await choose(REGISTERED, 'auto');
-    check(!production._sourceConfirm.get_sensitive() && production._sourceReviewLabel.get_label().includes('automatic mode requires a verified installed baseline'),
-        'registered auto was not restricted by the missing verified baseline');
-    const beforeBaselineRefusal = applyCount();
+    check(!production._sourceConfirm.get_sensitive() && production._sourceTechnicalText.get_label().includes('verified installed baseline'),
+        'registered automatic mode was not restricted by missing baseline');
+    const beforeBaseline = applyCount();
     production._sourceConfirm.emit('clicked');
     await sleep(50);
-    check(applyCount() === beforeBaselineRefusal, 'restricted baseline confirm mutated the source');
+    check(applyCount() === beforeBaseline, 'restricted baseline confirm mutated source');
     await cancelReview();
 
-    // Explicit confirms for notify, automatic and remove each refresh the correct target.
     await choose(INSTALLED, 'notify');
-    await confirm(INSTALLED, 'notify', ['Notify mode set for installed@example.org']);
-    check(subtitleFor(INSTALLED).includes('Mode: notify'), 'notify confirm did not refresh the correct target');
+    await confirm(INSTALLED, 'notify', ['Notify mode set']);
+    check(summary(INSTALLED).includes('Notify me'), 'notify confirm did not refresh target');
     await choose(INSTALLED, 'auto');
-    await confirm(INSTALLED, 'auto', ['Automatic mode set for installed@example.org']);
-    check(subtitleFor(INSTALLED).includes('Mode: auto') && rowTitles().length === 5, 'auto confirm did not refresh the correct target');
+    await confirm(INSTALLED, 'auto', ['Automatic mode set']);
+    check(summary(INSTALLED).includes('Automatic updates') && rowTitles().length === 5, 'automatic confirm did not refresh target');
     await choose(CONFLICT, 'remove');
-    await confirm(CONFLICT, 'remove', ['Tracking stopped; installed files kept for conflict@example.org']);
-    check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, INSTALLED, PENDING, UNKNOWN]), 'remove did not refresh the row count');
+    await confirm(CONFLICT, 'remove', ['Tracking stopped; installed files kept']);
+    check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, INSTALLED, PENDING, UNKNOWN]), 'remove did not refresh list');
 
-    // Identity refusal: no mutation, rows retained, no automatic retry.
     await choose(UNKNOWN, 'notify');
     setScenario('identity-refused');
     await confirm(UNKNOWN, 'notify', ['Do not retry automatically', 'fixture changed identity refusal']);
-    check(subtitleFor(UNKNOWN).includes('Mode: notify') && rowTitles().length === 4, 'identity refusal changed rows');
-
-    // Malformed result after mutation.
+    check(rowTitles().includes(UNKNOWN), 'identity refusal removed source');
     await choose(PENDING, 'notify');
     setScenario('malformed-result');
     await confirm(PENDING, 'notify', ['Do not retry automatically', 'malformed JSON']);
-    check(rowTitles().length === 4, 'malformed result changed the retained row count');
-
-    // Misidentified result after mutation, on the verified installed row.
+    check(rowTitles().length === 4, 'malformed result changed retained row count');
     await choose(INSTALLED, 'notify');
     setScenario('misidentified-result');
     await confirm(INSTALLED, 'notify', ['mismatched source action result', 'Do not retry automatically']);
-    check(subtitleFor(INSTALLED).includes('Mode: notify'), 'misidentified result did not refresh the actual state');
+    check(summary(INSTALLED).includes('Notify me'), 'misidentified result changed actual state');
 
-    // Slow automatic apply on the verified installed row: native close is disabled, controls are inert, and a duplicate confirm is suppressed.
     await choose(INSTALLED, 'auto');
     setScenario('slow-apply');
     const slowBefore = applyCount();
     production._sourceConfirm.emit('clicked');
-    check(production._busy && window.get_deletable() === false, 'slow source apply left native close enabled');
-    check(!production._cancelButton.get_sensitive() && !production._sourceConfirm.get_sensitive() && !dropdownFor(INSTALLED).get_sensitive(),
-        'slow source apply left controls active');
+    check(production._busy && window.get_deletable() === false, 'slow apply left native close enabled');
+    check(!production._sourceCancel.get_sensitive() && !production._sourceConfirm.get_sensitive(), 'slow apply controls remained active');
     production._sourceConfirm.emit('clicked');
-    await until('slow source apply to settle', refreshDone);
-    check(applyCount() === slowBefore + 1, 'duplicate confirm invoked a second source apply');
-    check(window.get_deletable() === true, 'slow source apply did not restore native close');
-    check(subtitleFor(INSTALLED).includes('Mode: auto'), 'slow source apply did not refresh the target');
-
-    // Uncertain exit after mutation, last so that the verified row remains available for the earlier cases.
+    await until('slow apply to settle', refreshDone);
+    check(applyCount() === slowBefore + 1 && window.get_deletable() === true, 'slow apply duplicated or did not restore close');
+    check(summary(INSTALLED).includes('Automatic updates'), 'slow apply did not refresh target');
     await choose(INSTALLED, 'remove');
     setScenario('uncertain-exit');
-    const uncertainApplies = applyCount() + 1;
     await confirm(INSTALLED, 'remove', ['Do not retry automatically', 'outcome may be uncertain']);
     await sleep(300);
-    check(applyCount() === uncertainApplies && rowTitles().join('|') === `${REGISTERED}|${PENDING}|${UNKNOWN}`,
-        'uncertain apply was retried or the refresh did not reflect the outcome');
+    check(applyCount() === 9 && rowTitles().join('|') === `${REGISTERED}|${PENDING}|${UNKNOWN}`,
+        'uncertain apply was retried or list did not reflect outcome');
 
-    // Exact fixture contract: argv, stdin/stdout pairing and every call count.
     check(JSON.stringify(callSummary()) === JSON.stringify(EXPECTED_CALLS), `source call sequence mismatch: ${callSummary().join(' | ')}`);
     for (const call of calls().filter(item => item.argv[3] === '--apply-json')) {
-        const preview = calls().filter(item => item.argv[3] === '--preview-json' && item.argv[1] === call.argv[1] && item.argv[2] === call.argv[2]).at(-1);
-        check(preview && sameJson(call.stdin, preview.stdout), `apply stdin was not the reviewed preview for ${call.argv[1]}`);
+        const preview = calls().filter(item => item.argv[3] === '--preview-json' &&
+            item.argv[1] === call.argv[1] && item.argv[2] === call.argv[2]).at(-1);
+        check(preview && sameJson(call.stdin, preview.stdout), `apply stdin was not reviewed preview for ${call.argv[1]}`);
     }
     return callSummary().length;
 }

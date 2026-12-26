@@ -323,5 +323,56 @@ class ExpectTest(Fixture):
             verify.read_token(str(path))
 
 
+class VisualManifestTest(Fixture):
+    def manifest(self, restricted_page="detail", restricted_uuid="extstream-restriction-pending@example.org"):
+        import hashlib
+        names = ("overview", "add-review", "add-review-dark", "source-review",
+                 "source-review-light", "restricted-remove", "empty")
+        rows = [
+            {"uuid": "extstream-restriction-pending@example.org", "state": "pending"},
+            {"uuid": "extstream-restriction-previous@example.org", "state": "installed"},
+            {"uuid": "extstream-restriction-registered@example.org", "state": "registered"},
+            {"uuid": "extstream-restriction-conflict@example.org", "state": "conflict"},
+        ]
+        captures = []
+        for name in names:
+            page = "overview" if name in ("overview", "empty") else "add" if name.startswith("add-") else "detail"
+            state = {
+                "title": "Extstream", "mapped": True, "visible": True, "active": True,
+                "width": 620 if name == "overview" else 420, "height": 680,
+                "page": restricted_page if name == "restricted-remove" else page,
+                "selected_uuid": restricted_uuid if name == "restricted-remove" else None,
+                "rows": 4 if name == "overview" else 0,
+                "row_uuids": [row["uuid"] for row in rows] if name == "overview" else [],
+                "row_states": rows if name == "overview" else [],
+                "input_method": "GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness",
+                "dark": name in ("add-review-dark", "source-review", "restricted-remove"),
+                "probe": "installed canonical prefs.js in the native GTK driver window",
+            }
+            raw = (name + "-png").encode()
+            (self.root / f"{name}.png").write_bytes(raw)
+            captures.append({"name": name, "sha256": hashlib.sha256(raw).hexdigest(),
+                             "theme": "'prefer-dark'" if state["dark"] else "'prefer-light'",
+                             "gtk_window_state": state})
+        path = self.root / "visual.json"
+        path.write_text(json.dumps({"captures": captures}))
+        return path
+
+    def test_requires_actual_detail_identity_and_all_four_row_states(self):
+        path = self.manifest()
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_rejects_old_literal_page_title(self):
+        path = self.manifest(restricted_page="Extension details")
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_rejects_wrong_selected_source_uuid(self):
+        path = self.manifest(restricted_uuid="extstream-restriction-conflict@example.org")
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+
 if __name__ == "__main__":
     unittest.main()

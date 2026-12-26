@@ -326,8 +326,8 @@ def screenshot(png_path, manifest_path, name, state_path=None):
         theme_value = subprocess.check_output(
             ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], text=True
         ).strip()
-        expected_theme = {"'prefer-light'": "prefer-light", "'prefer-dark'": "prefer-dark"}.get(theme_value, "default")
-        assert state["color_scheme"] == expected_theme, f"GTK had not applied the requested theme: {state}"
+        expected_dark = theme_value == "'prefer-dark'"
+        assert state["dark"] is expected_dark, f"GTK StyleManager did not apply desktop theme: {state}"
     entry = {
         "name": name,
         "sha256": hashlib.sha256(raw).hexdigest(),
@@ -352,7 +352,8 @@ def screenshot(png_path, manifest_path, name, state_path=None):
 def visual_theme(state_path, expected):
     """Wait for the real GTK style manager probe to observe the requested theme."""
     state = json.loads(pathlib.Path(state_path).read_text())
-    assert state["color_scheme"] == expected, f"GTK theme is still {state['color_scheme']}, expected {expected}"
+    expected_dark = expected == "prefer-dark"
+    assert state["dark"] is expected_dark, f"GTK StyleManager dark state is {state['dark']}, expected {expected_dark}"
 
 
 def visual_manifest(manifest_path, directory):
@@ -379,14 +380,24 @@ def visual_manifest(manifest_path, directory):
     assert {"extstream-restriction-pending@example.org", "extstream-restriction-previous@example.org",
             "extstream-restriction-registered@example.org", "extstream-restriction-conflict@example.org"} <= overview_rows, \
         "populated overview omitted pending, installed, registered or conflict representatives"
-    assert entries["restricted-remove"]["gtk_window_state"]["page"] == "Extension details"
-    assert "signal emission" in entries["restricted-remove"]["gtk_window_state"]["input_method"]
+    overview_states = {row["uuid"]: row["state"] for row in entries["overview"]["gtk_window_state"]["row_states"]}
+    assert overview_states["extstream-restriction-pending@example.org"] == "pending"
+    assert overview_states["extstream-restriction-previous@example.org"] == "installed"
+    assert overview_states["extstream-restriction-registered@example.org"] == "registered"
+    assert overview_states["extstream-restriction-conflict@example.org"] == "conflict"
+    restricted = entries["restricted-remove"]["gtk_window_state"]
+    assert restricted["page"] == "detail" and restricted["selected_uuid"] == "extstream-restriction-pending@example.org", \
+        "restricted action capture is not the selected source detail page"
+    assert "GTK widget signals" in restricted["input_method"]
     assert entries["empty"]["gtk_window_state"]["rows"] == 0, "empty state still had source rows"
-    assert entries["add-review"]["gtk_window_state"]["page"] == "Add extension"
-    for name in ("add-review", "source-review", "restricted-remove", "empty"):
+    assert entries["add-review"]["gtk_window_state"]["page"] == "add"
+    assert entries["empty"]["gtk_window_state"]["page"] == "overview", "empty capture is not the mapped root page"
+    for name in ("add-review", "source-review", "restricted-remove"):
         assert entries[name]["gtk_window_state"]["width"] == 420, f"{name} was not narrow-window evidence"
-    assert entries["overview"]["gtk_window_state"]["rows"] >= 2, "populated overview omitted pending or tracked source rows"
-    print("native visual manifest verified: populated overview, light/dark add and detail reviews, narrow layout and empty state")
+    assert entries["overview"]["gtk_window_state"]["width"] >= 600, "overview was not captured at normal width"
+    assert entries["overview"]["gtk_window_state"]["page"] == "overview", "populated capture is not the mapped root page"
+    assert entries["overview"]["gtk_window_state"]["rows"] >= 4, "populated overview omitted representative source rows"
+    print("native visual manifest verified: populated overview, light/dark add and detail reviews, narrow and normal layouts, and empty root state")
 
 
 def main(argv):

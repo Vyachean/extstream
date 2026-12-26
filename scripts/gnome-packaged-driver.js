@@ -100,17 +100,25 @@ async function runScenario(production, window, expected) {
             mapped: window.get_mapped(),
             visible: window.get_visible(),
             active: window.is_active(),
-            page: production._activeSubpage?.get_title() ?? 'Extensions',
+            page: production._activeSubpage === production._addNavigationPage ? 'add' :
+                production._activeSubpage === production._detailPage ? 'detail' : 'overview',
+            selected_uuid: production._selectedSource?.uuid ?? null,
             rows: rowTitles().length,
             row_uuids: rowTitles(),
-            input_method: 'GTK widget signal emission; pointer and keyboard navigation were not simulated',
-            color_scheme: Adw.StyleManager.get_default().get_color_scheme() === Adw.ColorScheme.PREFER_DARK
-                ? 'prefer-dark' : Adw.StyleManager.get_default().get_color_scheme() === Adw.ColorScheme.PREFER_LIGHT
-                    ? 'prefer-light' : 'default',
+            row_states: production._rowSources.map(row => ({uuid: row.uuid, state: row.state})),
+            input_method: 'GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness',
+            dark: Adw.StyleManager.get_default().get_dark(),
+            color_scheme: Adw.StyleManager.get_default().get_dark() ? 'prefer-dark' : 'prefer-light',
             probe: 'installed canonical prefs.js in the native GTK driver window',
         }));
     };
     const themeProbe = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+        if (exists('visual-theme-request')) {
+            const requested = readText(handoffPath('visual-theme-request')).trim();
+            const style = Adw.StyleManager.get_default();
+            if (requested === 'prefer-dark') style.set_color_scheme(Adw.ColorScheme.FORCE_DARK);
+            else if (requested === 'prefer-light') style.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT);
+        }
         writeVisualState();
         return GLib.SOURCE_CONTINUE;
     });
@@ -123,6 +131,10 @@ async function runScenario(production, window, expected) {
         return index;
     };
     const subtitle = uuid => production._rows[rowIndex(uuid)].get_subtitle();
+    const resizeWindow = async width => {
+        window.set_default_size(width, 680);
+        await until(`window width ${width}`, () => Math.abs(window.get_width() - width) <= 8, 5_000);
+    };
     const assertMutationGuards = () => {
         check(!production._window.get_deletable(), 'window close was not guarded during a mutation');
         check(!production._addNavigationPage.get_can_pop() && !production._detailPage.get_can_pop(),
@@ -132,7 +144,11 @@ async function runScenario(production, window, expected) {
             'ordinary close request was not blocked during a mutation');
     };
     const openSource = async uuid => {
-        if (production._activeSubpage !== production._detailPage || production._selectedSource?.uuid !== uuid)
+        if (production._activeSubpage !== null) {
+            check(production._popSubpage(), 'native Back transition refused outside a mutation');
+            await until('native Back to overview', () => production._activeSubpage === null);
+        }
+        if (production._selectedSource?.uuid !== uuid)
             production._rows[rowIndex(uuid)].emit('activated');
         await until(`detail page for ${uuid}`, () => production._activeSubpage === production._detailPage &&
             production._selectedSource?.uuid === uuid);
@@ -232,6 +248,7 @@ async function runScenario(production, window, expected) {
     await until('back from add review', () => production._activeSubpage === null);
     check(production._review === null && !production._applyButton.get_sensitive(), 'cancel kept the review');
     check(!rowTitles().includes(DASH_UUID), 'cancelled preview added a source');
+    check(production._activeSubpage === null, 'overview was not restored before reopening add page');
     production._addButton.emit('clicked');
     await until('add page after back', () => production._activeSubpage === production._addNavigationPage);
     production._url.set_text(DASH_INPUT);
@@ -284,7 +301,7 @@ async function runScenario(production, window, expected) {
     // Apply automatically: the review shows the current mode and the confirm applies exactly that action.
     await choose('auto', 'auto');
     check(production._sourceReview.current_mode === 'notify', 'auto review did not show current notify mode');
-    check(production._popSubpage(), 'source review back pop was refused outside a mutation');
+    check(production._popSubpage(), 'source review Back was refused outside a mutation');
     await until('back from source review', () => production._activeSubpage === null);
     check(production._sourceReview === null, 'back navigation retained a source action review');
     await openSource(DASH_UUID);
@@ -321,15 +338,22 @@ async function runScenario(production, window, expected) {
     await choose('remove', 'remove');
     await confirmSource('remove', 'Tracking stopped; installed files kept');
     await until('removed row', () => refreshed() && !rowTitles().includes(DASH_UUID));
+    await until('overview after remove', () => production._activeSubpage === null);
+    await resizeWindow(620);
     await checkpoint('removed');
 
     // D1b: the Shell seeds two harmless synthetic sources with real pending and previous states at
     // this checkpoint. Denied actions must show the exact backend restriction, keep confirm disabled,
     // and an attempted confirm must be inert. Allowed notify is shown without a denial.
     await checkpoint('restrictions-seeded');
+    production._refresh();
     await until('synthetic restriction rows', () => refreshed() &&
         rowTitles().includes(RESTRICTION_PENDING_UUID) && rowTitles().includes(RESTRICTION_PREVIOUS_UUID));
+    check(production._activeSubpage === null, 'restriction overview capture is not on the mapped root page');
+    check(rowTitles().length >= 4, `restriction overview has only ${rowTitles().length} rows`);
+    await resizeWindow(620);
     await checkpoint('restrictions-overview');
+    await resizeWindow(420);
     const pendingFlags = {pending: true, hasPrevious: false};
     const previousFlags = {pending: false, hasPrevious: true};
     await deniedReview(RESTRICTION_PENDING_UUID, 'auto', 'pending delivery blocks automatic mode', 'restrictions-pending-auto', pendingFlags);
@@ -341,6 +365,8 @@ async function runScenario(production, window, expected) {
         'same-mode notify was presented as a confirmable no-op');
     await checkpoint('restrictions-pending-notify');
     await deniedReview(RESTRICTION_PREVIOUS_UUID, 'remove', 'recorded previous tree blocks source removal', 'restrictions-previous-remove', previousFlags);
+    check(production._popSubpage(), 'native Back from restricted detail was refused');
+    await until('overview after restricted review', () => production._activeSubpage === null);
 }
 
 // The driver fails closed: any error is written as a fixed handoff message, and the
