@@ -15,13 +15,13 @@ finish() {
         journalctl -b --no-pager -n 150 -u dbus-broker -u systemd-logind || true
         journalctl -b --no-pager -n 100 -t audit || true
     fi
-    visual_dir=/home/extstream-ci/gnome-visual-artifacts
+    visual_dir=/var/tmp/extstream-ci/gnome-visual-export
     if [[ -d "$visual_dir" ]]; then
         for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json; do
             file="$visual_dir/$name"
             if [[ -f "$file" && ! -L "$file" ]]; then
                 size=$(stat -c '%s' "$file")
-                test "$size" -le 1048576 || { echo "Visual artifact too large: $name" >&2; continue; }
+                test "$size" -gt 0 && test "$size" -le 1048576 || { echo "Visual artifact outside size bounds: $name" >&2; continue; }
                 digest=$(sha256sum "$file" | cut -d' ' -f1)
                 visual_port=/dev/virtio-ports/org.extstream.visual
                 test -w "$visual_port"

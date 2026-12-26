@@ -17,6 +17,23 @@ for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json 
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done
 cleanup() {
+    # The graphical fixture's home is removed below. Export only the fixed,
+    # bounded visual evidence set while it still exists; the guest finish
+    # handler reads this root-owned staging directory after this script exits.
+    local source=/home/extstream-ci/gnome-visual-artifacts
+    local export_dir="${RUNNER_TEMP:?}/gnome-visual-export"
+    install -d -o root -g root -m 0700 "$export_dir"
+    if [[ -d "$source" && ! -L "$source" ]]; then
+        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json; do
+            file="$source/$name"
+            if [[ -f "$file" && ! -L "$file" ]]; then
+                size=$(stat -c '%s' "$file") || continue
+                if ((size > 0 && size <= 1048576)); then
+                    install -o root -g root -m 0600 -- "$file" "$export_dir/$name" || true
+                fi
+            fi
+        done
+    fi
     loginctl terminate-user extstream-ci || true
     for attempt in {1..20}; do
         if ! loginctl show-user extstream-ci >/dev/null 2>&1; then

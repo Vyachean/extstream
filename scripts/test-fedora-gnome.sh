@@ -113,6 +113,7 @@ import hashlib
 import os
 import pathlib
 import sys
+import zipfile
 
 serial, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 required = {"overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "restricted-remove.png", "empty.png", "manifest.json"}
@@ -153,10 +154,26 @@ while i < len(lines):
 guest_passed = os.environ.get("EXTSTREAM_GUEST_PASSED") == "true"
 if guest_passed and not required <= found.keys():
     raise SystemExit("The GNOME guest did not transfer every required visual artifact")
+if guest_passed and serial.stat().st_size == 0:
+    raise SystemExit("The GNOME guest visual stream was empty")
 target.mkdir(parents=True, exist_ok=True)
 for name, data in found.items():
     (target / name).write_bytes(data)
-print("Extracted bounded allowlisted GNOME screenshots, manifest and diagnostics")
+archive = target.parent / "visual-artifacts.zip"
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+    for name in sorted(found):
+        output.writestr(name, found[name])
+with zipfile.ZipFile(archive) as check:
+    names = check.namelist()
+    if len(names) != len(set(names)) or set(names) != set(found):
+        raise SystemExit("Visual evidence archive entries do not match the verified guest files")
+    for name in names:
+        payload = check.read(name)
+        if not payload or hashlib.sha256(payload).hexdigest() != hashlib.sha256(found[name]).hexdigest():
+            raise SystemExit(f"Visual evidence archive payload mismatch: {name}")
+if guest_passed and not required <= set(names):
+    raise SystemExit("Visual evidence archive is missing required successful-run entries")
+print("Verified visual evidence archive entries: " + ", ".join(names))
 PY
 if [[ "$guest_passed" != true ]]; then
     echo 'GNOME guest failed; partial screenshots, manifest and trace were extracted for diagnosis.' >&2
