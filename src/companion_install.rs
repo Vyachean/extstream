@@ -1427,10 +1427,25 @@ mod tests {
             refresh_if_newer(&ctx, &current, &exe).unwrap(),
             Plan::Absent
         );
+        assert!(
+            !state_dir(&ctx).exists(),
+            "an absent companion refresh must not create receipt state"
+        );
 
         install_or_refresh(&ctx, &current, &exe).unwrap();
         let before_receipt = fs::read(state_dir(&ctx).join(RECEIPT)).unwrap();
         let before_tree = observe_live(&scope(&ctx).destination).unwrap();
+        assert_eq!(
+            refresh_if_newer(&ctx, &current, &exe).unwrap(),
+            Plan::Unchanged,
+            "an exact current package and receipt must be a no-op"
+        );
+        assert_eq!(
+            fs::read(state_dir(&ctx).join(RECEIPT)).unwrap(),
+            before_receipt,
+            "a no-op must preserve receipt bytes"
+        );
+        assert_eq!(observe_live(&scope(&ctx).destination).unwrap(), before_tree);
         let older = companion_bundle::synthetic_for_tests("1.3.0").unwrap();
         let error = refresh_if_newer(&ctx, &older, &exe).unwrap_err();
         assert!(error.to_string().contains("older"), "{error}");

@@ -680,14 +680,18 @@ fn companion_login_hook_file() -> Result<(PathBuf, String), Box<dyn std::error::
     let executable = command_path(&integration.executable)?;
     let path = gnome::setup_path(&integration.config, Path::new("autostart"))?
         .join("extstream-companion-refresh.desktop");
-    let content = login_hook_content(executable);
+    let content = login_hook_content(executable)?;
     Ok((path, content))
 }
 
-fn login_hook_content(executable: &str) -> String {
-    format!(
+fn login_hook_content(executable: &str) -> Result<String, Box<dyn std::error::Error>> {
+    // Keep this validation at the formatter boundary too: Desktop Entry Exec
+    // is parsed as argv, not by a shell, and the stable launcher must remain a
+    // single plain absolute executable token.
+    command_path(Path::new(executable))?;
+    Ok(format!(
         "[Desktop Entry]\nType=Application\nName=Extstream companion refresh\nExec=/usr/bin/timeout --kill-after=2s 30s {executable} refresh-companion\nTryExec=/usr/bin/timeout\nOnlyShowIn=GNOME;GNOME-Classic;\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
-    )
+    ))
 }
 
 fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
@@ -940,9 +944,20 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
         let path = root.join("autostart.desktop");
-        let content = login_hook_content("/home/user/.local/bin/extstream");
+        let content = login_hook_content("/home/user/.local/bin/extstream").unwrap();
         assert!(content.contains("30s /home/user/.local/bin/extstream refresh-companion"));
         assert!(content.contains("TryExec=/usr/bin/timeout"));
+        for unsafe_launcher in [
+            "relative/extstream",
+            "/home/user/bin/extstream --help",
+            "/home/user/bin/extstream;touch",
+            "/home/user/My Tools/extstream",
+        ] {
+            assert!(
+                login_hook_content(unsafe_launcher).is_err(),
+                "accepted unsafe desktop launcher: {unsafe_launcher}"
+            );
+        }
         install_file(&path, content.as_bytes(), None).unwrap();
         assert!(inspect(&path, content.as_bytes()).unwrap());
         let custom = b"[Desktop Entry]\nExec=/usr/bin/false\n";
