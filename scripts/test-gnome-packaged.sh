@@ -14,8 +14,10 @@ test "$phase" = packaged
 # Keep the transcript and failing command even when the service exits early.
 exec > "$HOME/registered-$phase-test.log" 2>&1
 shell_pid=""
+prefs_pid=""
 handoff="$HOME/.config/extstream-packaged"
 shell_log="$HOME/packaged-shell.log"
+visual_dir="$HOME/gnome-visual-artifacts"
 stop_shell() {
     if [[ -n "$shell_pid" ]]; then
         kill "$shell_pid" 2>/dev/null || true
@@ -26,13 +28,55 @@ stop_shell() {
 on_exit() {
     status=$?
     trap - EXIT
-    stop_shell
     if ((status != 0)); then
         printf 'Packaged fixture failed: status=%s\n' "$status" >&2
         test ! -e "$handoff/failed" || { printf 'Driver failure: '; cat "$handoff/failed"; } >&2
+        mkdir -p "$visual_dir"
+        if [[ -d "$handoff" && -d "$visual_dir" ]]; then
+            for file in "$handoff"/capture-*.png "$handoff"/capture-*.png.tmp "$handoff"/capture-*.json "$handoff"/visual-state-*.json "$handoff"/driver-trace.jsonl "$handoff"/shell-trace.log "$handoff"/driver-heartbeat; do
+                [[ -f "$file" && ! -L "$file" ]] || continue
+                name="$(basename "$file")"
+                [[ "$(stat -c '%s' "$file")" -le 1048576 ]] || continue
+                case "$name" in
+                    capture-*.png) name="${name#capture-}" ;;
+                    capture-*.png.tmp) name=partial-capture.png ;;
+                    capture-*.json) name="${name#capture-}" ;;
+                    visual-state-*) name="state-${name#visual-state-}" ;;
+                    driver-trace.jsonl) name=driver-trace.jsonl ;;
+                    shell-trace.log) name=shell-trace.log ;;
+                    driver-heartbeat) name=driver-heartbeat.txt ;;
+                esac
+                cp -- "$file" "$visual_dir/$name"
+            done
+            [[ ! -f "$visual_dir/manifest.json" ]] || cp -- "$visual_dir/manifest.json" "$visual_dir/partial-manifest.json"
+        fi
+        if [[ -n "$prefs_pid" ]]; then
+            if kill -0 "$prefs_pid" 2>/dev/null; then echo 'Preferences launcher: alive at failure' >&2
+            else echo 'Preferences launcher: exited before failure' >&2; fi
+        else
+            echo 'Preferences launcher: not recorded' >&2
+        fi
+        if [[ -r "$handoff/driver-pid" ]]; then
+            driver_pid="$(cat "$handoff/driver-pid")"
+            if [[ "$driver_pid" =~ ^[0-9]+$ ]] && kill -0 "$driver_pid" 2>/dev/null; then
+                echo "GJS driver: pid=$driver_pid alive at failure" >&2
+            else
+                echo "GJS driver: pid=$driver_pid exited before failure" >&2
+            fi
+        else
+            echo 'GJS driver: no PID marker' >&2
+        fi
+        ps -eo pid,ppid,stat,etime,comm | awk '$5 == "extstream" || $5 == "gjs"'
         tail -n 200 "$shell_log" >&2 || true
-        journalctl --user -b --since '-10 minutes' -n 160 --no-pager -o cat >&2 || true
+        sync_status=0
+        journalctl --user --sync >/dev/null 2>&1 || sync_status=$?
+        journal_status=0
+        journal_file="$visual_dir/user-journal.txt"
+        journalctl --user -b --since '-10 minutes' -n 160 --no-pager -o cat > "$journal_file" 2>&1 || journal_status=$?
+        echo "User journal sync exit status: $sync_status; collection exit status: $journal_status" >&2
+        cat "$journal_file" >&2 || true
     fi
+    stop_shell
     exit "$status"
 }
 trap on_exit EXIT
@@ -73,7 +117,6 @@ dash_dir="$extensions/$dash_uuid"
 registry_dir="$XDG_STATE_HOME/extstream"
 registry="$registry_dir/state.json"
 work="$HOME/packaged-work"
-visual_dir="$HOME/gnome-visual-artifacts"
 # D1b: harmless synthetic sources seeded by the compiled host fixture (never enabled). They are
 # excluded from unrelated-state checks and verified individually at each restriction checkpoint.
 restriction_pending=extstream-restriction-pending@example.org
@@ -89,6 +132,7 @@ mkdir -p "$handoff" "$work" "$visual_dir"
 capture_window() {
     local name="$1" state="${2:-}" theme="${3:-}" path="$visual_dir/$1.png"
     if [[ -z "$theme" ]]; then theme="$(gsettings get org.gnome.desktop.interface color-scheme | tr -d "'")"; fi
+    printf '%s capture-request %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
     printf '{"name":"%s","theme":"%s"}\n' "$name" "$theme" > "$handoff/capture-request.json.tmp"
     mv "$handoff/capture-request.json.tmp" "$handoff/capture-request.json"
     for attempt in {1..2400}; do
@@ -108,21 +152,14 @@ capture_window() {
         python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name" "$handoff/capture-$name.json"
     fi
     rm -f -- "$handoff/capture-done-$name" "$handoff/capture-$name.png" "$handoff/capture-$name.json"
+    printf '%s capture-return %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
 }
 capture_window_theme() {
-    local name="$1" theme="$2" state="${3:-}" original
-    original="$(gsettings get org.gnome.desktop.interface color-scheme)"
-    trap 'gsettings set org.gnome.desktop.interface color-scheme "$original" >/dev/null 2>&1 || true' RETURN
-    gsettings set org.gnome.desktop.interface color-scheme "'$theme'"
-    printf '%s\n' "$theme" > "$handoff/visual-theme-request"
-    for attempt in {1..100}; do
-        if python3 -I "$verify" visual-theme "$state" "$theme" >/dev/null 2>&1; then break; fi
-        sleep 0.1
-    done
-    python3 -I "$verify" visual-theme "$state" "$theme"
+    local name="$1" theme="$2" state="${3:-}"
+    # The driver forces the requested GTK theme for the snapshot and restores its
+    # prior StyleManager scheme before acknowledging capture. No recurring theme
+    # timer or process-wide gsettings change remains during later CLI mutations.
     capture_window "$name" "$state" "$theme"
-    gsettings set org.gnome.desktop.interface color-scheme "$original"
-    trap - RETURN
 }
 # Resolve metadata against the exact candidate overlay used by the installed CLI.
 candidate_version="$("$HOME/extstream-overlay" --version | sed -n 's/^extstream //p')"
@@ -325,18 +362,44 @@ prefs_status="$work/prefs-status"
 launch_driver_preferences() {
     rm -f "$prefs_status"
     (command_status=0; gnome-extensions prefs "$driver_uuid" >"$HOME/packaged-prefs.stdout.log" 2>"$HOME/packaged-prefs.stderr.log" || command_status=$?; printf '%s\n' "$command_status" > "$prefs_status") &
+    prefs_pid=$!
 }
 launch_driver_preferences
 
 wait_checkpoint() {
     local name="$1" attempt
+    printf '%s checkpoint-wait-start %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
     for ((attempt=0; attempt<300; attempt++)); do
         if [[ -e "$handoff/checkpoint-$name" ]]; then
+            printf '%s checkpoint-wait-return %s\n' "$(date +%s%6N)" "$name" >> "$handoff/shell-trace.log"
             return 0
         fi
         if [[ -e "$handoff/failed" ]]; then
             printf 'Driver failed before checkpoint %s: ' "$name" >&2
             cat "$handoff/failed" >&2
+            return 1
+        fi
+        if [[ -s "$handoff/driver-pid" ]]; then
+            local driver_pid
+            driver_pid="$(cat "$handoff/driver-pid")"
+            if [[ "$driver_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$driver_pid" 2>/dev/null; then
+                echo "GJS driver exited before checkpoint $name (pid=$driver_pid)" >&2
+                [[ ! -s "$prefs_status" ]] || { printf 'Preferences command exit status: '; cat "$prefs_status"; } >&2
+                return 1
+            fi
+        fi
+        if [[ -s "$handoff/driver-heartbeat" ]]; then
+            local heartbeat now_us
+            heartbeat="$(cat "$handoff/driver-heartbeat")"
+            now_us="$(date +%s%6N)"
+            if [[ "$heartbeat" =~ ^[0-9]+$ && "$now_us" =~ ^[0-9]+$ ]] && (( now_us - heartbeat > 30000000 )); then
+                echo "GJS driver heartbeat stale before checkpoint $name; age=$(( (now_us - heartbeat) / 1000000 ))s" >&2
+                return 1
+            fi
+        fi
+        if [[ -s "$prefs_status" ]] && [[ ! -e "$handoff/done" ]]; then
+            printf 'Preferences command exited before checkpoint %s: status=' "$name" >&2
+            cat "$prefs_status" >&2
             return 1
         fi
         kill -0 "$shell_pid" 2>/dev/null || { echo "Shell exited before checkpoint $name" >&2; return 1; }
@@ -346,11 +409,19 @@ wait_checkpoint() {
     return 1
 }
 
-ack() { printf '%s\n' "$1" > "$handoff/ack-$1"; }
+ack() {
+    printf '%s shell-ack-before %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
+    printf '%s\n' "$1" > "$handoff/ack-$1"
+    printf '%s shell-ack-after %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
+}
 
 check_sources() {
+    printf '%s cli-sources-start %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
     "$HOME/extstream" sources --json > "$work/sources-$1.json"
-    python3 -I "$verify" sources "$work/sources-$1.json" "$dash_uuid"
+    local result
+    result="$(python3 -I "$verify" sources "$work/sources-$1.json" "$dash_uuid")"
+    printf '%s cli-sources-return %s\n' "$(date +%s%6N)" "$1" >> "$handoff/shell-trace.log"
+    printf '%s\n' "$result"
 }
 
 check_unrelated_state() {

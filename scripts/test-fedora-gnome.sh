@@ -103,15 +103,20 @@ for line in sys.stdin.buffer:
 if leaked:
     raise SystemExit("Credential appeared in guest output; redacted, failing CI")
 ' "$root/seed/github-token" | tee "$logs/serial.txt"
-tr -d '\r' < "$logs/serial.txt" | grep -Fx 'EXTSTREAM_GUEST_RESULT=0'
-python3 - "$logs/visual-stream.bin" "$logs/visual-artifacts" <<'PY'
+guest_passed=false
+if tr -d '\r' < "$logs/serial.txt" | grep -Fx 'EXTSTREAM_GUEST_RESULT=0'; then
+    guest_passed=true
+fi
+EXTSTREAM_GUEST_PASSED="$guest_passed" python3 - "$logs/visual-stream.bin" "$logs/visual-artifacts" <<'PY'
 import base64
 import hashlib
+import os
 import pathlib
 import sys
 
 serial, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-allowed = {"overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "restricted-remove.png", "empty.png", "manifest.json"}
+required = {"overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "restricted-remove.png", "empty.png", "manifest.json"}
+allowed = required | {"partial-capture.png", "driver-trace.jsonl", "shell-trace.log", "driver-heartbeat.txt", "user-journal.txt", "partial-manifest.json"}
 if serial.stat().st_size > 12 * 1024 * 1024:
     raise SystemExit("Dedicated visual stream exceeded its aggregate transfer bound")
 lines = serial.read_text(errors="strict").splitlines()
@@ -145,10 +150,15 @@ while i < len(lines):
     if len(data) != size or hashlib.sha256(data).hexdigest() != expected_hash:
         raise SystemExit("Guest visual artifact size or SHA-256 mismatch")
     found[name] = data
-if found.keys() != allowed:
+guest_passed = os.environ.get("EXTSTREAM_GUEST_PASSED") == "true"
+if guest_passed and not required <= found.keys():
     raise SystemExit("The GNOME guest did not transfer every required visual artifact")
 target.mkdir(parents=True, exist_ok=True)
 for name, data in found.items():
     (target / name).write_bytes(data)
-print("Extracted bounded allowlisted GNOME screenshots and manifest")
+print("Extracted bounded allowlisted GNOME screenshots, manifest and diagnostics")
 PY
+if [[ "$guest_passed" != true ]]; then
+    echo 'GNOME guest failed; partial screenshots, manifest and trace were extracted for diagnosis.' >&2
+    exit 1
+fi

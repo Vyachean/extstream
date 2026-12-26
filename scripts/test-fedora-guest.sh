@@ -17,7 +17,7 @@ finish() {
     fi
     visual_dir=/home/extstream-ci/gnome-visual-artifacts
     if [[ -d "$visual_dir" ]]; then
-        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json; do
+        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt user-journal.txt partial-manifest.json; do
             file="$visual_dir/$name"
             if [[ -f "$file" && ! -L "$file" ]]; then
                 size=$(stat -c '%s' "$file")

@@ -35,7 +35,23 @@ const EXPECTED_KEYS = [
     'asset_name', 'asset_id', 'digest', 'canonical_version_name', 'canonical_version',
 ];
 const HANDOFF = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-packaged']);
-let themeProbe = 0;
+let traceLength = 0;
+const TRACE_LIMIT = 32 * 1024;
+const PROCESS_ID = new Gio.Credentials().get_unix_pid();
+
+function trace(event) {
+    if (!/^[a-z][a-z0-9-]{0,47}$/.test(event) || traceLength >= TRACE_LIMIT) return;
+    const line = JSON.stringify({monotonic_us: GLib.get_monotonic_time(), event, pid: PROCESS_ID}) + '\n';
+    try {
+        const path = handoffPath('driver-trace.jsonl');
+        const previous = exists('driver-trace.jsonl') ? readText(path) : '';
+        if (previous.length + line.length > TRACE_LIMIT) return;
+        GLib.file_set_contents(path, previous + line);
+        traceLength = previous.length + line.length;
+    } catch (_) {
+        // Diagnostics must never alter the production UI journey.
+    }
+}
 
 function handoffPath(name) { return GLib.build_filenamev([HANDOFF, name]); }
 function exists(name) { return GLib.file_test(handoffPath(name), GLib.FileTest.EXISTS); }
@@ -124,14 +140,17 @@ async function runScenario(production, window, expected) {
             probe: 'installed canonical prefs.js in the native GTK driver window',
         }));
     };
-    themeProbe = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-        if (exists('visual-theme-request')) {
-            const requested = readText(handoffPath('visual-theme-request')).trim();
-            const style = Adw.StyleManager.get_default();
-            if (requested === 'prefer-dark') style.set_color_scheme(Adw.ColorScheme.FORCE_DARK);
-            else if (requested === 'prefer-light') style.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT);
+    let lastOperation = '';
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+        const operation = production._busy ? (production._operationKind ?? 'busy') : 'idle';
+        if (operation !== lastOperation) {
+            trace(operation === 'idle' ? `operation-${lastOperation}-return` : `operation-${operation}-start`);
+            lastOperation = operation;
         }
-        writeVisualState();
+        return GLib.SOURCE_CONTINUE;
+    });
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5_000, () => {
+        write('driver-heartbeat', `${GLib.get_real_time()}`);
         return GLib.SOURCE_CONTINUE;
     });
     const idle = () => !production._busy;
@@ -148,12 +167,14 @@ async function runScenario(production, window, expected) {
         await until(`window width ${width}`, () => Math.abs(window.get_width() - width) <= 8, 5_000);
     };
     const assertMutationGuards = () => {
+        trace('mutation-guards-before');
         check(!production._window.get_deletable(), 'window close was not guarded during a mutation');
         check(!production._addNavigationPage.get_can_pop() && !production._detailPage.get_can_pop(),
             'keyboard or gesture navigation was not guarded during a mutation');
         check(!production._popSubpage(), 'programmatic pop escaped the mutation guard');
         check(production._window.emit('close-request') === true,
             'ordinary close request was not blocked during a mutation');
+        trace('mutation-guards-after');
     };
     const openSource = async uuid => {
         if (production._activeSubpage !== null) {
@@ -220,12 +241,15 @@ async function runScenario(production, window, expected) {
             `${action} cancellation status differs: ${production._sourceReviewStatus.get_label()}`);
     };
     const captureRequested = async name => {
+        trace('capture-start');
         const request = JSON.parse(readText(handoffPath('capture-request.json')));
         const captureName = request.name;
         check(typeof captureName === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(captureName) &&
             ['prefer-light', 'prefer-dark'].includes(request.theme), `invalid GTK capture request for ${name}`);
         const style = Adw.StyleManager.get_default();
+        const originalScheme = style.get_color_scheme();
         style.set_color_scheme(request.theme === 'prefer-dark' ? Adw.ColorScheme.FORCE_DARK : Adw.ColorScheme.FORCE_LIGHT);
+        trace('capture-theme-applied');
         await until(`applied GTK theme for ${name}`, () => style.get_dark() === (request.theme === 'prefer-dark'));
         await sleep(100); // let GTK allocate and render the applied style before snapshotting
         check(window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0,
@@ -253,14 +277,18 @@ async function runScenario(production, window, expected) {
             probe: 'GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver',
         };
         writeAtomic(`capture-${captureName}.json`, JSON.stringify(captureState));
+        style.set_color_scheme(originalScheme);
+        trace('capture-theme-restored');
         GLib.unlink(handoffPath('capture-request.json'));
         write(`capture-done-${captureName}`, captureName);
+        trace('capture-return');
     };
     const checkpoint = async name => {
         await until(`mapped allocated window for ${name}`, () =>
             window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0);
         visualStateName = name;
         writeVisualState();
+        trace(`checkpoint-${name}-before`);
         write(`checkpoint-${name}`, name);
         const deadline = GLib.get_monotonic_time() + 240_000_000;
         while (!exists(`ack-${name}`)) {
@@ -271,6 +299,7 @@ async function runScenario(production, window, expected) {
                 await sleep(100);
             }
         }
+        trace(`checkpoint-${name}-ack`);
     };
 
     // A mapped, visible window whose initial refresh completed successfully. An empty GetExtensionInfo
@@ -349,10 +378,15 @@ async function runScenario(production, window, expected) {
     await checkpoint('previewed');
 
     // Explicit notify confirmation adds exactly one source through the real CLI.
+    trace('notify-choice-before');
     production._notifyChoice.set_active(true);
+    trace('notify-choice-after');
+    trace('notify-click-before');
     production._applyButton.emit('clicked');
+    trace('notify-click-after');
     assertMutationGuards();
     await until('notify add', () => idle() && production._review === null && rowTitles().includes(DASH_UUID) && refreshed());
+    trace('notify-row-refreshed');
     check(subtitle(DASH_UUID).includes('Notify me'), 'added row is not notify mode');
     check(production._reviewStatus.get_label().startsWith(`Added ${DASH_UUID} at ${expected.release_tag} with notify mode.`),
         `add status mismatch: ${production._reviewStatus.get_label()}`);
@@ -433,16 +467,15 @@ async function runScenario(production, window, expected) {
 // credential is removed from this process before the window closes.
 async function drive(window, production, expected) {
     try {
+        write('driver-pid', `${PROCESS_ID}`);
+        trace('driver-start');
         write('driver-started', 'packaged preferences driver started');
         await runScenario(production, window, expected);
         write('done', 'packaged-ui-complete');
     } catch (error) {
+        trace('driver-failed');
         write('failed', `${error?.message ?? error}`);
     } finally {
-        if (themeProbe !== 0) {
-            GLib.source_remove(themeProbe);
-            themeProbe = 0;
-        }
         GLib.unsetenv(TOKEN_ENV);
         window.close();
     }
