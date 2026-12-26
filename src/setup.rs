@@ -676,9 +676,13 @@ pub(super) fn companion_login_hook_preflight() -> Result<(), Box<dyn std::error:
 }
 
 fn companion_login_hook_file() -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
-    let integration = integration_paths()?;
-    let executable = command_path(&integration.executable)?;
-    let path = gnome::setup_path(&integration.config, Path::new("autostart"))?
+    let config = xdg("XDG_CONFIG_HOME", ".config")?;
+    gnome::check_setup_config(&config, false)?;
+    let canonical = fs::canonicalize(std::env::current_exe()?)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let launcher = extstream::companion_location::login_launcher(&canonical, home.as_deref())?;
+    let executable = command_path(&launcher)?;
+    let path = gnome::setup_path(&config, Path::new("autostart"))?
         .join("extstream-companion-refresh.desktop");
     let content = login_hook_content(executable)?;
     Ok((path, content))

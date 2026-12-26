@@ -66,6 +66,104 @@ pub fn running() -> Result<Installation, CompanionError> {
     resolve(&executable, home.as_deref(), env!("CARGO_PKG_VERSION"))
 }
 
+/// Resolve the launcher used by the GNOME login hook from the canonical
+/// running executable. Homebrew uses one exact prefix-level symlink; manual
+/// and unpacked installs launch the verified executable directly. This does
+/// not inspect argv, PATH, or require the companion bundle to exist.
+pub fn login_launcher(executable: &Path, home: Option<&Path>) -> Result<PathBuf, CompanionError> {
+    check_chain(executable, Leaf::Executable)?;
+    if executable.file_name() != Some(OsStr::new(EXECUTABLE)) {
+        return Err(CompanionError::new(
+            "Running executable is not named extstream",
+        ));
+    }
+
+    if let Some(home) = home.and_then(|path| fs::canonicalize(path).ok())
+        && home.join(MANUAL_EXECUTABLE) == executable
+    {
+        check_chain(&home, Leaf::Directory)?;
+        return Ok(executable.to_path_buf());
+    }
+    if executable.ends_with(MANUAL_EXECUTABLE) {
+        return Err(CompanionError::new(
+            "Manual executable does not match canonical HOME",
+        ));
+    }
+
+    let parts: Vec<&OsStr> = executable
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    if parts.contains(&OsStr::new("Cellar")) {
+        let tail = [
+            "Cellar",
+            EXECUTABLE,
+            env!("CARGO_PKG_VERSION"),
+            "bin",
+            EXECUTABLE,
+        ];
+        if parts.len() < tail.len()
+            || !parts[parts.len() - tail.len()..]
+                .iter()
+                .map(|part| part.to_string_lossy())
+                .zip(tail)
+                .all(|(actual, expected)| actual == expected)
+        {
+            return Err(CompanionError::new(
+                "Running executable is not in the canonical Homebrew keg layout",
+            ));
+        }
+        let prefix = executable
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .ok_or_else(|| CompanionError::new("Homebrew executable has no canonical prefix"))?;
+        let launcher = prefix.join("bin").join(EXECUTABLE);
+        check_chain(prefix, Leaf::Directory)?;
+        let metadata = fs::symlink_metadata(&launcher)
+            .map_err(|_| CompanionError::new(format!("{} is missing", launcher.display())))?;
+        if !metadata.file_type().is_symlink() || !trusted_owner(&metadata) {
+            return Err(CompanionError::new(format!(
+                "{} is not a trusted Homebrew launcher symlink",
+                launcher.display()
+            )));
+        }
+        check_chain(
+            launcher
+                .parent()
+                .ok_or_else(|| CompanionError::new("Launcher has no parent"))?,
+            Leaf::Directory,
+        )?;
+        let expected_relative = PathBuf::from("..")
+            .join("Cellar")
+            .join(EXECUTABLE)
+            .join(env!("CARGO_PKG_VERSION"))
+            .join("bin")
+            .join(EXECUTABLE);
+        let target = fs::read_link(&launcher)
+            .map_err(|_| CompanionError::new("Cannot read Homebrew launcher link"))?;
+        if target != expected_relative && target != executable {
+            return Err(CompanionError::new(format!(
+                "{} has an unexpected target",
+                launcher.display()
+            )));
+        }
+        if fs::canonicalize(&launcher).ok().as_deref() != Some(executable) {
+            return Err(CompanionError::new(format!(
+                "{} does not resolve to the running executable",
+                launcher.display()
+            )));
+        }
+        return Ok(launcher);
+    }
+    Ok(executable.to_path_buf())
+}
+
 /// Pure resolution with explicit inputs. Production passes the canonical
 /// running executable, `$HOME` and the compiled version; tests pass temporary
 /// layouts. No input chooses the package other than the recognized layout.
@@ -220,8 +318,12 @@ enum Leaf {
 }
 
 fn trusted_owner_and_mode(metadata: &Metadata) -> bool {
+    trusted_owner(metadata) && metadata.mode() & 0o022 == 0
+}
+
+fn trusted_owner(metadata: &Metadata) -> bool {
     let uid = nix::unistd::geteuid().as_raw();
-    (metadata.uid() == 0 || metadata.uid() == uid) && metadata.mode() & 0o022 == 0
+    metadata.uid() == 0 || metadata.uid() == uid
 }
 
 /// Walk every component from `/`, refusing symlinks, untrusted owners and
