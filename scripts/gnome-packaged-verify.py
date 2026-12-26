@@ -301,7 +301,27 @@ def expected_tag(expected_path):
     print(tag)
 
 
-def screenshot(png_path, manifest_path, name, state_path=None):
+VISUAL_THEMES = {
+    "overview": "prefer-light",
+    "add-review": "prefer-light",
+    "add-review-dark": "prefer-dark",
+    "source-review": "prefer-dark",
+    "source-review-light": "prefer-light",
+    "restricted-remove": "prefer-dark",
+    "empty": "prefer-light",
+}
+
+
+def verify_capture_theme(name, state, expected_theme):
+    assert expected_theme in ("prefer-light", "prefer-dark"), "unsupported expected screenshot theme"
+    assert name in VISUAL_THEMES and VISUAL_THEMES[name] == expected_theme, \
+        f"unexpected theme for screenshot {name}: {expected_theme}"
+    expected_dark = expected_theme == "prefer-dark"
+    assert state["dark"] is expected_dark and state["color_scheme"] == expected_theme, \
+        f"GTK StyleManager capture state differs from requested theme {expected_theme}: {state}"
+
+
+def screenshot(png_path, manifest_path, name, state_path, expected_theme):
     """Decode a bounded GNOME window capture and record its exact native evidence."""
     from PIL import Image, ImageStat
     image_path = pathlib.Path(png_path)
@@ -317,18 +337,13 @@ def screenshot(png_path, manifest_path, name, state_path=None):
         assert 300 <= width <= 2048 and 300 <= height <= 1600, f"unexpected window geometry: {image.size}"
         extrema = ImageStat.Stat(image).extrema
         assert any(low != high for low, high in extrema), "screenshot is blank"
-    state = json.loads(pathlib.Path(state_path).read_text()) if state_path else None
-    if state is not None:
-        assert state["title"] == "Extstream" and state["mapped"] and state["visible"], \
-            "GTK window was not the visible mapped Extstream preferences window"
-        assert isinstance(state["active"], bool), "GTK is_active state was not recorded truthfully"
-        assert abs(state["width"] - width) <= 8 and abs(state["height"] - height) <= 8, \
-            f"GTK geometry differs from the captured window: {state} vs {width}x{height}"
-        theme_value = subprocess.check_output(
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], text=True
-        ).strip()
-        expected_dark = theme_value == "'prefer-dark'"
-        assert state["dark"] is expected_dark, f"GTK StyleManager did not apply desktop theme: {state}"
+    state = json.loads(pathlib.Path(state_path).read_text())
+    assert state["title"] == "Extstream" and state["mapped"] and state["visible"], \
+        "GTK window was not the visible mapped Extstream preferences window"
+    assert isinstance(state["active"], bool), "GTK is_active state was not recorded truthfully"
+    assert abs(state["width"] - width) <= 8 and abs(state["height"] - height) <= 8, \
+        f"GTK geometry differs from the captured window: {state} vs {width}x{height}"
+    verify_capture_theme(name, state, expected_theme)
     entry = {
         "name": name,
         "sha256": hashlib.sha256(raw).hexdigest(),
@@ -336,9 +351,7 @@ def screenshot(png_path, manifest_path, name, state_path=None):
         "window_capture": True,
         "window_title": "Extstream",
         "geometry_px": [width, height],
-        "theme": subprocess.check_output(
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], text=True
-        ).strip(),
+        "theme": "'" + state["color_scheme"] + "'",
         "gtk_window_state": state,
         "gtk_state_sha256": hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         if state is not None else None,
@@ -387,10 +400,12 @@ def visual_manifest(manifest_path, directory):
             assert state_hash == entry["gtk_state_sha256"], f"GTK state hash mismatch: {name}"
             assert hashlib.sha256(state["title"].encode()).hexdigest() == entry["window_title_sha256"], \
                 f"GTK title hash mismatch: {name}"
-    for name in ("overview", "add-review", "source-review-light"):
-        assert entries[name]["theme"] == "'prefer-light'", f"{name} was not captured in light theme"
-    for name in ("add-review-dark", "source-review", "restricted-remove"):
-        assert entries[name]["theme"] == "'prefer-dark'", f"{name} was not captured in dark theme"
+    for name, expected_theme in VISUAL_THEMES.items():
+        assert entries[name]["theme"] == "'" + expected_theme + "'", \
+            f"{name} was not captured in expected {expected_theme} theme"
+        state = entries[name]["gtk_window_state"]
+        assert state is not None, f"{name} capture is missing GTK state"
+        verify_capture_theme(name, state, expected_theme)
     for name in ("overview", "add-review", "source-review", "empty"):
         state = entries[name]["gtk_window_state"]
         assert state is not None and state["probe"].startswith("GTK-rendered mapped window")

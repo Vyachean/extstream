@@ -347,6 +347,7 @@ class VisualManifestTest(Fixture):
                 "row_states": rows if name == "overview" else [],
                 "input_method": "GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness",
                 "dark": name in ("add-review-dark", "source-review", "restricted-remove"),
+                "color_scheme": "prefer-dark" if name in ("add-review-dark", "source-review", "restricted-remove") else "prefer-light",
                 "probe": "GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver",
             }
             raw = (name + "-png").encode()
@@ -388,6 +389,29 @@ class VisualManifestTest(Fixture):
         path.write_text(json.dumps(data))
         with contextlib.redirect_stdout(io.StringIO()):
             verify.visual_manifest(str(path), str(self.root))
+
+    def test_manifest_checks_theme_for_every_required_capture_including_empty(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        empty = next(item for item in data["captures"] if item["name"] == "empty")
+        empty["theme"] = "'prefer-dark'"
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+
+class ScreenshotThemeTest(Fixture):
+    @mock.patch.object(verify.subprocess, "check_output", return_value="'default'")
+    def test_dark_capture_passes_while_desktop_scheme_is_unchanged(self, check_output):
+        state = {"dark": True, "color_scheme": "prefer-dark"}
+        verify.verify_capture_theme("add-review-dark", state, "prefer-dark")
+        check_output.assert_not_called()
+
+    def test_mismatched_capture_state_is_rejected(self):
+        with self.assertRaises(AssertionError):
+            verify.verify_capture_theme("add-review-dark", {"dark": False, "color_scheme": "prefer-dark"}, "prefer-dark")
+        with self.assertRaises(AssertionError):
+            verify.verify_capture_theme("add-review-dark", {"dark": True, "color_scheme": "prefer-light"}, "prefer-dark")
 
 
 if __name__ == "__main__":
