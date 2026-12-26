@@ -21,7 +21,7 @@
 //! or removal.
 //!
 //! Recognition. A live tree is the companion only when a valid receipt names
-//! the same destination, the tree has exactly the seven fixed names with safe
+//! the same destination, the tree has exactly the eight fixed names with safe
 //! owner, mode (0644 files) and link count, its fingerprint equals the receipt,
 //! and every member matches the receipt's exact name, length and SHA-256.
 //! Nothing else, including an existing tree without a receipt, is adopted or
@@ -782,7 +782,7 @@ enum Owned {
     Absent,
     /// A proper subset of the members, every present one exactly matching.
     Partial,
-    /// All seven members, every one exactly matching.
+    /// All eight members, every one exactly matching.
     Full,
     /// Anything else: unknown names, types, modes, owners or bytes.
     Foreign,
@@ -865,7 +865,7 @@ fn exact_tree(path: &Path, tree: &Tree) -> Result<bool, CompanionError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Missing,
-    /// Exactly the seven fixed names, all safe regular files.
+    /// Exactly the eight fixed names, all safe regular files.
     Full,
     /// Some of the fixed names, all safe regular files.
     Subset,

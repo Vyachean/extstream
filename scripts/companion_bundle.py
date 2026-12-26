@@ -20,7 +20,7 @@ from pathlib import Path
 
 from versioning import version_number
 
-COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js")
+COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "presentation.js", "config.js")
 BUNDLE_FILES = COMPANION_FILES + ("LICENSE",)
 CONFIG_PLACEHOLDER = (
     b"// Replaced by setup/package rendering with the trusted canonical executable.\n"

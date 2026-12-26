@@ -17,7 +17,7 @@ from companion_bundle import (
 from release import ARCHES
 
 REPO = Path(__file__).resolve().parents[1]
-SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js")
+SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "presentation.js", "config.js")
 
 
 def make_root(directory, version="1.3.1"):

@@ -31,8 +31,6 @@ const EXPECTED_KEYS = [
     'uuid', 'repository_url', 'repository_id', 'owner_id', 'release_tag', 'release_id',
     'asset_name', 'asset_id', 'digest', 'canonical_version_name', 'canonical_version',
 ];
-// Dropdown indexes from SOURCE_ACTION_CHOICES in companion/prefs.js.
-const ACTION_INDEX = {notify: 1, auto: 2, remove: 3};
 const HANDOFF = GLib.build_filenamev([GLib.get_user_config_dir(), 'extstream-packaged']);
 
 function handoffPath(name) { return GLib.build_filenamev([HANDOFF, name]); }
@@ -91,15 +89,20 @@ function readCanonicalMetadata(expected) {
 async function runScenario(production, window, expected) {
     const idle = () => !production._busy;
     const refreshed = () => idle() && production._refreshIdle === 0 && !production._refreshQueued;
-    const rowTitles = () => production._rows.map(row => row.get_title());
+    const rowTitles = () => production._rowSources.map(row => row.uuid);
     const rowIndex = uuid => {
         const index = rowTitles().indexOf(uuid);
         check(index >= 0, `row ${uuid} is missing`);
         return index;
     };
     const subtitle = uuid => production._rows[rowIndex(uuid)].get_subtitle();
+    const openSource = uuid => {
+        if (production._window.get_visible_page() !== production._detailPage || production._selectedSource?.uuid !== uuid)
+            production._rows[rowIndex(uuid)].emit('activated');
+    };
     const choose = async (action, expectedAction) => {
-        production._dropdowns[rowIndex(DASH_UUID)].set_selected(ACTION_INDEX[action]);
+        openSource(DASH_UUID);
+        production[`_detail${action === 'notify' ? 'Notify' : action === 'auto' ? 'Auto' : 'Remove'}`].emit('clicked');
         await until(`${action} review`, () => idle() && production._sourceReview !== null &&
             production._sourceReview.uuid === DASH_UUID && production._sourceReview.action === expectedAction);
     };
@@ -111,7 +114,8 @@ async function runScenario(production, window, expected) {
             `${action} status lacked "${expectedText}": ${production._sourceReviewStatus.get_label()}`);
     };
     const chooseFor = async (uuid, action) => {
-        production._dropdowns[rowIndex(uuid)].set_selected(ACTION_INDEX[action]);
+        openSource(uuid);
+        production[`_detail${action === 'notify' ? 'Notify' : action === 'auto' ? 'Auto' : 'Remove'}`].emit('clicked');
         await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview !== null &&
             production._sourceReview.uuid === uuid && production._sourceReview.action === action);
     };
@@ -155,18 +159,20 @@ async function runScenario(production, window, expected) {
     await until('mapped preferences window', () => window.get_mapped() && window.get_visible());
     await until('initial source refresh', () => idle() && production._status.get_label() !== 'Loading tracked sources…');
     const initialStatus = production._status.get_label();
-    check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions\.|\d+ tracked extensions?)$/.test(initialStatus),
+    check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions.*|\d+ tracked extensions?)$/.test(initialStatus),
         `initial source refresh failed: ${initialStatus}`);
     check(!rowTitles().includes(DASH_UUID), 'dash-suggestions is already tracked');
     await checkpoint('opened');
 
     // URL input: a typed URL is previewed only after the explicit Preview click, and any URL change invalidates the review.
+    production._addButton.emit('clicked');
     production._url.set_text(DASH_INPUT);
     production._previewButton.emit('clicked');
     await until('first preview', () => idle() && production._review !== null);
     check(production._url.get_text() === expected.repository_url, `URL was not normalized: ${production._url.get_text()}`);
-    production._url.set_text(`${expected.repository_url}/`);
+    production._url.set_text('not a GitHub repository URL');
     check(production._review === null && !production._applyButton.get_sensitive(), 'URL change kept the review');
+    check(!production._previewButton.get_sensitive(), 'review stayed enabled for a syntactically invalid URL');
     production._url.set_text(DASH_INPUT);
     production._previewButton.emit('clicked');
     await until('second preview', () => idle() && production._review !== null);
@@ -191,24 +197,24 @@ async function runScenario(production, window, expected) {
     same(review.digest, expected.digest, 'digest');
     check(review.registered_only === false && review.existing_mode === null, 'preview reports prior state');
     check(!production._applyButton.get_sensitive(), 'apply was enabled before an explicit mode');
-    const displayed = production._reviewLabel.get_label().split('\n');
+    const displayed = production._reviewTechnicalText.get_label().split('\n');
     for (const line of [
-        `Repository: ${expected.repository_url}`,
         `Repository ID: ${expected.repository_id}`,
-        `Owner ID: ${expected.owner_id}`,
         `UUID: ${DASH_UUID}`,
-        `Release: ${expected.release_tag} (ID ${expected.release_id})`,
-        `Asset: ${expected.asset_name} (ID ${expected.asset_id})`,
+        `Owner ID: ${expected.owner_id}`,
+        `Release ID: ${expected.release_id}`,
+        `Asset: ${expected.asset_name}`,
+        `Asset ID: ${expected.asset_id}`,
         `Published digest: ${expected.digest}`,
     ])
         check(displayed.includes(line), `displayed review lacks "${line}"`);
     await checkpoint('previewed');
 
     // Explicit notify confirmation adds exactly one source through the real CLI.
-    production._mode.set_selected(1);
+    production._notifyChoice.set_active(true);
     production._applyButton.emit('clicked');
     await until('notify add', () => idle() && production._review === null && rowTitles().includes(DASH_UUID) && refreshed());
-    check(subtitle(DASH_UUID).includes('Mode: notify'), 'added row is not notify mode');
+    check(subtitle(DASH_UUID).includes('Notify me'), 'added row is not notify mode');
     check(production._reviewStatus.get_label().startsWith(`Added ${DASH_UUID} at ${expected.release_tag} with notify mode.`),
         `add status mismatch: ${production._reviewStatus.get_label()}`);
     await checkpoint('added-notify');
@@ -217,7 +223,7 @@ async function runScenario(production, window, expected) {
     await choose('auto', 'auto');
     check(production._sourceReview.current_mode === 'notify', 'auto review did not show current notify mode');
     production._sourceConfirm.emit('clicked');
-    await until('auto apply', () => idle() && refreshed() && subtitle(DASH_UUID).includes('Mode: auto'));
+    await until('auto apply', () => idle() && refreshed() && subtitle(DASH_UUID).includes('Automatic updates'));
     await checkpoint('auto');
 
     // Stale review: the reviewed notify preview is invalidated by a real CLI change made while the review is open.
@@ -229,17 +235,17 @@ async function runScenario(production, window, expected) {
     await until('stale refusal', () => idle() && refreshed() && production._sourceReview === null);
     check(production._sourceReviewStatus.get_label().includes('Do not retry automatically'),
         `stale refusal not reported: ${production._sourceReviewStatus.get_label()}`);
-    check(subtitle(DASH_UUID).includes('Mode: notify'), 'stale refusal did not refresh to the resulting state');
+    check(subtitle(DASH_UUID).includes('Notify me'), 'stale refusal did not refresh to the resulting state');
     await checkpoint('stale-refused');
 
     // Revoke and re-grant automatic permission through real confirmations.
     await choose('auto', 'auto');
     await confirmSource('auto', 'Automatic mode set');
-    await until('auto refresh', () => refreshed() && subtitle(DASH_UUID).includes('Mode: auto'));
+    await until('auto refresh', () => refreshed() && subtitle(DASH_UUID).includes('Automatic updates'));
     await checkpoint('auto-again');
     await choose('notify', 'notify');
     await confirmSource('notify', 'Notify mode set');
-    await until('notify refresh', () => refreshed() && subtitle(DASH_UUID).includes('Mode: notify'));
+    await until('notify refresh', () => refreshed() && subtitle(DASH_UUID).includes('Notify me'));
     await checkpoint('notify-revoked');
 
     // Stop tracking keeps the installed files and settings; the row disappears only after the CLI refresh.
@@ -258,13 +264,11 @@ async function runScenario(production, window, expected) {
     const previousFlags = {pending: false, hasPrevious: true};
     await deniedReview(RESTRICTION_PENDING_UUID, 'auto', 'pending delivery blocks automatic mode', 'restrictions-pending-auto', pendingFlags);
     await deniedReview(RESTRICTION_PENDING_UUID, 'remove', 'pending delivery blocks source removal', 'restrictions-pending-remove', pendingFlags);
-    await chooseFor(RESTRICTION_PENDING_UUID, 'notify');
-    const allowed = production._sourceReview;
-    check(allowed.restrictions.length === 0 && allowed.pending === true && allowed.has_previous === false &&
-        allowed.current_mode === 'notify', `pending notify review differs: ${JSON.stringify(allowed)}`);
-    check(production._sourceConfirm.get_sensitive(), 'allowed notify confirm is not sensitive');
-    production._sourceCancel.emit('clicked');
-    await until('notify review cancellation', () => idle() && production._sourceReview === null);
+    openSource(RESTRICTION_PENDING_UUID);
+    production._detailNotify.emit('clicked');
+    check(production._sourceReview === null && !production._sourceConfirm.get_sensitive() &&
+        production._sourceReviewStatus.get_label().includes('Already using Notify me'),
+        'same-mode notify was presented as a confirmable no-op');
     await checkpoint('restrictions-pending-notify');
     await deniedReview(RESTRICTION_PREVIOUS_UUID, 'remove', 'recorded previous tree blocks source removal', 'restrictions-previous-remove', previousFlags);
 }

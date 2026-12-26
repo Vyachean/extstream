@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! seven-member canonical layout written by `scripts/companion_bundle.py`, and
+//! eight-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,12 +20,13 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 7] = [
+pub const FILES: [&str; 8] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "client.js",
     "poll.js",
+    "presentation.js",
     "config.js",
     "LICENSE",
 ];
@@ -35,6 +36,7 @@ const EXTENSION_JS: &[u8] = include_bytes!("../companion/extension.js");
 const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
 const POLL_JS: &[u8] = include_bytes!("../companion/poll.js");
+const PRESENTATION_JS: &[u8] = include_bytes!("../companion/presentation.js");
 const CONFIG_JS: &[u8] = include_bytes!("../companion/config.js");
 const LICENSE: &[u8] = include_bytes!("../LICENSE");
 const METADATA_TEMPLATE: &[u8] = include_bytes!("../companion/metadata.json");
@@ -236,6 +238,7 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "prefs.js" => PREFS_JS,
         "client.js" => CLIENT_JS,
         "poll.js" => POLL_JS,
+        "presentation.js" => PRESENTATION_JS,
         "config.js" => CONFIG_JS,
         "LICENSE" => LICENSE,
         _ => return None,
@@ -751,10 +754,10 @@ mod tests {
         for (label, bytes) in cases {
             assert!(verify_as(&bytes, VERSION).is_err(), "accepted {label}");
         }
-        // Seven entries with a repeated name in place of LICENSE: the fixed
+        // Eight entries with a repeated name in place of LICENSE: the fixed
         // allowlist order rejects it even though the count is canonical.
         let mut repeated = canonical_entries(&good);
-        repeated[6] = Entry::canonical(METADATA, good[0].1.clone());
+        repeated[FILES.len() - 1] = Entry::canonical(METADATA, good[0].1.clone());
         let error = verify_as(&build(&repeated, &[]), VERSION).unwrap_err();
         assert!(error.message().contains("LICENSE"), "{error}");
     }

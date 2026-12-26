@@ -13,7 +13,7 @@ fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
 for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
-    companion/extension.js companion/prefs.js companion/client.js companion/poll.js companion/test-client.js; do
+    companion/extension.js companion/prefs.js companion/client.js companion/poll.js companion/presentation.js companion/test-client.js; do
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done
 cleanup() {

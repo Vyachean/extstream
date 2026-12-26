@@ -57,7 +57,7 @@ jobs:
           bash companion/test-client.sh
           package="$RUNNER_TEMP/extstream-companion-fixture"
           bash companion/render-dev-fixture.sh "$PWD/target/debug/extstream" "$package"
-          for file in extension.js prefs.js client.js poll.js config.js; do
+          for file in extension.js prefs.js client.js poll.js presentation.js config.js; do
             cp "$package/$file" "$RUNNER_TEMP/check.mjs"
             node --check "$RUNNER_TEMP/check.mjs"
           done

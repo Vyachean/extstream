@@ -16,7 +16,7 @@ import zipfile
 
 CANONICAL_UUID = "extstream@vyachean.github.io"
 GITHUB_API = "https://api.github.com"
-MEMBERS = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE"]
+MEMBERS = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "presentation.js", "config.js", "LICENSE"]
 # GNOME Shell extension state values: ENABLED is 1. DISABLED and INITIALIZED are not enabled.
 NOT_ENABLED_STATES = (2, 6)
 

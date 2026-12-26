@@ -30,6 +30,9 @@ function validUrl(value) {
         /^[A-Za-z0-9-]+$/.test(owner) && repository.length >= 1 && repository.length <= 100 && repository !== '.' &&
         repository !== '..' && !repository.toLowerCase().endsWith('.git') && /^[A-Za-z0-9_.-]+$/.test(repository);
 }
+export function isValidRepositoryUrl(value) {
+    return validUrl(value);
+}
 function reject(message) { throw new Error(message); }
 function releaseOwner(owner) { if (activeOwner === owner) activeOwner = null; }
 function mode(value) { return value === 'notify' || value === 'auto'; }
@@ -110,7 +113,7 @@ export function validateResponse(raw, kind) {
         if (!row || typeof row !== 'object' || !validUuid(row.uuid) || seen.has(row.uuid)) reject('Extstream returned an invalid or duplicate UUID.');
         seen.add(row.uuid);
         if (kind === 'sources') {
-            if (!validUrl(row.url) || !mode(row.mode) || !(row.installed_version === null || typeof row.installed_version === 'string') || !(row.available_version === null || typeof row.available_version === 'string') || !['installed', 'registered', 'pending', 'conflict', 'unknown'].includes(row.state)) reject('Extstream returned an invalid source row.');
+            if (!validUrl(row.url) || !mode(row.mode) || !(row.installed_version === null || typeof row.installed_version === 'string') || !(row.available_version === null || typeof row.available_version === 'string') || !(row.display_name === undefined || row.display_name === null || (typeof row.display_name === 'string' && row.display_name.length > 0 && [...row.display_name].length <= 80 && /^[\p{L}\p{N} _.+()\-]+$/u.test(row.display_name))) || !['installed', 'registered', 'pending', 'conflict', 'unknown'].includes(row.state)) reject('Extstream returned an invalid source row.');
         } else if (typeof row.version !== 'string') reject('Extstream returned an invalid pending row.');
     }
     return data[field];
