@@ -58,6 +58,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._review = null;
         this._sourceReview = null;
         this._sourceReviewSnapshot = null;
+        this._sourceActionResult = null;
         this._snapshots = new Map();
         this._sourceRowsByUuid = new Map();
         this._rows = [];
@@ -446,6 +447,10 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         // the native Back transition before activating another source row.
         if (this._activeSubpage !== null) return;
         this._selectedSource = row;
+        this._sourceActionResult = null;
+        this._status.set_label('');
+        this._status.set_visible(false);
+        this._technicalExpander.set_expanded(false);
         this._detailPage.set_title(sourceTitle(row));
         this._detailSummary.set_title(sourceTitle(row));
         this._detailText.set_label(sourceSummary(row));
@@ -483,6 +488,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
     _beginSourceAction(action) {
         const row = this._selectedSource;
         if (!row || this._busy) return;
+        this._sourceActionResult = null;
         if (action !== 'remove' && row.mode === action) {
             this._sourceReviewStatus.set_label(`Already using ${SOURCE_ACTION_LABEL[action]}. No action is needed.`);
             this._syncSourceControls();
@@ -535,12 +541,13 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                         this._detailPage.set_title(sourceTitle(selected));
                         this._detailText.set_label(sourceSummary(selected));
                         this._technicalText.set_label(sourceTechnicalDetails(selected));
-                        if (reviewed === null && previousSelectedSnapshot !== this._snapshots.get(selected.uuid))
+                        if (reviewed === null && this._sourceActionResult === null && previousSelectedSnapshot !== this._snapshots.get(selected.uuid))
                             this._clearSourceReview('');
                     } else {
                         this._selectedSource = null;
                         this._detailText.set_label('This source is no longer tracked. Return to the extension list.');
-                        this._clearSourceReview('');
+                        if (this._sourceActionResult === null) this._clearSourceReview('');
+                        else this._forgetSourceReview(this._sourceActionResult);
                         for (const button of [this._detailNotify, this._detailAuto, this._detailRemove]) button.set_sensitive(false);
                     }
                 }
@@ -550,6 +557,10 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 }
                 this._status.set_label(rows.length === 0 ? 'No tracked extensions yet. Choose “Add extension…” to review a GitHub release.' : `${rows.length} tracked ${rows.length === 1 ? 'extension' : 'extensions'}`);
                 this._status.set_visible(rows.length === 0);
+                if (this._sourceActionResult !== null && this._selectedSource === null) {
+                    this._status.set_label(this._sourceActionResult);
+                    this._status.set_visible(true);
+                }
                 if (removedFocusIndex >= 0) {
                     const fallback = this._rows[Math.min(removedFocusIndex, this._rows.length - 1)] ?? this._addButton;
                     fallback.grab_focus();
@@ -627,12 +638,16 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             try {
                 const result = await applySourceAction(executablePath, reviewed, cancellable);
                 if (this._closed) return;
-                this._clearSourceReview(`${SOURCE_ACTION_DONE[result.action]} for ${result.uuid}. Refreshing sources.`);
+                this._sourceActionResult = `${SOURCE_ACTION_DONE[result.action]} for ${result.uuid}.`;
+                this._clearSourceReview(this._sourceActionResult);
+                this._window.add_toast(new Adw.Toast({title: this._sourceActionResult}));
                 if (result.action === 'remove') this._popAfterApply = true;
                 this._refreshQueued = true;
             } catch (error) {
                 if (this._closed) return;
-                this._clearSourceReview(`Could not confirm source action. Do not retry automatically. ${plain(error.message ?? error)}`);
+                this._sourceActionResult = `Could not confirm source action. Do not retry automatically. ${plain(error.message ?? error)}`;
+                this._clearSourceReview(this._sourceActionResult);
+                this._window.add_toast(new Adw.Toast({title: 'Source action needs attention'}));
                 this._refreshQueued = true;
             }
         });

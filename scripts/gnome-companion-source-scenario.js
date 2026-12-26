@@ -69,6 +69,12 @@ export async function runSourceScenario({production, window, home}) {
         return production._rows[index];
     };
     const summary = uuid => rowFor(uuid).get_subtitle();
+    const setMode = async (uuid, mode) => {
+        const value = JSON.parse(readText(rowsPath));
+        value.sources.find(row => row.uuid === uuid).mode = mode;
+        writeRows(value);
+        await refresh();
+    };
     const goRoot = async () => {
         if (production._activeSubpage !== null) production._popSubpage();
         await until('root list page', () => production._activeSubpage === null);
@@ -89,6 +95,16 @@ export async function runSourceScenario({production, window, home}) {
         await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview?.uuid === uuid &&
             production._sourceReview.action === action);
         check(callCount() === before + 1, `choosing ${action} for ${uuid} did not issue one preview`);
+    };
+    const chooseNoop = async (uuid, action) => {
+        const before = callCount();
+        await open(uuid);
+        actionButton(action).emit('clicked');
+        await sleep(50);
+        check(callCount() === before, `choosing already active ${action} for ${uuid} issued a CLI call`);
+        check(production._sourceReview === null && production._sourceReviewStatus.get_visible() &&
+            production._sourceReviewStatus.get_label().includes('Already using'),
+            `choosing already active ${action} for ${uuid} did not show no-op feedback`);
     };
     const cancelReview = async () => {
         production._sourceCancel.emit('clicked');
@@ -153,6 +169,16 @@ export async function runSourceScenario({production, window, home}) {
         production._technicalText.get_label().includes('Available version: <b>&opaque</b>'), 'technical identity or pending mode/version is missing from detail');
     production._technicalExpander.set_expanded(false);
 
+    await open(PENDING);
+    production._technicalExpander.set_expanded(true);
+    await goRoot();
+    await open(PENDING);
+    check(!production._technicalExpander.get_expanded(), 'fresh source navigation retained expanded technical identity');
+    await goRoot();
+
+    await chooseNoop(INSTALLED, 'auto');
+    await setMode(INSTALLED, 'notify');
+
     await choose(INSTALLED, 'auto');
     check(production._sourceConfirm.get_sensitive(), 'verified installed action was unexpectedly restricted');
     check(production._sourceReviewLabel.get_label().length < 180 &&
@@ -178,6 +204,7 @@ export async function runSourceScenario({production, window, home}) {
     check(callCount() === 2, 'changed version caused a preview on refresh');
     writeRows(originalRows);
     await refresh();
+    await setMode(INSTALLED, 'notify');
     await choose(INSTALLED, 'notify');
     writeRows(rowsWithout(INSTALLED));
     await refresh();
@@ -195,6 +222,7 @@ export async function runSourceScenario({production, window, home}) {
     writeRows(originalRows);
     await refresh();
 
+    await setMode(INSTALLED, 'notify');
     await choose(INSTALLED, 'notify');
     await choose(REGISTERED, 'remove');
     check(production._sourceReview.uuid === REGISTERED, 'opening another detail retained the prior review');
@@ -210,10 +238,15 @@ export async function runSourceScenario({production, window, home}) {
     check(applyCount() === beforeRestricted, 'restricted confirm mutated pending source');
     await choose(PENDING, 'remove');
     check(!production._sourceConfirm.get_sensitive(), 'pending remove was not restricted');
+    await chooseNoop(PENDING, 'notify');
+    await setMode(PENDING, 'auto');
     await choose(PENDING, 'notify');
     check(production._sourceConfirm.get_sensitive(), 'pending notify was restricted');
     await confirm(PENDING, 'notify', ['Notify mode set']);
     check(summary(PENDING).includes('Update ready'), 'pending notify lost its concise status');
+    check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('Notify mode set'),
+        'pending action feedback disappeared after refresh');
+    await chooseNoop(PENDING, 'notify');
 
     await choose(REGISTERED, 'auto');
     check(!production._sourceConfirm.get_sensitive() && production._sourceTechnicalText.get_label().includes('verified installed baseline'),
@@ -224,27 +257,43 @@ export async function runSourceScenario({production, window, home}) {
     check(applyCount() === beforeBaseline, 'restricted baseline confirm mutated source');
     await cancelReview();
 
+    await setMode(INSTALLED, 'notify');
     await choose(INSTALLED, 'notify');
     await confirm(INSTALLED, 'notify', ['Notify mode set']);
     check(summary(INSTALLED).includes('Notify me'), 'notify confirm did not refresh target');
+    check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('Notify mode set'),
+        'successful mode feedback disappeared after refresh');
     await choose(INSTALLED, 'auto');
     await confirm(INSTALLED, 'auto', ['Automatic mode set']);
     check(summary(INSTALLED).includes('Automatic updates') && rowTitles().length === 5, 'automatic confirm did not refresh target');
     await choose(CONFLICT, 'remove');
     await confirm(CONFLICT, 'remove', ['Tracking stopped; installed files kept']);
     check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, INSTALLED, PENDING, UNKNOWN]), 'remove did not refresh list');
+    check(production._status.get_visible() && production._status.get_label().includes('Tracking stopped; installed files kept'),
+        'remove confirmation disappeared after returning to the list');
 
+    await chooseNoop(UNKNOWN, 'notify');
+    await setMode(UNKNOWN, 'auto');
     await choose(UNKNOWN, 'notify');
     setScenario('identity-refused');
     await confirm(UNKNOWN, 'notify', ['Do not retry automatically', 'fixture changed identity refusal']);
+    check(production._sourceReviewStatus.get_visible() &&
+        production._sourceReviewStatus.get_label().includes('fixture changed identity refusal'),
+        'identity refusal feedback disappeared after refresh');
     check(rowTitles().includes(UNKNOWN), 'identity refusal removed source');
+    await setMode(PENDING, 'auto');
     await choose(PENDING, 'notify');
     setScenario('malformed-result');
     await confirm(PENDING, 'notify', ['Do not retry automatically', 'malformed JSON']);
+    check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('malformed JSON'),
+        'malformed result feedback disappeared after refresh');
     check(rowTitles().length === 4, 'malformed result changed retained row count');
     await choose(INSTALLED, 'notify');
     setScenario('misidentified-result');
     await confirm(INSTALLED, 'notify', ['mismatched source action result', 'Do not retry automatically']);
+    check(production._sourceReviewStatus.get_visible() &&
+        production._sourceReviewStatus.get_label().includes('mismatched source action result'),
+        'misidentified result feedback disappeared after refresh');
     check(summary(INSTALLED).includes('Notify me'), 'misidentified result changed actual state');
 
     await choose(INSTALLED, 'auto');
