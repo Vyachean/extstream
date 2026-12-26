@@ -98,6 +98,7 @@ capture_window() {
 capture_window_theme() {
     local name="$1" theme="$2" state="${3:-}" original
     original="$(gsettings get org.gnome.desktop.interface color-scheme)"
+    trap 'gsettings set org.gnome.desktop.interface color-scheme "$original" >/dev/null 2>&1 || true' RETURN
     gsettings set org.gnome.desktop.interface color-scheme "'$theme'"
     printf '%s\n' "$theme" > "$handoff/visual-theme-request"
     for attempt in {1..100}; do
@@ -107,10 +108,30 @@ capture_window_theme() {
     python3 -I "$verify" visual-theme "$state" "$theme"
     capture_window "$name" "$state"
     gsettings set org.gnome.desktop.interface color-scheme "$original"
+    trap - RETURN
 }
+# Resolve metadata against the exact candidate overlay used by the installed CLI.
+candidate_version="$("$HOME/extstream-overlay" --version | sed -n 's/^extstream //p')"
+candidate_manifest="$work/overlay-Cargo.toml"
+python3 - "$manifest" "$candidate_manifest" "$candidate_version" <<'PYOVERLAY'
+import pathlib, re, sys
+source, output, candidate = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+text = source.read_text()
+match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', text, re.M)
+assert match, 'candidate Cargo.toml version is missing'
+major, minor, patch = map(int, match.groups())
+assert candidate == f'{major}.{minor}.{patch + 1}', 'candidate is not the exact next-patch overlay'
+start = text.index('[package]')
+end = text.find('\n[', start + 1)
+if end < 0: end = len(text)
+section = text[start:end]
+section, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{candidate}"', section, count=1)
+assert count == 1, 'could not update candidate package version'
+output.write_text(text[:start] + section + text[end:])
+PYOVERLAY
 # Resolve the observed latest stable release and its unique compatible asset directly from GitHub,
 # independently of the CLI under test. The driver and every later check compare against this file.
-python3 -I "$verify" expect "$HOME/.extstream-ci-token" "$dash_repository" "$dash_uuid" "$manifest" "$handoff/expected.json"
+python3 -I "$verify" expect "$HOME/.extstream-ci-token" "$dash_repository" "$dash_uuid" "$candidate_manifest" "$handoff/expected.json"
 # Every installed-version checkpoint below compares against this exact tag, never a fixed release.
 expected_tag="$(python3 -I "$verify" expected-tag "$handoff/expected.json")"
 test -n "$expected_tag"
@@ -239,26 +260,8 @@ old_manifest="$HOME/v140/Cargo.toml"
 old_keg="$HOME/Cellar/extstream/1.4.0"
 stable_launcher="$HOME/extstream"
 ordinary_candidate="$HOME/extstream-ordinary"
-candidate_version="$("$HOME/extstream-overlay" --version | sed -n 's/^extstream //p')"
-candidate_manifest="$work/overlay-Cargo.toml"
 candidate_keg="$HOME/candidate-prefix/Cellar/extstream/$candidate_version"
 test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.0
-python3 - "$manifest" "$candidate_manifest" "$candidate_version" <<'PYOVERLAY'
-import pathlib, re, sys
-source, output, candidate = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-text = source.read_text()
-match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', text, re.M)
-assert match, 'candidate Cargo.toml version is missing'
-major, minor, patch = map(int, match.groups())
-assert candidate == f'{major}.{minor}.{patch + 1}', 'candidate is not the exact next-patch overlay'
-start = text.index('[package]')
-end = text.find('\n[', start + 1)
-if end < 0: end = len(text)
-section = text[start:end]
-section, count = re.subn(r'(?m)^version = "[^"]+"$', f'version = "{candidate}"', section, count=1)
-assert count == 1, 'could not update candidate package version'
-output.write_text(text[:start] + section + text[end:])
-PYOVERLAY
 mkdir -p "$old_keg/bin" "$old_keg/share/extstream" "$candidate_keg/bin" "$candidate_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$old_keg/bin/extstream"
 install -m 0644 "$HOME/companion-v140.zip" "$old_keg/share/extstream/companion.zip"
@@ -281,7 +284,7 @@ upgrade_state_snapshot > "$work/predecessor-state.txt"
 ln -s "$candidate_keg/bin/extstream" "$HOME/extstream-candidate-link"
 mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
 test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
-test "$("$stable_launcher" --version)" = "extstream $(sed -n 's/^version = "\([^"]*\)"/\1/p' "$manifest" | head -n 1)"
+test "$("$stable_launcher" --version)" = "extstream $(sed -n 's/^version = "\([^"]*\)"/\1/p' "$candidate_manifest" | head -n 1)"
 rm -rf -- "$old_keg"
 test ! -e "$old_keg"
 "$stable_launcher" setup > "$HOME/packaged-setup.log" 2>&1

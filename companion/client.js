@@ -27,7 +27,7 @@ export function sourceSummary(row) {
 }
 
 export function sourceTechnicalDetails(row) {
-    return `UUID: ${row.uuid}\nRepository: ${row.url}\nInstalled version: ${boundedText(row.installed_version) ?? 'Unknown'}\nAvailable version: ${boundedText(row.available_version) ?? 'None recorded'}\nState: ${row.state}`;
+    return `UUID: ${row.uuid}\nRepository: ${row.url}\nMode: ${row.mode === 'auto' ? 'Automatic updates' : 'Notify me'}\nInstalled version: ${boundedText(row.installed_version) ?? 'Unknown'}\nAvailable version: ${boundedText(row.available_version) ?? 'None recorded'}\nState: ${row.state}`;
 }
 
 const MAX_BYTES = 256 * 1024;

@@ -148,7 +148,9 @@ export async function runSourceScenario({production, window, home}) {
     check(!production._technicalExpander.get_expanded(), 'technical identity is expanded by default');
     production._technicalExpander.set_expanded(true);
     check(production._technicalText.get_label().includes(`UUID: ${PENDING}`) &&
-        production._technicalText.get_label().includes('https://github.com/test/pending'), 'technical identity is missing from expander');
+        production._technicalText.get_label().includes('https://github.com/test/pending') &&
+        production._technicalText.get_label().includes('Mode: Notify me') &&
+        production._technicalText.get_label().includes('Available version: <b>&opaque</b>'), 'technical identity or pending mode/version is missing from detail');
     production._technicalExpander.set_expanded(false);
 
     await choose(INSTALLED, 'auto');

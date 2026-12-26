@@ -17,7 +17,9 @@ const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1,
 const rows = validateResponse(valid, 'sources');
 assert(rows.length === 1 && rows[0].installed_version === null, 'nullable version did not survive');
 assert(sourceTitle(rows[0]) === 'sample' && sourceSummary(rows[0]).includes('Update ready · v2'), 'legacy source presentation is wrong');
-assert(sourceTechnicalDetails(rows[0]).includes('UUID: sample@example.org'), 'technical details lost the exact UUID');
+assert(sourceTechnicalDetails(rows[0]).includes('UUID: sample@example.org') &&
+    sourceTechnicalDetails(rows[0]).includes('Mode: Notify me') &&
+    sourceTechnicalDetails(rows[0]).includes('Available version: v2'), 'technical details lost UUID, mode, or version');
 for (const name of [undefined, null, '<b>unsafe</b>', `${'x'.repeat(81)}`]) {
     const row = {uuid: 'demo@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: '1', available_version: null, state: 'installed'};
     if (name !== undefined) row.display_name = name;

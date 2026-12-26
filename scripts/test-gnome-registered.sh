@@ -399,6 +399,12 @@ export default class FixturePreferences extends ExtensionPreferences {
             production._applyButton.emit('clicked');
             await until('applied source row', () => !production._busy && rows().includes('literal@example.org'));
         };
+        const assertLiteralInstallReview = () => {
+            const technical = 'UUID: literal@example.org\nRepository URL: https://github.com/owner/repo\nRepository ID: 123\nOwner ID: 456\nRelease tag: <v1>&\nRelease ID: 789\nAsset: asset.zip\nAsset ID: 790\nPublished digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nGNOME major: 51';
+            if (production._reviewLabel.get_label() !== '<name>& · <v1>&. New source.' || production._reviewLabel.get_use_markup() ||
+                production._reviewTechnicalText.get_label() !== technical || production._reviewTechnicalText.get_use_markup())
+                throw new Error('install review summary or literal technical identity mismatch');
+        };
         (async () => {
             try {
                 phase = 'mapped-populated-list';
@@ -407,7 +413,7 @@ export default class FixturePreferences extends ExtensionPreferences {
                 if (rows().join('|') !== 'registered@example.org|installed@example.org|pending@example.org|conflict@example.org|unknown@example.org')
                     throw new Error('populated UUID/order mismatch: ' + rows().join('|'));
                 if (!/^5 tracked extensions?$/.test(production._status.get_label())) throw new Error('populated status mismatch: ' + production._status.get_label());
-                if (row('pending@example.org').get_subtitle() !== 'Update ready · <b>&opaque · restart to apply')
+                if (row('pending@example.org').get_subtitle() !== 'Update ready · <b>&opaque</b> · restart to apply')
                     throw new Error('pending row summary is not concise literal text: ' + row('pending@example.org').get_subtitle());
                 await root(); row('pending@example.org').emit('activated');
                 await until('pending detail page', () => production._activeSubpage === production._detailPage && production._selectedSource?.uuid === 'pending@example.org');
@@ -419,7 +425,9 @@ export default class FixturePreferences extends ExtensionPreferences {
 
                 phase = 'cancel-edit-no-apply';
                 await preview('https://github.com/owner/repo');
-                if (production._applyButton.get_sensitive() || !production._reviewLabel.get_label().includes('Release: <v1>&')) throw new Error('review is not gated or literal release summary missing');
+                if (production._applyButton.get_sensitive()) throw new Error('review unexpectedly enabled apply before explicit choice');
+                production._reviewTechnical.set_expanded(true);
+                assertLiteralInstallReview();
                 production._notifyChoice.set_active(true); production._cancelReviewButton.emit('clicked'); production._applyButton.emit('clicked');
                 if (production._review !== null || production._applyButton.get_sensitive() || count() !== '0') throw new Error('cancelled review invoked apply or retained state');
                 await preview('https://github.com/owner/repo'); production._autoChoice.set_active(true);
@@ -437,7 +445,9 @@ export default class FixturePreferences extends ExtensionPreferences {
 
                 phase = 'canonical-preview-notify';
                 await preview(' HTTPS://GITHUB.COM/Owner/Repo/ ');
-                if (production._url.get_text() !== 'https://github.com/owner/repo' || !production._reviewLabel.get_label().includes('Release: <v1>& (ID 789)')) throw new Error('canonical preview/release mismatch');
+                if (production._url.get_text() !== 'https://github.com/owner/repo') throw new Error('preview URL was not canonicalized');
+                production._reviewTechnical.set_expanded(true);
+                assertLiteralInstallReview();
                 const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
                 if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--preview-json\n') throw new Error('preview argv mismatch');
                 await apply('notify');
@@ -529,21 +539,29 @@ export default class FixturePreferences extends ExtensionPreferences {
         const production = new ProductionPreferences(this.metadata);
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
+        let pollTimer = 0;
+        window.connect('close-request', () => {
+            if (pollTimer) GLib.Source.remove(pollTimer);
+            pollTimer = 0;
+            return false;
+        });
         const poll = () => {
             if (window.get_visible() && window.get_mapped() &&
                 production._status?.get_label().startsWith('No tracked extensions')) {
                 GLib.file_set_contents(marker + '-' + count, 'visible-empty-state-' + count + '\n');
+                pollTimer = 0;
                 window.close();
                 return GLib.SOURCE_REMOVE;
             }
             if (GLib.get_monotonic_time() - started > 20_000_000) {
                 GLib.file_set_contents(marker + '.failed', 'preferences window/status timeout\\n');
+                pollTimer = 0;
                 window.close();
                 return GLib.SOURCE_REMOVE;
             }
             return GLib.SOURCE_CONTINUE;
         };
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
+        pollTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, poll);
     }
 }
 JS
