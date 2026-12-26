@@ -274,6 +274,13 @@ upgrade_identity_snapshot() {
     settings_snapshot
 }
 
+# Source registrations and Shell settings are stable across an ordinary
+# background check even when its unrelated background metadata is refreshed.
+upgrade_source_settings_snapshot() {
+    "$stable_launcher" sources --json
+    settings_snapshot
+}
+
 upgrade_data_snapshot() {
     python3 -I "$verify" snapshot "$registry"
     python3 -I "$verify" snapshot "$registry_dir/background.json"
@@ -320,6 +327,9 @@ if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
     run_companion_lifecycle unsetup-before 'Companion removed from' "$HOME/extstream" unsetup
 fi
 test ! -e "$companion_dir"
+test -z "$("$HOME/extstream" refresh-companion)"
+test ! -e "$companion_dir"
+test ! -e "$companion_state/receipt.json"
 # Exercise the authentic predecessor and candidate through the same stable
 # launcher while each resolves to a distinct canonical Homebrew Cellar path.
 # The predecessor's receipt/tree is checked against its own source manifest.
@@ -385,7 +395,7 @@ python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/exts
 stop_shell
 start_shell
 systemctl --user stop extstream-check.service
-upgrade_state_snapshot > "$work/predecessor-state.txt"
+upgrade_source_settings_snapshot > "$work/pre-background-sources-settings.txt"
 timer_state > "$work/pre-background-timer.txt"
 ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
 mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
@@ -398,12 +408,31 @@ test ! -e "$old_keg"
 # background-check dispatch path after the predecessor keg has disappeared.
 # Its local companion refresh must succeed before the normal due-source work.
 service_log="$HOME/packaged-background-migration.log"
-systemctl --user start extstream-check.service
+# Observe this invocation itself. A prior successful Result is not evidence
+# that systemd accepted and ran this service start.
+systemctl --user reset-failed extstream-check.service 2>/dev/null || true
+prior_service_invocation="$(systemctl --user show extstream-check.service -p InvocationID --value)"
+systemctl --user start --no-block extstream-check.service
+service_invocation=""
+for attempt in $(seq 1 60); do
+    service_invocation="$(systemctl --user show extstream-check.service -p InvocationID --value)"
+    service_pid="$(systemctl --user show extstream-check.service -p MainPID --value)"
+    service_active="$(systemctl --user show extstream-check.service -p ActiveState --value)"
+    if [[ "$service_invocation" =~ ^[0-9a-f]{32}$ && "$service_invocation" != "$prior_service_invocation" && "$service_active" == inactive && "$service_pid" == 0 ]]; then break; fi
+    sleep 1
+done
+test "$service_invocation" != ""
 systemctl --user show extstream-check.service -p Result --value | grep -Fx success
 journalctl --user -b -u extstream-check.service --no-pager -o cat > "$service_log"
-grep -F 'Recognized GNOME companion refreshed from verified local package.' "$service_log"
+journalctl --user -b -u extstream-check.service "_SYSTEMD_INVOCATION_ID=$service_invocation" --no-pager -o cat > "$HOME/packaged-background-migration.journal"
+grep -F 'Recognized GNOME companion refreshed from verified local package.' "$HOME/packaged-background-migration.journal"
+grep -F 'GitHub API authentication:' "$HOME/packaged-background-migration.journal"
+refresh_line="$(grep -nF 'Recognized GNOME companion refreshed from verified local package.' "$HOME/packaged-background-migration.journal" | head -n1 | cut -d: -f1)"
+source_line="$(grep -nF 'GitHub API authentication:' "$HOME/packaged-background-migration.journal" | head -n1 | cut -d: -f1)"
+test "$refresh_line" -lt "$source_line"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_identity_snapshot > "$work/post-background-identity.txt"
+upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"
 timer_state | cmp - "$work/pre-background-timer.txt"
 # A current package is a no-op and cannot move receipt/config, settings,
 # registry, or timer state. This is a separate local fast-path assertion; the
@@ -415,6 +444,18 @@ python3 -I "$verify" snapshot "$companion_dir" | cmp - "$work/noop-tree.txt"
 python3 -I "$verify" snapshot "$companion_state" | cmp - "$work/noop-receipt.txt"
 upgrade_identity_snapshot | cmp - "$work/post-background-identity.txt"
 timer_state | cmp - "$work/pre-background-timer.txt"
+# Companion-local refusal must not abort the independent ordinary background
+# source phase. Damage one recognized file, observe the refusal and the normal
+# check outcome, then restore the exact package bytes for later login coverage.
+refusal_file="$companion_dir/metadata.json"
+cp -- "$refusal_file" "$work/metadata-before-refusal.json"
+printf '\nfixture tamper\n' >> "$refusal_file"
+refusal_log="$HOME/packaged-background-local-refusal.log"
+"$stable_launcher" background-check > "$refusal_log" 2>&1
+grep -F 'Automatic companion refresh deferred:' "$refusal_log"
+grep -E 'No background checks due or checks deferred; no network requests\.|^GitHub API authentication:|^Background check:' "$refusal_log"
+mv -f -- "$work/metadata-before-refusal.json" "$refusal_file"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 
 # Exercise the installed desktop hook through systemd's XDG autostart
 # generator and graphical-session.target. Recreate a recognized v1.4.0 receipt,
@@ -432,6 +473,13 @@ run_companion_lifecycle v140-reseed 'Companion refreshed at' "$stable_launcher" 
 systemctl --user stop extstream-check.service
 systemctl --user is-enabled extstream-check.timer | grep -Fx disabled
 systemctl --user is-active extstream-check.timer | grep -Fx inactive
+# Exercise refresh-only as the documented dormant legacy bootstrap. It must
+# recreate the hook from a recognized receipt while keeping scheduling paused.
+rm -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+"$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion refreshed from verified local package.'
+test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+systemctl --user is-enabled extstream-check.timer | grep -Fx disabled
+systemctl --user is-active extstream-check.timer | grep -Fx inactive
 # Ensure the GUI extension stays disabled through package refresh; login refresh
 # must not enable or otherwise change Shell extension settings.
 gnome-extensions disable "$canonical_uuid"
@@ -441,6 +489,7 @@ if gsettings get org.gnome.shell enabled-extensions | grep -Fq "$canonical_uuid"
 fi
 settings_before="$(gsettings get org.gnome.shell enabled-extensions)|$(gsettings get org.gnome.shell disabled-extensions)|$(gsettings get org.gnome.shell disable-user-extensions)"
 upgrade_identity_snapshot > "$work/pre-login-identity.txt"
+upgrade_source_settings_snapshot > "$work/pre-login-source-settings.txt"
 timer_state > "$work/paused-timer-state.txt"
 ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
 mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
@@ -453,20 +502,39 @@ systemctl --user daemon-reload
 login_unit=app-extstream-companion-refresh@autostart.service
 systemctl --user show "$login_unit" >/dev/null
 systemctl --user stop graphical-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true
-systemctl --user start graphical-session.target
-systemctl --user start xdg-desktop-autostart.target
+cat > "$HOME/.config/systemd/user/extstream-fixture-graphical-session.target" <<'EOF'
+[Unit]
+Description=Fixture graphical session dependency for actual XDG autostart
+Wants=graphical-session.target xdg-desktop-autostart.target
+After=graphical-session.target
+EOF
+systemctl --user daemon-reload
+prior_login_invocation="$(systemctl --user show "$login_unit" -p InvocationID --value)"
+systemctl --user start extstream-fixture-graphical-session.target
+login_invocation=""
+for attempt in $(seq 1 60); do
+    login_invocation="$(systemctl --user show "$login_unit" -p InvocationID --value)"
+    login_pid="$(systemctl --user show "$login_unit" -p ExecMainPID --value)"
+    login_exit="$(systemctl --user show "$login_unit" -p ExecMainStatus --value)"
+    login_active="$(systemctl --user show "$login_unit" -p ActiveState --value)"
+    if [[ "$login_invocation" =~ ^[0-9a-f]{32}$ && "$login_invocation" != "$prior_login_invocation" && "$login_active" == inactive && "$login_exit" == 0 && "$login_pid" != 0 ]]; then break; fi
+    sleep 1
+done
+test "$login_invocation" != ""
 systemctl --user show "$login_unit" -p Result --value | grep -Fx success
 systemctl --user show "$login_unit" -p InvocationID -p ExecMainPID -p ExecMainCode -p ExecMainStatus \
     -p ExecMainStartTimestamp -p ExecMainExitTimestamp -p TimeoutStartUSec -p ExecStart \
     | tee "$HOME/packaged-login-autostart-unit.log"
 grep -F '30s' "$HOME/packaged-login-autostart-unit.log"
-journalctl --user -b -u "$login_unit" --no-pager -o verbose > "$HOME/packaged-login-autostart-journal.log"
+journalctl --user -b -u "$login_unit" "_SYSTEMD_INVOCATION_ID=$login_invocation" --no-pager -o verbose > "$HOME/packaged-login-autostart-journal.log"
 grep -E '^    _PID=[1-9][0-9]*$' "$HOME/packaged-login-autostart-journal.log"
+grep -F 'Recognized GNOME companion refreshed from verified local package.' "$HOME/packaged-login-autostart-journal.log"
 settings_after="$(gsettings get org.gnome.shell enabled-extensions)|$(gsettings get org.gnome.shell disabled-extensions)|$(gsettings get org.gnome.shell disable-user-extensions)"
 test "$settings_after" = "$settings_before"
 timer_state | cmp - "$work/paused-timer-state.txt"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_identity_snapshot | cmp - "$work/pre-login-identity.txt"
+upgrade_source_settings_snapshot | cmp - "$work/pre-login-source-settings.txt"
 stop_shell
 systemctl --user stop xdg-desktop-autostart.target graphical-session.target
 systemctl --user disable --now extstream-check.timer
@@ -781,6 +849,11 @@ test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 install -m 0755 "$ordinary_candidate" "$HOME/.extstream-restore"
 mv -fT "$HOME/.extstream-restore" "$HOME/extstream"
+if [[ -L "$stable_launcher" ]]; then
+    test "$(readlink "$stable_launcher")" = "../Cellar/extstream/$candidate_version/bin/extstream"
+    test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
+    rm -- "$stable_launcher"
+fi
 rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
 rmdir "$brew_prefix/bin" "$brew_prefix/Cellar/extstream" "$brew_prefix/Cellar" "$brew_prefix"
 run_companion_lifecycle restored-setup 'Companion installed at' "$HOME/extstream" setup

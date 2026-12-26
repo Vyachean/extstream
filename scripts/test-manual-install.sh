@@ -11,14 +11,14 @@ base=pathlib.Path(sys.argv[1])
 # 1.4.2 is missing it, 1.4.3 links it, 1.4.4 adds an unexpected member. 1.4.5 makes it a
 # hard link to another member, 1.4.6 a FIFO, and 1.4.7 repeats the regular member.
 companion_versions={"1.4.0","1.4.1","1.4.3","1.4.4","1.4.5","1.4.6","1.4.7"}
-for version in ("1.1.3", "1.1.4", "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7"):
+for version in ("1.1.3", "1.1.4", "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7", "1.4.8"):
   (base/"fixtures"/f"{version}.sums").write_text("")
   companion=f"companion bundle {version}\n".encode()
   (base/"fixtures"/f"{version}.companion").write_bytes(companion)
   for arch in ("x86_64", "aarch64"):
     archive=base/"fixtures"/f"extstream-{version}-linux-{arch}.tar.gz"
     files={"extstream":f"#!/bin/sh\necho extstream {version}\n".encode(), "LICENSE":f"license {version}\n".encode(), "THIRD-PARTY-LICENSES.txt":f"third party {version}\n".encode(), "BUILD-INFO.txt":f"version={version}\n".encode(), "README.md":f"package {version}\n".encode()}
-    if version in companion_versions: files["companion.zip"]=companion
+    if version in companion_versions or version=="1.4.8": files["companion.zip"]=companion
     if version=="1.4.4": files["extra.txt"]=b"unexpected\n"
     entries=list(files.items())
     if version=="1.4.7": entries.append(("companion.zip",companion))
@@ -153,6 +153,24 @@ done
 # Checksum failure on a companion-bearing archive preserves the predecessor too.
 expect_companion_failure 1.4.1 upgrade yes aarch64
 sha256sum -c "$root/companion-expected.sha256"
+# Drive the same documented install/upgrade entrypoint used by users, with
+# verified local release-shaped fixtures. This checks its canonical manual
+# layout instead of manually copying binaries and packages into lookalike dirs.
+entrypoint_home="$root/manual-entrypoint-home"
+env HOME="$entrypoint_home" PATH="$root/bin:/usr/bin:/bin" FIXTURE_DIR="$root/fixtures" \
+    CURL_MARKER="$root/curl-called" FAKE_UID=1000 FAKE_ARCH=x86_64 FIXTURE_VERSION=1.4.1 \
+    bash <(sed -e 's/^    version=.*/    version=1.4.1/' -e 's/^    operation=.*/    operation=install/' "$root/installer.sh")
+test "$("$entrypoint_home/.local/bin/extstream")" = 'extstream 1.4.1'
+env HOME="$entrypoint_home" PATH="$root/bin:/usr/bin:/bin" FIXTURE_DIR="$root/fixtures" \
+    CURL_MARKER="$root/curl-called" FAKE_UID=1000 FAKE_ARCH=x86_64 FIXTURE_VERSION=1.4.8 \
+    bash <(sed -e 's/^    version=.*/    version=1.4.8/' -e 's/^    operation=.*/    operation=upgrade/' \
+        -e 's/^    recovery_confirmed=.*/    recovery_confirmed=yes/' "$root/installer.sh")
+test "$("$entrypoint_home/.local/bin/extstream")" = 'extstream 1.4.8'
+test "$(stat -c '%a' "$entrypoint_home/.local/bin/extstream")" = 755
+test "$(stat -c '%a' "$entrypoint_home/.local/share/extstream-package/companion-1.4.8.zip")" = 644
+cmp "$root/fixtures/1.4.8.companion" "$entrypoint_home/.local/share/extstream-package/companion-1.4.8.zip"
+for notice in LICENSE THIRD-PARTY-LICENSES.txt BUILD-INFO.txt README.md; do test -f "$entrypoint_home/.local/share/extstream-package/$notice"; done
+cmp "$root/fixtures/1.4.1.companion" "$entrypoint_home/.local/share/extstream-package/companion-1.4.1.zip"
 # A differing or symlinked existing versioned package is a conflict, not an overwrite.
 mv "$companion_dir/companion-1.4.1.zip" "$root/companion-1.4.1.keep"
 printf 'other bundle\n' >"$companion_dir/companion-1.4.1.zip"

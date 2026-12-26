@@ -14,9 +14,9 @@ candidate="${5:-}"
 # directory with the archives and formula from scripts/release_overlay.py. It
 # is never a release preview, never published and never feeds publication.
 # The selector below decides which distinct-version side is used:
-#   fixture: version 1.3.1 (local only); the overlay directory and its version are required.
-#   actual:  version newer than 1.3.1; the verified candidate archives in $dist are used.
-#   none:    published 1.3.1 in published mode, or older; no distinct-version gate.
+#   fixture: version 1.4.1 (local equal-version preview); overlay to 1.4.2.
+#   actual:  version newer than 1.4.1; candidate archives in $dist are used.
+#   none:    published 1.4.1 in published mode, or older; no distinct-version gate.
 overlay="${6:-}"
 overlay_version="${7:-}"
 case "$mode" in
@@ -405,13 +405,10 @@ PY
     cmp "$root/before.json" "$state/extstream/state.json"
     echo "Homebrew v1.0.0 to $version upgrade preserved installed and backup registry identities ($arch, $mode URLs)"
 fi
-# Distinct-version Homebrew upgrade of the actual published CLI-only v1.3.1
-# keg. v1.3.1 never shipped companion.zip; this section proves only the CLI and
-# keg lifecycle. The newer side is selected above: the test-only overlay for
-# 1.3.1 (fixture), or this candidate's own verified archives and formula for a
-# newer release (actual, published HTTPS formula in published mode). It is never
-# a same-version revision. Brew's stable launcher must resolve to the new
-# canonical keg, and the stale keg must be removed by an explicit cleanup.
+# Distinct-version Homebrew upgrade of the genuine published v1.4.1 keg. The
+# candidate side is a 1.4.2 test-only overlay for today's equal-version preview,
+# or its own verified archives and formula for a later candidate. Brew's stable
+# launcher must resolve to the new canonical keg, and cleanup removes the old keg.
 if [[ "$gate_kind" != none ]]; then
     # Local mode passes local archive and formula URLs for the new side only; published
     # mode keeps the exact published HTTPS formula for the candidate.
@@ -422,11 +419,10 @@ if [[ "$gate_kind" != none ]]; then
     fi
     new_version="$gate_version"
     new_archive="$new_dir/extstream-$new_version-linux-$arch.tar.gz"
-    predecessor_version=1.3.1
-    predecessor_commit=c0107d85e9036b4224f2e0c8473d333ff38f3a79
-    predecessor_x86_hash=69c7b2862c693b71b897d8ed084d60ef502dd5738394c430304a60a6d761e45a
-    predecessor_arm_hash=513284fddbfd02df4e67cbfe5aab702b384edc2cda619b5971635344df67b4e0
-    predecessor_formula_hash=3a6386c87b417b1afb5280fe5bcbae302b4c4e1cc5feceb9d9b1d72b3d49933d
+    predecessor_version=1.4.1
+    predecessor_x86_hash=12a66a19b8d83c4cbd7dc0f77a1f78a66db5adbb096d9130c0a48c100de761e0
+    predecessor_arm_hash=97bc12bb8481c214711d9881dc0da608e7aea8e3198d4c0af3027850092a46b0
+    predecessor_formula_hash=3ad671b8ce4509856525c9696f4a5425c46839df3e97efe7a7b216de5b0961b6
     case "$arch" in
         x86_64) predecessor_hash="$predecessor_x86_hash" ;;
         aarch64) predecessor_hash="$predecessor_arm_hash" ;;
@@ -446,21 +442,24 @@ if [[ "$gate_kind" != none ]]; then
     printf '%s  %s\n' "$predecessor_hash" "$predecessor_dir/$predecessor_archive" | sha256sum -c -
     printf '%s  %s\n' "$predecessor_formula_hash" "$predecessor_dir/extstream.rb" | sha256sum -c -
     PYTHONPATH=scripts python3 - "$predecessor_dir/$predecessor_archive" "$predecessor_dir/extstream.rb" \
-        "$predecessor_commit" "$arch" "$predecessor_x86_hash" "$predecessor_arm_hash" <<'PY'
+        "$arch" "$predecessor_x86_hash" "$predecessor_arm_hash" <<'PY'
 import sys
 from pathlib import Path
 from release import formula, validate_archive
-archive, published, commit, arch, x86_hash, arm_hash = sys.argv[1:]
-validate_archive(Path(archive), "1.3.1", arch, commit)
-# The published formula must be exactly what release.py generates for the CLI-only shape.
-generated = formula("1.3.1", {"x86_64": x86_hash, "aarch64": arm_hash}, companion=False)
+archive, published, arch, x86_hash, arm_hash = sys.argv[1:]
+import tarfile
+with tarfile.open(archive, "r:gz") as package:
+    info = package.extractfile("BUILD-INFO.txt").read().decode("utf-8").splitlines()
+    commit = info[1].removeprefix("Commit: ")
+validate_archive(Path(archive), "1.4.1", arch, commit)
+generated = formula("1.4.1", {"x86_64": x86_hash, "aarch64": arm_hash}, companion=True)
 if Path(published).read_text(encoding="utf-8") != generated:
-    raise SystemExit("Published 1.3.1 formula differs from the CLI-only generated formula")
+    raise SystemExit("Published 1.4.1 formula differs from the companion-bearing generated formula")
 PY
     mkdir "$predecessor_dir/unpacked"
     tar -xzf "$predecessor_dir/$predecessor_archive" -C "$predecessor_dir/unpacked"
-    test ! -e "$predecessor_dir/unpacked/companion.zip"
-    test "$(head -n 1 "$predecessor_dir/unpacked/BUILD-INFO.txt")" = "Version: 1.3.1"
+    test -f "$predecessor_dir/unpacked/companion.zip"
+    test "$(head -n 1 "$predecessor_dir/unpacked/BUILD-INFO.txt")" = "Version: 1.4.1"
     # Predecessor formula: local file URLs only for the
     # archives verified above; the bytes and version identities are unchanged.
     python3 - "$predecessor_dir/extstream.rb" "$formula_path" "$predecessor_dir" "$predecessor_version" <<'PY'
@@ -481,8 +480,9 @@ PY
     test "$("$old_prefix/bin/extstream" --version)" = "extstream $predecessor_version"
     test -x "$old_keg/bin/extstream"
     test "$(stat -c '%a' "$old_keg/bin/extstream")" = 755
-    test ! -e "$old_keg/share/extstream/companion.zip"
+    test -f "$old_keg/share/extstream/companion.zip"
     cmp "$predecessor_dir/unpacked/BUILD-INFO.txt" "$old_keg/share/extstream/BUILD-INFO.txt"
+    cmp "$predecessor_dir/unpacked/companion.zip" "$old_keg/share/extstream/companion.zip"
     state="$root/brew-distinct-state"
     seed_stable "$old_prefix/bin/extstream"
     cp "$state/extstream/state.json" "$root/distinct-before.json"
