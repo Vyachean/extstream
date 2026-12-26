@@ -2,7 +2,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {applyInstall, applySourceAction, previewInstall, previewSourceAction, readView, validateExecutable, validatePreview, validateResponse, validateSourceActionPreview, _setDeadlineForTests, _testStaleOwnerRelease} from './client.js';
 import {eligibleNotifications} from './poll.js';
-import {sourceSummary, sourceTechnicalDetails, sourceTitle} from './presentation.js';
+import {sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
 function rejected(fn, fragment) {

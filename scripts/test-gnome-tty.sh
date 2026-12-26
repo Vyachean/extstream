@@ -13,7 +13,7 @@ fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
 for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
-    companion/extension.js companion/prefs.js companion/client.js companion/poll.js companion/presentation.js companion/test-client.js; do
+    companion/extension.js companion/prefs.js companion/client.js companion/poll.js companion/test-client.js; do
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done
 cleanup() {
@@ -43,6 +43,9 @@ test -s "$6" && test -s "$7" && test -s "$8"
 install -o extstream-ci -g extstream-ci -m 0755 "$6" /home/extstream-ci/extstream-overlay
 install -o extstream-ci -g extstream-ci -m 0644 "$7" /home/extstream-ci/companion-overlay.zip
 install -o extstream-ci -g extstream-ci -m 0644 "$8" /home/extstream-ci/companion-overlay.zip.sha256
+test -x "$9" && test -s "${10}"
+install -o extstream-ci -g extstream-ci -m 0755 "$9" /home/extstream-ci/extstream-v140
+install -o extstream-ci -g extstream-ci -m 0644 "${10}" /home/extstream-ci/companion-v140.zip
 # Test a PAM-registered compositor of the same account as the tty.
 install -m 0755 "$(dirname "$0")/test-gnome-registered.sh" /home/extstream-ci/graphical-test
 install -m 0644 "$(dirname "$0")/gnome-scenario-setup.sh" \

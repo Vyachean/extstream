@@ -10,13 +10,14 @@ import os
 import pathlib
 import re
 import stat
+import subprocess
 import sys
 import urllib.request
 import zipfile
 
 CANONICAL_UUID = "extstream@vyachean.github.io"
 GITHUB_API = "https://api.github.com"
-MEMBERS = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "presentation.js", "config.js", "LICENSE"]
+MEMBERS = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE"]
 # GNOME Shell extension state values: ENABLED is 1. DISABLED and INITIALIZED are not enabled.
 NOT_ENABLED_STATES = (2, 6)
 
@@ -299,6 +300,78 @@ def expected_tag(expected_path):
     print(tag)
 
 
+def screenshot(png_path, manifest_path, name, state_path=None):
+    """Decode a bounded GNOME window capture and record its exact native evidence."""
+    from PIL import Image, ImageStat
+    image_path = pathlib.Path(png_path)
+    raw = image_path.read_bytes()
+    assert 32 <= len(raw) <= 1_048_576, "screenshot is empty or exceeds the transfer bound"
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n"), "screenshot is not a PNG"
+    with Image.open(image_path) as image:
+        assert image.format == "PNG", "screenshot decoder did not identify PNG"
+        image.verify()
+    with Image.open(image_path) as image:
+        image = image.convert("RGB")
+        width, height = image.size
+        assert 300 <= width <= 2048 and 300 <= height <= 1600, f"unexpected window geometry: {image.size}"
+        extrema = ImageStat.Stat(image).extrema
+        assert any(low != high for low, high in extrema), "screenshot is blank"
+    state = json.loads(pathlib.Path(state_path).read_text()) if state_path else None
+    if state is not None:
+        assert state["title"] == "Extstream" and state["mapped"] and state["visible"] and state["active"], \
+            "GTK window was not the visible active Extstream preferences window"
+        assert abs(state["width"] - width) <= 8 and abs(state["height"] - height) <= 8, \
+            f"GTK geometry differs from the captured window: {state} vs {width}x{height}"
+    entry = {
+        "name": name,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "window_capture": True,
+        "window_title": "Extstream",
+        "geometry_px": [width, height],
+        "theme": subprocess.check_output(
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], text=True
+        ).strip(),
+        "gtk_window_state": state,
+        "producer": "GNOME 51 gnome-screenshot --window in the registered Wayland session",
+    }
+    manifest_file = pathlib.Path(manifest_path)
+    data = json.loads(manifest_file.read_text()) if manifest_file.exists() else {"captures": []}
+    assert name not in {item["name"] for item in data["captures"]}, "duplicate screenshot name"
+    data["captures"].append(entry)
+    manifest_file.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    print(f"decoded nonblank native window screenshot: {name} {width}x{height} sha256:{entry['sha256']}")
+
+
+def visual_manifest(manifest_path, directory):
+    """Require the full visual-state set, exact hashes and both explicit themes."""
+    root = pathlib.Path(directory)
+    data = json.loads(pathlib.Path(manifest_path).read_text())
+    entries = {item["name"]: item for item in data["captures"]}
+    expected = {
+        "v140-overview", "candidate-overview", "candidate-dark-overview", "overview",
+        "add-review", "add-review-dark", "source-review", "source-review-light", "empty", "error",
+    }
+    assert entries.keys() == expected, f"visual-state coverage differs: {sorted(entries)}"
+    for name, entry in entries.items():
+        raw = (root / f"{name}.png").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"screenshot hash mismatch: {name}"
+    for name in ("candidate-overview", "add-review", "source-review-light"):
+        assert entries[name]["theme"] == "'prefer-light'", f"{name} was not captured in light theme"
+    for name in ("candidate-dark-overview", "add-review-dark", "source-review"):
+        assert entries[name]["theme"] == "'prefer-dark'", f"{name} was not captured in dark theme"
+    for name in ("overview", "add-review", "source-review", "empty", "error"):
+        state = entries[name]["gtk_window_state"]
+        assert state is not None and state["probe"].startswith("installed canonical prefs.js")
+    assert entries["overview"]["gtk_window_state"]["rows"] == 1, "overview did not show the installed source row"
+    assert entries["empty"]["gtk_window_state"]["rows"] == 0, "empty state still had source rows"
+    assert entries["add-review"]["gtk_window_state"]["page"] == "Add extension"
+    assert entries["error"]["gtk_window_state"]["page"] == "Add extension"
+    for name in ("add-review", "source-review", "empty", "error"):
+        assert entries[name]["gtk_window_state"]["width"] == 420, f"{name} was not narrow-window evidence"
+    print("native visual manifest verified: predecessor/current, light/dark, narrow add/review/error/empty and row overview")
+
+
 def main(argv):
     command, args = argv[1], argv[2:]
     if command == "tree":
@@ -329,6 +402,10 @@ def main(argv):
         restriction_seed_delta(*args)
     elif command == "expected-tag":
         expected_tag(*args)
+    elif command == "screenshot":
+        screenshot(*args)
+    elif command == "visual-manifest":
+        visual_manifest(*args)
     else:
         raise SystemExit(f"unknown command: {command}")
 

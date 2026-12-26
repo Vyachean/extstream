@@ -24,6 +24,11 @@ install -m 0755 "$2" "$root/seed/host-test"
 test -x "$3" && test -s "$4"
 install -m 0755 "$3" "$root/seed/extstream-overlay"
 install -m 0644 "$4" "$root/seed/companion-overlay.zip"
+test -s "$5"
+mkdir -p "$root/seed/v140"
+tar -xzf "$5" -C "$root/seed/v140"
+(cd "$root/seed/v140" && sha256sum -c SHA256SUMS)
+test "$(cat "$root/seed/v140/SOURCE_COMMIT")" = f3495c79d3bda6b24993547a0cabc20162e66ff8
 cp -R companion "$root/seed/companion"
 cp Cargo.toml "$root/seed/Cargo.toml"
 # Render the packaged companion from the checked sources and this Cargo version,
@@ -94,3 +99,47 @@ if leaked:
     raise SystemExit("Credential appeared in guest output; redacted, failing CI")
 ' "$root/seed/github-token" | tee "$logs/serial.txt"
 tr -d '\r' < "$logs/serial.txt" | grep -Fx 'EXTSTREAM_GUEST_RESULT=0'
+python3 - "$logs/serial.txt" "$logs/visual-artifacts" <<'PY'
+import base64
+import hashlib
+import pathlib
+import sys
+
+serial, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+allowed = {"v140-overview.png", "candidate-overview.png", "candidate-dark-overview.png", "overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "empty.png", "error.png", "manifest.json"}
+lines = serial.read_text(errors="strict").splitlines()
+found = {}
+i = 0
+while i < len(lines):
+    parts = lines[i].split()
+    i += 1
+    if len(parts) != 4 or parts[0] != "EXTSTREAM_VISUAL_BEGIN":
+        continue
+    name = parts[1]
+    if name not in allowed or name in found:
+        raise SystemExit("Unexpected or duplicate guest visual artifact")
+    try:
+        size = int(parts[2])
+        expected_hash = parts[3]
+    except ValueError:
+        raise SystemExit("Malformed guest visual artifact header")
+    if not 0 < size <= 1048576:
+        raise SystemExit("Guest visual artifact exceeded its transfer bound")
+    chunks = []
+    while i < len(lines) and lines[i] != f"EXTSTREAM_VISUAL_END {name}":
+        chunks.append(lines[i])
+        i += 1
+    if i == len(lines):
+        raise SystemExit("Incomplete guest visual artifact transfer")
+    i += 1
+    data = base64.b64decode("".join(chunks), validate=True)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != expected_hash:
+        raise SystemExit("Guest visual artifact size or SHA-256 mismatch")
+    found[name] = data
+if found.keys() != allowed:
+    raise SystemExit("The GNOME guest did not transfer every required visual artifact")
+target.mkdir(parents=True, exist_ok=True)
+for name, data in found.items():
+    (target / name).write_bytes(data)
+print("Extracted bounded allowlisted GNOME screenshots and manifest")
+PY

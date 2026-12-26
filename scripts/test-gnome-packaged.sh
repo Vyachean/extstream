@@ -72,6 +72,7 @@ dash_dir="$extensions/$dash_uuid"
 registry_dir="$XDG_STATE_HOME/extstream"
 registry="$registry_dir/state.json"
 work="$HOME/packaged-work"
+visual_dir="$HOME/gnome-visual-artifacts"
 # D1b: harmless synthetic sources seeded by the compiled host fixture (never enabled). They are
 # excluded from unrelated-state checks and verified individually at each restriction checkpoint.
 restriction_pending=extstream-restriction-pending@example.org
@@ -79,8 +80,33 @@ restriction_previous=extstream-restriction-previous@example.org
 restriction_manifest="$HOME/packaged-restrictions-manifest.json"
 
 test ! -e "$dash_dir" || { echo "Dash-suggestions tree already exists before the phase" >&2; exit 1; }
-rm -rf -- "$handoff" "$work"
-mkdir -p "$handoff" "$work"
+rm -rf -- "$handoff" "$work" "$visual_dir"
+mkdir -p "$handoff" "$work" "$visual_dir"
+
+capture_window() {
+    local name="$1" state="${2:-}" path="$visual_dir/$1.png"
+    gnome-screenshot --window --file="$path"
+    if [[ -n "$state" ]]; then
+        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name" "$state"
+    else
+        python3 -I "$verify" screenshot "$path" "$visual_dir/manifest.json" "$name"
+    fi
+}
+capture_window_theme() {
+    local name="$1" theme="$2" state="${3:-}" original
+    original="$(gsettings get org.gnome.desktop.interface color-scheme)"
+    gsettings set org.gnome.desktop.interface color-scheme "'$theme'"
+    capture_window "$name" "$state"
+    gsettings set org.gnome.desktop.interface color-scheme "$original"
+}
+open_canonical_preferences() {
+    gnome-extensions prefs "$canonical_uuid" > "$HOME/canonical-prefs.log" 2>&1 &
+    sleep 3
+}
+close_canonical_preferences() {
+    pkill -u "$(id -u)" -x gnome-shell-extension-prefs 2>/dev/null || true
+    sleep 1
+}
 
 # Resolve the observed latest stable release and its unique compatible asset directly from GitHub,
 # independently of the CLI under test. The driver and every later check compare against this file.
@@ -192,9 +218,38 @@ if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
     grep -F 'Companion removed from' "$HOME/packaged-unsetup-before.log"
 fi
 test ! -e "$companion_dir"
+# Build the exact v1.4.0 installation using the compiled v1.4.0 CLI and its
+# seven-member bundle. Remove that complete old keg before the current CLI runs
+# explicit setup, reproducing the post-upgrade state without receipt migration.
+old_keg="$HOME/v140-keg"
+mkdir -p "$old_keg/bin"
+install -m 0755 "$HOME/extstream-v140" "$old_keg/bin/extstream"
+install -m 0644 "$HOME/companion-v140.zip" "$old_keg/bin/companion.zip"
+"$old_keg/bin/extstream" setup > "$HOME/packaged-v140-setup.log" 2>&1
+grep -F 'Companion installed at' "$HOME/packaged-v140-setup.log"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/bin/companion.zip" "$manifest"
+stop_shell
+start_shell
+open_canonical_preferences
+capture_window v140-overview
+close_canonical_preferences
+rm -rf -- "$old_keg"
+test ! -e "$old_keg"
 "$HOME/extstream" setup > "$HOME/packaged-setup.log" 2>&1
 grep -F 'Companion installed at' "$HOME/packaged-setup.log"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+stop_shell
+start_shell
+original_theme="$(gsettings get org.gnome.desktop.interface color-scheme)"
+gsettings set org.gnome.desktop.interface color-scheme "'prefer-light'"
+open_canonical_preferences
+capture_window candidate-overview
+close_canonical_preferences
+gsettings set org.gnome.desktop.interface color-scheme "'prefer-dark'"
+open_canonical_preferences
+capture_window candidate-dark-overview
+close_canonical_preferences
+gsettings set org.gnome.desktop.interface color-scheme "$original_theme"
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
 stop_shell
@@ -302,12 +357,19 @@ handle_checkpoint() {
             check_registry opened absent
             check_pending opened
             ;;
+        url-invalid)
+            test "$(check_sources url-invalid)" = absent
+            check_unrelated_state
+            capture_window error "$handoff/visual-state-url-invalid.json"
+            ;;
         previewed)
             # Preview must not change the source list, the registry or the installed tree.
             python3 -I "$verify" snapshot "$registry" | cmp - "$work/registry-baseline.txt"
             test "$(check_sources previewed)" = absent
             test ! -e "$dash_dir"
             check_unrelated_state
+            capture_window_theme add-review prefer-light "$handoff/visual-state-previewed.json"
+            capture_window_theme add-review-dark prefer-dark "$handoff/visual-state-previewed.json"
             ;;
         added-notify)
             test "$(check_sources added-notify)" = "mode=notify state=installed installed=$expected_tag available=None"
@@ -318,6 +380,7 @@ handle_checkpoint() {
             check_pending added-notify
             test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$dash_uuid"
             check_unrelated_state
+            capture_window overview "$handoff/visual-state-added-notify.json"
             ;;
         auto)
             test "$(check_sources auto)" = "mode=auto state=installed installed=$expected_tag available=None"
@@ -338,6 +401,8 @@ handle_checkpoint() {
             python3 -I "$verify" snapshot "$dash_dir" > "$work/stale-dash.txt"
             unrelated_snapshot > "$work/stale-unrelated.txt"
             check_unrelated_state
+            capture_window_theme source-review prefer-dark "$handoff/visual-state-stale-ready.json"
+            capture_window_theme source-review-light prefer-light "$handoff/visual-state-stale-ready.json"
             ;;
         stale-refused)
             # The stale UI apply must be refused: the resulting state is the CLI's, with no second mutation.
@@ -371,6 +436,7 @@ handle_checkpoint() {
             check_registry removed absent
             check_pending removed
             check_unrelated_state
+            capture_window empty "$handoff/visual-state-removed.json"
             python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
             ;;
         restrictions-seeded)
@@ -432,6 +498,7 @@ check_restrictions final
 # The driver's dash row is removed; the canonical companion and settings must be unchanged after the whole UI sequence.
 check_unrelated_state
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
+python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
 stop_shell
 touch "$HOME/registered-$phase-passed"
 echo "Packaged companion UI phase passed: uuid=$canonical_uuid driver=$driver_uuid dash=$dash_uuid"

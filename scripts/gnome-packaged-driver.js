@@ -11,7 +11,9 @@
 // is removed when the scenario ends, and it is never written to the handoff, the
 // D-Bus or Shell environment, argv or a trace.
 import Gio from 'gi://Gio';
+import Adw from 'gi://Adw';
 import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 // Rendered by test-gnome-packaged.sh to the canonical installed prefs.js URI and
 // to JSON string literals for the canonical directory and the token file path.
@@ -96,8 +98,16 @@ async function runScenario(production, window, expected) {
         return index;
     };
     const subtitle = uuid => production._rows[rowIndex(uuid)].get_subtitle();
+    const assertMutationGuards = () => {
+        check(!production._window.get_deletable(), 'window close was not guarded during a mutation');
+        check(!production._addNavigationPage.get_can_pop() && !production._detailPage.get_can_pop(),
+            'keyboard or gesture navigation was not guarded during a mutation');
+        check(!production._popSubpage(), 'programmatic pop escaped the mutation guard');
+        check(production._window.emit('close-request') === true,
+            'ordinary close request was not blocked during a mutation');
+    };
     const openSource = uuid => {
-        if (production._window.get_visible_page() !== production._detailPage || production._selectedSource?.uuid !== uuid)
+        if (production._activeSubpage !== production._detailPage || production._selectedSource?.uuid !== uuid)
             production._rows[rowIndex(uuid)].emit('activated');
     };
     const choose = async (action, expectedAction) => {
@@ -105,10 +115,12 @@ async function runScenario(production, window, expected) {
         production[`_detail${action === 'notify' ? 'Notify' : action === 'auto' ? 'Auto' : 'Remove'}`].emit('clicked');
         await until(`${action} review`, () => idle() && production._sourceReview !== null &&
             production._sourceReview.uuid === DASH_UUID && production._sourceReview.action === expectedAction);
+        production._sourceTechnical.set_expanded(true);
     };
     const confirmSource = async (action, expectedText) => {
         check(production._sourceConfirm.get_sensitive(), `${action} confirm is not sensitive`);
         production._sourceConfirm.emit('clicked');
+        assertMutationGuards();
         await until(`${action} result`, () => refreshed() && production._sourceReview === null);
         check(production._sourceReviewStatus.get_label().includes(expectedText),
             `${action} status lacked "${expectedText}": ${production._sourceReviewStatus.get_label()}`);
@@ -128,7 +140,10 @@ async function runScenario(production, window, expected) {
             `${action} restrictions differ: ${JSON.stringify(reviewed.restrictions)}`);
         check(reviewed.pending === flags.pending && reviewed.has_previous === flags.hasPrevious,
             `${action} flags differ: pending=${reviewed.pending} has_previous=${reviewed.has_previous}`);
-        const lines = production._sourceReviewLabel.get_label().split('\n');
+        const lines = production._sourceTechnicalText.get_label().split('\n');
+        check(production._sourceReviewLabel.get_label().length < 180,
+            `${action} action summary is not concise`);
+        production._sourceTechnical.set_expanded(true);
         check(lines.includes(`Restrictions: - ${restriction}`),
             `${action} review lacks the restriction line`);
         check(lines.includes(`Pending delivery: ${flags.pending ? 'yes' : 'no'}`) &&
@@ -151,6 +166,18 @@ async function runScenario(production, window, expected) {
     };
     const checkpoint = async name => {
         write(`checkpoint-${name}`, name);
+        write(`visual-state-${name}.json`, JSON.stringify({
+            title: window.get_title(),
+            width: window.get_width(),
+            height: window.get_height(),
+            mapped: window.get_mapped(),
+            visible: window.get_visible(),
+            active: window.is_active(),
+            page: production._activeSubpage?.get_title() ?? 'Extensions',
+            rows: rowTitles().length,
+            color_scheme: Adw.StyleManager.get_default().get_color_scheme(),
+            probe: 'installed canonical prefs.js in the native GTK driver window',
+        }));
         await until(`shell acknowledgement for ${name}`, () => exists(`ack-${name}`), 240_000);
     };
 
@@ -162,6 +189,7 @@ async function runScenario(production, window, expected) {
     check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions.*|\d+ tracked extensions?)$/.test(initialStatus),
         `initial source refresh failed: ${initialStatus}`);
     check(!rowTitles().includes(DASH_UUID), 'dash-suggestions is already tracked');
+    check(production._activeSubpage === null, 'the root preferences page was mistaken for a pushed subpage');
     await checkpoint('opened');
 
     // URL input: a typed URL is previewed only after the explicit Preview click, and any URL change invalidates the review.
@@ -173,12 +201,23 @@ async function runScenario(production, window, expected) {
     production._url.set_text('not a GitHub repository URL');
     check(production._review === null && !production._applyButton.get_sensitive(), 'URL change kept the review');
     check(!production._previewButton.get_sensitive(), 'review stayed enabled for a syntactically invalid URL');
+    check(production._urlMessage.get_visible(), 'invalid repository URL has no local explanation');
+    await checkpoint('url-invalid');
     production._url.set_text(DASH_INPUT);
     production._previewButton.emit('clicked');
     await until('second preview', () => idle() && production._review !== null);
     production._cancelReviewButton.emit('clicked');
     check(production._review === null && !production._applyButton.get_sensitive(), 'cancel kept the review');
     check(!rowTitles().includes(DASH_UUID), 'cancelled preview added a source');
+    production._previewButton.emit('clicked');
+    await until('back-cancelled preview', () => idle() && production._review !== null);
+    check(production._popSubpage(), 'ordinary back pop was refused outside a mutation');
+    await until('back from add review', () => production._activeSubpage === null);
+    check(production._review === null && !production._applyButton.get_sensitive(), 'cancel kept the review');
+    check(!rowTitles().includes(DASH_UUID), 'cancelled preview added a source');
+    production._addButton.emit('clicked');
+    await until('add page after back', () => production._activeSubpage === production._addNavigationPage);
+    production._url.set_text(DASH_INPUT);
 
     // Preview the resolved release; every displayed identity must equal the expectation line by line.
     production._previewButton.emit('clicked');
@@ -197,8 +236,11 @@ async function runScenario(production, window, expected) {
     same(review.digest, expected.digest, 'digest');
     check(review.registered_only === false && review.existing_mode === null, 'preview reports prior state');
     check(!production._applyButton.get_sensitive(), 'apply was enabled before an explicit mode');
+        check(production._notifyRow.get_visible() && production._autoRow.get_visible(),
+            'add modes are not shown after a valid preview');
     const displayed = production._reviewTechnicalText.get_label().split('\n');
     for (const line of [
+        `Repository URL: ${expected.repository_url}`,
         `Repository ID: ${expected.repository_id}`,
         `UUID: ${DASH_UUID}`,
         `Owner ID: ${expected.owner_id}`,
@@ -208,11 +250,14 @@ async function runScenario(production, window, expected) {
         `Published digest: ${expected.digest}`,
     ])
         check(displayed.includes(line), `displayed review lacks "${line}"`);
+    check(production._reviewTechnicalText.get_wrap_mode() === Gtk.WrapMode.WORD_CHAR,
+        'long release identity text does not wrap at word or character boundaries');
     await checkpoint('previewed');
 
     // Explicit notify confirmation adds exactly one source through the real CLI.
     production._notifyChoice.set_active(true);
     production._applyButton.emit('clicked');
+    assertMutationGuards();
     await until('notify add', () => idle() && production._review === null && rowTitles().includes(DASH_UUID) && refreshed());
     check(subtitle(DASH_UUID).includes('Notify me'), 'added row is not notify mode');
     check(production._reviewStatus.get_label().startsWith(`Added ${DASH_UUID} at ${expected.release_tag} with notify mode.`),
@@ -222,7 +267,14 @@ async function runScenario(production, window, expected) {
     // Apply automatically: the review shows the current mode and the confirm applies exactly that action.
     await choose('auto', 'auto');
     check(production._sourceReview.current_mode === 'notify', 'auto review did not show current notify mode');
+    check(production._popSubpage(), 'source review back pop was refused outside a mutation');
+    await until('back from source review', () => production._activeSubpage === null);
+    check(production._sourceReview === null, 'back navigation retained a source action review');
+    openSource(DASH_UUID);
+    await until('source detail reopened', () => production._activeSubpage === production._detailPage);
+    await choose('auto', 'auto');
     production._sourceConfirm.emit('clicked');
+    assertMutationGuards();
     await until('auto apply', () => idle() && refreshed() && subtitle(DASH_UUID).includes('Automatic updates'));
     await checkpoint('auto');
 
@@ -299,6 +351,7 @@ export default class PackagedDriverPreferences extends ExtensionPreferences {
             check(GLib.setenv(TOKEN_ENV, readCredential(), true), 'could not scope the CI credential to the preferences process');
             production = new ProductionPreferences(readCanonicalMetadata(expected));
             production.fillPreferencesWindow(window);
+            window.set_default_size(420, 680);
         } catch (error) {
             GLib.unsetenv(TOKEN_ENV);
             write('failed', `${error?.message ?? error}`);

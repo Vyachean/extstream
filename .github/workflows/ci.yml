@@ -29,11 +29,12 @@ jobs:
   rust:
     # Same runner ABI as the consumers of the tested CLI and test harness.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Prepare Rust
         run: |
           rustup update stable
@@ -57,7 +58,7 @@ jobs:
           bash companion/test-client.sh
           package="$RUNNER_TEMP/extstream-companion-fixture"
           bash companion/render-dev-fixture.sh "$PWD/target/debug/extstream" "$package"
-          for file in extension.js prefs.js client.js poll.js presentation.js config.js; do
+          for file in extension.js prefs.js client.js poll.js config.js; do
             cp "$package/$file" "$RUNNER_TEMP/check.mjs"
             node --check "$RUNNER_TEMP/check.mjs"
           done
@@ -110,6 +111,27 @@ jobs:
           printf '%s\n' "$PR_HEAD" > "$out/PR_HEAD"
           (cd "$out" && sha256sum extstream prepare-test BUILD_COMMIT PR_HEAD extstream-overlay companion-overlay.zip > SHA256SUMS)
           tar -C "$out" -czf "$RUNNER_TEMP/extstream-host-test.tar.gz" extstream prepare-test BUILD_COMMIT PR_HEAD extstream-overlay companion-overlay.zip SHA256SUMS
+      - name: Build authentic v1.4.0 predecessor CLI and companion bundle
+        run: |
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          predecessor=f3495c7
+          source="$RUNNER_TEMP/extstream-v140-source"
+          out="$RUNNER_TEMP/extstream-v140"
+          mkdir -p "$source" "$out"
+          git archive "$predecessor" | tar -x -C "$source"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/extstream-v140-target" cargo +stable build --locked --manifest-path "$source/Cargo.toml"
+          install -m 0755 "$RUNNER_TEMP/extstream-v140-target/debug/extstream" "$out/extstream"
+          python3 "$source/scripts/companion_bundle.py" --root "$source" render "$out/companion.zip"
+          python3 "$source/scripts/companion_bundle.py" --root "$source" validate "$out/companion.zip"
+          git rev-parse "$predecessor^{commit}" > "$out/SOURCE_COMMIT"
+          (cd "$out" && sha256sum extstream companion.zip SOURCE_COMMIT > SHA256SUMS)
+          tar -C "$out" -czf "$RUNNER_TEMP/extstream-v140-predecessor.tar.gz" extstream companion.zip SOURCE_COMMIT SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extstream-v140-predecessor
+          path: ${{ runner.temp }}/extstream-v140-predecessor.tar.gz
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: extstream-host-test-x86_64
@@ -217,6 +239,10 @@ jobs:
         with:
           name: extstream-host-test-x86_64
           path: ${{ runner.temp }}
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: extstream-v140-predecessor
+          path: ${{ runner.temp }}/v140
       - name: Reuse exact-revision CI binaries
         run: |
           mkdir -p target/debug
@@ -247,7 +273,7 @@ jobs:
       - name: Run GNOME 51 on a Fedora 45 VM
         env:
           EXTSTREAM_GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$PWD/target/debug/prepare-test" "$PWD/target/debug/extstream-overlay" "$PWD/target/debug/companion-overlay.zip"
+        run: bash scripts/test-fedora-gnome.sh "$PWD/target/debug/extstream" "$PWD/target/debug/prepare-test" "$PWD/target/debug/extstream-overlay" "$PWD/target/debug/companion-overlay.zip" "$RUNNER_TEMP/v140/extstream-v140-predecessor.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

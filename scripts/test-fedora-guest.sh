@@ -15,6 +15,20 @@ finish() {
         journalctl -b --no-pager -n 150 -u dbus-broker -u systemd-logind || true
         journalctl -b --no-pager -n 100 -t audit || true
     fi
+    visual_dir=/home/extstream-ci/gnome-visual-artifacts
+    if [[ -d "$visual_dir" ]]; then
+        for name in v140-overview.png candidate-overview.png candidate-dark-overview.png overview.png add-review.png add-review-dark.png source-review.png source-review-light.png empty.png error.png manifest.json; do
+            file="$visual_dir/$name"
+            if [[ -f "$file" && ! -L "$file" ]]; then
+                size=$(stat -c '%s' "$file")
+                test "$size" -le 1048576 || { echo "Visual artifact too large: $name" >&2; continue; }
+                digest=$(sha256sum "$file" | cut -d' ' -f1)
+                printf 'EXTSTREAM_VISUAL_BEGIN %s %s %s\n' "$name" "$size" "$digest" | tee /dev/ttyS0
+                base64 -w0 "$file" | tee /dev/ttyS0
+                printf '\nEXTSTREAM_VISUAL_END %s\n' "$name" | tee /dev/ttyS0
+            fi
+        done
+    fi
     printf '\nEXTSTREAM_GUEST_RESULT=%s\n' "$status" | tee /dev/ttyS0
     sync
     systemctl poweroff
@@ -24,7 +38,7 @@ test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
 # Fedora splits util-linux into subpackages. Ask DNF for the actual
 # required executables rather than assuming a package name provides them.
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux python3 gh curl iproute \
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux python3 python3-pillow gh curl iproute \
     /usr/bin/prlimit /usr/bin/glib-compile-schemas /usr/bin/dbus-update-activation-environment \
     /usr/share/applications/org.gnome.Extensions.desktop
 # Native pending updates require a recognized extensions application.
@@ -57,7 +71,7 @@ install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
 install -d -m 0755 "$RUNNER_TEMP/companion"
 install -m 0644 "$seed/companion/render-dev-fixture.sh" \
     "$seed/companion/metadata.json" "$seed/companion/extension.js" \
-    "$seed/companion/prefs.js" "$seed/companion/client.js" "$seed/companion/poll.js" "$seed/companion/presentation.js" \
+    "$seed/companion/prefs.js" "$seed/companion/client.js" "$seed/companion/poll.js" \
     "$seed/companion/test-client.js" "$RUNNER_TEMP/companion/"
 install -m 0644 "$seed/Cargo.toml" "$RUNNER_TEMP/Cargo.toml"
 gjs -m "$RUNNER_TEMP/companion/test-client.js"
@@ -68,6 +82,10 @@ install -m 0644 "$seed/companion.zip" "$seed/companion.zip.sha256" "$RUNNER_TEMP
 install -m 0755 "$seed/extstream-overlay" "$RUNNER_TEMP/extstream-overlay"
 install -m 0644 "$seed/companion-overlay.zip" "$seed/companion-overlay.zip.sha256" "$RUNNER_TEMP/"
 (cd "$RUNNER_TEMP" && sha256sum -c companion-overlay.zip.sha256)
+install -d -m 0755 "$RUNNER_TEMP/v140"
+install -m 0755 "$seed/v140/extstream" "$RUNNER_TEMP/v140/extstream"
+install -m 0644 "$seed/v140/companion.zip" "$RUNNER_TEMP/v140/companion.zip"
 bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token" \
     "$RUNNER_TEMP/companion.zip" "$RUNNER_TEMP/companion.zip.sha256" \
-    "$RUNNER_TEMP/extstream-overlay" "$RUNNER_TEMP/companion-overlay.zip" "$RUNNER_TEMP/companion-overlay.zip.sha256"
+    "$RUNNER_TEMP/extstream-overlay" "$RUNNER_TEMP/companion-overlay.zip" "$RUNNER_TEMP/companion-overlay.zip.sha256" \
+    "$RUNNER_TEMP/v140/extstream" "$RUNNER_TEMP/v140/companion.zip"
