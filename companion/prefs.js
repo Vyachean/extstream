@@ -490,6 +490,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         if (!row || this._busy) return;
         this._sourceActionResult = null;
         if (action !== 'remove' && row.mode === action) {
+            this._clearSourceReview('');
             this._sourceReviewStatus.set_label(`Already using ${SOURCE_ACTION_LABEL[action]}. No action is needed.`);
             this._syncSourceControls();
             return;
@@ -638,7 +639,9 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             try {
                 const result = await applySourceAction(executablePath, reviewed, cancellable);
                 if (this._closed) return;
-                this._sourceActionResult = `${SOURCE_ACTION_DONE[result.action]} for ${result.uuid}.`;
+                const resultSource = this._selectedSource?.uuid === result.uuid
+                    ? this._selectedSource : this._sourceRowsByUuid.get(result.uuid) ?? {uuid: result.uuid};
+                this._sourceActionResult = `${SOURCE_ACTION_DONE[result.action]} for ${sourceTitle(resultSource)}.`;
                 this._clearSourceReview(this._sourceActionResult);
                 this._window.add_toast(new Adw.Toast({title: this._sourceActionResult}));
                 if (result.action === 'remove') this._popAfterApply = true;

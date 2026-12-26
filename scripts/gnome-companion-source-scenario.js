@@ -91,6 +91,8 @@ export async function runSourceScenario({production, window, home}) {
     const choose = async (uuid, action) => {
         const before = callCount();
         await open(uuid);
+        check(action === 'remove' || production._selectedSource?.mode !== action,
+            `choose helper requires ${action} mode to be opposite before previewing ${uuid}`);
         actionButton(action).emit('clicked');
         await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview?.uuid === uuid &&
             production._sourceReview.action === action);
@@ -103,7 +105,7 @@ export async function runSourceScenario({production, window, home}) {
         await sleep(50);
         check(callCount() === before, `choosing already active ${action} for ${uuid} issued a CLI call`);
         check(production._sourceReview === null && production._sourceReviewStatus.get_visible() &&
-            production._sourceReviewStatus.get_label().includes('Already using'),
+            !production._sourceConfirm.get_sensitive() && production._sourceReviewStatus.get_label().includes('Already using'),
             `choosing already active ${action} for ${uuid} did not show no-op feedback`);
     };
     const cancelReview = async () => {
@@ -204,7 +206,7 @@ export async function runSourceScenario({production, window, home}) {
     check(callCount() === 2, 'changed version caused a preview on refresh');
     writeRows(originalRows);
     await refresh();
-    await setMode(INSTALLED, 'notify');
+    await setMode(INSTALLED, 'auto');
     await choose(INSTALLED, 'notify');
     writeRows(rowsWithout(INSTALLED));
     await refresh();
@@ -222,7 +224,7 @@ export async function runSourceScenario({production, window, home}) {
     writeRows(originalRows);
     await refresh();
 
-    await setMode(INSTALLED, 'notify');
+    await setMode(INSTALLED, 'auto');
     await choose(INSTALLED, 'notify');
     await choose(REGISTERED, 'remove');
     check(production._sourceReview.uuid === REGISTERED, 'opening another detail retained the prior review');
@@ -257,12 +259,15 @@ export async function runSourceScenario({production, window, home}) {
     check(applyCount() === beforeBaseline, 'restricted baseline confirm mutated source');
     await cancelReview();
 
-    await setMode(INSTALLED, 'notify');
+    await setMode(INSTALLED, 'auto');
     await choose(INSTALLED, 'notify');
     await confirm(INSTALLED, 'notify', ['Notify mode set']);
     check(summary(INSTALLED).includes('Notify me'), 'notify confirm did not refresh target');
     check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('Notify mode set'),
         'successful mode feedback disappeared after refresh');
+    check(production._sourceReviewStatus.get_label().includes('for installed.') &&
+        !production._sourceReviewStatus.get_label().includes(INSTALLED),
+        'successful mode feedback did not use the compact source title');
     await choose(INSTALLED, 'auto');
     await confirm(INSTALLED, 'auto', ['Automatic mode set']);
     check(summary(INSTALLED).includes('Automatic updates') && rowTitles().length === 5, 'automatic confirm did not refresh target');
@@ -271,6 +276,8 @@ export async function runSourceScenario({production, window, home}) {
     check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, INSTALLED, PENDING, UNKNOWN]), 'remove did not refresh list');
     check(production._status.get_visible() && production._status.get_label().includes('Tracking stopped; installed files kept'),
         'remove confirmation disappeared after returning to the list');
+    check(production._status.get_label().includes('for conflict.') && !production._status.get_label().includes(CONFLICT),
+        'overview action feedback did not use the compact source title');
 
     await chooseNoop(UNKNOWN, 'notify');
     await setMode(UNKNOWN, 'auto');
