@@ -390,8 +390,11 @@ export default class FixturePreferences extends ExtensionPreferences {
             await until('release preview', () => !production._busy && production._review !== null);
         };
         const count = () => {
-            const [ok, bytes] = GLib.file_get_contents(home + '/extstream-companion-apply-count');
-            return ok ? new TextDecoder().decode(bytes).trim() : '0';
+            const path = home + '/extstream-companion-apply-count';
+            if (!GLib.file_test(path, GLib.FileTest.EXISTS)) return '0';
+            const [ok, bytes] = GLib.file_get_contents(path);
+            if (!ok) throw new Error('cannot read existing apply counter');
+            return new TextDecoder().decode(bytes).trim();
         };
         const apply = async mode => {
             (mode === 'auto' ? production._autoChoice : production._notifyChoice).set_active(true);
