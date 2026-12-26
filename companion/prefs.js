@@ -70,6 +70,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._sourceReview = null;
         this._sourceReviewSnapshot = null;
         this._sourceActionResult = null;
+        this._sourceActionResultKind = null;
         this._sourceActionResultRefreshPending = false;
         this._snapshots = new Map();
         this._sourceRowsByUuid = new Map();
@@ -94,6 +95,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._addButton.connect('clicked', () => {
             if (this._activeSubpage === null && !this._applying) {
                 this._sourceActionResult = null;
+                this._sourceActionResultKind = null;
                 this._sourceActionResultRefreshPending = false;
                 this._status.set_label('');
                 this._status.set_visible(false);
@@ -522,6 +524,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         if (this._activeSubpage !== null) return;
         this._selectedSource = row;
         this._sourceActionResult = null;
+        this._sourceActionResultKind = null;
         this._sourceActionResultRefreshPending = false;
         this._status.set_label('');
         this._status.set_visible(false);
@@ -578,11 +581,15 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             try {
                 const rows = await readView(executablePath, 'sources', cancellable);
                 if (this._closed || cancellable.is_cancelled()) return;
-                const previousListSnapshot = JSON.stringify((this._rowSources ?? []).map(sourceSnapshot));
-                const nextListSnapshot = JSON.stringify(rows.map(sourceSnapshot));
-                if (this._sourceActionResult !== null && !this._sourceActionResultRefreshPending &&
+                const previousListSnapshot = JSON.stringify((this._rowSources ?? []).map(sourceSnapshot)
+                    .sort((left, right) => left.localeCompare(right)));
+                const nextListSnapshot = JSON.stringify(rows.map(sourceSnapshot)
+                    .sort((left, right) => left.localeCompare(right)));
+                if (this._sourceActionResultKind === 'success' && this._sourceActionResult !== null &&
+                    !this._sourceActionResultRefreshPending &&
                     previousListSnapshot !== nextListSnapshot) {
                     this._sourceActionResult = null;
+                    this._sourceActionResultKind = null;
                 }
                 this._sourceActionResultRefreshPending = false;
                 // Keep a review only when its exact target still has the snapshot that was reviewed.
@@ -670,6 +677,9 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             this._syncSourceControls();
             return;
         }
+        this._sourceActionResult = null;
+        this._sourceActionResultKind = null;
+        this._sourceActionResultRefreshPending = false;
         this._clearReview('');
         this._forgetSourceReview('');
         this._sourceReviewLabel.set_label(`Checking ${SOURCE_ACTION_LABEL[action]}…`);
@@ -727,6 +737,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 const resultSource = this._selectedSource?.uuid === result.uuid
                     ? this._selectedSource : this._sourceRowsByUuid.get(result.uuid) ?? {uuid: result.uuid};
                 this._sourceActionResult = `${SOURCE_ACTION_DONE[result.action]} for ${sourceTitle(resultSource)}.`;
+                this._sourceActionResultKind = 'success';
                 this._sourceActionResultRefreshPending = true;
                 this._clearSourceReview(this._sourceActionResult);
                 this._showToast(this._sourceActionResult);
@@ -735,6 +746,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             } catch (error) {
                 if (this._closed) return;
                 this._sourceActionResult = `Could not confirm source action. Do not retry automatically. ${plain(error.message ?? error)}`;
+                this._sourceActionResultKind = 'uncertain';
                 this._sourceActionResultRefreshPending = false;
                 this._clearSourceReview(this._sourceActionResult);
                 this._showToast('Source action needs attention');

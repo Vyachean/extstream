@@ -130,8 +130,26 @@ export async function runSourceScenario({production, window, home}) {
         production._sourceConfirm.emit('clicked');
         await until(`${action} apply for ${uuid}`, () => applyCount() === before + 1 && refreshDone());
         check(production._sourceReview === null, `${action} apply left review active`);
+        const status = production._sourceReviewStatus.get_label();
         for (const fragment of fragments)
-            check(production._sourceReviewStatus.get_label().includes(fragment), `${action} status lacked ${fragment}`);
+            check(status.includes(fragment), `${uuid} ${action} status lacked ${fragment}; actual status: ${JSON.stringify(status)}`);
+    };
+    const verifyUncertainPersists = async (uuid, scenario, fragments) => {
+        const applyCountBeforeRefresh = applyCount();
+        const statusBeforeRefresh = production._sourceReviewStatus.get_label();
+        for (const fragment of fragments)
+            check(statusBeforeRefresh.includes(fragment), `${uuid} ${scenario} status missing ${fragment}; actual status: ${JSON.stringify(statusBeforeRefresh)}`);
+        for (let refreshNumber = 1; refreshNumber <= 2; refreshNumber++) {
+            await refresh();
+            const statusAfterRefresh = production._sourceReviewStatus.get_label();
+            check(production._sourceReviewStatus.get_visible(),
+                `${uuid} ${scenario} warning hidden after background refresh ${refreshNumber}; actual status: ${JSON.stringify(statusAfterRefresh)}`);
+            for (const fragment of fragments)
+                check(statusAfterRefresh.includes(fragment),
+                    `${uuid} ${scenario} warning lost ${fragment} after background refresh ${refreshNumber}; actual status: ${JSON.stringify(statusAfterRefresh)}`);
+        }
+        check(applyCount() === applyCountBeforeRefresh,
+            `${uuid} ${scenario} background refresh retried apply: before=${applyCountBeforeRefresh}, after=${applyCount()}`);
     };
     const invalidated = label => {
         check(production._sourceReview === null && !production._sourceConfirm.get_sensitive(), `${label} kept review`);
@@ -307,6 +325,7 @@ export async function runSourceScenario({production, window, home}) {
         production._sourceReviewStatus.get_label().includes('fixture changed identity refusal'),
         'identity refusal feedback disappeared after refresh');
     check(rowTitles().includes(UNKNOWN), 'identity refusal removed source');
+    await verifyUncertainPersists(UNKNOWN, 'identity-refused', ['Do not retry automatically', 'fixture changed identity refusal']);
     await setMode(PENDING, 'auto');
     await choose(PENDING, 'notify');
     setScenario('malformed-result');
@@ -314,6 +333,7 @@ export async function runSourceScenario({production, window, home}) {
     check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('malformed JSON'),
         'malformed result feedback disappeared after refresh');
     check(rowTitles().length === 4, 'malformed result changed retained row count');
+    await verifyUncertainPersists(PENDING, 'malformed-result', ['Do not retry automatically', 'malformed JSON']);
     await choose(INSTALLED, 'notify');
     setScenario('misidentified-result');
     await confirm(INSTALLED, 'notify', ['mismatched source action result', 'Do not retry automatically']);
@@ -321,6 +341,7 @@ export async function runSourceScenario({production, window, home}) {
         production._sourceReviewStatus.get_label().includes('mismatched source action result'),
         'misidentified result feedback disappeared after refresh');
     check(summary(INSTALLED).includes('Notify me'), 'misidentified result changed actual state');
+    await verifyUncertainPersists(INSTALLED, 'misidentified-result', ['mismatched source action result', 'Do not retry automatically']);
 
     await choose(INSTALLED, 'auto');
     setScenario('slow-apply');
@@ -335,6 +356,7 @@ export async function runSourceScenario({production, window, home}) {
     await choose(INSTALLED, 'remove');
     setScenario('uncertain-exit');
     await confirm(INSTALLED, 'remove', ['Do not retry automatically', 'outcome may be uncertain']);
+    await verifyUncertainPersists(INSTALLED, 'uncertain-exit', ['Do not retry automatically', 'outcome may be uncertain']);
     await sleep(300);
     check(applyCount() === 9 && rowTitles().join('|') === `${REGISTERED}|${PENDING}|${UNKNOWN}`,
         'uncertain apply was retried or list did not reflect outcome');
