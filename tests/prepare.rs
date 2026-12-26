@@ -803,6 +803,7 @@ fn host_packaged_restriction_check() {
     assert_eq!(manifest["version"], 1);
     let pending: Source = serde_json::from_value(manifest["sources"]["pending"].clone()).unwrap();
     let previous: Source = serde_json::from_value(manifest["sources"]["previous"].clone()).unwrap();
+    let conflict: Source = serde_json::from_value(manifest["sources"]["conflict"].clone()).unwrap();
 
     let pending_installed = pending.installed.as_ref().unwrap();
     // Read-only inspection after the pending candidate is published: the clear-gate layout refuses
@@ -836,6 +837,22 @@ fn host_packaged_restriction_check() {
     assert_eq!(
         Sha256Digest::from_bytes(fingerprint_installed(&backup_path).unwrap()),
         backup.fingerprint
+    );
+
+    let conflict_identity = conflict.installed.as_ref().unwrap();
+    let conflict_layout = gnome::ExtensionPaths::resolve(&conflict.uuid)
+        .unwrap()
+        .bookkeeping_layout(&conflict.uuid)
+        .unwrap();
+    assert_eq!(conflict_identity.path, conflict_layout.destination);
+    assert_ne!(
+        Sha256Digest::from_bytes(fingerprint_installed(&conflict_identity.path).unwrap()),
+        conflict_identity.fingerprint,
+        "conflict fixture tree unexpectedly matches its verified installed identity"
+    );
+    assert_eq!(
+        fs::read(conflict_identity.path.join("unmanaged-marker")).unwrap(),
+        b"fixture conflict\n"
     );
     println!("Packaged restriction trees match the seeded identities");
 }
@@ -969,27 +986,46 @@ fn host_packaged_restriction_seed() {
         None,
         None,
     );
+    let conflict_package = restriction_package(&conflict_uuid, 1);
+    let accepted_conflict = AssetIdentity {
+        release_id: 130.try_into().unwrap(),
+        asset_id: 230.try_into().unwrap(),
+        digest: digest(&conflict_package),
+    };
+    let conflict_paths = gnome::ExtensionPaths::resolve(&conflict_uuid).unwrap();
+    let conflict_layout = conflict_paths.installation_layout(&conflict_uuid).unwrap();
+    conflict_layout.allocate(&conflict_uuid).unwrap();
+    let verified_conflict_fingerprint = restriction_place(
+        &conflict_uuid,
+        &conflict_package,
+        home.join("packaged-restriction-conflict-v1"),
+        &conflict_layout.destination,
+    );
+    // This is a genuinely recorded verified install whose local tree is subsequently changed.
+    // Keep it disabled; the source view should report conflict because the fingerprint no longer matches.
     let conflict_source = restriction_source(
         &conflict_uuid,
         41,
         "v1",
-        AssetIdentity {
-            release_id: 130.try_into().unwrap(),
-            asset_id: 230.try_into().unwrap(),
-            digest: Sha256Digest::from_bytes([0x23; 32]),
-        },
-        None,
+        accepted_conflict,
+        Some(InstalledIdentity {
+            path: conflict_layout.destination.clone(),
+            fingerprint: verified_conflict_fingerprint,
+            asset: Some(accepted_conflict),
+        }),
         None,
     );
-    let conflict_paths = gnome::ExtensionPaths::resolve(&conflict_uuid).unwrap();
-    let conflict_layout = conflict_paths.installation_layout(&conflict_uuid).unwrap();
     fs::create_dir_all(conflict_layout.destination.parent().unwrap()).unwrap();
-    fs::create_dir(&conflict_layout.destination).unwrap();
     fs::write(
         conflict_layout.destination.join("unmanaged-marker"),
         b"fixture conflict\n",
     )
     .unwrap();
+    assert_ne!(
+        Sha256Digest::from_bytes(fingerprint_installed(&conflict_layout.destination).unwrap()),
+        verified_conflict_fingerprint,
+        "conflict fixture must differ from its recorded verified installation"
+    );
 
     // The pending candidate is prepared under the pending queue exactly as the native fixture does.
     let pending_dir = pending_layout.allocate_pending(&pending_uuid).unwrap();

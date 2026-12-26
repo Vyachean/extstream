@@ -65,7 +65,9 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._refreshQueued = false;
         this._refreshIdle = 0;
         this._activeSubpage = null;
+        this._shownSubpage = null;
         this._popAfterApply = false;
+        this._activeToast = null;
 
         this._page = new Adw.PreferencesPage({title: 'Extensions', icon_name: 'view-list-symbolic'});
         this._group = new Adw.PreferencesGroup({title: 'Tracked extensions'});
@@ -75,14 +77,15 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._retry = new Gtk.Button({icon_name: 'view-refresh-symbolic', tooltip_text: 'Refresh extension list'});
         this._retry.update_property([Gtk.AccessibleProperty.LABEL], ['Refresh extension list']);
         this._retry.connect('clicked', () => this._refresh());
-        this._addButton = new Gtk.Button({label: 'Add extension…', halign: Gtk.Align.START});
+        this._addButton = new Gtk.Button({label: 'Add extension…'});
+        this._addButton.add_css_class('suggested-action');
         this._addButton.connect('clicked', () => {
             if (this._activeSubpage === null && !this._applying) {
                 this._clearReview('');
                 this._window.push_subpage(this._addNavigationPage);
             }
         });
-        const sourceHeader = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8});
+        const sourceHeader = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 6});
         sourceHeader.append(this._addButton);
         sourceHeader.append(this._retry);
         this._group.set_header_suffix(sourceHeader);
@@ -99,6 +102,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._cancelButton.set_visible(false);
         this._group.add(this._status);
         this._group.add(this._cancelButton);
+        this._page.add(this._group);
 
         this._addGroup = new Adw.PreferencesGroup({title: 'Repository', description: 'Review the verified release before adding this extension.'});
         this._url = new Adw.EntryRow({title: 'GitHub repository URL', hexpand: true});
@@ -114,12 +118,15 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._addGroup.add(this._url);
         this._urlMessage = new Gtk.Label({label: '', xalign: 0, wrap: true, use_markup: false, visible: false});
         this._addGroup.add(this._urlMessage);
-        this._previewButton = new Gtk.Button({label: 'Review release', halign: Gtk.Align.START});
+        this._previewButton = new Gtk.Button({label: 'Review release'});
+        this._previewButton.add_css_class('suggested-action');
         this._previewButton.connect('clicked', () => this._previewInstall());
-        this._addGroup.add(this._previewButton);
-        this._addCancelButton = new Gtk.Button({label: 'Cancel review', halign: Gtk.Align.START, visible: false});
+        this._addCancelButton = new Gtk.Button({label: 'Cancel', visible: false});
         this._addCancelButton.connect('clicked', () => this._cancelRead('Preview cancelled. No source was added.'));
-        this._addGroup.add(this._addCancelButton);
+        this._previewActions = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, halign: Gtk.Align.END});
+        this._previewActions.append(this._addCancelButton);
+        this._previewActions.append(this._previewButton);
+        this._addGroup.add(this._previewActions);
         this._syncPreviewButton();
         this._reviewLabel = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
         this._reviewLabel.set_margin_top(6);
@@ -146,31 +153,35 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._applyButton.add_css_class('suggested-action');
         this._applyButton.set_visible(false);
         this._applyButton.connect('clicked', () => this._applyInstall());
-        this._addGroup.add(this._applyButton);
-        this._cancelReviewButton = new Gtk.Button({label: 'Cancel review', halign: Gtk.Align.START, sensitive: false});
+        this._cancelReviewButton = new Gtk.Button({label: 'Cancel review', sensitive: false});
         this._cancelReviewButton.set_visible(false);
         this._cancelReviewButton.connect('clicked', () => this._clearReview('Review cancelled. No source was added.'));
-        this._addGroup.add(this._cancelReviewButton);
+        this._addActions = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, halign: Gtk.Align.END});
+        this._addActions.append(this._cancelReviewButton);
+        this._addActions.append(this._applyButton);
+        this._addGroup.add(this._addActions);
         this._reviewStatus = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
         this._addGroup.add(this._reviewStatus);
 
-        this._sourceGroup = new Adw.PreferencesGroup({title: 'Action review', description: 'Review the exact CLI preview. Nothing changes until you confirm.'});
+        this._sourceGroup = new Adw.PreferencesGroup({title: 'Review change', description: 'Confirm the change to apply it.'});
         this._sourceReviewLabel = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false});
         this._sourceReviewLabel.set_margin_top(6);
         this._sourceReviewLabel.set_margin_bottom(6);
         this._sourceGroup.add(this._sourceReviewLabel);
-        this._sourceTechnical = new Adw.ExpanderRow({title: 'Technical review', visible: false});
+        this._sourceTechnical = new Adw.ExpanderRow({title: 'Technical details', visible: false});
         this._sourceTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
         this._sourceTechnical.add_row(new Adw.PreferencesRow({child: this._sourceTechnicalText}));
         this._sourceGroup.add(this._sourceTechnical);
-        this._sourceConfirm = new Gtk.Button({label: 'Confirm source action', halign: Gtk.Align.START, sensitive: false});
+        this._sourceConfirm = new Gtk.Button({label: 'Confirm change', sensitive: false});
         this._sourceConfirm.set_visible(false);
         this._sourceConfirm.connect('clicked', () => this._applySourceAction());
-        this._sourceGroup.add(this._sourceConfirm);
-        this._sourceCancel = new Gtk.Button({label: 'Cancel source review', halign: Gtk.Align.START, sensitive: false});
+        this._sourceCancel = new Gtk.Button({label: 'Cancel', sensitive: false});
         this._sourceCancel.set_visible(false);
         this._sourceCancel.connect('clicked', () => this._clearSourceReview('Source review cancelled. No source action was applied.'));
-        this._sourceGroup.add(this._sourceCancel);
+        this._sourceActions = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, halign: Gtk.Align.END});
+        this._sourceActions.append(this._sourceCancel);
+        this._sourceActions.append(this._sourceConfirm);
+        this._sourceGroup.add(this._sourceActions);
         this._sourceReviewStatus = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
         this._sourceGroup.add(this._sourceReviewStatus);
         this._sourcePreviewCancel = new Gtk.Button({label: 'Cancel preview', halign: Gtk.Align.START, visible: false});
@@ -179,8 +190,10 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._sourceGroup.set_visible(false);
 
         const addPage = new Adw.PreferencesPage({title: 'Add extension'});
+        this._addContentPage = addPage;
         addPage.add(this._addGroup);
         const detailPage = new Adw.PreferencesPage({title: 'Extension details'});
+        this._detailContentPage = detailPage;
         this._detailSummary = new Adw.PreferencesGroup({title: 'Extension'});
         this._detailText = new Gtk.Label({xalign: 0, wrap: true, selectable: true, use_markup: false});
         this._detailSummary.add(this._detailText);
@@ -190,30 +203,49 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._technicalExpander.add_row(this._technicalRow);
         this._detailSummary.add(this._technicalExpander);
         detailPage.add(this._detailSummary);
-        this._detailActions = new Adw.PreferencesGroup({title: 'Update mode'});
-        this._detailNotify = new Gtk.Button({label: 'Notify me', halign: Gtk.Align.START});
-        this._detailAuto = new Gtk.Button({label: 'Apply automatically', halign: Gtk.Align.START});
-        this._detailRemove = new Gtk.Button({label: 'Stop tracking…', halign: Gtk.Align.START, css_classes: ['destructive-action']});
-        this._detailNotify.add_css_class('suggested-action');
-        this._detailAuto.add_css_class('suggested-action');
+        this._detailActions = new Adw.PreferencesGroup({title: 'Update mode', description: 'Choose how future verified releases are delivered.'});
+        this._detailNotify = new Gtk.Button({label: 'Choose'});
+        this._detailAuto = new Gtk.Button({label: 'Choose'});
+        this._detailNotifyRow = new Adw.ActionRow({title: 'Notify me', subtitle: 'Ask before installing future releases.', use_markup: false});
+        this._detailAutoRow = new Adw.ActionRow({title: 'Apply automatically', subtitle: 'Install eligible verified releases during scheduled checks.', use_markup: false});
+        this._detailNotifyRow.add_suffix(this._detailNotify);
+        this._detailAutoRow.add_suffix(this._detailAuto);
+        this._detailNotifyRow.set_activatable_widget(this._detailNotify);
+        this._detailAutoRow.set_activatable_widget(this._detailAuto);
         this._detailNotify.connect('clicked', () => this._beginSourceAction('notify'));
         this._detailAuto.connect('clicked', () => this._beginSourceAction('auto'));
-        this._detailRemove.connect('clicked', () => this._beginSourceAction('remove'));
-        this._detailActions.add(this._detailNotify);
-        this._detailActions.add(this._detailAuto);
+        this._detailActions.add(this._detailNotifyRow);
+        this._detailActions.add(this._detailAutoRow);
         detailPage.add(this._detailActions);
         detailPage.add(this._sourceGroup);
         this._detailDanger = new Adw.PreferencesGroup({title: 'Stop tracking'});
-        this._detailDanger.add(this._detailRemove);
+        this._detailRemove = new Gtk.Button({label: 'Stop tracking…', css_classes: ['destructive-action']});
+        this._detailRemoveRow = new Adw.ActionRow({title: 'Remove this source', subtitle: 'Keeps the installed extension files and settings.', use_markup: false});
+        this._detailRemoveRow.add_suffix(this._detailRemove);
+        this._detailRemoveRow.set_activatable_widget(this._detailRemove);
+        this._detailRemove.connect('clicked', () => this._beginSourceAction('remove'));
+        this._detailDanger.add(this._detailRemoveRow);
         detailPage.add(this._detailDanger);
-        this._addNavigationPage = new Adw.NavigationPage({title: 'Add extension', child: addPage});
-        this._detailPage = new Adw.NavigationPage({title: 'Extension details', child: detailPage});
+        this._addToolbarView = new Adw.ToolbarView();
+        this._addHeaderBar = new Adw.HeaderBar();
+        this._addToolbarView.add_top_bar(this._addHeaderBar);
+        this._addToolbarView.set_content(addPage);
+        this._detailToolbarView = new Adw.ToolbarView();
+        this._detailHeaderBar = new Adw.HeaderBar();
+        this._detailToolbarView.add_top_bar(this._detailHeaderBar);
+        this._detailToolbarView.set_content(detailPage);
+        this._addNavigationPage = new Adw.NavigationPage({title: 'Add extension', child: this._addToolbarView});
+        this._detailPage = new Adw.NavigationPage({title: 'Extension details', child: this._detailToolbarView});
         this._window.add(this._page);
         for (const page of [this._addNavigationPage, this._detailPage]) {
             page.connect('showing', () => { this._activeSubpage = page; });
+            page.connect('shown', () => { this._shownSubpage = page; });
             page.connect('hiding', () => {
                 if (this._activeSubpage === page) this._activeSubpage = null;
                 this._leaveSubpage(page);
+            });
+            page.connect('hidden', () => {
+                if (this._shownSubpage === page) this._shownSubpage = null;
             });
         }
 
@@ -242,6 +274,15 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         return false;
     }
 
+    _showToast(title) {
+        const toast = new Adw.Toast({title});
+        this._activeToast = toast;
+        toast.connect('dismissed', () => {
+            if (this._activeToast === toast) this._activeToast = null;
+        });
+        this._window.add_toast(toast);
+    }
+
     _invalidateReview() {
         this._review = null;
         this._syncApplySensitive();
@@ -263,6 +304,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             this._applyButton.set_visible(this._review !== null);
             this._applyButton.set_sensitive(!this._busy && this._review !== null && [1, 2].includes(this._getMode()));
         }
+        if (this._previewButton) this._previewButton.set_visible(this._review === null);
         if (this._cancelReviewButton) {
             this._cancelReviewButton.set_visible(this._review !== null);
             this._cancelReviewButton.set_sensitive(!this._busy && this._review !== null);
@@ -328,6 +370,15 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         const selected = this._selectedSource?.uuid;
         const available = selected !== undefined && this._sourceRowsByUuid.has(selected);
         for (const button of [this._detailNotify, this._detailAuto, this._detailRemove]) button?.set_sensitive(!this._busy && available);
+        if (available) {
+            const mode = this._sourceRowsByUuid.get(selected).mode;
+            this._detailNotify.set_label(mode === 'notify' ? 'Current' : 'Choose');
+            this._detailAuto.set_label(mode === 'auto' ? 'Current' : 'Choose');
+            this._detailNotify.remove_css_class('suggested-action');
+            this._detailAuto.remove_css_class('suggested-action');
+            if (mode !== 'notify') this._detailNotify.add_css_class('suggested-action');
+            if (mode !== 'auto') this._detailAuto.add_css_class('suggested-action');
+        }
     }
 
     _setBusy(busy) {
@@ -608,7 +659,8 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 this._sourceConfirm.remove_css_class('destructive-action');
                 this._sourceConfirm.remove_css_class('suggested-action');
                 this._sourceConfirm.add_css_class(preview.action === 'remove' ? 'destructive-action' : 'suggested-action');
-                this._sourceReviewStatus.set_label(preview.restrictions.length > 0 ? 'Extstream restricts this action. Confirm is unavailable.' : 'Review the identity above, then confirm to apply exactly this action.');
+                this._sourceTechnical.set_expanded(false);
+                this._sourceReviewStatus.set_label(preview.restrictions.length > 0 ? 'This change is unavailable while the restriction remains.' : 'Confirm to apply this change.');
                 this._sourceReviewStatus.set_visible(true);
                 this._syncSourceControls();
             } catch (error) {
@@ -633,7 +685,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             return;
         }
         if (reviewed.restrictions.length > 0) {
-            this._sourceReviewStatus.set_label('Extstream restricts this action. Confirm is unavailable until the restriction is resolved.');
+            this._sourceReviewStatus.set_label('This change is unavailable while the restriction remains.');
             return;
         }
         await this._exclusive('source-apply', async cancellable => {
@@ -645,14 +697,14 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                     ? this._selectedSource : this._sourceRowsByUuid.get(result.uuid) ?? {uuid: result.uuid};
                 this._sourceActionResult = `${SOURCE_ACTION_DONE[result.action]} for ${sourceTitle(resultSource)}.`;
                 this._clearSourceReview(this._sourceActionResult);
-                this._window.add_toast(new Adw.Toast({title: this._sourceActionResult}));
+                this._showToast(this._sourceActionResult);
                 if (result.action === 'remove') this._popAfterApply = true;
                 this._refreshQueued = true;
             } catch (error) {
                 if (this._closed) return;
                 this._sourceActionResult = `Could not confirm source action. Do not retry automatically. ${plain(error.message ?? error)}`;
                 this._clearSourceReview(this._sourceActionResult);
-                this._window.add_toast(new Adw.Toast({title: 'Source action needs attention'}));
+                this._showToast('Source action needs attention');
                 this._refreshQueued = true;
             }
         });
@@ -692,6 +744,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 this._reviewLabel.set_label(`${preview.display_name} · ${preview.release_tag}. ${scope}`);
                 this._reviewLabel.set_visible(true);
                 this._reviewTechnicalText.set_label(`UUID: ${preview.uuid}\nRepository URL: ${preview.repository_url}\nRepository ID: ${preview.repository_id}\nOwner ID: ${preview.owner_id}\nRelease tag: ${preview.release_tag}\nRelease ID: ${preview.release_id}\nAsset: ${preview.asset_name}\nAsset ID: ${preview.asset_id}\nPublished digest: ${preview.digest}\nGNOME major: ${preview.gnome_major}`);
+                this._reviewTechnical.set_expanded(false);
                 this._reviewTechnical.set_visible(true);
                 this._notifyRow.set_visible(true);
                 this._autoRow.set_visible(true);
@@ -734,7 +787,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 this._syncApplySensitive();
                 this._cancelReviewButton.set_sensitive(false);
                 this._popAfterApply = true;
-                this._window.add_toast(new Adw.Toast({title: 'Extension added'}));
+                this._showToast('Extension added');
                 this._refreshQueued = true;
             } catch (error) {
                 this._review = null;

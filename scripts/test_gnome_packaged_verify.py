@@ -172,6 +172,21 @@ class OtherSourcesTest(Fixture):
         self.assertEqual(json.loads(out.getvalue()), [other])
 
 
+class SourceStateTest(Fixture):
+    def test_requires_one_exact_cli_state(self):
+        path = self.root / "sources.json"
+        row = {"uuid": "conflict@example.org", "state": "conflict"}
+        path.write_text(json.dumps({"format": "extstream-companion-sources", "version": 1, "sources": [row]}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify.source_state(str(path), row["uuid"], "conflict")
+        self.assertIn("state=conflict", out.getvalue())
+        with self.assertRaises(AssertionError):
+            verify.source_state(str(path), row["uuid"], "registered")
+        with self.assertRaises(AssertionError):
+            verify.source_state(str(path), "missing@example.org", "conflict")
+
+
 PENDING_UUID = "extstream-restriction-pending@example.org"
 PREVIOUS_UUID = "extstream-restriction-previous@example.org"
 
@@ -345,6 +360,30 @@ class VisualManifestTest(Fixture):
                 "rows": 4 if name == "overview" else 0,
                 "row_uuids": [row["uuid"] for row in rows] if name == "overview" else [],
                 "row_states": rows if name == "overview" else [],
+                "root_page": {"mapped": True, "visible": True, "width": 620, "height": 600},
+                "root_group": {"mapped": True, "visible": True, "width": 600, "height": 560},
+                "empty_message": "No tracked extensions yet. Choose Add extension to review a GitHub release." if name == "empty" else "",
+                "row_widgets": [{"uuid": row["uuid"], "mapped": True, "visible": True, "width": 580,
+                                 "height": 52, "title": row["uuid"].split("@")[0], "subtitle": row["state"]}
+                                for row in rows] if name == "overview" else [],
+                "root_controls": [{"mapped": True, "visible": True, "width": 120, "height": 32},
+                                  {"mapped": True, "visible": True, "width": 36, "height": 32}]
+                    if name in ("overview", "empty") else [],
+                "native_toolbar": {"mapped": True, "visible": True, "width": 420, "height": 680} if page in ("add", "detail") else None,
+                "native_header_bar": {"mapped": True, "visible": True, "width": 420, "height": 48} if page in ("add", "detail") else None,
+                "native_back_button": page in ("add", "detail"),
+                "native_title_visible": page in ("add", "detail"),
+                "navigation_page_title": "Add extension" if page == "add" else "CI source" if page == "detail" else None,
+                "page_content": {"mapped": True, "visible": True, "width": 420, "height": 600} if page in ("add", "detail") else None,
+                "visible_summary": "Verified release is ready for review." if page == "add" else
+                    "Notify mode asks before future deliveries." if page == "detail" else "",
+                "technical_details": {"visible": True, "expanded": False} if page in ("add", "detail") else None,
+                "review_buttons": {"primary_visible": True, "primary_sensitive": True, "cancel_visible": True}
+                    if page in ("add", "detail") else None,
+                "detail_actions": {key: {"mapped": True, "visible": True, "width": 400, "height": 48}
+                                   for key in ("notify", "automatic", "remove")} if page == "detail" else None,
+                "technical_expanded": False,
+                "active_toast": False,
                 "input_method": "GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness",
                 "dark": name in ("add-review-dark", "source-review", "restricted-remove"),
                 "color_scheme": "prefer-dark" if name in ("add-review-dark", "source-review", "restricted-remove") else "prefer-light",
@@ -395,6 +434,30 @@ class VisualManifestTest(Fixture):
         data = json.loads(path.read_text())
         empty = next(item for item in data["captures"] if item["name"] == "empty")
         empty["theme"] = "'prefer-dark'"
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_overview_requires_actual_mapped_list_rows_and_controls(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        entry = next(item for item in data["captures"] if item["name"] == "overview")
+        overview = entry["gtk_window_state"]
+        overview["root_group"]["mapped"] = False
+        entry["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(overview, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_empty_capture_requires_visible_empty_message(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        entry = next(item for item in data["captures"] if item["name"] == "empty")
+        empty = entry["gtk_window_state"]
+        empty["empty_message"] = ""
+        entry["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(empty, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         path.write_text(json.dumps(data))
         with self.assertRaises(AssertionError):
             verify.visual_manifest(str(path), str(self.root))

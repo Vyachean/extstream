@@ -119,6 +119,15 @@ def sources(json_path, uuid):
               f"available={row['available_version']}")
 
 
+def source_state(json_path, uuid, expected):
+    data = json.loads(pathlib.Path(json_path).read_text())
+    assert data["format"] == "extstream-companion-sources" and data["version"] == 1
+    rows = [row for row in data["sources"] if row["uuid"] == uuid]
+    assert len(rows) == 1 and rows[0]["state"] == expected, \
+        f"expected CLI source state {expected} for {uuid}, got {rows}"
+    print(f"CLI source state verified: {uuid} state={expected}")
+
+
 def source_result(json_path, uuid, action):
     data = json.loads(pathlib.Path(json_path).read_text())
     assert data == {"format": "extstream-companion-source-action-result", "version": 1,
@@ -418,11 +427,37 @@ def visual_manifest(manifest_path, directory):
     assert overview_states["extstream-restriction-previous@example.org"] == "installed"
     assert overview_states["extstream-restriction-registered@example.org"] == "registered"
     assert overview_states["extstream-restriction-conflict@example.org"] == "conflict"
+    overview = entries["overview"]["gtk_window_state"]
+    assert overview["root_page"]["mapped"] and overview["root_page"]["visible"] and \
+        overview["root_page"]["width"] > 0 and overview["root_page"]["height"] > 0, \
+        "overview root page was not mapped and allocated"
+    assert overview["root_group"]["mapped"] and overview["root_group"]["visible"] and \
+        overview["root_group"]["width"] > 0 and overview["root_group"]["height"] > 0, \
+        "tracked sources group was hidden or unallocated"
+    row_widgets = {row["uuid"]: row for row in overview["row_widgets"]}
+    for uuid in ("extstream-restriction-pending@example.org", "extstream-restriction-previous@example.org",
+                 "extstream-restriction-registered@example.org", "extstream-restriction-conflict@example.org"):
+        row = row_widgets.get(uuid)
+        assert row and row["mapped"] and row["visible"] and row["width"] > 0 and row["height"] > 0, \
+            f"actual GTK source row is not mapped and allocated: {uuid}"
+        assert row["title"] and row["subtitle"], f"actual GTK source row lacks visible text: {uuid}"
+    assert len(overview["root_controls"]) == 2 and all(
+        control["mapped"] and control["visible"] and control["width"] > 0 and control["height"] > 0
+        for control in overview["root_controls"]), "overview Add or Refresh control is not mapped and allocated"
     restricted = entries["restricted-remove"]["gtk_window_state"]
     assert restricted["page"] == "detail" and restricted["selected_uuid"] == "extstream-restriction-pending@example.org", \
         "restricted action capture is not the selected source detail page"
     assert "GTK widget signals" in restricted["input_method"]
     assert entries["empty"]["gtk_window_state"]["rows"] == 0, "empty state still had source rows"
+    empty = entries["empty"]["gtk_window_state"]
+    assert empty["root_page"]["mapped"] and empty["root_page"]["width"] > 0 and empty["root_page"]["height"] > 0 and \
+        empty["root_group"]["mapped"] and empty["root_group"]["visible"] and \
+        empty["root_group"]["width"] > 0 and empty["root_group"]["height"] > 0, \
+        "empty root page or group was not visible and mapped"
+    assert "No tracked extensions yet" in empty["empty_message"], "empty-state message was not visible in the GTK page"
+    assert len(empty["root_controls"]) == 2 and all(
+        control["mapped"] and control["visible"] and control["width"] > 0 and control["height"] > 0
+        for control in empty["root_controls"]), "empty-state Add or Refresh control is not mapped and allocated"
     assert entries["add-review"]["gtk_window_state"]["page"] == "add"
     assert entries["empty"]["gtk_window_state"]["page"] == "overview", "empty capture is not the mapped root page"
     for name in ("add-review", "source-review", "restricted-remove"):
@@ -430,6 +465,31 @@ def visual_manifest(manifest_path, directory):
     assert entries["overview"]["gtk_window_state"]["width"] >= 600, "overview was not captured at normal width"
     assert entries["overview"]["gtk_window_state"]["page"] == "overview", "populated capture is not the mapped root page"
     assert entries["overview"]["gtk_window_state"]["rows"] >= 4, "populated overview omitted representative source rows"
+    for name in ("add-review", "add-review-dark", "source-review", "restricted-remove"):
+        state = entries[name]["gtk_window_state"]
+        assert state["active_toast"] is False, f"{name} capture contains live toast feedback"
+        assert state["native_toolbar"] and state["native_toolbar"]["mapped"] and state["native_toolbar"]["width"] > 0, \
+            f"{name} has no mapped native ToolbarView"
+        assert state["native_header_bar"] and state["native_header_bar"]["mapped"] and \
+            state["native_header_bar"]["width"] > 0 and state["native_back_button"] is True and \
+            state["native_title_visible"] is True and state["navigation_page_title"], \
+            f"{name} has no mapped native HeaderBar back control"
+        assert state["page_content"] and state["page_content"]["mapped"] and state["page_content"]["visible"] and \
+            state["page_content"]["width"] > 0 and state["page_content"]["height"] > 0, \
+            f"{name} page content was not mapped and allocated"
+        assert state["visible_summary"] and len(state["visible_summary"]) < 180 and \
+            "CLI preview" not in state["visible_summary"], f"{name} has no concise human review summary"
+        assert state["technical_details"]["visible"] and not state["technical_details"]["expanded"] and \
+            state["technical_expanded"] is False, f"{name} technical details are hidden or expanded"
+        assert state["review_buttons"]["primary_visible"] and state["review_buttons"]["cancel_visible"], \
+            f"{name} has no contextual review and cancel controls"
+    for name in ("source-review", "restricted-remove"):
+        actions = entries[name]["gtk_window_state"]["detail_actions"]
+        assert actions and all(item["mapped"] and item["visible"] and item["width"] > 0 and item["height"] > 0
+                               for item in actions.values()), f"{name} detail actions are missing from the visible page"
+    for name in ("add-review", "source-review", "restricted-remove"):
+        state = entries[name]["gtk_window_state"]
+        assert state["page"] in ("add", "detail")
     print("native visual manifest verified: populated overview, light/dark add and detail reviews, narrow and normal layouts, and empty root state")
 
 
@@ -443,6 +503,8 @@ def main(argv):
         info(args[0], args[1], args[2], args[3])
     elif command == "sources":
         sources(args[0], args[1])
+    elif command == "source-state":
+        source_state(args[0], args[1], args[2])
     elif command == "source-result":
         source_result(args[0], args[1], args[2])
     elif command == "expect":

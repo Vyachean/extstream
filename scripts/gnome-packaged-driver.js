@@ -122,6 +122,14 @@ async function runScenario(production, window, expected) {
     let visualStateName = null;
     const writeVisualState = () => {
         if (visualStateName === null) return;
+        const allocation = widget => {
+            const rect = widget.get_allocation();
+            return {visible: widget.get_visible(), mapped: widget.get_mapped(), width: rect.width, height: rect.height};
+        };
+        const toolbar = production._activeSubpage === production._addNavigationPage ? production._addToolbarView :
+            production._activeSubpage === production._detailPage ? production._detailToolbarView : null;
+        const header = production._activeSubpage === production._addNavigationPage ? production._addHeaderBar :
+            production._activeSubpage === production._detailPage ? production._detailHeaderBar : null;
         write(`visual-state-${visualStateName}.json`, JSON.stringify({
             title: window.get_title(),
             width: window.get_width(),
@@ -135,6 +143,36 @@ async function runScenario(production, window, expected) {
             rows: rowTitles().length,
             row_uuids: rowTitles(),
             row_states: production._rowSources.map(row => ({uuid: row.uuid, state: row.state})),
+            root_page: allocation(production._page),
+            root_group: allocation(production._group),
+            empty_message: production._status.get_visible() ? production._status.get_label() : '',
+            row_widgets: production._rows.map((row, index) => ({...allocation(row), uuid: production._rowSources[index].uuid,
+                title: row.get_title(), subtitle: row.get_subtitle()})),
+            native_toolbar: toolbar === null ? null : allocation(toolbar),
+            native_header_bar: header === null ? null : allocation(header),
+            native_back_button: header === null ? null : header.get_show_back_button(),
+            native_title_visible: header === null ? null : header.get_show_title(),
+            navigation_page_title: production._activeSubpage?.get_title() ?? null,
+            page_content: production._activeSubpage === production._addNavigationPage ? allocation(production._addContentPage) :
+                production._activeSubpage === production._detailPage ? allocation(production._detailContentPage) : null,
+            visible_summary: production._activeSubpage === production._addNavigationPage ? production._reviewLabel.get_label() :
+                production._activeSubpage === production._detailPage ? production._sourceReviewLabel.get_label() : '',
+            technical_details: production._activeSubpage === production._addNavigationPage ? {
+                visible: production._reviewTechnical.get_visible(), expanded: production._reviewTechnical.get_expanded()} :
+                production._activeSubpage === production._detailPage ? {
+                    visible: production._sourceTechnical.get_visible(), expanded: production._sourceTechnical.get_expanded()} : null,
+            review_buttons: production._activeSubpage === production._addNavigationPage ? {
+                primary_visible: production._applyButton.get_visible(), primary_sensitive: production._applyButton.get_sensitive(),
+                cancel_visible: production._cancelReviewButton.get_visible()} : production._activeSubpage === production._detailPage ? {
+                    primary_visible: production._sourceConfirm.get_visible(), primary_sensitive: production._sourceConfirm.get_sensitive(),
+                    cancel_visible: production._sourceCancel.get_visible()} : null,
+            detail_actions: production._activeSubpage === production._detailPage ? {
+                notify: allocation(production._detailNotifyRow), automatic: allocation(production._detailAutoRow),
+                remove: allocation(production._detailRemoveRow)} : null,
+            technical_expanded: production._activeSubpage === production._addNavigationPage ?
+                production._reviewTechnical.get_expanded() : production._sourceTechnical.get_expanded(),
+            root_controls: [production._addButton, production._retry].map(widget => ({
+                label: widget.get_label?.() ?? '', ...allocation(widget)})),
             input_method: 'GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness',
             dark: Adw.StyleManager.get_default().get_dark(),
             color_scheme: Adw.StyleManager.get_default().get_dark() ? 'prefer-dark' : 'prefer-light',
@@ -183,12 +221,18 @@ async function runScenario(production, window, expected) {
     const openSource = async uuid => {
         if (production._activeSubpage !== null) {
             check(production._popSubpage(), 'native Back transition refused outside a mutation');
-            await until('native Back to overview', () => production._activeSubpage === null);
+            await until('native Back to overview', () => production._activeSubpage === null && production._shownSubpage === null);
         }
         if (production._selectedSource?.uuid !== uuid)
             production._rows[rowIndex(uuid)].emit('activated');
         await until(`detail page for ${uuid}`, () => production._activeSubpage === production._detailPage &&
+            production._shownSubpage === production._detailPage &&
             production._selectedSource?.uuid === uuid);
+    };
+    const openAdd = async () => {
+        production._addButton.emit('clicked');
+        await until('add page fully shown', () => production._activeSubpage === production._addNavigationPage &&
+            production._shownSubpage === production._addNavigationPage);
     };
     const choose = async (action, expectedAction) => {
         await openSource(DASH_UUID);
@@ -230,13 +274,14 @@ async function runScenario(production, window, expected) {
             lines.includes(`Previous tree recorded: ${flags.hasPrevious ? 'yes' : 'no'}`),
             `${action} review displays the wrong pending or previous flags`);
         check(!production._sourceConfirm.get_sensitive(), `${action} confirm is sensitive while restricted`);
-        check(production._sourceReviewStatus.get_label() === 'Extstream restricts this action. Confirm is unavailable.',
+        check(production._sourceReviewStatus.get_label() === 'This change is unavailable while the restriction remains.',
             `${action} status differs: ${production._sourceReviewStatus.get_label()}`);
         production._sourceConfirm.emit('clicked');
         check(production._sourceReview === reviewed, `${action} attempted confirm changed the review`);
         check(production._sourceReviewStatus.get_label() ===
-            'Extstream restricts this action. Confirm is unavailable until the restriction is resolved.',
+            'This change is unavailable while the restriction remains.',
             `${action} attempted confirm status differs: ${production._sourceReviewStatus.get_label()}`);
+        production._sourceTechnical.set_expanded(false);
         await checkpoint(name);
         check(production._sourceCancel.get_sensitive(), `${action} cancel is unavailable for a restricted review`);
         production._sourceCancel.emit('clicked');
@@ -246,6 +291,7 @@ async function runScenario(production, window, expected) {
     };
     const captureRequested = async name => {
         trace('capture-start');
+        await until('live feedback toast to finish before screenshot', () => production._activeToast === null, 12_000);
         const request = JSON.parse(readText(handoffPath('capture-request.json')));
         const captureName = request.name;
         check(typeof captureName === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(captureName) &&
@@ -256,6 +302,7 @@ async function runScenario(production, window, expected) {
         trace('capture-theme-applied');
         await until(`applied GTK theme for ${name}`, () => style.get_dark() === (request.theme === 'prefer-dark'));
         await sleep(100); // let GTK allocate and render the applied style before snapshotting
+        await sleep(300); // allow the mapped page and final transition frame to settle
         check(window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0,
             `window became unmapped before GTK capture ${name}`);
         const snapshot = new Gtk.Snapshot();
@@ -276,6 +323,62 @@ async function runScenario(production, window, expected) {
             selected_uuid: production._selectedSource?.uuid ?? null,
             rows: rowTitles().length, row_uuids: rowTitles(),
             row_states: production._rowSources.map(row => ({uuid: row.uuid, state: row.state})),
+            root_page: {mapped: production._page.get_mapped(), visible: production._page.get_visible(),
+                width: production._page.get_width(), height: production._page.get_height()},
+            root_group: {mapped: production._group.get_mapped(), visible: production._group.get_visible(),
+                width: production._group.get_width(), height: production._group.get_height()},
+            empty_message: production._status.get_visible() ? production._status.get_label() : '',
+            row_widgets: production._rows.map((row, index) => ({mapped: row.get_mapped(), visible: row.get_visible(),
+                width: row.get_width(), height: row.get_height(), uuid: production._rowSources[index].uuid,
+                title: row.get_title(), subtitle: row.get_subtitle()})),
+            native_toolbar: production._activeSubpage === production._addNavigationPage ? {
+                mapped: production._addToolbarView.get_mapped(), visible: production._addToolbarView.get_visible(),
+                width: production._addToolbarView.get_width(), height: production._addToolbarView.get_height()} :
+                production._activeSubpage === production._detailPage ? {mapped: production._detailToolbarView.get_mapped(),
+                    visible: production._detailToolbarView.get_visible(), width: production._detailToolbarView.get_width(),
+                    height: production._detailToolbarView.get_height()} : null,
+            native_header_bar: production._activeSubpage === production._addNavigationPage ? {
+                mapped: production._addHeaderBar.get_mapped(), visible: production._addHeaderBar.get_visible(),
+                width: production._addHeaderBar.get_width(), height: production._addHeaderBar.get_height()} :
+                production._activeSubpage === production._detailPage ? {mapped: production._detailHeaderBar.get_mapped(),
+                    visible: production._detailHeaderBar.get_visible(), width: production._detailHeaderBar.get_width(),
+                    height: production._detailHeaderBar.get_height()} : null,
+            native_back_button: production._activeSubpage === production._addNavigationPage ?
+                production._addHeaderBar.get_show_back_button() : production._activeSubpage === production._detailPage ?
+                    production._detailHeaderBar.get_show_back_button() : null,
+            native_title_visible: production._activeSubpage === production._addNavigationPage ?
+                production._addHeaderBar.get_show_title() : production._activeSubpage === production._detailPage ?
+                    production._detailHeaderBar.get_show_title() : null,
+            navigation_page_title: production._activeSubpage?.get_title() ?? null,
+            page_content: production._activeSubpage === production._addNavigationPage ? {
+                mapped: production._addContentPage.get_mapped(), visible: production._addContentPage.get_visible(),
+                width: production._addContentPage.get_width(), height: production._addContentPage.get_height()} :
+                production._activeSubpage === production._detailPage ? {mapped: production._detailContentPage.get_mapped(),
+                    visible: production._detailContentPage.get_visible(), width: production._detailContentPage.get_width(),
+                    height: production._detailContentPage.get_height()} : null,
+            visible_summary: production._activeSubpage === production._addNavigationPage ? production._reviewLabel.get_label() :
+                production._activeSubpage === production._detailPage ? production._sourceReviewLabel.get_label() : '',
+            technical_details: production._activeSubpage === production._addNavigationPage ? {
+                visible: production._reviewTechnical.get_visible(), expanded: production._reviewTechnical.get_expanded()} :
+                production._activeSubpage === production._detailPage ? {
+                    visible: production._sourceTechnical.get_visible(), expanded: production._sourceTechnical.get_expanded()} : null,
+            review_buttons: production._activeSubpage === production._addNavigationPage ? {
+                primary_visible: production._applyButton.get_visible(), primary_sensitive: production._applyButton.get_sensitive(),
+                cancel_visible: production._cancelReviewButton.get_visible()} : production._activeSubpage === production._detailPage ? {
+                    primary_visible: production._sourceConfirm.get_visible(), primary_sensitive: production._sourceConfirm.get_sensitive(),
+                    cancel_visible: production._sourceCancel.get_visible()} : null,
+            detail_actions: production._activeSubpage === production._detailPage ? {
+                notify: {mapped: production._detailNotifyRow.get_mapped(), visible: production._detailNotifyRow.get_visible(),
+                    width: production._detailNotifyRow.get_width(), height: production._detailNotifyRow.get_height()},
+                automatic: {mapped: production._detailAutoRow.get_mapped(), visible: production._detailAutoRow.get_visible(),
+                    width: production._detailAutoRow.get_width(), height: production._detailAutoRow.get_height()},
+                remove: {mapped: production._detailRemoveRow.get_mapped(), visible: production._detailRemoveRow.get_visible(),
+                    width: production._detailRemoveRow.get_width(), height: production._detailRemoveRow.get_height()}} : null,
+            technical_expanded: production._activeSubpage === production._addNavigationPage ?
+                production._reviewTechnical.get_expanded() : production._sourceTechnical.get_expanded(),
+            active_toast: production._activeToast !== null,
+            root_controls: [production._addButton, production._retry].map(widget => ({label: widget.get_label?.() ?? '',
+                mapped: widget.get_mapped(), visible: widget.get_visible(), width: widget.get_width(), height: widget.get_height()})),
             input_method: 'GTK widget signals; GNOME NavigationPage root/detail and Back transitions verified by the native preferences harness',
             dark: style.get_dark(), color_scheme: request.theme,
             probe: 'GTK-rendered mapped window via Gtk.WidgetPaintable in the installed canonical prefs.js driver',
@@ -290,6 +393,9 @@ async function runScenario(production, window, expected) {
     const checkpoint = async name => {
         await until(`mapped allocated window for ${name}`, () =>
             window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0);
+        await until(`navigation transition settled for ${name}`, () =>
+            production._activeSubpage === production._shownSubpage);
+        await sleep(350);
         visualStateName = name;
         writeVisualState();
         trace(`checkpoint-${name}-before`);
@@ -315,11 +421,12 @@ async function runScenario(production, window, expected) {
     check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions.*|\d+ tracked extensions?)$/.test(initialStatus),
         `initial source refresh failed: ${initialStatus}`);
     check(!rowTitles().includes(DASH_UUID), 'dash-suggestions is already tracked');
-    check(production._activeSubpage === null, 'the root preferences page was mistaken for a pushed subpage');
+    check(production._activeSubpage === null && production._shownSubpage === null,
+        'the root preferences page was mistaken for a pushed subpage');
     await checkpoint('opened');
 
     // URL input: a typed URL is previewed only after the explicit Preview click, and any URL change invalidates the review.
-    production._addButton.emit('clicked');
+    await openAdd();
     production._url.set_text(DASH_INPUT);
     production._previewButton.emit('clicked');
     await until('first preview', () => idle() && production._review !== null);
@@ -338,12 +445,12 @@ async function runScenario(production, window, expected) {
     production._previewButton.emit('clicked');
     await until('back-cancelled preview', () => idle() && production._review !== null);
     check(production._popSubpage(), 'ordinary back pop was refused outside a mutation');
-    await until('back from add review', () => production._activeSubpage === null);
+    await until('back from add review', () => production._activeSubpage === null && production._shownSubpage === null);
     check(production._review === null && !production._applyButton.get_sensitive(), 'cancel kept the review');
     check(!rowTitles().includes(DASH_UUID), 'cancelled preview added a source');
-    check(production._activeSubpage === null, 'overview was not restored before reopening add page');
-    production._addButton.emit('clicked');
-    await until('add page after back', () => production._activeSubpage === production._addNavigationPage);
+    check(production._activeSubpage === null && production._shownSubpage === null,
+        'overview was not restored before reopening add page');
+    await openAdd();
     production._url.set_text(DASH_INPUT);
 
     // Preview the resolved release; every displayed identity must equal the expectation line by line.
@@ -379,6 +486,7 @@ async function runScenario(production, window, expected) {
         check(displayed.includes(line), `displayed review lacks "${line}"`);
     check(production._reviewTechnicalText.get_wrap_mode() === Pango.WrapMode.WORD_CHAR,
         'long release identity text does not wrap at word or character boundaries');
+    production._reviewTechnical.set_expanded(false);
     await checkpoint('previewed');
 
     // Explicit notify confirmation adds exactly one source through the real CLI.
@@ -413,6 +521,7 @@ async function runScenario(production, window, expected) {
     // Stale review: the reviewed notify preview is invalidated by a real CLI change made while the review is open.
     await choose('notify', 'notify');
     check(production._sourceReview.current_mode === 'auto', 'stale review did not show current auto mode');
+    production._sourceTechnical.set_expanded(false);
     await checkpoint('stale-ready');
     check(production._sourceReview !== null, 'stale review was lost before confirmation');
     production._sourceConfirm.emit('clicked');

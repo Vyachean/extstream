@@ -579,6 +579,8 @@ handle_checkpoint() {
             check_restrictions restrictions-seeded
             ;;
         restrictions-overview)
+            "$HOME/extstream" sources --json > "$work/restrictions-sources.json"
+            python3 -I "$verify" source-state "$work/restrictions-sources.json" "$restriction_conflict" conflict
             capture_window_theme overview prefer-light "$handoff/visual-state-restrictions-overview.json"
             ;;
         restrictions-pending-remove)
