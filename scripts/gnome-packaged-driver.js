@@ -145,7 +145,8 @@ async function runScenario(production, window, expected) {
             row_states: production._rowSources.map(row => ({uuid: row.uuid, state: row.state})),
             root_page: allocation(production._page),
             root_group: allocation(production._group),
-            empty_message: production._status.get_visible() ? production._status.get_label() : '',
+            empty_message: production._emptyGuidance.get_visible() ? production._emptyGuidance.get_label() : '',
+            operation_feedback: production._status.get_visible() ? production._status.get_label() : '',
             row_widgets: production._rows.map((row, index) => ({...allocation(row), uuid: production._rowSources[index].uuid,
                 title: row.get_title(), subtitle: row.get_subtitle()})),
             native_toolbar: toolbar === null ? null : allocation(toolbar),
@@ -274,12 +275,16 @@ async function runScenario(production, window, expected) {
             lines.includes(`Previous tree recorded: ${flags.hasPrevious ? 'yes' : 'no'}`),
             `${action} review displays the wrong pending or previous flags`);
         check(!production._sourceConfirm.get_sensitive(), `${action} confirm is sensitive while restricted`);
-        check(production._sourceReviewStatus.get_label() === 'This change is unavailable while the restriction remains.',
+        const humanReason = restriction === 'pending delivery blocks automatic mode' || restriction === 'pending delivery blocks source removal'
+            ? 'Pending delivery must finish before this change can be made.'
+            : restriction === 'recorded previous tree blocks source removal'
+                ? 'A recorded previous extension tree must be resolved before tracking can stop.'
+                : 'A verified installed baseline is required before automatic delivery can be enabled.';
+        check(production._sourceReviewStatus.get_label() === humanReason,
             `${action} status differs: ${production._sourceReviewStatus.get_label()}`);
         production._sourceConfirm.emit('clicked');
         check(production._sourceReview === reviewed, `${action} attempted confirm changed the review`);
-        check(production._sourceReviewStatus.get_label() ===
-            'This change is unavailable while the restriction remains.',
+        check(production._sourceReviewStatus.get_label() === humanReason,
             `${action} attempted confirm status differs: ${production._sourceReviewStatus.get_label()}`);
         production._sourceTechnical.set_expanded(false);
         await checkpoint(name);
@@ -327,7 +332,8 @@ async function runScenario(production, window, expected) {
                 width: production._page.get_width(), height: production._page.get_height()},
             root_group: {mapped: production._group.get_mapped(), visible: production._group.get_visible(),
                 width: production._group.get_width(), height: production._group.get_height()},
-            empty_message: production._status.get_visible() ? production._status.get_label() : '',
+            empty_message: production._emptyGuidance.get_visible() ? production._emptyGuidance.get_label() : '',
+            operation_feedback: production._status.get_visible() ? production._status.get_label() : '',
             row_widgets: production._rows.map((row, index) => ({mapped: row.get_mapped(), visible: row.get_visible(),
                 width: row.get_width(), height: row.get_height(), uuid: production._rowSources[index].uuid,
                 title: row.get_title(), subtitle: row.get_subtitle()})),
@@ -418,7 +424,9 @@ async function runScenario(production, window, expected) {
         window.get_mapped() && window.get_visible() && window.get_width() > 0 && window.get_height() > 0);
     await until('initial source refresh', () => idle() && production._status.get_label() !== 'Loading tracked sources…');
     const initialStatus = production._status.get_label();
-    check(!initialStatus.startsWith('Could not refresh') && /^(No tracked extensions.*|\d+ tracked extensions?)$/.test(initialStatus),
+    check(!initialStatus.startsWith('Could not refresh') &&
+        (/^\d+ tracked extensions?$/.test(initialStatus) ||
+            (initialStatus === '' && production._emptyGuidance.get_visible())),
         `initial source refresh failed: ${initialStatus}`);
     check(!rowTitles().includes(DASH_UUID), 'dash-suggestions is already tracked');
     check(production._activeSubpage === null && production._shownSubpage === null,

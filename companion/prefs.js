@@ -45,6 +45,17 @@ function sourceActionDetails(preview) {
         preview.warning ? `Warning: ${preview.warning}` : '',
     ].filter(Boolean).join('\n');
 }
+function restrictionSummary(restrictions) {
+    return restrictions.map(reason => {
+        if (reason === 'pending delivery blocks automatic mode' || reason === 'pending delivery blocks source removal')
+            return 'Pending delivery must finish before this change can be made.';
+        if (reason === 'recorded previous tree blocks source removal')
+            return 'A recorded previous extension tree must be resolved before tracking can stop.';
+        if (reason === 'automatic mode requires a verified installed baseline')
+            return 'A verified installed baseline is required before automatic delivery can be enabled.';
+        return `This change is blocked: ${plain(reason)}.`;
+    }).join('\n');
+}
 
 export default class ExtstreamPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
@@ -59,6 +70,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._sourceReview = null;
         this._sourceReviewSnapshot = null;
         this._sourceActionResult = null;
+        this._sourceActionResultRefreshPending = false;
         this._snapshots = new Map();
         this._sourceRowsByUuid = new Map();
         this._rows = [];
@@ -81,6 +93,10 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._addButton.add_css_class('suggested-action');
         this._addButton.connect('clicked', () => {
             if (this._activeSubpage === null && !this._applying) {
+                this._sourceActionResult = null;
+                this._sourceActionResultRefreshPending = false;
+                this._status.set_label('');
+                this._status.set_visible(false);
                 this._clearReview('');
                 this._window.push_subpage(this._addNavigationPage);
             }
@@ -89,6 +105,11 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         sourceHeader.append(this._addButton);
         sourceHeader.append(this._retry);
         this._group.set_header_suffix(sourceHeader);
+        this._emptyGuidance = new Gtk.Label({label: 'No tracked extensions yet. Choose “Add extension…” to review a GitHub release.',
+            xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
+        this._emptyGuidance.set_margin_top(8);
+        this._emptyGuidance.set_margin_bottom(8);
+        this._group.add(this._emptyGuidance);
         this._cancelButton = new Gtk.Button({label: 'Cancel', halign: Gtk.Align.START, sensitive: false});
         this._cancelButton.connect('clicked', () => {
             this._cancellable?.cancel();
@@ -168,6 +189,8 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._sourceReviewLabel.set_margin_top(6);
         this._sourceReviewLabel.set_margin_bottom(6);
         this._sourceGroup.add(this._sourceReviewLabel);
+        this._sourceReviewStatus = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
+        this._sourceGroup.add(this._sourceReviewStatus);
         this._sourceTechnical = new Adw.ExpanderRow({title: 'Technical details', visible: false});
         this._sourceTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
         this._sourceTechnical.add_row(new Adw.PreferencesRow({child: this._sourceTechnicalText}));
@@ -182,8 +205,6 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._sourceActions.append(this._sourceCancel);
         this._sourceActions.append(this._sourceConfirm);
         this._sourceGroup.add(this._sourceActions);
-        this._sourceReviewStatus = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
-        this._sourceGroup.add(this._sourceReviewStatus);
         this._sourcePreviewCancel = new Gtk.Button({label: 'Cancel preview', halign: Gtk.Align.START, visible: false});
         this._sourcePreviewCancel.connect('clicked', () => this._cancelRead('Source action preview cancelled. No action was applied.'));
         this._sourceGroup.add(this._sourcePreviewCancel);
@@ -204,8 +225,8 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._detailSummary.add(this._technicalExpander);
         detailPage.add(this._detailSummary);
         this._detailActions = new Adw.PreferencesGroup({title: 'Update mode', description: 'Choose how future verified releases are delivered.'});
-        this._detailNotify = new Gtk.Button({label: 'Choose'});
-        this._detailAuto = new Gtk.Button({label: 'Choose'});
+        this._detailNotify = new Gtk.Button({label: 'Choose', valign: Gtk.Align.CENTER});
+        this._detailAuto = new Gtk.Button({label: 'Choose', valign: Gtk.Align.CENTER});
         this._detailNotifyRow = new Adw.ActionRow({title: 'Notify me', subtitle: 'Ask before installing future releases.', use_markup: false});
         this._detailAutoRow = new Adw.ActionRow({title: 'Apply automatically', subtitle: 'Install eligible verified releases during scheduled checks.', use_markup: false});
         this._detailNotifyRow.add_suffix(this._detailNotify);
@@ -501,6 +522,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         if (this._activeSubpage !== null) return;
         this._selectedSource = row;
         this._sourceActionResult = null;
+        this._sourceActionResultRefreshPending = false;
         this._status.set_label('');
         this._status.set_visible(false);
         this._technicalExpander.set_expanded(false);
@@ -556,6 +578,13 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             try {
                 const rows = await readView(executablePath, 'sources', cancellable);
                 if (this._closed || cancellable.is_cancelled()) return;
+                const previousListSnapshot = JSON.stringify((this._rowSources ?? []).map(sourceSnapshot));
+                const nextListSnapshot = JSON.stringify(rows.map(sourceSnapshot));
+                if (this._sourceActionResult !== null && !this._sourceActionResultRefreshPending &&
+                    previousListSnapshot !== nextListSnapshot) {
+                    this._sourceActionResult = null;
+                }
+                this._sourceActionResultRefreshPending = false;
                 // Keep a review only when its exact target still has the snapshot that was reviewed.
                 const reviewed = this._sourceReview;
                 const reviewedIndex = reviewed === null ? -1 : rows.findIndex(row => row.uuid === reviewed.uuid);
@@ -609,8 +638,9 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                     if (keepReview) this._selectedSource = rows[reviewedIndex];
                     else this._forgetSourceReview('Source changed or is no longer tracked since review. Review the action again; nothing was applied.');
                 }
-                this._status.set_label(rows.length === 0 ? 'No tracked extensions yet. Choose “Add extension…” to review a GitHub release.' : `${rows.length} tracked ${rows.length === 1 ? 'extension' : 'extensions'}`);
-                this._status.set_visible(rows.length === 0);
+                this._status.set_label(rows.length === 0 ? '' : `${rows.length} tracked ${rows.length === 1 ? 'extension' : 'extensions'}`);
+                this._status.set_visible(rows.length > 0);
+                this._emptyGuidance.set_visible(rows.length === 0);
                 if (this._sourceActionResult !== null && this._selectedSource === null) {
                     this._status.set_label(this._sourceActionResult);
                     this._status.set_visible(true);
@@ -660,7 +690,8 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 this._sourceConfirm.remove_css_class('suggested-action');
                 this._sourceConfirm.add_css_class(preview.action === 'remove' ? 'destructive-action' : 'suggested-action');
                 this._sourceTechnical.set_expanded(false);
-                this._sourceReviewStatus.set_label(preview.restrictions.length > 0 ? 'This change is unavailable while the restriction remains.' : 'Confirm to apply this change.');
+                this._sourceReviewStatus.set_label(preview.restrictions.length > 0
+                    ? restrictionSummary(preview.restrictions) : 'Confirm to apply this change.');
                 this._sourceReviewStatus.set_visible(true);
                 this._syncSourceControls();
             } catch (error) {
@@ -685,7 +716,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             return;
         }
         if (reviewed.restrictions.length > 0) {
-            this._sourceReviewStatus.set_label('This change is unavailable while the restriction remains.');
+            this._sourceReviewStatus.set_label(restrictionSummary(reviewed.restrictions));
             return;
         }
         await this._exclusive('source-apply', async cancellable => {
@@ -696,6 +727,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 const resultSource = this._selectedSource?.uuid === result.uuid
                     ? this._selectedSource : this._sourceRowsByUuid.get(result.uuid) ?? {uuid: result.uuid};
                 this._sourceActionResult = `${SOURCE_ACTION_DONE[result.action]} for ${sourceTitle(resultSource)}.`;
+                this._sourceActionResultRefreshPending = true;
                 this._clearSourceReview(this._sourceActionResult);
                 this._showToast(this._sourceActionResult);
                 if (result.action === 'remove') this._popAfterApply = true;
@@ -703,6 +735,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
             } catch (error) {
                 if (this._closed) return;
                 this._sourceActionResult = `Could not confirm source action. Do not retry automatically. ${plain(error.message ?? error)}`;
+                this._sourceActionResultRefreshPending = false;
                 this._clearSourceReview(this._sourceActionResult);
                 this._showToast('Source action needs attention');
                 this._refreshQueued = true;

@@ -363,6 +363,8 @@ class VisualManifestTest(Fixture):
                 "root_page": {"mapped": True, "visible": True, "width": 620, "height": 600},
                 "root_group": {"mapped": True, "visible": True, "width": 600, "height": 560},
                 "empty_message": "No tracked extensions yet. Choose Add extension to review a GitHub release." if name == "empty" else "",
+                "operation_feedback": "Tracking stopped; installed files kept for Dash Suggestions." if name == "empty" else
+                    "4 tracked extensions" if name == "overview" else "",
                 "row_widgets": [{"uuid": row["uuid"], "mapped": True, "visible": True, "width": 580,
                                  "height": 52, "title": row["uuid"].split("@")[0], "subtitle": row["state"]}
                                 for row in rows] if name == "overview" else [],
@@ -406,6 +408,25 @@ class VisualManifestTest(Fixture):
     def test_requires_actual_detail_identity_and_all_four_row_states(self):
         path = self.manifest()
         with contextlib.redirect_stdout(io.StringIO()):
+            verify.visual_manifest(str(path), str(self.root))
+
+    def test_empty_capture_keeps_guidance_and_immediate_result_together(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        empty = next(item for item in data["captures"] if item["name"] == "empty")["gtk_window_state"]
+        self.assertIn("No tracked extensions yet", empty["empty_message"])
+        self.assertIn("Tracking stopped; installed files kept", empty["operation_feedback"])
+
+    def test_overview_rejects_stale_removal_feedback_after_repopulation(self):
+        path = self.manifest()
+        data = json.loads(path.read_text())
+        entry = next(item for item in data["captures"] if item["name"] == "overview")
+        overview = entry["gtk_window_state"]
+        overview["operation_feedback"] = "Tracking stopped; installed files kept for Dash Suggestions."
+        entry["gtk_state_sha256"] = __import__("hashlib").sha256(
+            json.dumps(overview, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(data))
+        with self.assertRaises(AssertionError):
             verify.visual_manifest(str(path), str(self.root))
 
     def test_rejects_old_literal_page_title(self):

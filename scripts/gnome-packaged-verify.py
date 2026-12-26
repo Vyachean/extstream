@@ -434,6 +434,8 @@ def visual_manifest(manifest_path, directory):
     assert overview["root_group"]["mapped"] and overview["root_group"]["visible"] and \
         overview["root_group"]["width"] > 0 and overview["root_group"]["height"] > 0, \
         "tracked sources group was hidden or unallocated"
+    assert "Tracking stopped; installed files kept" not in overview["operation_feedback"], \
+        "overview retained stale removal feedback after unrelated sources were added"
     row_widgets = {row["uuid"]: row for row in overview["row_widgets"]}
     for uuid in ("extstream-restriction-pending@example.org", "extstream-restriction-previous@example.org",
                  "extstream-restriction-registered@example.org", "extstream-restriction-conflict@example.org"):
@@ -455,6 +457,8 @@ def visual_manifest(manifest_path, directory):
         empty["root_group"]["width"] > 0 and empty["root_group"]["height"] > 0, \
         "empty root page or group was not visible and mapped"
     assert "No tracked extensions yet" in empty["empty_message"], "empty-state message was not visible in the GTK page"
+    assert "Tracking stopped; installed files kept" in empty["operation_feedback"], \
+        "empty page lost the immediate source-removal result"
     assert len(empty["root_controls"]) == 2 and all(
         control["mapped"] and control["visible"] and control["width"] > 0 and control["height"] > 0
         for control in empty["root_controls"]), "empty-state Add or Refresh control is not mapped and allocated"

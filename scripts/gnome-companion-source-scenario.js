@@ -235,6 +235,9 @@ export async function runSourceScenario({production, window, home}) {
     await choose(PENDING, 'auto');
     check(!production._sourceConfirm.get_sensitive() && production._sourceReviewLabel.get_label().length < 180,
         'pending automatic mode was not explicitly restricted');
+    check(production._sourceReviewStatus.get_visible() &&
+        production._sourceReviewStatus.get_label() === 'Pending delivery must finish before this change can be made.',
+        'pending restriction was not explained before technical details');
     check(production._sourceTechnicalText.get_label().includes('pending delivery blocks automatic mode'),
         'pending restriction reason missing from technical review');
     const beforeRestricted = applyCount();
@@ -274,13 +277,23 @@ export async function runSourceScenario({production, window, home}) {
     await choose(INSTALLED, 'auto');
     await confirm(INSTALLED, 'auto', ['Automatic mode set']);
     check(summary(INSTALLED).includes('Automatic updates') && rowTitles().length === 5, 'automatic confirm did not refresh target');
+    // Exercise the final-row removal path: empty guidance and the immediate result
+    // must both remain visible when the action's own refresh leaves no rows.
+    writeRows({...originalRows, sources: originalRows.sources.filter(row => row.uuid === CONFLICT)});
+    await refresh();
     await choose(CONFLICT, 'remove');
     await confirm(CONFLICT, 'remove', ['Tracking stopped; installed files kept']);
-    check(JSON.stringify(rowTitles()) === JSON.stringify([REGISTERED, PENDING, UNKNOWN, INSTALLED]), 'remove did not refresh list');
+    check(rowTitles().length === 0 && production._emptyGuidance.get_visible() &&
+        production._emptyGuidance.get_label().includes('No tracked extensions yet'), 'final removal did not show empty guidance');
     check(production._status.get_visible() && production._status.get_label().includes('Tracking stopped; installed files kept'),
-        'remove confirmation disappeared after returning to the list');
+        'remove confirmation disappeared beside the empty guidance');
     check(production._status.get_label().includes('for conflict.') && !production._status.get_label().includes(CONFLICT),
         'overview action feedback did not use the compact source title');
+    writeRows(rowsWithout(CONFLICT));
+    await refresh();
+    check(rowTitles().length === 4 && !production._emptyGuidance.get_visible(), 'repopulated list retained empty guidance');
+    check(!production._status.get_label().includes('Tracking stopped; installed files kept'),
+        'unrelated list change retained stale removal feedback');
 
     await chooseNoop(UNKNOWN, 'notify');
     await setMode(UNKNOWN, 'auto');
