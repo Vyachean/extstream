@@ -236,10 +236,13 @@ export async function runSourceScenario({production, window, home}) {
     check(!production._sourceConfirm.get_sensitive() && production._sourceReviewLabel.get_label().length < 180,
         'pending automatic mode was not explicitly restricted');
     check(production._sourceReviewStatus.get_visible() &&
-        production._sourceReviewStatus.get_label() === 'Pending delivery must finish before this change can be made.',
-        'pending restriction was not explained before technical details');
-    check(production._sourceTechnicalText.get_label().includes('pending delivery blocks automatic mode'),
-        'pending restriction reason missing from technical review');
+        JSON.stringify(production._sourceReviewStatus.get_label().split('\n')) === JSON.stringify([
+            'Pending delivery must finish before this change can be made.',
+            'A verified installed baseline is required before automatic delivery can be enabled.',
+        ]), 'pending restrictions were not explained before technical details');
+    check(production._sourceTechnicalText.get_label().includes(
+        'Restrictions: - pending delivery blocks automatic mode\n- automatic mode requires a verified installed baseline'),
+        'pending restriction reasons missing from technical review');
     const beforeRestricted = applyCount();
     production._sourceConfirm.emit('clicked');
     await sleep(50);
