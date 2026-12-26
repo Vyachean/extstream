@@ -1414,13 +1414,34 @@ fn check_file(path: &Path) -> Result<bool, StateError> {
 mod tests {
     use super::*;
 
+    fn retry_registry_busy<T>(mut operation: impl FnMut() -> Result<T, StateError>) -> T {
+        for attempt in 0..200 {
+            match operation() {
+                Ok(value) => return value,
+                Err(StateError::Busy) if attempt < 199 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("registry test operation failed: {error}"),
+            }
+        }
+        unreachable!("the final registry attempt returns or panics")
+    }
+
     #[test]
     fn native_reconciliation_preserves_backup_when_exact_fingerprints_converge() {
-        let root = std::env::temp_dir().join(format!(
-            "extstream-backup-convergence-{}",
-            std::process::id()
-        ));
-        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        static NEXT_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let nonce = NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "extstream-backup-convergence-{}-{nonce}",
+                std::process::id()
+            ));
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create isolated test root: {error}"),
+            }
+        };
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -1448,7 +1469,7 @@ mod tests {
             installed: None,
             previous: None,
         };
-        registry.add(before.clone()).unwrap();
+        retry_registry_busy(|| registry.add(before.clone()));
         let path = root.join(uuid.as_str());
         before.installed = Some(InstalledIdentity {
             path: path.clone(),
@@ -1474,7 +1495,7 @@ mod tests {
             delivered: Sha256Digest::from_bytes([5; 32]),
         };
         assert_eq!(record.target.installed, record.before.installed);
-        let guard = registry.transaction().unwrap();
+        let guard = retry_registry_busy(|| registry.transaction());
         guard.record_delivery(&record).unwrap();
         // Model the exact observed fingerprint after GNOME recreates
         // directories. This used to be rejected by Data::validate.
@@ -1486,7 +1507,14 @@ mod tests {
         guard.finish_delivery(&record, installed.clone()).unwrap();
         target.installed = Some(installed);
         assert_ne!(target.installed, record.target.installed);
-        assert_eq!(registry.list().unwrap(), vec![target.clone()]);
+        // Public Registry reads acquire a fresh nonblocking lock. Release the
+        // transaction guard before using those APIs, then reacquire it for the
+        // next modeled delivery.
+        drop(guard);
+        assert_eq!(
+            retry_registry_busy(|| registry.list()),
+            vec![target.clone()]
+        );
         assert_eq!(target.previous, before.previous);
         assert!(registry.pending_delivery(&uuid).unwrap().is_none());
         // A subsequent delivery must remain representable as well.
@@ -1500,6 +1528,7 @@ mod tests {
             candidate: Sha256Digest::from_bytes([6; 32]),
             delivered: Sha256Digest::from_bytes([7; 32]),
         };
+        let guard = retry_registry_busy(|| registry.transaction());
         guard.record_delivery(&next_record).unwrap();
         let mut identity = next.installed.clone().unwrap();
         identity.fingerprint = Sha256Digest::from_bytes([8; 32]);
@@ -1508,7 +1537,8 @@ mod tests {
             .finish_delivery(&next_record, identity.clone())
             .unwrap();
         next.installed = Some(identity);
-        assert_eq!(registry.list().unwrap(), vec![next]);
+        drop(guard);
+        assert_eq!(retry_registry_busy(|| registry.list()), vec![next]);
         assert!(registry.pending_delivery(&uuid).unwrap().is_none());
     }
 

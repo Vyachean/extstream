@@ -549,8 +549,12 @@ export default class FixturePreferences extends ExtensionPreferences {
             return false;
         });
         const poll = () => {
+            const guidance = production._emptyGuidance;
+            const emptyText = 'No tracked extensions yet. Choose “Add extension…” to review a GitHub release.';
             if (window.get_visible() && window.get_mapped() &&
-                production._status?.get_label().startsWith('No tracked extensions')) {
+                production._status?.get_label() === '' &&
+                production._rows?.length === 0 && production._rowSources?.length === 0 &&
+                guidance?.get_visible() && guidance.get_mapped() && guidance.get_label() === emptyText) {
                 GLib.file_set_contents(marker + '-' + count, 'visible-empty-state-' + count + '\n');
                 pollTimer = 0;
                 window.close();
