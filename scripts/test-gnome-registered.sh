@@ -490,15 +490,15 @@ export default class FixturePreferences extends ExtensionPreferences {
                 phase = 'slow-preview-cancel';
                 GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-preview');
                 await beginAdd(); production._url.set_text('https://github.com/owner/repo'); production._previewButton.emit('clicked');
-                await until('cancellable slow preview', () => production._busy && production._cancelButton.get_sensitive() && GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS));
-                production._cancelButton.emit('clicked');
+                await until('cancellable slow preview', () => production._busy && production._addCancelButton.get_visible() && production._addCancelButton.get_sensitive() && GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS));
+                production._addCancelButton.emit('clicked');
                 await until('cancelled slow preview', () => !production._busy && production._review === null && production._reviewLabel.get_label().includes('Preview cancelled'));
                 if (count() !== '5') throw new Error('cancelled slow preview invoked apply');
 
                 phase = 'slow-apply-single-invocation';
                 GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-apply');
                 await preview('https://github.com/owner/repo'); production._autoChoice.set_active(true); production._applyButton.emit('clicked');
-                if (window.get_deletable() !== false || production._cancelButton.get_sensitive() || production._applyButton.get_sensitive()) throw new Error('slow apply left controls active');
+                if (window.get_deletable() !== false || production._cancelButton.get_sensitive() || production._addCancelButton.get_visible() || production._addCancelButton.get_sensitive() || production._applyButton.get_sensitive() || production._popSubpage() !== false) throw new Error('slow apply left controls active or navigation unguarded');
                 production._applyButton.emit('clicked');
                 await until('slow apply completion', () => !production._busy && rows().includes('literal@example.org') && row('literal@example.org').get_subtitle().includes('Automatic updates'));
                 if (count() !== '6' || window.get_deletable() !== true) throw new Error('slow apply duplicated or did not restore close');
