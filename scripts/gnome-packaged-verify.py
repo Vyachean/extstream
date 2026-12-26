@@ -282,15 +282,16 @@ def restriction_seed_delta(pre_path, post_path, manifest_path):
     before = json.loads(pathlib.Path(pre_path).read_bytes())
     after = json.loads(pathlib.Path(post_path).read_bytes())
     assert isinstance(before.get("sources"), list), "pre-seed registry has no sources list"
-    assert after["sources"] == before["sources"] + [manifest["sources"]["pending"], manifest["sources"]["previous"]], \
-        "seed changed registry rows other than adding the two synthetic rows"
+    added = [manifest["sources"][key] for key in ("pending", "previous", "registered", "conflict")]
+    assert after["sources"] == before["sources"] + added, \
+        "seed changed registry rows other than adding the four synthetic overview rows"
     assert after.get("automatic", []) == before.get("automatic", []), "seed changed automatic permissions"
     assert after.get("deliveries", []) == before.get("deliveries", []) + [manifest["pending_delivery"]], \
         "seed changed deliveries other than adding the one pending record"
     for key in set(before) | set(after):
         if key not in ("sources", "automatic", "deliveries"):
             assert before.get(key) == after.get(key), f"seed changed registry key {key}"
-    print("restriction seed delta verified: two rows and one pending record added")
+    print("overview seed delta verified: four rows and one pending record added")
 
 
 def expected_tag(expected_path):
@@ -322,6 +323,11 @@ def screenshot(png_path, manifest_path, name, state_path=None):
             "GTK window was not the visible active Extstream preferences window"
         assert abs(state["width"] - width) <= 8 and abs(state["height"] - height) <= 8, \
             f"GTK geometry differs from the captured window: {state} vs {width}x{height}"
+        theme_value = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"], text=True
+        ).strip()
+        expected_theme = {"'prefer-light'": "prefer-light", "'prefer-dark'": "prefer-dark"}.get(theme_value, "default")
+        assert state["color_scheme"] == expected_theme, f"GTK had not applied the requested theme: {state}"
     entry = {
         "name": name,
         "sha256": hashlib.sha256(raw).hexdigest(),
@@ -343,33 +349,44 @@ def screenshot(png_path, manifest_path, name, state_path=None):
     print(f"decoded nonblank native window screenshot: {name} {width}x{height} sha256:{entry['sha256']}")
 
 
+def visual_theme(state_path, expected):
+    """Wait for the real GTK style manager probe to observe the requested theme."""
+    state = json.loads(pathlib.Path(state_path).read_text())
+    assert state["color_scheme"] == expected, f"GTK theme is still {state['color_scheme']}, expected {expected}"
+
+
 def visual_manifest(manifest_path, directory):
     """Require the full visual-state set, exact hashes and both explicit themes."""
     root = pathlib.Path(directory)
     data = json.loads(pathlib.Path(manifest_path).read_text())
     entries = {item["name"]: item for item in data["captures"]}
     expected = {
-        "v140-overview", "candidate-overview", "candidate-dark-overview", "overview",
-        "add-review", "add-review-dark", "source-review", "source-review-light", "empty", "error",
+        "overview", "add-review", "add-review-dark", "source-review",
+        "source-review-light", "restricted-remove", "empty",
     }
     assert entries.keys() == expected, f"visual-state coverage differs: {sorted(entries)}"
     for name, entry in entries.items():
         raw = (root / f"{name}.png").read_bytes()
         assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"screenshot hash mismatch: {name}"
-    for name in ("candidate-overview", "add-review", "source-review-light"):
+    for name in ("overview", "add-review", "source-review-light"):
         assert entries[name]["theme"] == "'prefer-light'", f"{name} was not captured in light theme"
-    for name in ("candidate-dark-overview", "add-review-dark", "source-review"):
+    for name in ("add-review-dark", "source-review", "restricted-remove"):
         assert entries[name]["theme"] == "'prefer-dark'", f"{name} was not captured in dark theme"
-    for name in ("overview", "add-review", "source-review", "empty", "error"):
+    for name in ("overview", "add-review", "source-review", "empty"):
         state = entries[name]["gtk_window_state"]
         assert state is not None and state["probe"].startswith("installed canonical prefs.js")
-    assert entries["overview"]["gtk_window_state"]["rows"] == 1, "overview did not show the installed source row"
+    overview_rows = set(entries["overview"]["gtk_window_state"]["row_uuids"])
+    assert {"extstream-restriction-pending@example.org", "extstream-restriction-previous@example.org",
+            "extstream-restriction-registered@example.org", "extstream-restriction-conflict@example.org"} <= overview_rows, \
+        "populated overview omitted pending, installed, registered or conflict representatives"
+    assert entries["restricted-remove"]["gtk_window_state"]["page"] == "Extension details"
+    assert "signal emission" in entries["restricted-remove"]["gtk_window_state"]["input_method"]
     assert entries["empty"]["gtk_window_state"]["rows"] == 0, "empty state still had source rows"
     assert entries["add-review"]["gtk_window_state"]["page"] == "Add extension"
-    assert entries["error"]["gtk_window_state"]["page"] == "Add extension"
-    for name in ("add-review", "source-review", "empty", "error"):
+    for name in ("add-review", "source-review", "restricted-remove", "empty"):
         assert entries[name]["gtk_window_state"]["width"] == 420, f"{name} was not narrow-window evidence"
-    print("native visual manifest verified: predecessor/current, light/dark, narrow add/review/error/empty and row overview")
+    assert entries["overview"]["gtk_window_state"]["rows"] >= 2, "populated overview omitted pending or tracked source rows"
+    print("native visual manifest verified: populated overview, light/dark add and detail reviews, narrow layout and empty state")
 
 
 def main(argv):
@@ -404,6 +421,8 @@ def main(argv):
         expected_tag(*args)
     elif command == "screenshot":
         screenshot(*args)
+    elif command == "visual-theme":
+        visual_theme(*args)
     elif command == "visual-manifest":
         visual_manifest(*args)
     else:

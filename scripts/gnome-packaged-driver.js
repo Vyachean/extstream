@@ -14,6 +14,7 @@ import Gio from 'gi://Gio';
 import Adw from 'gi://Adw';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
+import Pango from 'gi://Pango';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 // Rendered by test-gnome-packaged.sh to the canonical installed prefs.js URI and
 // to JSON string literals for the canonical directory and the token file path.
@@ -89,6 +90,30 @@ function readCanonicalMetadata(expected) {
 }
 
 async function runScenario(production, window, expected) {
+    let visualStateName = null;
+    const writeVisualState = () => {
+        if (visualStateName === null) return;
+        write(`visual-state-${visualStateName}.json`, JSON.stringify({
+            title: window.get_title(),
+            width: window.get_width(),
+            height: window.get_height(),
+            mapped: window.get_mapped(),
+            visible: window.get_visible(),
+            active: window.is_active(),
+            page: production._activeSubpage?.get_title() ?? 'Extensions',
+            rows: rowTitles().length,
+            row_uuids: rowTitles(),
+            input_method: 'GTK widget signal emission; pointer and keyboard navigation were not simulated',
+            color_scheme: Adw.StyleManager.get_default().get_color_scheme() === Adw.ColorScheme.PREFER_DARK
+                ? 'prefer-dark' : Adw.StyleManager.get_default().get_color_scheme() === Adw.ColorScheme.PREFER_LIGHT
+                    ? 'prefer-light' : 'default',
+            probe: 'installed canonical prefs.js in the native GTK driver window',
+        }));
+    };
+    const themeProbe = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+        writeVisualState();
+        return GLib.SOURCE_CONTINUE;
+    });
     const idle = () => !production._busy;
     const refreshed = () => idle() && production._refreshIdle === 0 && !production._refreshQueued;
     const rowTitles = () => production._rowSources.map(row => row.uuid);
@@ -106,12 +131,14 @@ async function runScenario(production, window, expected) {
         check(production._window.emit('close-request') === true,
             'ordinary close request was not blocked during a mutation');
     };
-    const openSource = uuid => {
+    const openSource = async uuid => {
         if (production._activeSubpage !== production._detailPage || production._selectedSource?.uuid !== uuid)
             production._rows[rowIndex(uuid)].emit('activated');
+        await until(`detail page for ${uuid}`, () => production._activeSubpage === production._detailPage &&
+            production._selectedSource?.uuid === uuid);
     };
     const choose = async (action, expectedAction) => {
-        openSource(DASH_UUID);
+        await openSource(DASH_UUID);
         production[`_detail${action === 'notify' ? 'Notify' : action === 'auto' ? 'Auto' : 'Remove'}`].emit('clicked');
         await until(`${action} review`, () => idle() && production._sourceReview !== null &&
             production._sourceReview.uuid === DASH_UUID && production._sourceReview.action === expectedAction);
@@ -126,7 +153,7 @@ async function runScenario(production, window, expected) {
             `${action} status lacked "${expectedText}": ${production._sourceReviewStatus.get_label()}`);
     };
     const chooseFor = async (uuid, action) => {
-        openSource(uuid);
+        await openSource(uuid);
         production[`_detail${action === 'notify' ? 'Notify' : action === 'auto' ? 'Auto' : 'Remove'}`].emit('clicked');
         await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview !== null &&
             production._sourceReview.uuid === uuid && production._sourceReview.action === action);
@@ -165,19 +192,9 @@ async function runScenario(production, window, expected) {
             `${action} cancellation status differs: ${production._sourceReviewStatus.get_label()}`);
     };
     const checkpoint = async name => {
+        visualStateName = name;
+        writeVisualState();
         write(`checkpoint-${name}`, name);
-        write(`visual-state-${name}.json`, JSON.stringify({
-            title: window.get_title(),
-            width: window.get_width(),
-            height: window.get_height(),
-            mapped: window.get_mapped(),
-            visible: window.get_visible(),
-            active: window.is_active(),
-            page: production._activeSubpage?.get_title() ?? 'Extensions',
-            rows: rowTitles().length,
-            color_scheme: Adw.StyleManager.get_default().get_color_scheme(),
-            probe: 'installed canonical prefs.js in the native GTK driver window',
-        }));
         await until(`shell acknowledgement for ${name}`, () => exists(`ack-${name}`), 240_000);
     };
 
@@ -250,7 +267,7 @@ async function runScenario(production, window, expected) {
         `Published digest: ${expected.digest}`,
     ])
         check(displayed.includes(line), `displayed review lacks "${line}"`);
-    check(production._reviewTechnicalText.get_wrap_mode() === Gtk.WrapMode.WORD_CHAR,
+    check(production._reviewTechnicalText.get_wrap_mode() === Pango.WrapMode.WORD_CHAR,
         'long release identity text does not wrap at word or character boundaries');
     await checkpoint('previewed');
 
@@ -270,7 +287,7 @@ async function runScenario(production, window, expected) {
     check(production._popSubpage(), 'source review back pop was refused outside a mutation');
     await until('back from source review', () => production._activeSubpage === null);
     check(production._sourceReview === null, 'back navigation retained a source action review');
-    openSource(DASH_UUID);
+    await openSource(DASH_UUID);
     await until('source detail reopened', () => production._activeSubpage === production._detailPage);
     await choose('auto', 'auto');
     production._sourceConfirm.emit('clicked');
@@ -312,11 +329,12 @@ async function runScenario(production, window, expected) {
     await checkpoint('restrictions-seeded');
     await until('synthetic restriction rows', () => refreshed() &&
         rowTitles().includes(RESTRICTION_PENDING_UUID) && rowTitles().includes(RESTRICTION_PREVIOUS_UUID));
+    await checkpoint('restrictions-overview');
     const pendingFlags = {pending: true, hasPrevious: false};
     const previousFlags = {pending: false, hasPrevious: true};
     await deniedReview(RESTRICTION_PENDING_UUID, 'auto', 'pending delivery blocks automatic mode', 'restrictions-pending-auto', pendingFlags);
     await deniedReview(RESTRICTION_PENDING_UUID, 'remove', 'pending delivery blocks source removal', 'restrictions-pending-remove', pendingFlags);
-    openSource(RESTRICTION_PENDING_UUID);
+    await openSource(RESTRICTION_PENDING_UUID);
     production._detailNotify.emit('clicked');
     check(production._sourceReview === null && !production._sourceConfirm.get_sensitive() &&
         production._sourceReviewStatus.get_label().includes('Already using Notify me'),

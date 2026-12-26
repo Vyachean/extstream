@@ -77,6 +77,8 @@ visual_dir="$HOME/gnome-visual-artifacts"
 # excluded from unrelated-state checks and verified individually at each restriction checkpoint.
 restriction_pending=extstream-restriction-pending@example.org
 restriction_previous=extstream-restriction-previous@example.org
+restriction_registered=extstream-restriction-registered@example.org
+restriction_conflict=extstream-restriction-conflict@example.org
 restriction_manifest="$HOME/packaged-restrictions-manifest.json"
 
 test ! -e "$dash_dir" || { echo "Dash-suggestions tree already exists before the phase" >&2; exit 1; }
@@ -96,18 +98,14 @@ capture_window_theme() {
     local name="$1" theme="$2" state="${3:-}" original
     original="$(gsettings get org.gnome.desktop.interface color-scheme)"
     gsettings set org.gnome.desktop.interface color-scheme "'$theme'"
+    for attempt in {1..100}; do
+        if python3 -I "$verify" visual-theme "$state" "$theme" >/dev/null 2>&1; then break; fi
+        sleep 0.1
+    done
+    python3 -I "$verify" visual-theme "$state" "$theme"
     capture_window "$name" "$state"
     gsettings set org.gnome.desktop.interface color-scheme "$original"
 }
-open_canonical_preferences() {
-    gnome-extensions prefs "$canonical_uuid" > "$HOME/canonical-prefs.log" 2>&1 &
-    sleep 3
-}
-close_canonical_preferences() {
-    pkill -u "$(id -u)" -x gnome-shell-extension-prefs 2>/dev/null || true
-    sleep 1
-}
-
 # Resolve the observed latest stable release and its unique compatible asset directly from GitHub,
 # independently of the CLI under test. The driver and every later check compare against this file.
 python3 -I "$verify" expect "$HOME/.extstream-ci-token" "$dash_repository" "$dash_uuid" "$manifest" "$handoff/expected.json"
@@ -180,6 +178,17 @@ timer_state() {
     systemctl --user show extstream-check.timer -p ActiveState -p UnitFileState
 }
 
+upgrade_state_snapshot() {
+    upgrade_data_snapshot
+    timer_state
+}
+
+upgrade_data_snapshot() {
+    python3 -I "$verify" snapshot "$registry"
+    python3 -I "$verify" snapshot "$registry_dir/background.json"
+    settings_snapshot
+}
+
 # Everything that must survive a source action unchanged: canonical companion bytes and receipt,
 # settings, the background timer and every source other than the test sources.
 unrelated_snapshot() {
@@ -188,7 +197,8 @@ unrelated_snapshot() {
     settings_snapshot
     timer_state
     "$HOME/extstream" sources --json | python3 -I "$verify" other-sources - \
-        "$dash_uuid" "$restriction_pending" "$restriction_previous"
+        "$dash_uuid" "$restriction_pending" "$restriction_previous" \
+        "$restriction_registered" "$restriction_conflict"
 }
 
 # D1b state that a denied review must leave untouched: the registry directory (registry and
@@ -203,6 +213,8 @@ restriction_snapshot() {
     python3 -I "$verify" snapshot "$XDG_DATA_HOME/gnome-shell/extension-updates/$restriction_pending"
     # The real previous backup: the managed workspace's `previous` tree (InstallationLayout::previous).
     python3 -I "$verify" snapshot "$XDG_DATA_HOME/extstream/$restriction_previous/previous"
+    python3 -I "$verify" snapshot "$extensions/$restriction_registered"
+    python3 -I "$verify" snapshot "$extensions/$restriction_conflict"
 }
 
 # Registry background state: the periodic checker's record, which the seed must leave byte for byte unchanged.
@@ -218,38 +230,47 @@ if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
     grep -F 'Companion removed from' "$HOME/packaged-unsetup-before.log"
 fi
 test ! -e "$companion_dir"
-# Build the exact v1.4.0 installation using the compiled v1.4.0 CLI and its
-# seven-member bundle. Remove that complete old keg before the current CLI runs
-# explicit setup, reproducing the post-upgrade state without receipt migration.
-old_keg="$HOME/v140-keg"
-mkdir -p "$old_keg/bin"
+# Exercise the authentic predecessor and candidate through the same stable
+# launcher while each resolves to a distinct canonical Homebrew Cellar path.
+# The predecessor's receipt/tree is checked against its own source manifest.
+old_manifest="$HOME/v140/Cargo.toml"
+old_keg="$HOME/Cellar/extstream/1.4.0"
+candidate_keg="$HOME/candidate-prefix/Cellar/extstream/1.4.0"
+stable_launcher="$HOME/extstream"
+ordinary_candidate="$HOME/extstream-ordinary"
+test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.0
+mkdir -p "$old_keg/bin" "$old_keg/share/extstream" "$candidate_keg/bin" "$candidate_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$old_keg/bin/extstream"
-install -m 0644 "$HOME/companion-v140.zip" "$old_keg/bin/companion.zip"
-"$old_keg/bin/extstream" setup > "$HOME/packaged-v140-setup.log" 2>&1
+install -m 0644 "$HOME/companion-v140.zip" "$old_keg/share/extstream/companion.zip"
+install -m 0755 "$stable_launcher" "$ordinary_candidate"
+install -m 0755 "$stable_launcher" "$candidate_keg/bin/extstream"
+install -m 0644 "$HOME/companion.zip" "$candidate_keg/share/extstream/companion.zip"
+systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
+ln -s "$old_keg/bin/extstream" "$HOME/extstream-old-link"
+mv -fT "$HOME/extstream-old-link" "$stable_launcher"
+export PATH="$HOME:$PATH"
+test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
+test "$("$stable_launcher" --version)" = 'extstream 1.4.0'
+"$stable_launcher" setup > "$HOME/packaged-v140-setup.log" 2>&1
 grep -F 'Companion installed at' "$HOME/packaged-v140-setup.log"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/bin/companion.zip" "$manifest"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
 stop_shell
 start_shell
-open_canonical_preferences
-capture_window v140-overview
-close_canonical_preferences
+systemctl --user stop extstream-check.timer extstream-check.service
+upgrade_state_snapshot > "$work/predecessor-state.txt"
+upgrade_data_snapshot > "$work/predecessor-data.txt"
+ln -s "$candidate_keg/bin/extstream" "$HOME/extstream-candidate-link"
+mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
+test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
+test "$("$stable_launcher" --version)" = "extstream $(sed -n 's/^version = "\([^"]*\)"/\1/p' "$manifest" | head -n 1)"
+"$stable_launcher" setup > "$HOME/packaged-setup.log" 2>&1
+grep -F 'Companion refreshed at' "$HOME/packaged-setup.log"
+systemctl --user stop extstream-check.timer extstream-check.service
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$manifest"
+upgrade_state_snapshot | cmp - "$work/predecessor-state.txt"
 rm -rf -- "$old_keg"
 test ! -e "$old_keg"
-"$HOME/extstream" setup > "$HOME/packaged-setup.log" 2>&1
-grep -F 'Companion installed at' "$HOME/packaged-setup.log"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
 stop_shell
-start_shell
-original_theme="$(gsettings get org.gnome.desktop.interface color-scheme)"
-gsettings set org.gnome.desktop.interface color-scheme "'prefer-light'"
-open_canonical_preferences
-capture_window candidate-overview
-close_canonical_preferences
-gsettings set org.gnome.desktop.interface color-scheme "'prefer-dark'"
-open_canonical_preferences
-capture_window candidate-dark-overview
-close_canonical_preferences
-gsettings set org.gnome.desktop.interface color-scheme "$original_theme"
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
 stop_shell
@@ -360,7 +381,6 @@ handle_checkpoint() {
         url-invalid)
             test "$(check_sources url-invalid)" = absent
             check_unrelated_state
-            capture_window error "$handoff/visual-state-url-invalid.json"
             ;;
         previewed)
             # Preview must not change the source list, the registry or the installed tree.
@@ -380,7 +400,6 @@ handle_checkpoint() {
             check_pending added-notify
             test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$dash_uuid"
             check_unrelated_state
-            capture_window overview "$handoff/visual-state-added-notify.json"
             ;;
         auto)
             test "$(check_sources auto)" = "mode=auto state=installed installed=$expected_tag available=None"
@@ -441,22 +460,29 @@ handle_checkpoint() {
             ;;
         restrictions-seeded)
             # Before the seed: the synthetic trees are absent, and the registry and background state are recorded.
-            test "$(restriction_snapshot)" = "$(printf 'absent\nabsent\nabsent\nabsent')"
+            test "$(restriction_snapshot)" = "$(printf 'absent\nabsent\nabsent\nabsent\nabsent\nabsent')"
             cp -- "$registry" "$work/restriction-state-pre-seed.json"
             restriction_background_snapshot > "$work/restriction-background-pre-seed.txt"
             # The compiled host fixture creates the synthetic states through the production prepare,
             # publish and reconcile helpers; the driver only observes them through the real GTK controls.
             "$HOME/host-test" --ignored --exact host_packaged_restriction_seed --nocapture > "$HOME/packaged-restriction-seed.log" 2>&1
-            grep -F 'Packaged restriction fixture seeded without enabling synthetic extensions' "$HOME/packaged-restriction-seed.log"
-            # The seed adds exactly the two synthetic rows and one pending record; background state is unchanged.
+            grep -F 'Packaged overview fixture seeded with pending, installed, registered and conflict rows; none enabled' "$HOME/packaged-restriction-seed.log"
+            # The seed adds four synthetic rows and one pending record; background state is unchanged.
             python3 -I "$verify" restriction-seed-delta "$work/restriction-state-pre-seed.json" "$registry" "$restriction_manifest"
             restriction_background_snapshot | cmp - "$work/restriction-background-pre-seed.txt"
             restriction_registry_snapshot > "$work/restriction-registry-baseline.txt"
             restriction_snapshot > "$work/restriction-trees-baseline.txt"
             check_restrictions restrictions-seeded
             ;;
-        restrictions-pending-auto|restrictions-pending-remove|restrictions-pending-notify|restrictions-previous-remove)
+        restrictions-overview)
+            capture_window_theme overview prefer-light "$handoff/visual-state-restrictions-overview.json"
+            ;;
+        restrictions-pending-remove)
             # Preview, refused confirm and cancellation must leave every recorded state exactly as seeded.
+            check_restrictions "$1"
+            capture_window_theme restricted-remove prefer-dark "$handoff/visual-state-restrictions-pending-remove.json"
+            ;;
+        restrictions-pending-auto|restrictions-pending-notify|restrictions-previous-remove)
             check_restrictions "$1"
             ;;
         *)
@@ -467,7 +493,7 @@ handle_checkpoint() {
 }
 
 for name in opened previewed added-notify auto stale-ready stale-refused auto-again notify-revoked removed \
-    restrictions-seeded restrictions-pending-auto restrictions-pending-remove restrictions-pending-notify restrictions-previous-remove; do
+    restrictions-seeded restrictions-overview restrictions-pending-auto restrictions-pending-remove restrictions-pending-notify restrictions-previous-remove; do
     wait_checkpoint "$name"
     handle_checkpoint "$name"
     ack "$name"
@@ -499,6 +525,18 @@ check_restrictions final
 check_unrelated_state
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$canonical_uuid"
 python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
+stop_shell
+"$stable_launcher" unsetup > "$HOME/packaged-candidate-unsetup.log" 2>&1
+grep -F 'Companion removed from' "$HOME/packaged-candidate-unsetup.log"
+systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
+upgrade_data_snapshot | cmp - "$work/predecessor-data.txt"
+install -m 0755 "$ordinary_candidate" "$stable_launcher"
+rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
+"$stable_launcher" setup > "$HOME/packaged-restored-setup.log" 2>&1
+grep -F 'Companion installed at' "$HOME/packaged-restored-setup.log"
+systemctl --user stop extstream-check.timer extstream-check.service
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$stable_launcher" "$HOME/companion.zip" "$manifest"
+upgrade_state_snapshot | cmp - "$work/predecessor-state.txt"
 stop_shell
 touch "$HOME/registered-$phase-passed"
 echo "Packaged companion UI phase passed: uuid=$canonical_uuid driver=$driver_uuid dash=$dash_uuid"

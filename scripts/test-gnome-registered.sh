@@ -653,7 +653,7 @@ export default class FixturePreferences extends ExtensionPreferences {
         const started = GLib.get_monotonic_time();
         const poll = () => {
             if (window.get_visible() && window.get_mapped() &&
-                production._status?.get_label() === 'No tracked extensions.') {
+                production._status?.get_label().startsWith('No tracked extensions')) {
                 GLib.file_set_contents(marker + '-' + count, 'visible-empty-state-' + count + '\n');
                 window.close();
                 return GLib.SOURCE_REMOVE;

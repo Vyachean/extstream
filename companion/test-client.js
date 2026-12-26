@@ -22,13 +22,8 @@ for (const name of [undefined, null, '<b>unsafe</b>', `${'x'.repeat(81)}`]) {
     const row = {uuid: 'demo@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: '1', available_version: null, state: 'installed'};
     if (name !== undefined) row.display_name = name;
     const source = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [row]});
-    try {
-        const accepted = validateResponse(source, 'sources')[0];
-        assert(name === undefined || name === null ? true : false, 'invalid display name was accepted');
-        assert(sourceTitle(accepted) === 'demo', 'safe local UUID fallback was not used');
-    } catch (error) {
-        assert(name === '<b>unsafe</b>' || (typeof name === 'string' && name.length > 80), `valid optional display name was rejected: ${name}`);
-    }
+    const accepted = validateResponse(source, 'sources')[0];
+    assert(sourceTitle(accepted) === 'demo', 'absent or invalid decorative name did not use the safe UUID fallback');
 }
 const noCandidate = validateResponse(JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
     {uuid: 'plain@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: 'v1', available_version: null, state: 'installed'},
@@ -82,6 +77,15 @@ const emit = (pending, sources) => {
     for (const item of eligible) native.set(item.uuid, {hasUpdate: true});
     return eligible.map(item => item.uuid);
 };
+const invalidDecorativeName = {uuid: 'decorative@example.org', display_name: '<b>bad</b>',
+    url: 'https://github.com/owner/repo', mode: 'notify', installed_version: 'v1',
+    available_version: 'v2', state: 'pending'};
+const polledDecorativeRow = validateResponse(JSON.stringify({format: 'extstream-companion-sources', version: 1,
+    sources: [invalidDecorativeName]}), 'sources')[0];
+native.set(polledDecorativeRow.uuid, {hasUpdate: false});
+assert(sourceTitle(polledDecorativeRow) === 'decorative' &&
+    emit([pendingRow(polledDecorativeRow.uuid, 'v2')], [polledDecorativeRow]).length === 1,
+    'invalid decorative name blocked the safe source fallback or notification poll');
 const negatives = [pendingRow('unknown@example.org'), pendingRow('mismatch@example.org'),
     pendingRow('state@example.org')];
 assert(emit(negatives, [sourceRow('mismatch@example.org', 'v3'), sourceRow('state@example.org', 'v2', 'unknown')]).length === 0,

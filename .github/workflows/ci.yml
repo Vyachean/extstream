@@ -123,9 +123,10 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/extstream-v140-target/debug/extstream" "$out/extstream"
           python3 "$source/scripts/companion_bundle.py" --root "$source" render "$out/companion.zip"
           python3 "$source/scripts/companion_bundle.py" --root "$source" validate "$out/companion.zip"
+          install -m 0644 "$source/Cargo.toml" "$out/Cargo.toml"
           git rev-parse "$predecessor^{commit}" > "$out/SOURCE_COMMIT"
-          (cd "$out" && sha256sum extstream companion.zip SOURCE_COMMIT > SHA256SUMS)
-          tar -C "$out" -czf "$RUNNER_TEMP/extstream-v140-predecessor.tar.gz" extstream companion.zip SOURCE_COMMIT SHA256SUMS
+          (cd "$out" && sha256sum extstream companion.zip Cargo.toml SOURCE_COMMIT > SHA256SUMS)
+          tar -C "$out" -czf "$RUNNER_TEMP/extstream-v140-predecessor.tar.gz" extstream companion.zip Cargo.toml SOURCE_COMMIT SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: extstream-v140-predecessor

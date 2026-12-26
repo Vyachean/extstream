@@ -46,6 +46,8 @@ install -o extstream-ci -g extstream-ci -m 0644 "$8" /home/extstream-ci/companio
 test -x "$9" && test -s "${10}"
 install -o extstream-ci -g extstream-ci -m 0755 "$9" /home/extstream-ci/extstream-v140
 install -o extstream-ci -g extstream-ci -m 0644 "${10}" /home/extstream-ci/companion-v140.zip
+install -d -o extstream-ci -g extstream-ci -m 0755 /home/extstream-ci/v140
+install -o extstream-ci -g extstream-ci -m 0644 "${11}" /home/extstream-ci/v140/Cargo.toml
 # Test a PAM-registered compositor of the same account as the tty.
 install -m 0755 "$(dirname "$0")/test-gnome-registered.sh" /home/extstream-ci/graphical-test
 install -m 0644 "$(dirname "$0")/gnome-scenario-setup.sh" \

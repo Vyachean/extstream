@@ -2,7 +2,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
 export function sourceTitle(row) {
-    if (typeof row.display_name === 'string' && row.display_name.length > 0)
+    if (typeof row.display_name === 'string' && row.display_name.length > 0 &&
+        [...row.display_name].length <= 80 && /^[\p{L}\p{N} _.+()\-]+$/u.test(row.display_name))
         return row.display_name;
     const local = row.uuid.split('@', 1)[0];
     return local || row.uuid;
@@ -141,7 +142,7 @@ export function validateResponse(raw, kind) {
         if (!row || typeof row !== 'object' || !validUuid(row.uuid) || seen.has(row.uuid)) reject('Extstream returned an invalid or duplicate UUID.');
         seen.add(row.uuid);
         if (kind === 'sources') {
-            if (!validUrl(row.url) || !mode(row.mode) || !(row.installed_version === null || typeof row.installed_version === 'string') || !(row.available_version === null || typeof row.available_version === 'string') || !(row.display_name === undefined || row.display_name === null || (typeof row.display_name === 'string' && row.display_name.length > 0 && [...row.display_name].length <= 80 && /^[\p{L}\p{N} _.+()\-]+$/u.test(row.display_name))) || !['installed', 'registered', 'pending', 'conflict', 'unknown'].includes(row.state)) reject('Extstream returned an invalid source row.');
+            if (!validUrl(row.url) || !mode(row.mode) || !(row.installed_version === null || typeof row.installed_version === 'string') || !(row.available_version === null || typeof row.available_version === 'string') || !['installed', 'registered', 'pending', 'conflict', 'unknown'].includes(row.state)) reject('Extstream returned an invalid source row.');
         } else if (typeof row.version !== 'string') reject('Extstream returned an invalid pending row.');
     }
     return data[field];

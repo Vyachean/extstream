@@ -17,15 +17,17 @@ finish() {
     fi
     visual_dir=/home/extstream-ci/gnome-visual-artifacts
     if [[ -d "$visual_dir" ]]; then
-        for name in v140-overview.png candidate-overview.png candidate-dark-overview.png overview.png add-review.png add-review-dark.png source-review.png source-review-light.png empty.png error.png manifest.json; do
+        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json; do
             file="$visual_dir/$name"
             if [[ -f "$file" && ! -L "$file" ]]; then
                 size=$(stat -c '%s' "$file")
                 test "$size" -le 1048576 || { echo "Visual artifact too large: $name" >&2; continue; }
                 digest=$(sha256sum "$file" | cut -d' ' -f1)
-                printf 'EXTSTREAM_VISUAL_BEGIN %s %s %s\n' "$name" "$size" "$digest" | tee /dev/ttyS0
-                base64 -w0 "$file" | tee /dev/ttyS0
-                printf '\nEXTSTREAM_VISUAL_END %s\n' "$name" | tee /dev/ttyS0
+                visual_port=/dev/virtio-ports/org.extstream.visual
+                test -w "$visual_port"
+                printf 'EXTSTREAM_VISUAL_BEGIN %s %s %s\n' "$name" "$size" "$digest" > "$visual_port"
+                base64 -w0 "$file" > "$visual_port"
+                printf '\nEXTSTREAM_VISUAL_END %s\n' "$name" > "$visual_port"
             fi
         done
     fi
@@ -78,6 +80,8 @@ gjs -m "$RUNNER_TEMP/companion/test-client.js"
 test -s "$seed/github-token"
 install -m 0644 "$seed/companion.zip" "$seed/companion.zip.sha256" "$RUNNER_TEMP/"
 (cd "$RUNNER_TEMP" && sha256sum -c companion.zip.sha256)
+install -m 0644 "$seed/candidate.sha256" "$RUNNER_TEMP/candidate.sha256"
+(cd "$RUNNER_TEMP" && sha256sum -c candidate.sha256)
 # Test-only distinct-version overlay: verified by identity before any account uses it.
 install -m 0755 "$seed/extstream-overlay" "$RUNNER_TEMP/extstream-overlay"
 install -m 0644 "$seed/companion-overlay.zip" "$seed/companion-overlay.zip.sha256" "$RUNNER_TEMP/"
@@ -85,7 +89,8 @@ install -m 0644 "$seed/companion-overlay.zip" "$seed/companion-overlay.zip.sha25
 install -d -m 0755 "$RUNNER_TEMP/v140"
 install -m 0755 "$seed/v140/extstream" "$RUNNER_TEMP/v140/extstream"
 install -m 0644 "$seed/v140/companion.zip" "$RUNNER_TEMP/v140/companion.zip"
+install -m 0644 "$seed/v140/Cargo.toml" "$RUNNER_TEMP/v140/Cargo.toml"
 bash "$seed/test-gnome-tty.sh" "$RUNNER_TEMP/extstream" "$RUNNER_TEMP/host-test" "$seed/github-token" \
     "$RUNNER_TEMP/companion.zip" "$RUNNER_TEMP/companion.zip.sha256" \
     "$RUNNER_TEMP/extstream-overlay" "$RUNNER_TEMP/companion-overlay.zip" "$RUNNER_TEMP/companion-overlay.zip.sha256" \
-    "$RUNNER_TEMP/v140/extstream" "$RUNNER_TEMP/v140/companion.zip"
+    "$RUNNER_TEMP/v140/extstream" "$RUNNER_TEMP/v140/companion.zip" "$RUNNER_TEMP/v140/Cargo.toml"

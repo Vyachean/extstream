@@ -2,6 +2,7 @@ import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
+import Pango from 'gi://Pango';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import {executablePath} from './config.js';
 import {applyInstall, applySourceAction, isValidRepositoryUrl, previewInstall, previewSourceAction, readView, sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
@@ -124,7 +125,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._reviewLabel.set_margin_bottom(6);
         this._addGroup.add(this._reviewLabel);
         this._reviewTechnical = new Adw.ExpanderRow({title: 'Technical details', visible: false});
-        this._reviewTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Gtk.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
+        this._reviewTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
         this._reviewTechnical.add_row(new Adw.PreferencesRow({child: this._reviewTechnicalText}));
         this._addGroup.add(this._reviewTechnical);
         this._notifyChoice = new Gtk.CheckButton();
@@ -158,7 +159,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._sourceReviewLabel.set_margin_bottom(6);
         this._sourceGroup.add(this._sourceReviewLabel);
         this._sourceTechnical = new Adw.ExpanderRow({title: 'Technical review', visible: false});
-        this._sourceTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Gtk.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
+        this._sourceTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
         this._sourceTechnical.add_row(new Adw.PreferencesRow({child: this._sourceTechnicalText}));
         this._sourceGroup.add(this._sourceTechnical);
         this._sourceConfirm = new Gtk.Button({label: 'Confirm source action', halign: Gtk.Align.START, sensitive: false});
@@ -183,7 +184,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
         this._detailText = new Gtk.Label({xalign: 0, wrap: true, selectable: true, use_markup: false});
         this._detailSummary.add(this._detailText);
         this._technicalExpander = new Adw.ExpanderRow({title: 'Technical details'});
-        this._technicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Gtk.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
+        this._technicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
         this._technicalRow = new Adw.PreferencesRow({title: 'Source identity', child: this._technicalText});
         this._technicalExpander.add_row(this._technicalRow);
         this._detailSummary.add(this._technicalExpander);
@@ -441,6 +442,27 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
     _openSource(row) {
         if (this._activeSubpage === this._detailPage && this._selectedSource?.uuid === row.uuid) return;
         if (this._activeSubpage === this._addNavigationPage) return;
+        if (this._activeSubpage === this._detailPage) {
+            this._window.pop_subpage();
+            const openAfterPop = () => {
+                if (this._activeSubpage !== null) {
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+                        openAfterPop();
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    return;
+                }
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+                    this._openSource(this._sourceRowsByUuid.get(row.uuid) ?? row);
+                    return GLib.SOURCE_REMOVE;
+                });
+            };
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                openAfterPop();
+                return GLib.SOURCE_REMOVE;
+            });
+            return;
+        }
         this._selectedSource = row;
         this._detailPage.set_title(sourceTitle(row));
         this._detailSummary.set_title(sourceTitle(row));

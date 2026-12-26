@@ -38,6 +38,8 @@ cp Cargo.toml "$root/seed/Cargo.toml"
 python3 scripts/companion_bundle.py --root "$PWD" render "$root/seed/companion.zip"
 python3 scripts/companion_bundle.py --root "$PWD" validate "$root/seed/companion.zip"
 (cd "$root/seed" && sha256sum companion.zip > companion.zip.sha256)
+printf '%s  %s\n' "$(sha256sum "$1" | cut -d' ' -f1)" extstream > "$root/seed/candidate.sha256"
+printf '%s  %s\n' "$(sha256sum "$root/seed/companion.zip" | cut -d' ' -f1)" companion.zip >> "$root/seed/candidate.sha256"
 (cd "$root/seed" && sha256sum companion-overlay.zip > companion-overlay.zip.sha256)
 cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-registered.sh \
     scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
@@ -80,6 +82,9 @@ printf '%s\n' "${accel[*]}" | tee "$logs/acceleration.txt"
 } | tee "$logs/network-host.txt"
 timeout --kill-after=15s 38m qemu-system-x86_64 "${accel[@]}" \
     -m 6144 -smp 4 -display none -serial stdio -monitor none -no-reboot \
+    -device virtio-serial-pci \
+    -chardev "file,id=visual,path=$logs/visual-stream.bin" \
+    -device virtserialport,chardev=visual,name=org.extstream.visual \
     -drive "file=$root/$image,format=qcow2,if=virtio" \
     -drive "file=$root/seed.iso,format=raw,media=cdrom,readonly=on" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
@@ -99,14 +104,16 @@ if leaked:
     raise SystemExit("Credential appeared in guest output; redacted, failing CI")
 ' "$root/seed/github-token" | tee "$logs/serial.txt"
 tr -d '\r' < "$logs/serial.txt" | grep -Fx 'EXTSTREAM_GUEST_RESULT=0'
-python3 - "$logs/serial.txt" "$logs/visual-artifacts" <<'PY'
+python3 - "$logs/visual-stream.bin" "$logs/visual-artifacts" <<'PY'
 import base64
 import hashlib
 import pathlib
 import sys
 
 serial, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-allowed = {"v140-overview.png", "candidate-overview.png", "candidate-dark-overview.png", "overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "empty.png", "error.png", "manifest.json"}
+allowed = {"overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "restricted-remove.png", "empty.png", "manifest.json"}
+if serial.stat().st_size > 12 * 1024 * 1024:
+    raise SystemExit("Dedicated visual stream exceeded its aggregate transfer bound")
 lines = serial.read_text(errors="strict").splitlines()
 found = {}
 i = 0
@@ -114,7 +121,7 @@ while i < len(lines):
     parts = lines[i].split()
     i += 1
     if len(parts) != 4 or parts[0] != "EXTSTREAM_VISUAL_BEGIN":
-        continue
+        raise SystemExit("Unexpected bytes in the dedicated visual stream")
     name = parts[1]
     if name not in allowed or name in found:
         raise SystemExit("Unexpected or duplicate guest visual artifact")
@@ -127,6 +134,8 @@ while i < len(lines):
         raise SystemExit("Guest visual artifact exceeded its transfer bound")
     chunks = []
     while i < len(lines) and lines[i] != f"EXTSTREAM_VISUAL_END {name}":
+        if not lines[i] or any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" for char in lines[i]):
+            raise SystemExit("Malformed screenshot base64 framing")
         chunks.append(lines[i])
         i += 1
     if i == len(lines):

@@ -682,6 +682,8 @@ fn host_native_delivery_fingerprint() {
 
 const RESTRICTION_PENDING_UUID: &str = "extstream-restriction-pending@example.org";
 const RESTRICTION_PREVIOUS_UUID: &str = "extstream-restriction-previous@example.org";
+const RESTRICTION_REGISTERED_UUID: &str = "extstream-restriction-registered@example.org";
+const RESTRICTION_CONFLICT_UUID: &str = "extstream-restriction-conflict@example.org";
 
 // Harmless synthetic package for the packaged restriction fixture. Its code is an empty class and
 // the fixture never enables it; only metadata and one data file differ between versions.
@@ -855,6 +857,8 @@ fn host_packaged_restriction_seed() {
         PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap()).join("extstream/state.json");
     let pending_uuid: ExtensionUuid = RESTRICTION_PENDING_UUID.parse().unwrap();
     let previous_uuid: ExtensionUuid = RESTRICTION_PREVIOUS_UUID.parse().unwrap();
+    let registered_uuid: ExtensionUuid = RESTRICTION_REGISTERED_UUID.parse().unwrap();
+    let conflict_uuid: ExtensionUuid = RESTRICTION_CONFLICT_UUID.parse().unwrap();
     let registry = Registry::open_default_write().unwrap();
     // Hold the existing registry lock from the first read through the merge, publish and reconcile.
     let guard = registry.transaction().unwrap();
@@ -864,7 +868,10 @@ fn host_packaged_restriction_seed() {
             .list()
             .unwrap()
             .iter()
-            .all(|source| source.uuid != pending_uuid && source.uuid != previous_uuid),
+            .all(|source| source.uuid != pending_uuid
+                && source.uuid != previous_uuid
+                && source.uuid != registered_uuid
+                && source.uuid != conflict_uuid),
         "restriction fixture UUIDs already exist"
     );
 
@@ -948,6 +955,42 @@ fn host_packaged_restriction_seed() {
         }),
     );
 
+    // Read-only overview representatives: registered has no local tree; conflict
+    // has an unmanaged directory with no receipt or valid extension metadata.
+    let registered_source = restriction_source(
+        &registered_uuid,
+        31,
+        "v1",
+        AssetIdentity {
+            release_id: 120.try_into().unwrap(),
+            asset_id: 220.try_into().unwrap(),
+            digest: Sha256Digest::from_bytes([0x22; 32]),
+        },
+        None,
+        None,
+    );
+    let conflict_source = restriction_source(
+        &conflict_uuid,
+        41,
+        "v1",
+        AssetIdentity {
+            release_id: 130.try_into().unwrap(),
+            asset_id: 230.try_into().unwrap(),
+            digest: Sha256Digest::from_bytes([0x23; 32]),
+        },
+        None,
+        None,
+    );
+    let conflict_paths = gnome::ExtensionPaths::resolve(&conflict_uuid).unwrap();
+    let conflict_layout = conflict_paths.installation_layout(&conflict_uuid).unwrap();
+    fs::create_dir_all(conflict_layout.destination.parent().unwrap()).unwrap();
+    fs::create_dir(&conflict_layout.destination).unwrap();
+    fs::write(
+        conflict_layout.destination.join("unmanaged-marker"),
+        b"fixture conflict\n",
+    )
+    .unwrap();
+
     // The pending candidate is prepared under the pending queue exactly as the native fixture does.
     let pending_dir = pending_layout.allocate_pending(&pending_uuid).unwrap();
     let staged = prepare(
@@ -969,7 +1012,7 @@ fn host_packaged_restriction_seed() {
         delivered: Sha256Digest::from_bytes(fingerprint_delivery(&staged.candidate).unwrap()),
     };
 
-    // Add only the two synthetic rows under the held lock; every unrelated registry row and key is kept as stored.
+    // Add only four synthetic rows under the held lock; every unrelated row and key is kept as stored.
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
     let object = state.as_object_mut().unwrap();
@@ -979,6 +1022,8 @@ fn host_packaged_restriction_seed() {
     let sources = object.get_mut("sources").unwrap().as_array_mut().unwrap();
     sources.push(serde_json::to_value(&pending_source).unwrap());
     sources.push(serde_json::to_value(&previous_source).unwrap());
+    sources.push(serde_json::to_value(&registered_source).unwrap());
+    sources.push(serde_json::to_value(&conflict_source).unwrap());
     replace_registry_record(&state_file, &serde_json::to_vec_pretty(&state).unwrap());
 
     assert_eq!(
@@ -996,14 +1041,20 @@ fn host_packaged_restriction_seed() {
     );
     drop(guard);
     let rows = registry.list().unwrap();
-    assert!(rows.contains(&pending_source) && rows.contains(&previous_source));
+    assert!(
+        rows.contains(&pending_source)
+            && rows.contains(&previous_source)
+            && rows.contains(&registered_source)
+            && rows.contains(&conflict_source)
+    );
 
     let manifest = serde_json::json!({
         "format": "extstream-packaged-restriction-seed",
         "version": 1,
         "pending_uuid": RESTRICTION_PENDING_UUID,
         "previous_uuid": RESTRICTION_PREVIOUS_UUID,
-        "sources": {"pending": pending_source, "previous": previous_source},
+        "sources": {"pending": pending_source, "previous": previous_source,
+            "registered": registered_source, "conflict": conflict_source},
         "pending_delivery": record,
     });
     fs::write(
@@ -1011,7 +1062,9 @@ fn host_packaged_restriction_seed() {
         serde_json::to_vec_pretty(&manifest).unwrap(),
     )
     .unwrap();
-    println!("Packaged restriction fixture seeded without enabling synthetic extensions");
+    println!(
+        "Packaged overview fixture seeded with pending, installed, registered and conflict rows; none enabled"
+    );
 }
 
 // Packaged 5c notification target: a harmless, never-enabled synthetic extension. The version 1 tree is
