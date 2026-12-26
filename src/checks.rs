@@ -146,6 +146,9 @@ pub(super) fn background_check(interval_hours: u64) -> Result<(), Box<dyn std::e
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
     let mut state = session.load()?;
+    // Local companion maintenance is independent of source discovery. A
+    // companion conflict is reported but cannot suppress this background run.
+    super::companion_lifecycle::background_refresh(&session);
     // Serialize migration with setup, pause and removal using the same
     // lock as notification actions and periodic delivery.
     super::setup::migrate_if_configured(&session);

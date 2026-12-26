@@ -1,6 +1,28 @@
 use std::process::Command;
 
 #[test]
+fn refresh_companion_dispatch_is_refresh_only_and_requires_supported_graphical_session() {
+    let root =
+        std::env::temp_dir().join(format!("extstream-refresh-dispatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+        .arg("refresh-companion")
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!output.stderr.is_empty());
+    assert!(
+        !root.exists(),
+        "a refused refresh-only command must be read-only"
+    );
+}
+
+#[test]
 fn source_action_refusals_do_not_create_registry_or_emit_stdout() {
     use std::io::Write;
     use std::process::Stdio;
