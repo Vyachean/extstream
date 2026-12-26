@@ -38,6 +38,41 @@ case "$gate_kind" in
     *) echo "Unknown distinct-version gate: $gate_kind" >&2; exit 1 ;;
 esac
 arch="$(uname -m)"
+describe_path() {
+    local path="$1"
+    if [[ -L "$path" ]]; then
+        printf 'path=%s mode=%s owner=%s type=symlink target=%s\n' \
+            "$path" "$(stat -c '%a' "$path")" "$(stat -c '%U' "$path")" "$(readlink "$path")" >&2
+    elif [[ -e "$path" ]]; then
+        printf 'path=%s mode=%s owner=%s type=%s\n' \
+            "$path" "$(stat -c '%a' "$path")" "$(stat -c '%U' "$path")" "$(stat -c '%F' "$path")" >&2
+    else
+        printf 'path=%s missing\n' "$path" >&2
+    fi
+}
+assert_keg_file() {
+    local path="$1" kind="$2" mode owner bits
+    describe_path "$path"
+    [[ -f "$path" && ! -L "$path" ]] || { echo "Expected regular non-symlink keg file: $path" >&2; return 1; }
+    mode="$(stat -c '%a' "$path")"
+    owner="$(stat -c '%U' "$path")"
+    [[ "$owner" = root || "$owner" = "$(id -un)" ]] || { echo "Unexpected keg file owner $owner: $path" >&2; return 1; }
+    bits=$((8#$mode))
+    (( (bits & 0022) == 0 )) || { echo "Group/world writable keg file: $path" >&2; return 1; }
+    if [[ "$kind" = executable ]]; then
+        (( (bits & 0111) != 0 )) || { echo "Keg executable has no execute bits: $path" >&2; return 1; }
+    fi
+}
+assert_keg_dir() {
+    local path="$1" mode owner bits
+    describe_path "$path"
+    [[ -d "$path" && ! -L "$path" ]] || { echo "Expected real keg directory: $path" >&2; return 1; }
+    mode="$(stat -c '%a' "$path")"
+    owner="$(stat -c '%U' "$path")"
+    [[ "$owner" = root || "$owner" = "$(id -un)" ]] || { echo "Unexpected keg directory owner $owner: $path" >&2; return 1; }
+    bits=$((8#$mode))
+    (( (bits & 0022) == 0 )) || { echo "Group/world writable keg directory: $path" >&2; return 1; }
+}
 root="$(mktemp -d "$HOME/.extstream-release-test.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
 umask 077
@@ -410,6 +445,8 @@ fi
 # or its own verified archives and formula for a later candidate. Brew's stable
 # launcher must resolve to the new canonical keg, and cleanup removes the old keg.
 if [[ "$gate_kind" != none ]]; then
+    set -E
+    trap 'status=$?; echo "Distinct-version Homebrew assertion failed at line $LINENO: $BASH_COMMAND (status $status)" >&2; for diagnostic_path in "${old_keg:-}" "${new_keg:-}" "${stable_launcher:-}"; do [[ -n "$diagnostic_path" ]] && describe_path "$diagnostic_path"; done; exit "$status"' ERR
     # Local mode passes local archive and formula URLs for the new side only; published
     # mode keeps the exact published HTTPS formula for the candidate.
     if [[ "$gate_kind" = fixture ]]; then
@@ -478,9 +515,12 @@ PY
     test "$(basename "$old_keg")" = "$predecessor_version"
     test "$(basename "$(dirname "$old_keg")")" = extstream
     test "$("$old_prefix/bin/extstream" --version)" = "extstream $predecessor_version"
-    test -x "$old_keg/bin/extstream"
-    test "$(stat -c '%a' "$old_keg/bin/extstream")" = 755
-    test -f "$old_keg/share/extstream/companion.zip"
+    assert_keg_dir "$old_keg"
+    assert_keg_dir "$old_keg/bin"
+    assert_keg_dir "$old_keg/share"
+    assert_keg_dir "$old_keg/share/extstream"
+    assert_keg_file "$old_keg/bin/extstream" executable
+    assert_keg_file "$old_keg/share/extstream/companion.zip" data
     cmp "$predecessor_dir/unpacked/BUILD-INFO.txt" "$old_keg/share/extstream/BUILD-INFO.txt"
     cmp "$predecessor_dir/unpacked/companion.zip" "$old_keg/share/extstream/companion.zip"
     state="$root/brew-distinct-state"
@@ -520,14 +560,20 @@ PY
     test ! -e "$old_keg/bin/extstream"
     test "$(realpath "$old_prefix")" = "$new_keg"
     stable_launcher="$(brew --prefix)/bin/extstream"
+    describe_path "$stable_launcher"
+    test -L "$stable_launcher"
     test "$(realpath "$stable_launcher")" = "$new_keg/bin/extstream"
     test "$(readlink "$stable_launcher")" = "../Cellar/extstream/$new_version/bin/extstream"
     test "$("$stable_launcher" --version)" = "extstream $new_version"
     new_unpacked="$root/new-unpacked"
     mkdir "$new_unpacked"
     tar -xzf "$new_archive" -C "$new_unpacked"
-    test "$(stat -c '%a' "$new_keg/bin/extstream")" = 755
-    test "$(stat -c '%a' "$new_keg/share/extstream/companion.zip")" = 644
+    assert_keg_dir "$new_keg"
+    assert_keg_dir "$new_keg/bin"
+    assert_keg_dir "$new_keg/share"
+    assert_keg_dir "$new_keg/share/extstream"
+    assert_keg_file "$new_keg/bin/extstream" executable
+    assert_keg_file "$new_keg/share/extstream/companion.zip" data
     cmp "$new_unpacked/extstream" "$new_keg/bin/extstream"
     cmp "$new_unpacked/companion.zip" "$new_keg/share/extstream/companion.zip"
     cmp "$new_unpacked/BUILD-INFO.txt" "$new_keg/share/extstream/BUILD-INFO.txt"
@@ -536,5 +582,6 @@ PY
     echo "Distinct-version Homebrew upgrade ($gate_kind, $mode URLs): $predecessor_version keg $old_keg removed; $new_version keg $new_keg resolved by stable launcher $stable_launcher; registry unchanged ($arch)"
     brew uninstall --force "$qualified"
     cmp "$root/distinct-before.json" "$state/extstream/state.json"
+    trap - ERR
 fi
 brew untap "$tap"
