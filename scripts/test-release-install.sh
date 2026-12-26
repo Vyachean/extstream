@@ -218,6 +218,70 @@ PY
     echo "Published v1.0.0 archive replacement preserved installed and backup registry identities ($arch)"
 fi
 
+# Verify a real published v1.4.1 archive predecessor and upgrade it in place
+# with the exact candidate archive already validated above. Keep source and
+# previous-tree identities so the archive replacement must preserve state.
+if [[ "$version" != 0.* ]]; then
+    predecessor_version=1.4.1
+    predecessor_archive="extstream-$predecessor_version-linux-$arch.tar.gz"
+    predecessor_dir="$root/manual-v141"
+    mkdir "$predecessor_dir"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 90 --max-filesize 8388608 \
+        "https://github.com/Vyachean/extstream/releases/download/v$predecessor_version/$predecessor_archive" \
+        -o "$predecessor_dir/$predecessor_archive"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 60 --max-filesize 1048576 \
+        "https://github.com/Vyachean/extstream/releases/download/v$predecessor_version/SHA256SUMS" \
+        -o "$predecessor_dir/SHA256SUMS"
+    (cd "$predecessor_dir" && awk -v archive="$predecessor_archive" 'NF == 2 && ($2 == archive || $2 == "*" archive) {n++; line=$0} END {if (n != 1) exit 1; print line}' SHA256SUMS | sha256sum --check --strict)
+    python3 -I - "$predecessor_dir/$predecessor_archive" "$predecessor_dir" "$PWD/scripts" "$arch" <<'PYARCHIVE'
+import pathlib, sys, tarfile
+archive_path, destination, script_dir, expected_arch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+sys.path.insert(0, script_dir)
+from release import validate_archive
+with tarfile.open(archive_path, "r:gz") as archive:
+    members = archive.getmembers()
+    expected = sorted(["extstream", "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", "README.md", "companion.zip"])
+    assert sorted(member.name for member in members) == expected
+    assert all(member.isfile() for member in members)
+    info = archive.extractfile("BUILD-INFO.txt").read().decode("utf-8").splitlines()
+    assert info[0] == "Version: 1.4.1"
+    commit = info[1].removeprefix("Commit: ")
+    architecture = info[2].removeprefix("Architecture: ")
+assert architecture == expected_arch, (architecture, expected_arch)
+validate_archive(archive_path, "1.4.1", architecture, commit)
+with tarfile.open(archive_path, "r:gz") as archive:
+    archive.extractall(destination)
+PYARCHIVE
+    test "$("$predecessor_dir/extstream" --version)" = "extstream $predecessor_version"
+    test "$(stat -c '%a' "$predecessor_dir/extstream")" = 755
+    state="$root/manual-v141-state"
+    seed_stable "$predecessor_dir/extstream"
+    cp "$root/before.json" "$root/manual-v141-before.json"
+    manual_bin="$root/manual-v141-bin"
+    manual_data="$root/manual-v141-data"
+    mkdir -m 0700 "$manual_bin" "$manual_data"
+    install -m 0755 "$predecessor_dir/extstream" "$manual_bin/extstream"
+    install -d -m 0755 "$manual_data/extstream-package"
+    install -m 0644 "$predecessor_dir/companion.zip" "$manual_data/extstream-package/companion-$predecessor_version.zip"
+    test "$("$manual_bin/extstream" --version)" = "extstream $predecessor_version"
+    install -m 0755 "$root/candidate/extstream" "$manual_bin/.extstream.next"
+    mv -fT "$manual_bin/.extstream.next" "$manual_bin/extstream"
+    install -m 0644 "$root/candidate/companion.zip" "$manual_data/extstream-package/companion-$version.zip"
+    test "$("$manual_bin/extstream" --version)" = "extstream $version"
+    test "$(stat -c '%a' "$manual_bin/extstream")" = 755
+    cmp "$root/candidate/extstream" "$manual_bin/extstream"
+    cmp "$root/candidate/companion.zip" "$manual_data/extstream-package/companion-$version.zip"
+    run_cli "$manual_bin/extstream" list | grep -F 'keep@example.org'
+    run_cli "$manual_bin/extstream" export > "$root/manual-v141-export.json"
+    cmp "$root/manual-v141-before.json" "$state/extstream/state.json"
+    cmp "$root/stable-export.json" "$root/manual-v141-export.json"
+    test ! -e "$root/data/gnome-shell/extensions/keep@example.org"
+    test ! -e "$state/extstream/intent.json"
+    echo "Verified published v1.4.1 manual archive upgrade to $version preserved source and previous identity ($arch)"
+fi
+
 # Use the preinstalled Homebrew on the disposable Ubuntu 24.04 runner.
 # Create a private local tap. Local preparation uses checked local archives;
 # published mode retains the actual HTTPS URLs and uses a fresh download
@@ -416,6 +480,7 @@ PY
     test "$(basename "$(dirname "$old_keg")")" = extstream
     test "$("$old_prefix/bin/extstream" --version)" = "extstream $predecessor_version"
     test -x "$old_keg/bin/extstream"
+    test "$(stat -c '%a' "$old_keg/bin/extstream")" = 755
     test ! -e "$old_keg/share/extstream/companion.zip"
     cmp "$predecessor_dir/unpacked/BUILD-INFO.txt" "$old_keg/share/extstream/BUILD-INFO.txt"
     state="$root/brew-distinct-state"
@@ -456,10 +521,13 @@ PY
     test "$(realpath "$old_prefix")" = "$new_keg"
     stable_launcher="$(brew --prefix)/bin/extstream"
     test "$(realpath "$stable_launcher")" = "$new_keg/bin/extstream"
+    test "$(readlink "$stable_launcher")" = "../Cellar/extstream/$new_version/bin/extstream"
     test "$("$stable_launcher" --version)" = "extstream $new_version"
     new_unpacked="$root/new-unpacked"
     mkdir "$new_unpacked"
     tar -xzf "$new_archive" -C "$new_unpacked"
+    test "$(stat -c '%a' "$new_keg/bin/extstream")" = 755
+    test "$(stat -c '%a' "$new_keg/share/extstream/companion.zip")" = 644
     cmp "$new_unpacked/extstream" "$new_keg/bin/extstream"
     cmp "$new_unpacked/companion.zip" "$new_keg/share/extstream/companion.zip"
     cmp "$new_unpacked/BUILD-INFO.txt" "$new_keg/share/extstream/BUILD-INFO.txt"

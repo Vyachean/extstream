@@ -103,11 +103,11 @@ export XDG_DATA_DIRS=/usr/share
 test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
-export GNOME_SHELL_SESSION_MODE=user LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
+export GNOME_SHELL_SESSION_MODE=user XDG_CURRENT_DESKTOP=GNOME LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 export WAYLAND_DISPLAY=extstream-packaged
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 # The CI token is never exported here: it reaches only the driver and its CLI children.
-dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE GDK_BACKEND
+dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND
 
 verify="$HOME/gnome-packaged-verify.py"
 driver_template="$HOME/gnome-packaged-driver.js"
@@ -269,6 +269,11 @@ upgrade_state_snapshot() {
     timer_state
 }
 
+upgrade_identity_snapshot() {
+    python3 -I "$verify" snapshot "$registry"
+    settings_snapshot
+}
+
 upgrade_data_snapshot() {
     python3 -I "$verify" snapshot "$registry"
     python3 -I "$verify" snapshot "$registry_dir/background.json"
@@ -318,41 +323,152 @@ test ! -e "$companion_dir"
 # Exercise the authentic predecessor and candidate through the same stable
 # launcher while each resolves to a distinct canonical Homebrew Cellar path.
 # The predecessor's receipt/tree is checked against its own source manifest.
-old_manifest="$HOME/v140/Cargo.toml"
-old_keg="$HOME/Cellar/extstream/1.4.0"
-stable_launcher="$HOME/extstream"
+# This GNOME VM models the canonical Homebrew prefix layout using the exact
+# relative stable-link shape. Actual Homebrew installs are exercised separately
+# by test-release-install.sh on the native release runners.
+# Seed the published stable package independently of the current source tree.
+# Its archive and CLI are the actual v1.4.1 release assets; the local receipt
+# created below must bind to those exact package bytes and executable.
+mkdir -p "$HOME/v141"
+arch="$(uname -m)"
+release_base=https://github.com/Vyachean/extstream/releases/download/v1.4.1
+release_archive="extstream-1.4.1-linux-$arch.tar.gz"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --max-time 90 --max-filesize 8388608 "$release_base/$release_archive" -o "$HOME/v141/$release_archive"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --max-time 60 --max-filesize 1048576 "$release_base/SHA256SUMS" -o "$HOME/v141/SHA256SUMS"
+(cd "$HOME/v141" && awk -v archive="$release_archive" 'NF == 2 && ($2 == archive || $2 == "*" archive) {n++; line=$0} END {if (n != 1) exit 1; print line}' SHA256SUMS | sha256sum --check --strict)
+python3 -I - "$HOME/v141/$release_archive" <<'PYARCHIVE'
+import pathlib, sys, tarfile
+path = pathlib.Path(sys.argv[1])
+with tarfile.open(path, "r:gz") as archive:
+    members = archive.getmembers()
+    names = [member.name for member in members]
+    expected = sorted(["extstream", "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", "README.md", "companion.zip"])
+    assert sorted(names) == expected, names
+    assert all(member.isfile() for member in members), "published archive has a non-regular member"
+    archive.extractall(path.parent)
+info = (path.parent / "BUILD-INFO.txt").read_text().splitlines()
+assert info[0] == "Version: 1.4.1"
+assert info[2] == f"Architecture: {path.name.removeprefix('extstream-1.4.1-linux-').removesuffix('.tar.gz')}"
+assert (path.parent / "extstream").stat().st_mode & 0o111
+PYARCHIVE
+printf '[package]\nversion = "1.4.1"\n' > "$HOME/v141/Cargo.toml"
+test "$("$HOME/v141/extstream" --version)" = 'extstream 1.4.1'
+old_manifest="$HOME/v141/Cargo.toml"
+brew_prefix="$HOME/candidate-prefix"
+old_keg="$brew_prefix/Cellar/extstream/1.4.1"
+stable_launcher="$brew_prefix/bin/extstream"
 ordinary_candidate="$HOME/extstream-ordinary"
-candidate_keg="$HOME/candidate-prefix/Cellar/extstream/$candidate_version"
-test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.0
+candidate_keg="$brew_prefix/Cellar/extstream/$candidate_version"
+mkdir -p "$brew_prefix/bin"
+test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.1
 mkdir -p "$old_keg/bin" "$old_keg/share/extstream" "$candidate_keg/bin" "$candidate_keg/share/extstream"
-install -m 0755 "$HOME/extstream-v140" "$old_keg/bin/extstream"
-install -m 0644 "$HOME/companion-v140.zip" "$old_keg/share/extstream/companion.zip"
-install -m 0755 "$stable_launcher" "$ordinary_candidate"
+install -m 0755 "$HOME/v141/extstream" "$old_keg/bin/extstream"
+install -m 0644 "$HOME/v141/companion.zip" "$old_keg/share/extstream/companion.zip"
 install -m 0755 "$HOME/extstream-overlay" "$candidate_keg/bin/extstream"
 install -m 0644 "$HOME/companion-overlay.zip" "$candidate_keg/share/extstream/companion.zip"
+test "$(stat -c '%a' "$old_keg/bin/extstream")" = 755
+test "$(stat -c '%a' "$old_keg/share/extstream/companion.zip")" = 644
+test "$(stat -c '%a' "$candidate_keg/bin/extstream")" = 755
+test "$(stat -c '%a' "$candidate_keg/share/extstream/companion.zip")" = 644
+install -m 0755 "$HOME/extstream" "$ordinary_candidate"
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
-ln -s "$old_keg/bin/extstream" "$HOME/extstream-old-link"
+ln -s ../Cellar/extstream/1.4.1/bin/extstream "$HOME/extstream-old-link"
 mv -fT "$HOME/extstream-old-link" "$stable_launcher"
-export PATH="$HOME:$PATH"
+export PATH="$brew_prefix/bin:$HOME:$PATH"
+test "$(readlink "$stable_launcher")" = '../Cellar/extstream/1.4.1/bin/extstream'
 test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
-test "$("$stable_launcher" --version)" = 'extstream 1.4.0'
-run_companion_lifecycle v140-setup 'Companion installed at' "$stable_launcher" setup
+test "$("$stable_launcher" --version)" = 'extstream 1.4.1'
+run_companion_lifecycle v141-setup 'Companion installed at' "$stable_launcher" setup
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
 stop_shell
 start_shell
-systemctl --user stop extstream-check.timer extstream-check.service
+systemctl --user stop extstream-check.service
 upgrade_state_snapshot > "$work/predecessor-state.txt"
-ln -s "$candidate_keg/bin/extstream" "$HOME/extstream-candidate-link"
+timer_state > "$work/pre-background-timer.txt"
+ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
 mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
+test "$(readlink "$stable_launcher")" = "../Cellar/extstream/$candidate_version/bin/extstream"
 test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 test "$("$stable_launcher" --version)" = "extstream $(sed -n 's/^version = "\([^"]*\)"/\1/p' "$candidate_manifest" | head -n 1)"
 rm -rf -- "$old_keg"
 test ! -e "$old_keg"
-run_companion_lifecycle candidate-setup 'Companion refreshed at' "$stable_launcher" setup
-systemctl --user stop extstream-check.timer extstream-check.service
+# The installed managed service uses the stable launcher, so this is the actual
+# background-check dispatch path after the predecessor keg has disappeared.
+# Its local companion refresh must succeed before the normal due-source work.
+service_log="$HOME/packaged-background-migration.log"
+systemctl --user start extstream-check.service
+systemctl --user show extstream-check.service -p Result --value | grep -Fx success
+journalctl --user -b -u extstream-check.service --no-pager -o cat > "$service_log"
+grep -F 'Recognized GNOME companion refreshed from verified local package.' "$service_log"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
-upgrade_state_snapshot | cmp - "$work/predecessor-state.txt"
+upgrade_identity_snapshot > "$work/post-background-identity.txt"
+timer_state | cmp - "$work/pre-background-timer.txt"
+# A current package is a no-op and cannot move receipt/config, settings,
+# registry, or timer state. This is a separate local fast-path assertion; the
+# login refresh below is still dispatched through the generated session unit.
+python3 -I "$verify" snapshot "$companion_dir" > "$work/noop-tree.txt"
+python3 -I "$verify" snapshot "$companion_state" > "$work/noop-receipt.txt"
+"$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion is current.'
+python3 -I "$verify" snapshot "$companion_dir" | cmp - "$work/noop-tree.txt"
+python3 -I "$verify" snapshot "$companion_state" | cmp - "$work/noop-receipt.txt"
+upgrade_identity_snapshot | cmp - "$work/post-background-identity.txt"
+timer_state | cmp - "$work/pre-background-timer.txt"
+
+# Exercise the installed desktop hook through systemd's XDG autostart
+# generator and graphical-session.target. Recreate a recognized v1.4.0 receipt,
+# pause scheduling, replace the stable launcher, and remove the old keg before
+# starting the generated autostart unit. No direct CLI invocation is used here.
+legacy_keg="$brew_prefix/Cellar/extstream/1.4.0"
+mkdir -p "$legacy_keg/bin" "$legacy_keg/share/extstream"
+install -m 0755 "$HOME/extstream-v140" "$legacy_keg/bin/extstream"
+install -m 0644 "$HOME/companion-v140.zip" "$legacy_keg/share/extstream/companion.zip"
+ln -s ../Cellar/extstream/1.4.0/bin/extstream "$HOME/extstream-old-link"
+mv -fT "$HOME/extstream-old-link" "$stable_launcher"
+test "$(realpath -e "$stable_launcher")" = "$legacy_keg/bin/extstream"
+run_companion_lifecycle v140-reseed 'Companion refreshed at' "$stable_launcher" setup
+"$stable_launcher" pause
+systemctl --user stop extstream-check.service
+systemctl --user is-enabled extstream-check.timer | grep -Fx disabled
+systemctl --user is-active extstream-check.timer | grep -Fx inactive
+# Ensure the GUI extension stays disabled through package refresh; login refresh
+# must not enable or otherwise change Shell extension settings.
+gnome-extensions disable "$canonical_uuid"
+if gsettings get org.gnome.shell enabled-extensions | grep -Fq "$canonical_uuid"; then
+    echo 'Canonical companion remained enabled before login refresh' >&2
+    exit 1
+fi
+settings_before="$(gsettings get org.gnome.shell enabled-extensions)|$(gsettings get org.gnome.shell disabled-extensions)|$(gsettings get org.gnome.shell disable-user-extensions)"
+upgrade_identity_snapshot > "$work/pre-login-identity.txt"
+timer_state > "$work/paused-timer-state.txt"
+ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
+mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
+rm -rf -- "$legacy_keg"
+test ! -e "$legacy_keg"
+# A user-manager daemon reload runs systemd-xdg-autostart-generator. Locate
+# the generated app unit by its desktop-file stem, then pull it in through the
+# real XDG autostart target used by a graphical session.
+systemctl --user daemon-reload
+login_unit=app-extstream-companion-refresh@autostart.service
+systemctl --user show "$login_unit" >/dev/null
+systemctl --user stop graphical-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true
+systemctl --user start graphical-session.target
+systemctl --user start xdg-desktop-autostart.target
+systemctl --user show "$login_unit" -p Result --value | grep -Fx success
+systemctl --user show "$login_unit" -p InvocationID -p ExecMainPID -p ExecMainCode -p ExecMainStatus \
+    -p ExecMainStartTimestamp -p ExecMainExitTimestamp -p TimeoutStartUSec -p ExecStart \
+    | tee "$HOME/packaged-login-autostart-unit.log"
+grep -F '30s' "$HOME/packaged-login-autostart-unit.log"
+journalctl --user -b -u "$login_unit" --no-pager -o verbose > "$HOME/packaged-login-autostart-journal.log"
+grep -E '^    _PID=[1-9][0-9]*$' "$HOME/packaged-login-autostart-journal.log"
+settings_after="$(gsettings get org.gnome.shell enabled-extensions)|$(gsettings get org.gnome.shell disabled-extensions)|$(gsettings get org.gnome.shell disable-user-extensions)"
+test "$settings_after" = "$settings_before"
+timer_state | cmp - "$work/paused-timer-state.txt"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+upgrade_identity_snapshot | cmp - "$work/pre-login-identity.txt"
 stop_shell
+systemctl --user stop xdg-desktop-autostart.target graphical-session.target
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
 stop_shell
@@ -655,15 +771,24 @@ upgrade_data_snapshot > "$work/post-D1-data.txt"
 run_companion_lifecycle candidate-unsetup 'Companion removed from' "$stable_launcher" unsetup
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
 upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
+test ! -e "$companion_dir"
+test ! -e "$companion_state/receipt.json"
+test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test -z "$("$stable_launcher" refresh-companion)"
+test ! -e "$companion_dir"
+test ! -e "$companion_state/receipt.json"
+test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 install -m 0755 "$ordinary_candidate" "$HOME/.extstream-restore"
-mv -fT "$HOME/.extstream-restore" "$stable_launcher"
+mv -fT "$HOME/.extstream-restore" "$HOME/extstream"
 rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
-run_companion_lifecycle restored-setup 'Companion installed at' "$stable_launcher" setup
+rmdir "$brew_prefix/bin" "$brew_prefix/Cellar/extstream" "$brew_prefix/Cellar" "$brew_prefix"
+run_companion_lifecycle restored-setup 'Companion installed at' "$HOME/extstream" setup
 systemctl --user is-enabled --quiet extstream-check.timer
 systemctl --user is-active --quiet extstream-check.timer
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$stable_launcher" "$HOME/companion.zip" "$manifest"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
 upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 stop_shell
 touch "$HOME/registered-$phase-passed"
