@@ -25,6 +25,25 @@ stop_shell() {
         shell_pid=""
     fi
 }
+run_companion_lifecycle() {
+    local label="$1" expected="$2" log="$HOME/packaged-$1.log" status=0
+    shift 2
+    "$@" > "$log" 2>&1 || status=$?
+    if ((status == 0)) && ! grep -Fq -- "$expected" "$log"; then
+        status=1
+        echo "Companion lifecycle command completed without expected output: $label ($expected)" >&2
+    fi
+    if ((status != 0)); then
+        printf 'Companion lifecycle command failed: %s status=%s; bounded output follows:\n' "$label" "$status" >&2
+        tail -c 8192 "$log" >&2 || true
+        printf '\n' >&2
+        # This fixed-name, bounded log is copied out before the disposable account is removed.
+        if [[ -f "$log" && ! -L "$log" ]]; then
+            tail -c 65536 "$log" > "$visual_dir/$label.log"
+        fi
+        return "$status"
+    fi
+}
 on_exit() {
     status=$?
     trap - EXIT
@@ -293,8 +312,7 @@ restriction_background_snapshot() {
 # can run its Shell-aware lifecycle checks, then install through explicit setup.
 start_shell
 if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
-    "$HOME/extstream" unsetup > "$HOME/packaged-unsetup-before.log" 2>&1
-    grep -F 'Companion removed from' "$HOME/packaged-unsetup-before.log"
+    run_companion_lifecycle unsetup-before 'Companion removed from' "$HOME/extstream" unsetup
 fi
 test ! -e "$companion_dir"
 # Exercise the authentic predecessor and candidate through the same stable
@@ -318,8 +336,7 @@ mv -fT "$HOME/extstream-old-link" "$stable_launcher"
 export PATH="$HOME:$PATH"
 test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
 test "$("$stable_launcher" --version)" = 'extstream 1.4.0'
-"$stable_launcher" setup > "$HOME/packaged-v140-setup.log" 2>&1
-grep -F 'Companion installed at' "$HOME/packaged-v140-setup.log"
+run_companion_lifecycle v140-setup 'Companion installed at' "$stable_launcher" setup
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
 stop_shell
 start_shell
@@ -331,8 +348,7 @@ test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 test "$("$stable_launcher" --version)" = "extstream $(sed -n 's/^version = "\([^"]*\)"/\1/p' "$candidate_manifest" | head -n 1)"
 rm -rf -- "$old_keg"
 test ! -e "$old_keg"
-"$stable_launcher" setup > "$HOME/packaged-setup.log" 2>&1
-grep -F 'Companion refreshed at' "$HOME/packaged-setup.log"
+run_companion_lifecycle candidate-setup 'Companion refreshed at' "$stable_launcher" setup
 systemctl --user stop extstream-check.timer extstream-check.service
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_state_snapshot | cmp - "$work/predecessor-state.txt"
@@ -636,15 +652,13 @@ python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
 stop_shell
 upgrade_state_snapshot > "$work/post-D1-state.txt"
 upgrade_data_snapshot > "$work/post-D1-data.txt"
-"$stable_launcher" unsetup > "$HOME/packaged-candidate-unsetup.log" 2>&1
-grep -F 'Companion removed from' "$HOME/packaged-candidate-unsetup.log"
+run_companion_lifecycle candidate-unsetup 'Companion removed from' "$stable_launcher" unsetup
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
 upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
 install -m 0755 "$ordinary_candidate" "$HOME/.extstream-restore"
 mv -fT "$HOME/.extstream-restore" "$stable_launcher"
 rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
-"$stable_launcher" setup > "$HOME/packaged-restored-setup.log" 2>&1
-grep -F 'Companion installed at' "$HOME/packaged-restored-setup.log"
+run_companion_lifecycle restored-setup 'Companion installed at' "$stable_launcher" setup
 systemctl --user stop extstream-check.timer extstream-check.service
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$stable_launcher" "$HOME/companion.zip" "$manifest"
 upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
