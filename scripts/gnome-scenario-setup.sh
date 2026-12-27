@@ -604,7 +604,11 @@ PY
     # The stale driver prints its refusal on stdout and exits 0; failure to print the
     # expected marker dumps both captured streams.
     d2_stale_expect() {
-        d2_grep "$1" -F 'missing or inaccessible' && d2_grep "$1" -F 'Run extstream setup again' || { d2_dump "$2"; return 1; }
+        d2_grep "$1" -F 'missing or inaccessible' \
+            && d2_grep "$1" -F 'refresh-companion' \
+            && d2_grep "$1" -F 'sign out and back in normally' \
+            && ! grep -Fq 'setup again' "$1" \
+            || { d2_dump "$2"; return 1; }
     }
     d2_client client-stale-read "$HOME/native-distinct-client-stale.log" "$HOME/native-distinct-client-stale.err" stale "$predecessor_exe"
     cat "$HOME/native-distinct-client-stale.log"
