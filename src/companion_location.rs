@@ -398,29 +398,67 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn group_writable_keg_and_launcher_parent_are_untrusted() {
-        let root = std::env::temp_dir().join(format!(
-            "extstream-companion-trust-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
-        let keg = root.join("Cellar/extstream/1.4.2");
-        let launcher_parent = root.join("bin");
-        let launcher = launcher_parent.join("extstream");
+    fn group_writable_keg_and_launcher_parent_refuse_real_resolvers() {
+        // Keep this fixture below the private checkout, not /tmp: the trust
+        // resolver correctly rejects /tmp's shared writable ancestry first.
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "extstream-companion-trust-{}-{}",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("test")
+            ));
+        let version = env!("CARGO_PKG_VERSION");
+        let prefix = root.join("brew");
+        let keg = prefix.join("Cellar/extstream").join(version);
+        let launcher_parent = prefix.join("bin");
+        let launcher = launcher_parent.join(EXECUTABLE);
         fs::create_dir_all(&keg).unwrap();
         fs::create_dir_all(&launcher_parent).unwrap();
-        fs::write(&launcher, b"fixture").unwrap();
+        let executable = keg.join("bin/extstream");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"fixture").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(keg.join("share/extstream")).unwrap();
+        fs::write(keg.join("share/extstream/companion.zip"), b"fixture").unwrap();
+        std::os::unix::fs::symlink(
+            PathBuf::from("..")
+                .join("Cellar/extstream")
+                .join(version)
+                .join("bin/extstream"),
+            &launcher,
+        )
+        .unwrap();
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&keg, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(resolve(&executable, None, version).is_err());
+
+        fs::set_permissions(&keg, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&launcher_parent, fs::Permissions::from_mode(0o775)).unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(login_launcher(&executable, None).is_err());
+
+        fs::set_permissions(&launcher_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(login_launcher(&executable, None).unwrap(), launcher);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trusted_owner_and_mode_rejects_group_writable_metadata() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "extstream-companion-mode-{}-{}",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("test")
+            ));
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
         assert!(!trusted_owner_and_mode(
-            &fs::symlink_metadata(&keg).unwrap()
-        ));
-        assert!(!trusted_owner_and_mode(
-            &fs::symlink_metadata(&launcher_parent).unwrap()
-        ));
-        assert!(!trusted_owner_and_mode(
-            &fs::symlink_metadata(&launcher).unwrap()
+            &fs::symlink_metadata(&root).unwrap()
         ));
         fs::remove_dir_all(root).unwrap();
     }

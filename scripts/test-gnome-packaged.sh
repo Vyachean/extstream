@@ -332,6 +332,8 @@ mkdir -m 0700 "$refresh_empty_state"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test -z "$(XDG_STATE_HOME="$refresh_empty_state" "$HOME/extstream" refresh-companion)"
 test ! -e "$refresh_empty_state/extstream/state.json"
+test -f "$refresh_empty_state/extstream/background.lock"
+test "$(find "$refresh_empty_state/extstream" -mindepth 1 -maxdepth 1 -printf '%f\n')" = background.lock
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
@@ -464,6 +466,52 @@ grep -F 'Automatic companion refresh deferred:' "$refusal_log"
 grep -E 'No background checks due or checks deferred; no network requests\.|^GitHub API authentication:|^Background check:' "$refusal_log"
 mv -f -- "$work/metadata-before-refusal.json" "$refusal_file"
 python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+
+# Keep the dormant legacy migration proof separate from the generated login
+# unit proof below. Seed an old recognized receipt with no hook, remove its keg,
+# and let refresh-only bootstrap the hook while scheduling stays paused.
+dormant_keg="$brew_prefix/Cellar/extstream/1.4.0"
+mkdir -p "$dormant_keg/bin" "$dormant_keg/share/extstream"
+install -m 0755 "$HOME/extstream-v140" "$dormant_keg/bin/extstream"
+install -m 0644 "$HOME/companion-v140.zip" "$dormant_keg/share/extstream/companion.zip"
+ln -s ../Cellar/extstream/1.4.0/bin/extstream "$HOME/extstream-dormant-link"
+mv -fT "$HOME/extstream-dormant-link" "$stable_launcher"
+test "$(realpath -e "$stable_launcher")" = "$dormant_keg/bin/extstream"
+run_companion_lifecycle dormant-reseed 'Companion refreshed at' "$stable_launcher" setup
+"$stable_launcher" pause | grep -Fx 'Scheduled checks paused; existing deliveries and permissions preserved.'
+systemctl --user disable --now extstream-check.timer
+systemctl --user stop extstream-check.service
+test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+rm -- "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$dormant_keg/bin/extstream" "$dormant_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
+python3 -I "$verify" snapshot "$companion_dir" > "$work/pre-dormant-tree.txt"
+python3 -I "$verify" snapshot "$companion_state" > "$work/pre-dormant-receipt.txt"
+upgrade_identity_snapshot > "$work/pre-dormant-identity.txt"
+upgrade_source_settings_snapshot > "$work/pre-dormant-source-settings.txt"
+timer_state > "$work/pre-dormant-timer.txt"
+ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-dormant-candidate-link"
+mv -fT "$HOME/extstream-dormant-candidate-link" "$stable_launcher"
+rm -rf -- "$dormant_keg"
+test ! -e "$dormant_keg"
+test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
+"$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion refreshed from verified local package.'
+test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+timer_state | cmp - "$work/pre-dormant-timer.txt"
+upgrade_identity_snapshot | cmp - "$work/pre-dormant-identity.txt"
+upgrade_source_settings_snapshot | cmp - "$work/pre-dormant-source-settings.txt"
+python3 -I "$verify" snapshot "$companion_dir" > "$work/post-dormant-tree.txt"
+python3 -I "$verify" snapshot "$companion_state" > "$work/post-dormant-receipt.txt"
+"$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion is current.'
+python3 -I "$verify" snapshot "$companion_dir" | cmp - "$work/post-dormant-tree.txt"
+python3 -I "$verify" snapshot "$companion_state" | cmp - "$work/post-dormant-receipt.txt"
+timer_state | cmp - "$work/pre-dormant-timer.txt"
+upgrade_identity_snapshot | cmp - "$work/pre-dormant-identity.txt"
+upgrade_source_settings_snapshot | cmp - "$work/pre-dormant-source-settings.txt"
 
 # Exercise the installed desktop hook through systemd's XDG autostart
 # generator and graphical-session.target. Recreate a recognized v1.4.0 receipt
