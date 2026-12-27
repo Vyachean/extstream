@@ -4,7 +4,7 @@ import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {executablePath} from './config.js';
 import {readView} from './client.js';
-import {eligibleNotifications, shouldReportPollError} from './poll.js';
+import {clearNotificationError, clearPollError, eligibleNotifications, shouldReportNotificationError, shouldReportPollError} from './poll.js';
 
 export default class ExtstreamExtension extends Extension {
     enable() {
@@ -33,12 +33,22 @@ export default class ExtstreamExtension extends Extension {
         this._polling = true;
         const cancellable = new Gio.Cancellable();
         this._cancellable = cancellable;
+        let operation = 'read:pending';
         try {
             const pending = await readView(executablePath, 'pending', cancellable);
             if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
+            clearPollError(session.reportedErrors, 'read:pending');
+            const pendingUuids = new Set(pending.map(item => item.uuid));
+            for (const operationKey of session.reportedErrors) {
+                if (operationKey.startsWith('notify:')) {
+                    const uuid = operationKey.slice('notify:'.length).split(':', 1)[0];
+                    if (!pendingUuids.has(uuid)) session.reportedErrors.delete(operationKey);
+                }
+            }
+            operation = 'read:sources';
             const sources = await readView(executablePath, 'sources', cancellable);
             if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
-            session.reportedErrors.clear();
+            clearPollError(session.reportedErrors, 'read:sources');
             for (const item of eligibleNotifications(pending, sources,
                 uuid => Main.extensionManager.lookup(uuid))) {
                 // Shell's native flag is authoritative and is set by the
@@ -46,13 +56,16 @@ export default class ExtstreamExtension extends Extension {
                 try {
                     if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
                     Main.extensionManager.notifyExtensionUpdate(item.uuid);
+                    clearNotificationError(session.reportedErrors, item.uuid);
                 } catch (error) {
-                    logError(error, `Extstream could not notify update for ${item.uuid}`);
+                    if (this._session === session && !session.closed && !cancellable.is_cancelled() &&
+                        shouldReportNotificationError(session.reportedErrors, item.uuid, error))
+                        logError(error, `Extstream could not notify update for ${item.uuid}`);
                 }
             }
         } catch (error) {
             if (this._session === session && !session.closed && !cancellable.is_cancelled()) {
-                if (shouldReportPollError(session.reportedErrors, error))
+                if (shouldReportPollError(session.reportedErrors, error, operation))
                     logError(error, 'Extstream pending poll failed');
             }
         } finally {

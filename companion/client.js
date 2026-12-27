@@ -339,9 +339,9 @@ async function run(executablePath, argv, externalCancellable, input = null, muta
             operation.then(release, release);
         }
         if (timedOut) {
-            const timeout = new Error(mutation
+            const timeout = new Error(mutation && child
                 ? 'Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.'
-                : 'Extstream command timed out after 30 seconds.');
+                : 'Extstream command timed out before launch; no installation change was started.');
             timeout.beforeLaunch = child === undefined;
             throw timeout;
         }
@@ -458,6 +458,9 @@ export function _setDeadlineForTests(value) {
     deadlineMs = value;
 }
 
+// Private module-local fixture seam used only by test-client.js. It can replace metadata
+// queries and observe GLib source ownership; production callers never receive hook state.
+// Tests reset it after each case so trusted-path validation remains the production path.
 export function _setClientTestHooks({query = null, sources = null} = {}) {
     metadataQuery = query ?? queryMetadata;
     sourceHooks = sources;

@@ -1,7 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {applyInstall, applySourceAction, previewInstall, previewSourceAction, readView, validateExecutable, validatePreview, validateResponse, validateSourceActionPreview, _setDeadlineForTests, _setClientTestHooks, _testStaleOwnerRelease} from './client.js';
-import {eligibleNotifications, shouldReportPollError} from './poll.js';
+import {clearNotificationError, clearPollError, eligibleNotifications, shouldReportNotificationError, shouldReportPollError} from './poll.js';
 import {sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
@@ -15,16 +15,37 @@ async function rejectedAsync(fn, fragment) {
 }
 assert(_testStaleOwnerRelease(), 'stale operation owner cleared a newer owner');
 const reportedPollErrors = new Set();
-assert(shouldReportPollError(reportedPollErrors, new Error('unavailable')),
+assert(shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending'),
     'new poll error was not reported');
-assert(!shouldReportPollError(reportedPollErrors, new Error('unavailable')) &&
-    !shouldReportPollError(reportedPollErrors, new Error('unavailable')),
+assert(!shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending') &&
+    !shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending'),
     'persistent poll error was logged on repeated ticks');
-assert(shouldReportPollError(reportedPollErrors, new Error('different cause')),
+assert(shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:sources') &&
+    shouldReportPollError(reportedPollErrors, new Error('different cause'), 'read:pending'),
     'different poll error cause was suppressed');
-reportedPollErrors.clear();
-assert(shouldReportPollError(reportedPollErrors, new Error('unavailable')),
+clearPollError(reportedPollErrors, 'read:pending');
+assert(shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending'),
     'poll error was not reported after successful recovery reset');
+
+const notificationErrors = new Set();
+for (let attempt = 0; attempt < 4; attempt++) {
+    // Successful pending and source reads do not clear a notification failure.
+    const report = shouldReportNotificationError(notificationErrors, 'sample@example.org', new Error('Shell rejected update'));
+    assert(report === (attempt === 0),
+        'notification failure did not deduplicate by UUID across successful reads');
+}
+assert(shouldReportNotificationError(notificationErrors, 'other@example.org', new Error('Shell rejected update')),
+    'notification failure for another UUID was suppressed');
+for (let index = 0; index < 80; index++) {
+    const uuid = `pending-${index}@example.org`;
+    assert(shouldReportNotificationError(notificationErrors, uuid, new Error('Shell rejected update')),
+        'distinct pending notification failure was suppressed');
+    assert(!shouldReportNotificationError(notificationErrors, uuid, new Error('Shell rejected update')),
+        'notification failure was evicted while its target remained pending');
+}
+clearNotificationError(notificationErrors, 'sample@example.org');
+assert(shouldReportNotificationError(notificationErrors, 'sample@example.org', new Error('Shell rejected update')),
+    'notification failure was not reported after successful notification recovery');
 
 const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
     {uuid: 'sample@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: null, available_version: 'v2', state: 'pending'},
@@ -199,6 +220,24 @@ try {
     const previewFromChild = await previewInstall(executable, previewValue.repository_url);
     const [previewArgvOk, previewArgvBytes] = GLib.file_get_contents(argvLog);
     assert(previewArgvOk && JSON.stringify(JSON.parse(new TextDecoder().decode(previewArgvBytes))) === JSON.stringify(['install', previewValue.repository_url, '--preview-json']), 'preview argv was not fixed');
+
+    const beforeLaunchMarker = `${dir}/before-launch-mutation`;
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nopen('${beforeLaunchMarker}','w').write('launched')\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    _setDeadlineForTests(40);
+    _setClientTestHooks({query: (_file, cancellable) => new Promise((_resolve, rejectPromise) => {
+        cancellable.connect(() => rejectPromise(new Error('metadata query cancelled')));
+    })});
+    await rejectedAsync(() => applyInstall(executable, preview, 'notify'), 'before launch');
+    assert(!GLib.file_test(beforeLaunchMarker, GLib.FileTest.EXISTS), 'pre-launch timeout spawned a mutation child');
+    _setDeadlineForTests(1_000);
+    _setClientTestHooks();
+    const preCancelledMutation = new Gio.Cancellable();
+    preCancelledMutation.cancel();
+    await rejectedAsync(() => applyInstall(executable, preview, 'notify', preCancelledMutation), 'cancelled');
+    assert(!GLib.file_test(beforeLaunchMarker, GLib.FileTest.EXISTS), 'pre-launch cancellation spawned a mutation child');
+    print('Mutation timeout and cancellation before launch started no child and did not claim an uncertain outcome');
+    _setDeadlineForTests(30_000);
     assert(previewFromChild.uuid === preview.uuid, 'preview result identity changed');
     for (const invalid of [
         {...previewValue, digest: 'a'.repeat(64)}, {...previewValue, digest: `sha256:${'A'.repeat(64)}.`,},
@@ -315,7 +354,23 @@ try {
     catch (error) { assert(String(error).includes('cancelled'), 'cancellation failed'); }
     assert(GLib.get_monotonic_time() - cancelStart < 1_000_000, 'cancelled read waited for descendant-held output pipes');
     assert(cancellationSourcesCreated === 2 && cancellationSourcesRemoved === 2,
-        'deadline and delayed cleanup sources were not both removed');
+        'grace-expiry deadline and cleanup sources were not both removed');
+    _setClientTestHooks();
+    const fastCancellation = new Gio.Cancellable();
+    GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport time\ntime.sleep(30)\n');
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    let fastSourcesCreated = 0;
+    let fastSourcesRemoved = 0;
+    _setClientTestHooks({sources: {
+        created: () => fastSourcesCreated++,
+        removed: () => fastSourcesRemoved++,
+    }});
+    const fastRead = readView(executable, 'sources', fastCancellation);
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { fastCancellation.cancel(); return GLib.SOURCE_REMOVE; });
+    await rejectedAsync(() => fastRead, 'cancelled');
+    assert(fastSourcesCreated === 2 && fastSourcesRemoved === 2,
+        'fast-reaping deadline and cleanup sources were not both removed');
+    print('Cancellation cleanup: fast reaping and grace expiry both removed all tracked sources');
     _setClientTestHooks();
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os\nos.write(1, b'\\xff')\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);

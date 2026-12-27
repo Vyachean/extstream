@@ -11,10 +11,35 @@ export function eligibleNotifications(pending, sources, lookup) {
     });
 }
 
-export function shouldReportPollError(reportedErrors, error) {
+function errorReason(error) {
     const reason = String(error?.message ?? error).replace(/\s+/g, ' ').trim().slice(0, 4096);
+    return reason;
+}
+
+export function shouldReportPollError(reportedErrors, error, operation = 'poll') {
+    const reason = `${operation}: ${errorReason(error)}`;
     if (reportedErrors.has(reason)) return false;
     reportedErrors.add(reason);
-    if (reportedErrors.size > 32) reportedErrors.delete(reportedErrors.values().next().value);
+    // Notification entries live only while their UUID remains pending and are cleared
+    // on recovery. Bound transient read diagnostics independently of that item set.
+    if (!operation.startsWith('notify:')) {
+        const pollErrors = [...reportedErrors].filter(item => !item.startsWith('notify:'));
+        if (pollErrors.length > 32) reportedErrors.delete(pollErrors[0]);
+    }
     return true;
+}
+
+export function clearPollError(reportedErrors, operation) {
+    const prefix = `${operation}: `;
+    for (const reason of reportedErrors) {
+        if (reason.startsWith(prefix)) reportedErrors.delete(reason);
+    }
+}
+
+export function shouldReportNotificationError(reportedErrors, uuid, error) {
+    return shouldReportPollError(reportedErrors, error, `notify:${uuid}`);
+}
+
+export function clearNotificationError(reportedErrors, uuid) {
+    clearPollError(reportedErrors, `notify:${uuid}`);
 }
