@@ -222,6 +222,13 @@ class EnabledListTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run_quietly(verify.enabled_list, self.baseline, "*c@x")
 
+    def test_disabled_list_mirrors_native_enable_and_disable_operations(self):
+        pathlib.Path(self.baseline).write_text("['a@x', 'b@x', 'unrelated@x']\n")
+        self.assertEqual(run_quietly(verify.disabled_list, self.baseline, "+a@x", "-c@x"),
+                         "['b@x', 'unrelated@x', 'c@x']\n")
+        self.assertEqual(run_quietly(verify.disabled_list, self.baseline, "+a@x", "+a@x"),
+                         "['b@x', 'unrelated@x']\n")
+
 
 V2_ASSET = {"release_id": 302, "asset_id": 402, "digest": "sha256:" + "66" * 32}
 V2_RECORD = dict(RECORD, target=dict(RECORD["target"], accepted_asset=V2_ASSET))
