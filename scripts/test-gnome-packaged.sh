@@ -327,7 +327,12 @@ if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
     run_companion_lifecycle unsetup-before 'Companion removed from' "$HOME/extstream" unsetup
 fi
 test ! -e "$companion_dir"
-test -z "$("$HOME/extstream" refresh-companion)"
+refresh_empty_state="$HOME/refresh-empty-state"
+mkdir -m 0700 "$refresh_empty_state"
+test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test -z "$(XDG_STATE_HOME="$refresh_empty_state" "$HOME/extstream" refresh-companion)"
+test ! -e "$refresh_empty_state/extstream/state.json"
+test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
 # Exercise the authentic predecessor and candidate through the same stable
@@ -451,7 +456,7 @@ timer_state | cmp - "$work/pre-background-timer.txt"
 # source phase. Damage one recognized file, observe the refusal and the normal
 # check outcome, then restore the exact package bytes for later login coverage.
 refusal_file="$companion_dir/metadata.json"
-cp -- "$refusal_file" "$work/metadata-before-refusal.json"
+cp -p -- "$refusal_file" "$work/metadata-before-refusal.json"
 printf '\nfixture tamper\n' >> "$refusal_file"
 refusal_log="$HOME/packaged-background-local-refusal.log"
 "$stable_launcher" background-check > "$refusal_log" 2>&1
@@ -462,8 +467,8 @@ python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bi
 
 # Exercise the installed desktop hook through systemd's XDG autostart
 # generator and graphical-session.target. Recreate a recognized v1.4.0 receipt
-# while preserving the hook, pause scheduling, replace the stable launcher,
-# and remove the old keg before starting the generated autostart unit.
+# while preserving the hook, pause and disable scheduling, snapshot old state,
+# replace the stable launcher, and remove the old keg before generated login.
 legacy_keg="$brew_prefix/Cellar/extstream/1.4.0"
 mkdir -p "$legacy_keg/bin" "$legacy_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$legacy_keg/bin/extstream"
@@ -474,22 +479,12 @@ test "$(realpath -e "$stable_launcher")" = "$legacy_keg/bin/extstream"
 run_companion_lifecycle v140-reseed 'Companion refreshed at' "$stable_launcher" setup
 "$stable_launcher" pause
 test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
+gnome-extensions disable "$canonical_uuid"
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
-# A genuinely dormant legacy install has no hook. Remove it, replace the
-# predecessor launcher and keg, then bootstrap through the candidate command.
-rm -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
-mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
-rm -rf -- "$legacy_keg"
-test ! -e "$legacy_keg"
-test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
-"$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion refreshed from verified local package.'
-test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
-test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+python3 -I "$verify" tree "$companion_dir" "$companion_state" "$legacy_keg/bin/extstream" "$legacy_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
 # Ensure the GUI extension stays disabled through package refresh; login refresh
 # must not enable or otherwise change Shell extension settings.
 gnome-extensions disable "$canonical_uuid"
@@ -498,6 +493,8 @@ if gsettings get org.gnome.shell enabled-extensions | grep -Fq "$canonical_uuid"
     exit 1
 fi
 settings_before="$(gsettings get org.gnome.shell enabled-extensions)|$(gsettings get org.gnome.shell disabled-extensions)|$(gsettings get org.gnome.shell disable-user-extensions)"
+python3 -I "$verify" snapshot "$companion_dir" > "$work/pre-login-old-tree.txt"
+python3 -I "$verify" snapshot "$companion_state" > "$work/pre-login-old-receipt.txt"
 upgrade_identity_snapshot > "$work/pre-login-identity.txt"
 upgrade_source_settings_snapshot > "$work/pre-login-source-settings.txt"
 timer_state > "$work/paused-timer-state.txt"
@@ -510,7 +507,16 @@ test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 # the generated app unit by its desktop-file stem, then pull it in through the
 # real XDG autostart target used by a graphical session.
 systemctl --user daemon-reload
-login_unit=app-extstream-companion-refresh@autostart.service
+login_desktop="$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+login_unit=
+while read -r generated_unit; do
+    source_path="$(systemctl --user show "$generated_unit" -p SourcePath --value)"
+    if [[ "$source_path" = "$login_desktop" ]]; then
+        test -z "$login_unit"
+        login_unit="$generated_unit"
+    fi
+done < <(systemctl --user list-unit-files --type=service --no-legend | awk '{print $1}' | grep '^app-.*@autostart\.service$')
+test -n "$login_unit"
 systemctl --user show "$login_unit" >/dev/null
 systemctl --user stop graphical-session.target xdg-desktop-autostart.target >/dev/null 2>&1 || true
 cat > "$HOME/.config/systemd/user/extstream-fixture-graphical-session.target" <<'EOF'

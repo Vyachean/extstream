@@ -148,7 +148,7 @@ Selecting a source row opens native details for that UUID. Notify, automatic and
 - No access token, credential storage, token prompt or authenticated GitHub request exists in the companion. It invokes the local CLI, which retains its existing credential policy.
 - Use `Gio.Subprocess` (or an equivalent argv-based API) with an argument vector; never invoke a shell, construct shell syntax, or use `Eval`/dynamic code evaluation.
 - Never patch Shell internals, monkey-patch methods, or modify extension metadata to imitate catalog state. Use only the supported `notifyExtensionUpdate(uuid)` interface for verified pending deliveries.
-- Resolve the CLI only from a trusted absolute location established by setup. Refuse PATH search, relative paths, symlinks or non-regular/untrusted executable paths. Do not let preferences settings choose an executable.
+- Resolve the CLI only from a trusted absolute location established by setup. Refuse PATH search, relative paths, symlinks or non-regular/untrusted executable paths. Every component must be owned by root or the current user and must not be group- or world-writable, including Homebrew Cellar and launcher-parent directories. A trust refusal requires resolving the installation path or permissions; rerunning setup does not make an unsafe path trusted. Do not let preferences settings choose an executable.
 - Treat subprocess output as untrusted text/JSON: impose output and time limits, validate the protocol/version and UUIDs, and render errors as plain text. The companion never interprets release notes or error text as markup or code.
 - Do not directly access CLI state, extension package staging or download paths. No new network access is added to the companion.
 

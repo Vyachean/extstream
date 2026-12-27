@@ -69,21 +69,21 @@ function validId(value) { return typeof value === 'string' && /^(0|[1-9][0-9]*)$
 
 export function validateExecutable(path) {
     if (typeof path !== 'string' || !GLib.path_is_absolute(path)) reject('Extstream setup has not selected a trusted executable. Run extstream setup.');
-    if (GLib.canonicalize_filename(path, null) !== path || path.includes('//')) reject('Configured Extstream executable path is not canonical. Run extstream setup again.');
+    if (GLib.canonicalize_filename(path, null) !== path || path.includes('//')) reject('Configured Extstream executable path is not canonical; refusing to run it. Resolve the trusted installation path, then sign out and back in normally to refresh the companion.');
     const uid = new Gio.Credentials().get_unix_user();
     const parts = path.split('/').filter(Boolean);
-    if (parts.length === 0) reject('Configured Extstream executable is not a regular executable. Run setup again.');
+    if (parts.length === 0) reject('Configured Extstream executable is not a regular executable; refusing to run it.');
     let file = Gio.File.new_for_path('/');
     for (let i = 0; i < parts.length; i++) {
         file = file.get_child(parts[i]);
         let info;
         try { info = file.query_info('standard::type,standard::is-symlink,unix::uid,unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null); }
-        catch (_) { reject('Configured Extstream executable is missing or inaccessible. Run extstream setup again.'); }
-        if (!info.has_attribute('unix::uid') || !info.has_attribute('unix::mode')) reject('Configured Extstream executable path has incomplete file metadata. Run setup again.');
+        catch (_) { reject('Configured Extstream executable is missing or inaccessible. If Extstream was just upgraded, sign out and back in normally for the login refresh; otherwise run `extstream refresh-companion` from the current trusted launcher.'); }
+        if (!info.has_attribute('unix::uid') || !info.has_attribute('unix::mode')) reject('Configured Extstream executable path has incomplete file metadata; refusing to run it.');
         const permissions = info.get_attribute_uint32('unix::mode');
-        if (info.get_is_symlink() || ![uid, 0].includes(info.get_attribute_uint32('unix::uid')) || (permissions & 0o022) !== 0) reject('Configured Extstream executable path has unsafe ownership or permissions. Run setup again.');
+        if (info.get_is_symlink() || ![uid, 0].includes(info.get_attribute_uint32('unix::uid')) || (permissions & 0o022) !== 0) reject('Configured Extstream executable path has unsafe ownership or permissions; refusing to run it. Resolve the installation trust issue before retrying.');
         if (i + 1 < parts.length && info.get_file_type() !== Gio.FileType.DIRECTORY) reject('A component of the configured Extstream path is not a directory.');
-        if (i + 1 === parts.length && (info.get_file_type() !== Gio.FileType.REGULAR || (permissions & 0o111) === 0)) reject('Configured Extstream executable is not a regular executable. Run setup again.');
+        if (i + 1 === parts.length && (info.get_file_type() !== Gio.FileType.REGULAR || (permissions & 0o111) === 0)) reject('Configured Extstream executable is not a regular executable; refusing to run it.');
     }
     return path;
 }

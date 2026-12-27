@@ -118,7 +118,11 @@ GLib.file_set_contents(executable, script);
 Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
 try {
     rejected(() => validateExecutable('/'), 'not a regular executable');
-    rejected(() => validateExecutable(`${dir}/absent`), 'missing or inaccessible');
+    try { validateExecutable(`${dir}/absent`); throw new Error('missing executable was accepted'); }
+    catch (error) {
+        assert(String(error).includes('refresh-companion'), 'missing executable did not explain refresh-only repair');
+        assert(!String(error).includes('setup again'), 'missing executable recommended setup');
+    }
     validateExecutable(executable);
     const result = await readView(executable, 'sources');
     assert(result.length === 1, 'subprocess result missing source');
@@ -268,7 +272,11 @@ try {
     _setDeadlineForTests(30_000);
     const symlink = `${dir}/link`;
     Gio.File.new_for_path(symlink).make_symbolic_link(executable, null);
-    rejected(() => validateExecutable(symlink), 'unsafe ownership');
+    try { validateExecutable(symlink); throw new Error('unsafe launcher was accepted'); }
+    catch (error) {
+        assert(String(error).includes('refusing to run it'), 'unsafe launcher did not report trust refusal');
+        assert(!String(error).includes('setup'), 'unsafe launcher promised setup repair');
+    }
     rejected(() => validateExecutable(dir), 'not a regular executable');
     const noexec = `${dir}/not-executable`;
     GLib.file_set_contents(noexec, '#!/bin/sh\nexit 0\n');
@@ -277,7 +285,11 @@ try {
     const writable = `${dir}/writable-executable`;
     GLib.file_set_contents(writable, '#!/bin/sh\nexit 0\n');
     Gio.File.new_for_path(writable).set_attribute_uint32('unix::mode', 0o100777, Gio.FileQueryInfoFlags.NONE, null);
-    rejected(() => validateExecutable(writable), 'unsafe ownership or permissions');
+    try { validateExecutable(writable); throw new Error('writable launcher was accepted'); }
+    catch (error) {
+        assert(String(error).includes('unsafe ownership or permissions'), 'writable launcher did not report trust refusal');
+        assert(!String(error).includes('setup'), 'writable launcher promised setup repair');
+    }
     // Typed source-action preview/apply protocol.
     const sourceUuid = 'sample@example.org';
     const sourceMarker = `${dir}/source-spawned`;

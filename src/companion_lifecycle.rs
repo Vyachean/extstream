@@ -41,7 +41,7 @@ pub(super) fn refresh_only() -> Result<(), Failure> {
     }
     let registry = Registry::open_default_write()?;
     let session = registry.background()?;
-    refresh_locked(&registry, &session)
+    refresh_locked(&registry, &session, true)
 }
 
 /// Existing stable systemd service fast path. Companion-local refusals are
@@ -55,7 +55,7 @@ pub(super) fn background_refresh(session: &extstream::state::BackgroundSession<'
     }
     if let Err(error) = (|| -> Result<(), Failure> {
         let registry = Registry::open_default_write()?;
-        refresh_locked(&registry, session)
+        refresh_locked(&registry, session, false)
     })() {
         eprintln!("Automatic companion refresh deferred: {error}");
     }
@@ -64,6 +64,7 @@ pub(super) fn background_refresh(session: &extstream::state::BackgroundSession<'
 fn refresh_locked(
     registry: &Registry,
     _session: &extstream::state::BackgroundSession<'_>,
+    explicit: bool,
 ) -> Result<(), Failure> {
     let uuid = companion_uuid()?;
     let paths = ExtensionPaths::resolve(&uuid)?;
@@ -85,7 +86,8 @@ fn refresh_locked(
         Plan::Refresh => {
             println!("Recognized GNOME companion refreshed from verified local package.")
         }
-        Plan::Unchanged => println!("Recognized GNOME companion is current."),
+        Plan::Unchanged if explicit => println!("Recognized GNOME companion is current."),
+        Plan::Unchanged => {}
         Plan::Install | Plan::Remove => {
             return Err("Unexpected automatic companion refresh plan".into());
         }
@@ -93,6 +95,9 @@ fn refresh_locked(
     // The receipt establishes prior explicit setup consent. This never changes
     // the systemd timer, source registry or enabled GNOME extension state.
     setup::companion_login_hook(true)?;
+    if explicit {
+        println!("{APPLIED_LATER}");
+    }
     Ok(())
 }
 

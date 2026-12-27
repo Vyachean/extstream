@@ -58,7 +58,6 @@ assert_keg_file() {
     owner="$(stat -c '%U' "$path")"
     [[ "$owner" = root || "$owner" = "$(id -un)" ]] || { echo "Unexpected keg file owner $owner: $path" >&2; return 1; }
     bits=$((8#$mode))
-    (( (bits & 0022) == 0 )) || { echo "Group/world writable keg file: $path" >&2; return 1; }
     if [[ "$kind" = executable ]]; then
         (( (bits & 0111) != 0 )) || { echo "Keg executable has no execute bits: $path" >&2; return 1; }
     fi
@@ -71,7 +70,6 @@ assert_keg_dir() {
     owner="$(stat -c '%U' "$path")"
     [[ "$owner" = root || "$owner" = "$(id -un)" ]] || { echo "Unexpected keg directory owner $owner: $path" >&2; return 1; }
     bits=$((8#$mode))
-    (( (bits & 0022) == 0 )) || { echo "Group/world writable keg directory: $path" >&2; return 1; }
 }
 root="$(mktemp -d "$HOME/.extstream-release-test.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
@@ -562,6 +560,8 @@ PY
     stable_launcher="$(brew --prefix)/bin/extstream"
     describe_path "$stable_launcher"
     test -L "$stable_launcher"
+    launcher_owner="$(stat -c '%U' "$stable_launcher")"
+    [[ "$launcher_owner" = root || "$launcher_owner" = "$(id -un)" ]]
     test "$(realpath "$stable_launcher")" = "$new_keg/bin/extstream"
     test "$(readlink "$stable_launcher")" = "../Cellar/extstream/$new_version/bin/extstream"
     test "$("$stable_launcher" --version)" = "extstream $new_version"
@@ -579,7 +579,7 @@ PY
     cmp "$new_unpacked/BUILD-INFO.txt" "$new_keg/share/extstream/BUILD-INFO.txt"
     cmp "$root/distinct-before.json" "$state/extstream/state.json"
     run_cli "$stable_launcher" list | grep -F 'keep@example.org'
-    echo "Distinct-version Homebrew upgrade ($gate_kind, $mode URLs): $predecessor_version keg $old_keg removed; $new_version keg $new_keg resolved by stable launcher $stable_launcher; registry unchanged ($arch)"
+    echo "Distinct-version Homebrew packaging upgrade ($gate_kind, $mode URLs): $predecessor_version keg removed; $new_version keg resolved by exact stable launcher; package bytes, file types, owners and execute bits verified; observed permissions are diagnostic only; registry unchanged ($arch). GNOME companion runtime trust is covered separately by the private-prefix fixture."
     brew uninstall --force "$qualified"
     cmp "$root/distinct-before.json" "$state/extstream/state.json"
     trap - ERR

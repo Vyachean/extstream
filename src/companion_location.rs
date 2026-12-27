@@ -391,3 +391,37 @@ fn check_chain(path: &Path, leaf: Leaf) -> Result<(), CompanionError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn group_writable_keg_and_launcher_parent_are_untrusted() {
+        let root = std::env::temp_dir().join(format!(
+            "extstream-companion-trust-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let keg = root.join("Cellar/extstream/1.4.2");
+        let launcher_parent = root.join("bin");
+        let launcher = launcher_parent.join("extstream");
+        fs::create_dir_all(&keg).unwrap();
+        fs::create_dir_all(&launcher_parent).unwrap();
+        fs::write(&launcher, b"fixture").unwrap();
+        fs::set_permissions(&keg, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(&launcher_parent, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!trusted_owner_and_mode(
+            &fs::symlink_metadata(&keg).unwrap()
+        ));
+        assert!(!trusted_owner_and_mode(
+            &fs::symlink_metadata(&launcher_parent).unwrap()
+        ));
+        assert!(!trusted_owner_and_mode(
+            &fs::symlink_metadata(&launcher).unwrap()
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
