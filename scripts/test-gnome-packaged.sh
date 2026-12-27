@@ -330,7 +330,28 @@ test ! -e "$companion_dir"
 refresh_empty_state="$HOME/refresh-empty-state"
 mkdir -m 0700 "$refresh_empty_state"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-test -z "$(XDG_STATE_HOME="$refresh_empty_state" "$HOME/extstream" refresh-companion)"
+(
+    original_manager_state_home="$(systemctl --user show-environment | sed -n 's/^XDG_STATE_HOME=//p')"
+    restore_manager_state_home() {
+        if [[ -n "$original_manager_state_home" ]]; then
+            systemctl --user set-environment "XDG_STATE_HOME=$original_manager_state_home"
+        else
+            systemctl --user unset-environment XDG_STATE_HOME
+        fi
+    }
+    trap restore_manager_state_home EXIT
+    systemctl --user set-environment "XDG_STATE_HOME=$refresh_empty_state"
+    test "$(systemctl --user show-environment | sed -n 's/^XDG_STATE_HOME=//p')" = "$refresh_empty_state"
+    if refresh_empty_output="$(XDG_STATE_HOME="$refresh_empty_state" "$HOME/extstream" refresh-companion)"; then
+        refresh_empty_status=0
+    else
+        refresh_empty_status=$?
+    fi
+    test "$refresh_empty_status" = 0
+    test -z "$refresh_empty_output"
+    restore_manager_state_home
+    test "$(systemctl --user show-environment | sed -n 's/^XDG_STATE_HOME=//p')" = "$original_manager_state_home"
+)
 test ! -e "$refresh_empty_state/extstream/state.json"
 test -f "$refresh_empty_state/extstream/background.lock"
 test "$(find "$refresh_empty_state/extstream" -mindepth 1 -maxdepth 1 -printf '%f\n')" = background.lock
@@ -907,7 +928,13 @@ upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-test -z "$("$stable_launcher" refresh-companion)"
+if post_unsetup_output="$("$stable_launcher" refresh-companion)"; then
+    post_unsetup_status=0
+else
+    post_unsetup_status=$?
+fi
+test "$post_unsetup_status" = 0
+test -z "$post_unsetup_output"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
