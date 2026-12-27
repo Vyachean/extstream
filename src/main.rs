@@ -54,6 +54,7 @@ Check and update:
   extstream unsetup                          (remove companion and scheduling; keep extension data)
   extstream status
   extstream background-check [--interval-hours HOURS]
+  extstream refresh-companion                 (refresh only; preserve scheduling state)
   extstream background-reset
 
 Diagnostics and recovery:
@@ -86,7 +87,7 @@ Everyday workflows:
   extstream status                                  Show scheduled-check health
   extstream mode UUID <notify | auto>               Choose notification or automatic updates
   extstream pause | resume                         Pause or resume scheduled checks
-  extstream setup | unsetup                         Install or remove the GNOME companion and scheduling
+  extstream setup | refresh-companion | unsetup   Install, refresh or remove the GNOME companion
   extstream remove UUID                             Stop tracking; keep extension files
 
 Use `extstream --help-all` for the full command list, diagnostics, recovery, import/export and verification.";
@@ -203,6 +204,7 @@ fn main() -> ExitCode {
         [arg] if arg == "resume" => run(setup::configure(setup::SetupMode::Resume)),
         [arg] if arg == "pause" => run(setup::pause(false)),
         [arg] if arg == "unsetup" => run(companion_lifecycle::explicit_unsetup()),
+        [arg] if arg == "refresh-companion" => run(companion_lifecycle::refresh_only()),
         [arg] if arg == "status" => run(setup::status()),
         [command, token] if command == "notification-update" => {
             run(notification::notification_update(token))

@@ -77,19 +77,19 @@ class OverlayVersionTests(unittest.TestCase):
 
 
 class DistinctGateSelectionTests(unittest.TestCase):
-    def test_1_3_1_local_uses_the_fixture_overlay(self):
-        self.assertEqual(distinct_gate("1.3.1", "local"), ("fixture", "1.4.0"))
+    def test_1_4_1_local_uses_the_fixture_overlay(self):
+        self.assertEqual(distinct_gate("1.4.1", "local"), ("fixture", "1.4.2"))
 
-    def test_1_3_1_published_has_no_gate(self):
-        # The published 1.3.1 is its own predecessor; no fixture is allowed in published mode.
-        self.assertEqual(distinct_gate("1.3.1", "published"), ("none", "-"))
+    def test_1_4_1_published_has_no_gate(self):
+        # The published 1.4.1 is its own predecessor; no fixture is allowed in published mode.
+        self.assertEqual(distinct_gate("1.4.1", "published"), ("none", "-"))
 
-    def test_official_1_4_0_uses_the_actual_candidate_in_both_modes(self):
-        self.assertEqual(distinct_gate("1.4.0", "local"), ("actual", "1.4.0"))
-        self.assertEqual(distinct_gate("1.4.0", "published"), ("actual", "1.4.0"))
+    def test_newer_official_candidate_uses_actual_archive_in_both_modes(self):
+        self.assertEqual(distinct_gate("1.4.2", "local"), ("actual", "1.4.2"))
+        self.assertEqual(distinct_gate("1.4.2", "published"), ("actual", "1.4.2"))
 
     def test_newer_releases_compare_numerically_not_as_text(self):
-        self.assertEqual(distinct_gate("1.3.2", "local"), ("actual", "1.3.2"))
+        self.assertEqual(distinct_gate("1.4.10", "local"), ("actual", "1.4.10"))
         self.assertEqual(distinct_gate("1.10.0", "local"), ("actual", "1.10.0"))
         self.assertEqual(distinct_gate("2.0.0", "published"), ("actual", "2.0.0"))
 
@@ -100,7 +100,7 @@ class DistinctGateSelectionTests(unittest.TestCase):
 
     def test_rejects_unknown_modes_and_malformed_versions(self):
         with self.assertRaises(ValueError):
-            distinct_gate("1.4.0", "preview")
+            distinct_gate("1.4.1", "preview")
         for version in ("1.4", "v1.4.0", "01.4.0", "1.4.0-rc1"):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 distinct_gate(version, "local")
@@ -139,10 +139,10 @@ class OverlayCommandLineTests(unittest.TestCase):
 
     def test_plan_output_is_the_workflow_contract(self):
         cases = (
-            (("plan", "1.3.1", "local"), "fixture 1.4.0"),
-            (("plan", "1.3.1", "published"), "none -"),
-            (("plan", "1.4.0", "local"), "actual 1.4.0"),
-            (("plan", "1.4.0", "published"), "actual 1.4.0"),
+            (("plan", "1.4.1", "local"), "fixture 1.4.2"),
+            (("plan", "1.4.1", "published"), "none -"),
+            (("plan", "1.4.2", "local"), "actual 1.4.2"),
+            (("plan", "1.4.2", "published"), "actual 1.4.2"),
         )
         for args, expected in cases:
             with self.subTest(args=args):
@@ -154,7 +154,7 @@ class OverlayCommandLineTests(unittest.TestCase):
         result = self.run_cli("gnome-version", "1.3.1")
         self.assertEqual((result.returncode, result.stdout), (0, "1.3.2\n"))
         self.assertNotEqual(self.run_cli("gnome-version", "1.3.999").returncode, 0)
-        self.assertNotEqual(self.run_cli("plan", "1.4.0", "preview").returncode, 0)
+        self.assertNotEqual(self.run_cli("plan", "1.4.1", "preview").returncode, 0)
 
 
 if __name__ == "__main__":

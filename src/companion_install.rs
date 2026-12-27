@@ -435,6 +435,53 @@ pub fn install_or_refresh(
     })
 }
 
+/// Refresh only an already recognized companion from a verified package that
+/// is not older. Equal versions still compare exact candidate bytes so a
+/// changed stable-launcher target is repaired; absence never installs a tree.
+pub fn refresh_if_newer(
+    ctx: &Context,
+    bundle: &VerifiedBundle,
+    installation: &Installation,
+) -> Result<Plan, CompanionError> {
+    let scope = ctx.scope()?;
+    require_clear(&scope)?;
+    let Current::Recognized(receipt) = current(&scope)? else {
+        return Ok(Plan::Absent);
+    };
+    match compare_versions(bundle.version(), &receipt.tree.build.package_version)? {
+        std::cmp::Ordering::Less => {
+            return Err(CompanionError::new(
+                "The verified companion package is older than the installed companion; automatic refresh refused",
+            ));
+        }
+        // Equal semantic package versions are still checked by the installer:
+        // a stable launcher may now resolve to a different canonical keg, or
+        // the receipt may describe older compiled members with the same label.
+        // Its exact candidate comparison makes this either a safe refresh or
+        // a byte-identical no-op.
+        std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => {}
+    }
+    install_or_refresh(ctx, bundle, installation)
+}
+
+fn compare_versions(
+    candidate: &str,
+    installed: &str,
+) -> Result<std::cmp::Ordering, CompanionError> {
+    fn parts(value: &str) -> Option<[u64; 3]> {
+        let mut pieces = value.split('.');
+        let result = [
+            pieces.next()?.parse().ok()?,
+            pieces.next()?.parse().ok()?,
+            pieces.next()?.parse().ok()?,
+        ];
+        (pieces.next().is_none()).then_some(result)
+    }
+    let candidate = parts(candidate).ok_or_else(|| invalid_record("package version"))?;
+    let installed = parts(installed).ok_or_else(|| invalid_record("receipt package version"))?;
+    Ok(candidate.cmp(&installed))
+}
+
 /// Remove the recognized companion tree and receipt. Absent state is a no-op.
 pub fn remove(ctx: &Context) -> Result<Plan, CompanionError> {
     let scope = ctx.scope()?;
@@ -1350,6 +1397,63 @@ mod tests {
             Plan::Refresh
         );
         assert_installed_exactly(&ctx, &bundle, &second);
+    }
+
+    #[test]
+    fn automatic_version_comparison_is_monotone_and_rejects_malformed_receipt_versions() {
+        assert_eq!(
+            compare_versions("1.4.2", "1.4.1").unwrap(),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("1.4.1", "1.4.1").unwrap(),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            compare_versions("1.4.0", "1.4.1").unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert!(compare_versions("1.4.2-rc1", "1.4.1").is_err());
+        assert!(compare_versions("1.4.2", "unknown").is_err());
+    }
+
+    #[test]
+    fn automatic_refresh_is_absent_noop_and_refuses_downgrade_without_writes() {
+        let sandbox = Sandbox::new("automatic-version-guard");
+        let ctx = context(&sandbox);
+        let current = bundle();
+        let exe = installation(&sandbox, "current", current.version());
+        assert_eq!(
+            refresh_if_newer(&ctx, &current, &exe).unwrap(),
+            Plan::Absent
+        );
+        assert!(
+            !state_dir(&ctx).exists(),
+            "an absent companion refresh must not create receipt state"
+        );
+
+        install_or_refresh(&ctx, &current, &exe).unwrap();
+        let before_receipt = fs::read(state_dir(&ctx).join(RECEIPT)).unwrap();
+        let before_tree = observe_live(&scope(&ctx).destination).unwrap();
+        assert_eq!(
+            refresh_if_newer(&ctx, &current, &exe).unwrap(),
+            Plan::Unchanged,
+            "an exact current package and receipt must be a no-op"
+        );
+        assert_eq!(
+            fs::read(state_dir(&ctx).join(RECEIPT)).unwrap(),
+            before_receipt,
+            "a no-op must preserve receipt bytes"
+        );
+        assert_eq!(observe_live(&scope(&ctx).destination).unwrap(), before_tree);
+        let older = companion_bundle::synthetic_for_tests("1.3.0").unwrap();
+        let error = refresh_if_newer(&ctx, &older, &exe).unwrap_err();
+        assert!(error.to_string().contains("older"), "{error}");
+        assert_eq!(
+            fs::read(state_dir(&ctx).join(RECEIPT)).unwrap(),
+            before_receipt
+        );
+        assert_eq!(observe_live(&scope(&ctx).destination).unwrap(), before_tree);
     }
 
     #[test]

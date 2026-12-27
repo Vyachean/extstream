@@ -14,9 +14,9 @@ candidate="${5:-}"
 # directory with the archives and formula from scripts/release_overlay.py. It
 # is never a release preview, never published and never feeds publication.
 # The selector below decides which distinct-version side is used:
-#   fixture: version 1.3.1 (local only); the overlay directory and its version are required.
-#   actual:  version newer than 1.3.1; the verified candidate archives in $dist are used.
-#   none:    published 1.3.1 in published mode, or older; no distinct-version gate.
+#   fixture: version 1.4.1 (local equal-version preview); overlay to 1.4.2.
+#   actual:  version newer than 1.4.1; candidate archives in $dist are used.
+#   none:    published 1.4.1 in published mode, or older; no distinct-version gate.
 overlay="${6:-}"
 overlay_version="${7:-}"
 case "$mode" in
@@ -38,6 +38,39 @@ case "$gate_kind" in
     *) echo "Unknown distinct-version gate: $gate_kind" >&2; exit 1 ;;
 esac
 arch="$(uname -m)"
+describe_path() {
+    local path="$1"
+    if [[ -L "$path" ]]; then
+        printf 'path=%s mode=%s owner=%s type=symlink target=%s\n' \
+            "$path" "$(stat -c '%a' "$path")" "$(stat -c '%U' "$path")" "$(readlink "$path")" >&2
+    elif [[ -e "$path" ]]; then
+        printf 'path=%s mode=%s owner=%s type=%s\n' \
+            "$path" "$(stat -c '%a' "$path")" "$(stat -c '%U' "$path")" "$(stat -c '%F' "$path")" >&2
+    else
+        printf 'path=%s missing\n' "$path" >&2
+    fi
+}
+assert_keg_file() {
+    local path="$1" kind="$2" mode owner bits
+    describe_path "$path"
+    [[ -f "$path" && ! -L "$path" ]] || { echo "Expected regular non-symlink keg file: $path" >&2; return 1; }
+    mode="$(stat -c '%a' "$path")"
+    owner="$(stat -c '%U' "$path")"
+    [[ "$owner" = root || "$owner" = "$(id -un)" ]] || { echo "Unexpected keg file owner $owner: $path" >&2; return 1; }
+    bits=$((8#$mode))
+    if [[ "$kind" = executable ]]; then
+        (( (bits & 0111) != 0 )) || { echo "Keg executable has no execute bits: $path" >&2; return 1; }
+    fi
+}
+assert_keg_dir() {
+    local path="$1" mode owner bits
+    describe_path "$path"
+    [[ -d "$path" && ! -L "$path" ]] || { echo "Expected real keg directory: $path" >&2; return 1; }
+    mode="$(stat -c '%a' "$path")"
+    owner="$(stat -c '%U' "$path")"
+    [[ "$owner" = root || "$owner" = "$(id -un)" ]] || { echo "Unexpected keg directory owner $owner: $path" >&2; return 1; }
+    bits=$((8#$mode))
+}
 root="$(mktemp -d "$HOME/.extstream-release-test.XXXXXX")"
 trap 'rm -rf -- "$root"' EXIT
 umask 077
@@ -218,6 +251,70 @@ PY
     echo "Published v1.0.0 archive replacement preserved installed and backup registry identities ($arch)"
 fi
 
+# Verify a real published v1.4.1 archive predecessor and upgrade it in place
+# with the exact candidate archive already validated above. Keep source and
+# previous-tree identities so the archive replacement must preserve state.
+if [[ "$version" != 0.* ]]; then
+    predecessor_version=1.4.1
+    predecessor_archive="extstream-$predecessor_version-linux-$arch.tar.gz"
+    predecessor_dir="$root/manual-v141"
+    mkdir "$predecessor_dir"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 90 --max-filesize 8388608 \
+        "https://github.com/Vyachean/extstream/releases/download/v$predecessor_version/$predecessor_archive" \
+        -o "$predecessor_dir/$predecessor_archive"
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 60 --max-filesize 1048576 \
+        "https://github.com/Vyachean/extstream/releases/download/v$predecessor_version/SHA256SUMS" \
+        -o "$predecessor_dir/SHA256SUMS"
+    (cd "$predecessor_dir" && awk -v archive="$predecessor_archive" 'NF == 2 && ($2 == archive || $2 == "*" archive) {n++; line=$0} END {if (n != 1) exit 1; print line}' SHA256SUMS | sha256sum --check --strict)
+    python3 -I - "$predecessor_dir/$predecessor_archive" "$predecessor_dir" "$PWD/scripts" "$arch" <<'PYARCHIVE'
+import pathlib, sys, tarfile
+archive_path, destination, script_dir, expected_arch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+sys.path.insert(0, script_dir)
+from release import validate_archive
+with tarfile.open(archive_path, "r:gz") as archive:
+    members = archive.getmembers()
+    expected = sorted(["extstream", "LICENSE", "THIRD-PARTY-LICENSES.txt", "BUILD-INFO.txt", "README.md", "companion.zip"])
+    assert sorted(member.name for member in members) == expected
+    assert all(member.isfile() for member in members)
+    info = archive.extractfile("BUILD-INFO.txt").read().decode("utf-8").splitlines()
+    assert info[0] == "Version: 1.4.1"
+    commit = info[1].removeprefix("Commit: ")
+    architecture = info[2].removeprefix("Architecture: ")
+assert architecture == expected_arch, (architecture, expected_arch)
+validate_archive(archive_path, "1.4.1", architecture, commit)
+with tarfile.open(archive_path, "r:gz") as archive:
+    archive.extractall(destination)
+PYARCHIVE
+    test "$("$predecessor_dir/extstream" --version)" = "extstream $predecessor_version"
+    test "$(stat -c '%a' "$predecessor_dir/extstream")" = 755
+    state="$root/manual-v141-state"
+    seed_stable "$predecessor_dir/extstream"
+    cp "$root/before.json" "$root/manual-v141-before.json"
+    manual_bin="$root/manual-v141-bin"
+    manual_data="$root/manual-v141-data"
+    mkdir -m 0700 "$manual_bin" "$manual_data"
+    install -m 0755 "$predecessor_dir/extstream" "$manual_bin/extstream"
+    install -d -m 0755 "$manual_data/extstream-package"
+    install -m 0644 "$predecessor_dir/companion.zip" "$manual_data/extstream-package/companion-$predecessor_version.zip"
+    test "$("$manual_bin/extstream" --version)" = "extstream $predecessor_version"
+    install -m 0755 "$root/candidate/extstream" "$manual_bin/.extstream.next"
+    mv -fT "$manual_bin/.extstream.next" "$manual_bin/extstream"
+    install -m 0644 "$root/candidate/companion.zip" "$manual_data/extstream-package/companion-$version.zip"
+    test "$("$manual_bin/extstream" --version)" = "extstream $version"
+    test "$(stat -c '%a' "$manual_bin/extstream")" = 755
+    cmp "$root/candidate/extstream" "$manual_bin/extstream"
+    cmp "$root/candidate/companion.zip" "$manual_data/extstream-package/companion-$version.zip"
+    run_cli "$manual_bin/extstream" list | grep -F 'keep@example.org'
+    run_cli "$manual_bin/extstream" export > "$root/manual-v141-export.json"
+    cmp "$root/manual-v141-before.json" "$state/extstream/state.json"
+    cmp "$root/stable-export.json" "$root/manual-v141-export.json"
+    test ! -e "$root/data/gnome-shell/extensions/keep@example.org"
+    test ! -e "$state/extstream/intent.json"
+    echo "Verified published v1.4.1 manual archive upgrade to $version preserved source and previous identity ($arch)"
+fi
+
 # Use the preinstalled Homebrew on the disposable Ubuntu 24.04 runner.
 # Create a private local tap. Local preparation uses checked local archives;
 # published mode retains the actual HTTPS URLs and uses a fresh download
@@ -341,14 +438,13 @@ PY
     cmp "$root/before.json" "$state/extstream/state.json"
     echo "Homebrew v1.0.0 to $version upgrade preserved installed and backup registry identities ($arch, $mode URLs)"
 fi
-# Distinct-version Homebrew upgrade of the actual published CLI-only v1.3.1
-# keg. v1.3.1 never shipped companion.zip; this section proves only the CLI and
-# keg lifecycle. The newer side is selected above: the test-only overlay for
-# 1.3.1 (fixture), or this candidate's own verified archives and formula for a
-# newer release (actual, published HTTPS formula in published mode). It is never
-# a same-version revision. Brew's stable launcher must resolve to the new
-# canonical keg, and the stale keg must be removed by an explicit cleanup.
+# Distinct-version Homebrew upgrade of the genuine published v1.4.1 keg. The
+# candidate side is a 1.4.2 test-only overlay for today's equal-version preview,
+# or its own verified archives and formula for a later candidate. Brew's stable
+# launcher must resolve to the new canonical keg, and cleanup removes the old keg.
 if [[ "$gate_kind" != none ]]; then
+    set -E
+    trap 'status=$?; echo "Distinct-version Homebrew assertion failed at line $LINENO: $BASH_COMMAND (status $status)" >&2; for diagnostic_path in "${old_keg:-}" "${new_keg:-}" "${stable_launcher:-}"; do [[ -n "$diagnostic_path" ]] && describe_path "$diagnostic_path"; done; exit "$status"' ERR
     # Local mode passes local archive and formula URLs for the new side only; published
     # mode keeps the exact published HTTPS formula for the candidate.
     if [[ "$gate_kind" = fixture ]]; then
@@ -358,11 +454,10 @@ if [[ "$gate_kind" != none ]]; then
     fi
     new_version="$gate_version"
     new_archive="$new_dir/extstream-$new_version-linux-$arch.tar.gz"
-    predecessor_version=1.3.1
-    predecessor_commit=c0107d85e9036b4224f2e0c8473d333ff38f3a79
-    predecessor_x86_hash=69c7b2862c693b71b897d8ed084d60ef502dd5738394c430304a60a6d761e45a
-    predecessor_arm_hash=513284fddbfd02df4e67cbfe5aab702b384edc2cda619b5971635344df67b4e0
-    predecessor_formula_hash=3a6386c87b417b1afb5280fe5bcbae302b4c4e1cc5feceb9d9b1d72b3d49933d
+    predecessor_version=1.4.1
+    predecessor_x86_hash=12a66a19b8d83c4cbd7dc0f77a1f78a66db5adbb096d9130c0a48c100de761e0
+    predecessor_arm_hash=97bc12bb8481c214711d9881dc0da608e7aea8e3198d4c0af3027850092a46b0
+    predecessor_formula_hash=3ad671b8ce4509856525c9696f4a5425c46839df3e97efe7a7b216de5b0961b6
     case "$arch" in
         x86_64) predecessor_hash="$predecessor_x86_hash" ;;
         aarch64) predecessor_hash="$predecessor_arm_hash" ;;
@@ -382,21 +477,24 @@ if [[ "$gate_kind" != none ]]; then
     printf '%s  %s\n' "$predecessor_hash" "$predecessor_dir/$predecessor_archive" | sha256sum -c -
     printf '%s  %s\n' "$predecessor_formula_hash" "$predecessor_dir/extstream.rb" | sha256sum -c -
     PYTHONPATH=scripts python3 - "$predecessor_dir/$predecessor_archive" "$predecessor_dir/extstream.rb" \
-        "$predecessor_commit" "$arch" "$predecessor_x86_hash" "$predecessor_arm_hash" <<'PY'
+        "$arch" "$predecessor_x86_hash" "$predecessor_arm_hash" <<'PY'
 import sys
 from pathlib import Path
 from release import formula, validate_archive
-archive, published, commit, arch, x86_hash, arm_hash = sys.argv[1:]
-validate_archive(Path(archive), "1.3.1", arch, commit)
-# The published formula must be exactly what release.py generates for the CLI-only shape.
-generated = formula("1.3.1", {"x86_64": x86_hash, "aarch64": arm_hash}, companion=False)
+archive, published, arch, x86_hash, arm_hash = sys.argv[1:]
+import tarfile
+with tarfile.open(archive, "r:gz") as package:
+    info = package.extractfile("BUILD-INFO.txt").read().decode("utf-8").splitlines()
+    commit = info[1].removeprefix("Commit: ")
+validate_archive(Path(archive), "1.4.1", arch, commit)
+generated = formula("1.4.1", {"x86_64": x86_hash, "aarch64": arm_hash}, companion=True)
 if Path(published).read_text(encoding="utf-8") != generated:
-    raise SystemExit("Published 1.3.1 formula differs from the CLI-only generated formula")
+    raise SystemExit("Published 1.4.1 formula differs from the companion-bearing generated formula")
 PY
     mkdir "$predecessor_dir/unpacked"
     tar -xzf "$predecessor_dir/$predecessor_archive" -C "$predecessor_dir/unpacked"
-    test ! -e "$predecessor_dir/unpacked/companion.zip"
-    test "$(head -n 1 "$predecessor_dir/unpacked/BUILD-INFO.txt")" = "Version: 1.3.1"
+    test -f "$predecessor_dir/unpacked/companion.zip"
+    test "$(head -n 1 "$predecessor_dir/unpacked/BUILD-INFO.txt")" = "Version: 1.4.1"
     # Predecessor formula: local file URLs only for the
     # archives verified above; the bytes and version identities are unchanged.
     python3 - "$predecessor_dir/extstream.rb" "$formula_path" "$predecessor_dir" "$predecessor_version" <<'PY'
@@ -415,9 +513,14 @@ PY
     test "$(basename "$old_keg")" = "$predecessor_version"
     test "$(basename "$(dirname "$old_keg")")" = extstream
     test "$("$old_prefix/bin/extstream" --version)" = "extstream $predecessor_version"
-    test -x "$old_keg/bin/extstream"
-    test ! -e "$old_keg/share/extstream/companion.zip"
+    assert_keg_dir "$old_keg"
+    assert_keg_dir "$old_keg/bin"
+    assert_keg_dir "$old_keg/share"
+    assert_keg_dir "$old_keg/share/extstream"
+    assert_keg_file "$old_keg/bin/extstream" executable
+    assert_keg_file "$old_keg/share/extstream/companion.zip" data
     cmp "$predecessor_dir/unpacked/BUILD-INFO.txt" "$old_keg/share/extstream/BUILD-INFO.txt"
+    cmp "$predecessor_dir/unpacked/companion.zip" "$old_keg/share/extstream/companion.zip"
     state="$root/brew-distinct-state"
     seed_stable "$old_prefix/bin/extstream"
     cp "$state/extstream/state.json" "$root/distinct-before.json"
@@ -455,18 +558,30 @@ PY
     test ! -e "$old_keg/bin/extstream"
     test "$(realpath "$old_prefix")" = "$new_keg"
     stable_launcher="$(brew --prefix)/bin/extstream"
+    describe_path "$stable_launcher"
+    test -L "$stable_launcher"
+    launcher_owner="$(stat -c '%U' "$stable_launcher")"
+    [[ "$launcher_owner" = root || "$launcher_owner" = "$(id -un)" ]]
     test "$(realpath "$stable_launcher")" = "$new_keg/bin/extstream"
+    test "$(readlink "$stable_launcher")" = "../Cellar/extstream/$new_version/bin/extstream"
     test "$("$stable_launcher" --version)" = "extstream $new_version"
     new_unpacked="$root/new-unpacked"
     mkdir "$new_unpacked"
     tar -xzf "$new_archive" -C "$new_unpacked"
+    assert_keg_dir "$new_keg"
+    assert_keg_dir "$new_keg/bin"
+    assert_keg_dir "$new_keg/share"
+    assert_keg_dir "$new_keg/share/extstream"
+    assert_keg_file "$new_keg/bin/extstream" executable
+    assert_keg_file "$new_keg/share/extstream/companion.zip" data
     cmp "$new_unpacked/extstream" "$new_keg/bin/extstream"
     cmp "$new_unpacked/companion.zip" "$new_keg/share/extstream/companion.zip"
     cmp "$new_unpacked/BUILD-INFO.txt" "$new_keg/share/extstream/BUILD-INFO.txt"
     cmp "$root/distinct-before.json" "$state/extstream/state.json"
     run_cli "$stable_launcher" list | grep -F 'keep@example.org'
-    echo "Distinct-version Homebrew upgrade ($gate_kind, $mode URLs): $predecessor_version keg $old_keg removed; $new_version keg $new_keg resolved by stable launcher $stable_launcher; registry unchanged ($arch)"
+    echo "Distinct-version Homebrew packaging upgrade ($gate_kind, $mode URLs): $predecessor_version keg removed; $new_version keg resolved by exact stable launcher; package bytes, file types, owners and execute bits verified; observed permissions are diagnostic only; registry unchanged ($arch). GNOME companion runtime trust is covered separately by the private-prefix fixture."
     brew uninstall --force "$qualified"
     cmp "$root/distinct-before.json" "$state/extstream/state.json"
+    trap - ERR
 fi
 brew untap "$tap"

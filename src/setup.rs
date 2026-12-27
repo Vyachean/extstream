@@ -650,6 +650,54 @@ pub(super) fn migrate_if_configured(_session: &extstream::state::BackgroundSessi
     }
 }
 
+/// Establish or remove the exact user-owned graphical-login refresh hook.
+/// The hook is independently owned from systemd scheduling and never changes
+/// timer state.
+pub(super) fn companion_login_hook(install: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (path, content) = companion_login_hook_file()?;
+    if install {
+        let config = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("Missing autostart configuration parent")?;
+        gnome::setup_directory(config, Path::new("autostart"))?;
+        install_file(&path, content.as_bytes(), None)?;
+    } else if inspect(&path, content.as_bytes())? {
+        fs::remove_file(&path)?;
+        File::open(path.parent().ok_or("Missing autostart parent")?)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn companion_login_hook_preflight() -> Result<(), Box<dyn std::error::Error>> {
+    let (path, content) = companion_login_hook_file()?;
+    let _ = inspect(&path, content.as_bytes())?;
+    Ok(())
+}
+
+fn companion_login_hook_file() -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
+    let config = xdg("XDG_CONFIG_HOME", ".config")?;
+    gnome::check_setup_config(&config, false)?;
+    let canonical = fs::canonicalize(std::env::current_exe()?)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let launcher = extstream::companion_location::login_launcher(&canonical, home.as_deref())?;
+    let executable = command_path(&launcher)?;
+    let path = gnome::setup_path(&config, Path::new("autostart"))?
+        .join("extstream-companion-refresh.desktop");
+    let content = login_hook_content(executable)?;
+    Ok((path, content))
+}
+
+fn login_hook_content(executable: &str) -> Result<String, Box<dyn std::error::Error>> {
+    // Keep this validation at the formatter boundary too: Desktop Entry Exec
+    // is parsed as argv, not by a shell, and the stable launcher must remain a
+    // single plain absolute executable token.
+    command_path(Path::new(executable))?;
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=Extstream companion refresh\nExec=/usr/bin/timeout --kill-after=2s 30s {executable} refresh-companion\nTryExec=/usr/bin/timeout\nOnlyShowIn=GNOME;GNOME-Classic;\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
+    ))
+}
+
 fn migrate_existing() -> Result<(), Box<dyn std::error::Error>> {
     let units = xdg("XDG_CONFIG_HOME", ".config")?.join("systemd/user");
     let mut exists = false;
@@ -883,5 +931,42 @@ mod tests {
         ] {
             assert!(command_path(Path::new(path)).is_err());
         }
+    }
+
+    #[test]
+    fn login_hook_uses_stable_absolute_launcher_and_preserves_conflicts() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root =
+            std::env::temp_dir().join(format!("extstream-login-hook-test-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("autostart.desktop");
+        let content = login_hook_content("/home/user/.local/bin/extstream").unwrap();
+        assert!(content.contains("30s /home/user/.local/bin/extstream refresh-companion"));
+        assert!(content.contains("TryExec=/usr/bin/timeout"));
+        for unsafe_launcher in [
+            "relative/extstream",
+            "/home/user/bin/extstream --help",
+            "/home/user/bin/extstream;touch",
+            "/home/user/My Tools/extstream",
+        ] {
+            assert!(
+                login_hook_content(unsafe_launcher).is_err(),
+                "accepted unsafe desktop launcher: {unsafe_launcher}"
+            );
+        }
+        install_file(&path, content.as_bytes(), None).unwrap();
+        assert!(inspect(&path, content.as_bytes()).unwrap());
+        let custom = b"[Desktop Entry]\nExec=/usr/bin/false\n";
+        fs::write(&path, custom).unwrap();
+        assert!(install_file(&path, content.as_bytes(), None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), custom);
     }
 }

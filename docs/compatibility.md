@@ -6,6 +6,8 @@ This page separates current compatibility guidance from version-specific histori
 
 GNOME 51 Wayland on Linux is the tested target for native fresh installation and pending update delivery. Legacy file replacement, rollback and recovery use the documented offline local TTY path. Fedora x86-64 VM fixtures establish the recorded GNOME lifecycle; x86-64 and ARM64 native builds and package checks do not establish ARM64 GNOME runtime support. Standard user-owned XDG paths are required. Other GNOME majors, filesystems, physical Bluefin mutation, physical seat/GDM behavior, power-loss recovery and long-running suspend/resume timing remain unverified. See [security limits](../SECURITY.md) and [GNOME integration](gnome-integration.md) for operational boundaries.
 
+Companion auto-refresh additionally requires a private trusted executable and package path. Every path component must be owned by root or the current user and must not be group- or world-writable. A Linuxbrew prefix with group-writable Cellar or launcher-parent directories is refused by this trust check. Real Homebrew install/upgrade tests establish package layout, bytes, executable bits, stable links and cleanup; they do not establish companion runtime acceptance in a prefix that fails the trust policy. The GNOME fixture separately exercises runtime refresh under a private modeled Cellar. No exception or permission repair is applied automatically.
+
 ## Historical release and development evidence
 
 The records below preserve the tested revisions, exact results and limitations. They are evidence for those releases or development stages, not additional certification of v1.2.0 or unreleased main.

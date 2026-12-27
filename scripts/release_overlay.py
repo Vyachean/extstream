@@ -61,8 +61,8 @@ def overlay_versions(root, new_version):
     return old_version, new_version
 
 
-PREDECESSOR = (1, 3, 1)
-BREW_FIXTURE_VERSION = "1.4.0"
+PREDECESSOR = (1, 4, 1)
+BREW_FIXTURE_VERSION = "1.4.2"
 # Companion metadata encodes MAJOR*1000000 + MINOR*1000 + PATCH, so each part stays below 1000.
 MAX_PART = 999
 
@@ -76,12 +76,12 @@ def distinct_gate(version, mode):
     """Select the single distinct-version Homebrew gate for a candidate.
 
     Returns (kind, version). Kind is one of:
-    - "fixture": the candidate is the published 1.3.1 predecessor's successor
+    - "fixture": the candidate is the published 1.4.1 predecessor's successor
       test; the test-only overlay (BREW_FIXTURE_VERSION) is the newer side. Local only.
-    - "actual": the candidate is newer than 1.3.1; its own verified archives and
+    - "actual": the candidate is newer than 1.4.1; its own verified archives and
       formula are the newer side, in local or published mode.
-    - "none": no distinct-version gate. Published 1.3.1 cannot be its own
-      predecessor, and anything older than 1.3.1 has no gate.
+    - "none": no distinct-version gate. Published 1.4.1 cannot be its own
+      predecessor, and anything older than 1.4.1 has no gate.
     The second element is "-" when the kind is "none".
     """
     if mode not in ("local", "published"):

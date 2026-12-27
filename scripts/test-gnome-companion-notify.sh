@@ -241,6 +241,7 @@ unrelated_snapshot() {
 # Enable exactly the listed additions (+uuid) and removals (-uuid) on top of the recorded baseline.
 set_enabled() {
     gsettings set org.gnome.shell enabled-extensions "$(python3 -I "$notify_verify" enabled-list "$work/enabled-baseline.txt" "$@")"
+    gsettings set org.gnome.shell disabled-extensions "$(python3 -I "$notify_verify" disabled-list "$work/disabled-baseline.txt" "$@")"
 }
 
 # Count of CLI invocations that read the registry, from the independent inotify watcher (see below).
@@ -349,7 +350,14 @@ for ((attempt=0; attempt<15; attempt++)); do
     fi
     sleep 1
 done
-test "$immediate_poll" = true
+if [[ "$immediate_poll" != true ]]; then
+    echo "Immediate registry poll missing after enable; enabled/disabled settings and extension state follow" >&2
+    gsettings get org.gnome.shell enabled-extensions >&2 || true
+    gsettings get org.gnome.shell disabled-extensions >&2 || true
+    shell_info "$canonical_uuid" >&2 || true
+    shell_info "$target_uuid" >&2 || true
+    exit 1
+fi
 echo "Companion enabled: immediate registry read observed"
 
 # Wait for the production companion's notification, bounded to several poll intervals.

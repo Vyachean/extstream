@@ -179,6 +179,21 @@ def enabled_list(baseline_path, *operations):
     print(repr(values))
 
 
+def disabled_list(baseline_path, *operations):
+    """Print disabled extensions after applying native enable/disable operations."""
+    values = parse_gvariant_list(pathlib.Path(baseline_path).read_text())
+    for operation in operations:
+        uuid = operation[1:]
+        if operation[0] == "+":
+            values = [value for value in values if value != uuid]
+        elif operation[0] == "-":
+            if uuid not in values:
+                values.append(uuid)
+        else:
+            raise SystemExit(f"bad operation: {operation}")
+    print(repr(values))
+
+
 def write_count(count_path, count):
     temporary = f"{count_path}.tmp"
     with open(temporary, "w", encoding="ascii") as handle:
@@ -233,6 +248,8 @@ def main(argv):
         registry_except_target(*args)
     elif command == "enabled-list":
         enabled_list(*args)
+    elif command == "disabled-list":
+        disabled_list(*args)
     elif command == "watch-opens":
         watch_opens(*args)
     else:

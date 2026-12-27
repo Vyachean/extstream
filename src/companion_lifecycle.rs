@@ -33,6 +33,74 @@ pub(super) fn explicit_setup() -> Result<(), Failure> {
     result
 }
 
+/// Refresh-only explicit bootstrap. It preserves the scheduling state and
+/// installs a login hook only when a recognized companion proves prior setup.
+pub(super) fn refresh_only() -> Result<(), Failure> {
+    if gnome::graphical_major()? != 51 {
+        return Err("Companion refresh requires a supported GNOME 51 Wayland session".into());
+    }
+    let registry = Registry::open_default_write()?;
+    let session = registry.background()?;
+    refresh_locked(&registry, &session, true)
+}
+
+/// Existing stable systemd service fast path. Companion-local refusals are
+/// reported but do not prevent the independent source check from continuing.
+pub(super) fn background_refresh(session: &extstream::state::BackgroundSession<'_>) {
+    match gnome::graphical_major() {
+        Ok(51) => {}
+        // A timer can run while the user has no supported graphical Shell.
+        // Leave all companion and hook state untouched and retry at login.
+        Ok(_) | Err(_) => return,
+    }
+    if let Err(error) = (|| -> Result<(), Failure> {
+        let registry = Registry::open_default_write()?;
+        refresh_locked(&registry, session, false)
+    })() {
+        eprintln!("Automatic companion refresh deferred: {error}");
+    }
+}
+
+fn refresh_locked(
+    registry: &Registry,
+    _session: &extstream::state::BackgroundSession<'_>,
+    explicit: bool,
+) -> Result<(), Failure> {
+    let uuid = companion_uuid()?;
+    let paths = ExtensionPaths::resolve(&uuid)?;
+    let destination = paths.installation_layout(&uuid)?.destination;
+    refuse_registry_conflicts(registry, &uuid)?;
+    refuse_workspace_conflicts(&paths, &uuid)?;
+    refuse_shell_conflicts(&uuid, &paths, &destination)?;
+    setup::companion_login_hook_preflight()?;
+    let installation = companion_location::running()?;
+    let package = companion_location::read_package(installation.package())?;
+    let bundle = companion_bundle::verify(&package)?;
+    let ctx = Context::from_environment()?;
+    if companion_install::pending(&ctx)? != Pending::Clear {
+        companion_install::recover(&ctx)?;
+    }
+    let plan = companion_install::refresh_if_newer(&ctx, &bundle, &installation)?;
+    match plan {
+        Plan::Absent => return Ok(()),
+        Plan::Refresh => {
+            println!("Recognized GNOME companion refreshed from verified local package.")
+        }
+        Plan::Unchanged if explicit => println!("Recognized GNOME companion is current."),
+        Plan::Unchanged => {}
+        Plan::Install | Plan::Remove => {
+            return Err("Unexpected automatic companion refresh plan".into());
+        }
+    }
+    // The receipt establishes prior explicit setup consent. This never changes
+    // the systemd timer, source registry or enabled GNOME extension state.
+    setup::companion_login_hook(true)?;
+    if explicit {
+        println!("{APPLIED_LATER}");
+    }
+    Ok(())
+}
+
 fn install_then_schedule() -> Result<(), Failure> {
     setup::scheduling_preflight()?;
     let uuid = companion_uuid()?;
@@ -51,10 +119,12 @@ fn install_then_schedule() -> Result<(), Failure> {
     refuse_registry_conflicts(&registry, &uuid)?;
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
+    setup::companion_login_hook_preflight()?;
     let ctx = Context::from_environment()?;
     recover_companion(&ctx)?;
     companion_install::preflight_install(&ctx, &installation)?;
     let plan = companion_install::install_or_refresh(&ctx, &bundle, &installation)?;
+    setup::companion_login_hook(true)?;
     let state = match plan {
         Plan::Install => "installed",
         Plan::Refresh => "refreshed",
@@ -93,17 +163,20 @@ pub(super) fn explicit_unsetup() -> Result<(), Failure> {
     refuse_registry_conflicts(&registry, &uuid)?;
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
+    setup::companion_login_hook_preflight()?;
     let ctx = Context::from_environment()?;
     refuse_unknown_companion_before_recovery(&ctx)?;
     recover_companion(&ctx)?;
     // Refuse an unknown or tampered companion before pausing any schedule.
     companion_install::preflight_remove(&ctx)?;
+    setup::companion_login_hook_preflight()?;
     setup::pause_locked(&session, true)?;
     let plan = companion_install::remove(&ctx).map_err(|error| {
         Failure::from(format!(
             "Scheduling integration was removed, but the companion was not: {error}. Retry extstream unsetup after resolving it; scheduling needs no retry."
         ))
     })?;
+    setup::companion_login_hook(false)?;
     match plan {
         Plan::Remove => println!("Companion removed from {}.", destination.display()),
         Plan::Absent => println!("No recognized companion was installed."),

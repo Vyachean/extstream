@@ -169,6 +169,77 @@ fn homebrew_keg_resolves_its_sibling_share_package() {
 }
 
 #[test]
+fn login_launcher_accepts_only_the_trusted_homebrew_prefix_link() {
+    let scratch = Scratch::new("launcher-good");
+    let (executable, _) = brew_layout(&scratch, VERSION);
+    let prefix = scratch.path("linuxbrew");
+    let bin = scratch.dir("linuxbrew/bin");
+    let launcher = bin.join("extstream");
+    symlink(
+        Path::new("../Cellar/extstream")
+            .join(VERSION)
+            .join("bin/extstream"),
+        &launcher,
+    )
+    .unwrap();
+    assert_eq!(
+        companion_location::login_launcher(&executable, None).unwrap(),
+        launcher
+    );
+    assert_eq!(prefix.join("bin/extstream"), launcher);
+    fs::remove_file(&launcher).unwrap();
+    symlink(&executable, &launcher).unwrap();
+    assert_eq!(
+        companion_location::login_launcher(&executable, None).unwrap(),
+        launcher
+    );
+}
+
+#[test]
+fn login_launcher_refuses_writable_aliases_bad_links_and_missing_launcher() {
+    let scratch = Scratch::new("launcher-refuse");
+    let (executable, _) = brew_layout(&scratch, VERSION);
+    let bin = scratch.dir("linuxbrew/bin");
+    let launcher = bin.join("extstream");
+    let unrelated_alias = scratch.path("unexpected/extstream");
+    scratch.dir("unexpected");
+    symlink(&executable, &unrelated_alias).unwrap();
+    assert!(companion_location::login_launcher(&executable, None).is_err());
+
+    // The exact expected path is mandatory, and its parent chain is checked.
+    symlink(
+        Path::new("../Cellar/extstream")
+            .join(VERSION)
+            .join("bin/extstream"),
+        &launcher,
+    )
+    .unwrap();
+    fs::set_permissions(scratch.path("linuxbrew"), Permissions::from_mode(0o777)).unwrap();
+    assert!(companion_location::login_launcher(&executable, None).is_err());
+    fs::set_permissions(scratch.path("linuxbrew"), Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(&launcher).unwrap();
+    symlink(
+        Path::new("../Cellar/extstream/other/bin/extstream"),
+        &launcher,
+    )
+    .unwrap();
+    assert!(companion_location::login_launcher(&executable, None).is_err());
+    fs::remove_file(&launcher).unwrap();
+    assert!(companion_location::login_launcher(&executable, None).is_err());
+}
+
+#[test]
+fn login_launcher_uses_manual_canonical_executable_without_bundle() {
+    let scratch = Scratch::new("launcher-manual");
+    let (executable, package) = manual_layout(&scratch);
+    fs::remove_file(package).unwrap();
+    assert_eq!(
+        companion_location::login_launcher(&executable, Some(&scratch.path("home"))).unwrap(),
+        executable
+    );
+}
+
+#[test]
 fn homebrew_refuses_old_kegs_revisions_and_missing_keg_packages() {
     let scratch = Scratch::new("brew-refuse");
     let (executable, _) = brew_layout(&scratch, VERSION);
