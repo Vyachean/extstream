@@ -27,7 +27,14 @@ export function sourceSummary(row) {
 }
 
 export function sourceTechnicalDetails(row) {
-    return `UUID: ${row.uuid}\nRepository: ${row.url}\nMode: ${row.mode === 'auto' ? 'Automatic updates' : 'Notify me'}\nInstalled version: ${boundedText(row.installed_version) ?? 'Unknown'}\nAvailable version: ${boundedText(row.available_version) ?? 'None recorded'}\nState: ${row.state}`;
+    return [
+        `UUID: ${row.uuid}`,
+        `Repository: ${row.url}`,
+        `Mode: ${row.mode === 'auto' ? 'Automatic updates' : 'Notify me'}`,
+        `Installed version: ${boundedText(row.installed_version) ?? 'Unknown'}`,
+        `Available version: ${boundedText(row.available_version) ?? 'None recorded'}`,
+        `State: ${row.state}`,
+    ].join('\n');
 }
 
 const MAX_BYTES = 256 * 1024;
@@ -35,15 +42,35 @@ const DEADLINE_MS = 30_000;
 const URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/;
 const PREVIEW_FORMAT = 'extstream-companion-install-preview';
 const RESULT_FORMAT = 'extstream-companion-install-result';
-const PREVIEW_FIELDS = ['format', 'version', 'repository_url', 'repository_id', 'owner_id', 'uuid', 'display_name', 'release_tag', 'release_id', 'asset_name', 'asset_id', 'digest', 'gnome_major', 'registered_only', 'existing_mode', 'available_modes'];
+const PREVIEW_FIELDS = [
+    'format', 'version', 'repository_url', 'repository_id', 'owner_id', 'uuid',
+    'display_name', 'release_tag', 'release_id', 'asset_name', 'asset_id',
+    'digest', 'gnome_major', 'registered_only', 'existing_mode', 'available_modes',
+];
 let activeOwner = null;
 const reviewedPreviews = new WeakSet();
 const SOURCE_ACTION_PREVIEW_FORMAT = 'extstream-companion-source-action-preview';
 const SOURCE_ACTION_RESULT_FORMAT = 'extstream-companion-source-action-result';
-const SOURCE_ACTION_PREVIEW_FIELDS = ['format', 'version', 'uuid', 'action', 'repository_url', 'repository_id', 'owner_id', 'release_tag', 'release_id', 'asset_id', 'digest', 'current_mode', 'verified_baseline', 'pending', 'has_previous', 'restrictions', 'warning', 'state_binding'];
+const SOURCE_ACTION_PREVIEW_FIELDS = [
+    'format', 'version', 'uuid', 'action', 'repository_url', 'repository_id',
+    'owner_id', 'release_tag', 'release_id', 'asset_id', 'digest', 'current_mode',
+    'verified_baseline', 'pending', 'has_previous', 'restrictions', 'warning',
+    'state_binding',
+];
 const SOURCE_ACTIONS = ['notify', 'auto', 'remove'];
 const reviewedSourceActions = new WeakSet();
 let deadlineMs = DEADLINE_MS;
+function queryMetadata(file, cancellable) {
+    return new Promise((resolve, rejectPromise) => file.query_info_async(
+        'standard::type,standard::is-symlink,unix::uid,unix::mode',
+        Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, GLib.PRIORITY_DEFAULT, cancellable,
+        (source, result) => {
+            try { resolve(source.query_info_finish(result)); }
+            catch (error) { rejectPromise(error); }
+        }));
+}
+let metadataQuery = queryMetadata;
+let sourceHooks = null;
 
 function validUuid(value) {
     if (typeof value !== 'string' || value.length > 255 || value.split('@').length !== 2) return false;
@@ -67,9 +94,11 @@ function releaseOwner(owner) { if (activeOwner === owner) activeOwner = null; }
 function mode(value) { return value === 'notify' || value === 'auto'; }
 function validId(value) { return typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) > 0n && BigInt(value) <= 18446744073709551615n; }
 
-export function validateExecutable(path) {
+export async function validateExecutable(path, cancellable = null) {
     if (typeof path !== 'string' || !GLib.path_is_absolute(path)) reject('Extstream setup has not selected a trusted executable. Run extstream setup.');
-    if (GLib.canonicalize_filename(path, null) !== path || path.includes('//')) reject('Configured Extstream executable path is not canonical; refusing to run it. Resolve the trusted installation path, then sign out and back in normally to refresh the companion.');
+    if (GLib.canonicalize_filename(path, null) !== path || path.includes('//'))
+        reject('Configured Extstream executable path is not canonical; refusing to run it. ' +
+            'Resolve the trusted installation path, then sign out and back in normally to refresh the companion.');
     const uid = new Gio.Credentials().get_unix_user();
     const parts = path.split('/').filter(Boolean);
     if (parts.length === 0) reject('Configured Extstream executable is not a regular executable; refusing to run it.');
@@ -77,13 +106,26 @@ export function validateExecutable(path) {
     for (let i = 0; i < parts.length; i++) {
         file = file.get_child(parts[i]);
         let info;
-        try { info = file.query_info('standard::type,standard::is-symlink,unix::uid,unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null); }
-        catch (_) { reject('Configured Extstream executable is missing or inaccessible. If Extstream was just upgraded, sign out and back in normally for the login refresh; otherwise run `extstream refresh-companion` from the current trusted launcher.'); }
+        try {
+            info = await metadataQuery(file, cancellable);
+        }
+        catch (error) {
+            if (cancellable?.is_cancelled()) throw error;
+            reject('Configured Extstream executable is missing or inaccessible. ' +
+                'If Extstream was just upgraded, sign out and back in normally for the login refresh; ' +
+                'otherwise run `extstream refresh-companion` from the current trusted launcher.');
+        }
         if (!info.has_attribute('unix::uid') || !info.has_attribute('unix::mode')) reject('Configured Extstream executable path has incomplete file metadata; refusing to run it.');
         const permissions = info.get_attribute_uint32('unix::mode');
-        if (info.get_is_symlink() || ![uid, 0].includes(info.get_attribute_uint32('unix::uid')) || (permissions & 0o022) !== 0) reject('Configured Extstream executable path has unsafe ownership or permissions; refusing to run it. Resolve the installation trust issue before retrying.');
+        if (info.get_is_symlink() || ![uid, 0].includes(info.get_attribute_uint32('unix::uid')) ||
+            (permissions & 0o022) !== 0)
+            reject('Configured Extstream executable path has unsafe ownership or permissions; ' +
+                'refusing to run it. Resolve the installation trust issue before retrying.');
         if (i + 1 < parts.length && info.get_file_type() !== Gio.FileType.DIRECTORY) reject('A component of the configured Extstream path is not a directory.');
-        if (i + 1 === parts.length && (info.get_file_type() !== Gio.FileType.REGULAR || (permissions & 0o111) === 0)) reject('Configured Extstream executable is not a regular executable; refusing to run it.');
+        if (i + 1 === parts.length && (info.get_file_type() !== Gio.FileType.REGULAR ||
+            (permissions & 0o111) === 0))
+            reject('Configured Extstream executable is not a regular executable; ' +
+                'refusing to run it.');
     }
     return path;
 }
@@ -126,23 +168,38 @@ function assertNoDuplicateKeys(text) {
                 if (text[i] === '}') { i++; return; } if (text[i++] !== ',') reject('Extstream returned malformed JSON.');
             }
             reject('Extstream returned malformed JSON.');
-        } else if (text[i] === '[') { i++; ws(); if (text[i] === ']') { i++; return; } while (true) { value(); ws(); if (text[i] === ']') { i++; return; } if (text[i++] !== ',') reject('Extstream returned malformed JSON.'); } }
+        } else if (text[i] === '[') {
+            i++; ws(); if (text[i] === ']') { i++; return; }
+            while (true) {
+                value(); ws(); if (text[i] === ']') { i++; return; }
+                if (text[i++] !== ',') reject('Extstream returned malformed JSON.');
+            }
+        }
         else if (text[i] === '"') string();
         else { const start = i; while (i < text.length && !/[\s,}\]]/.test(text[i])) i++; if (start === i) reject('Extstream returned malformed JSON.'); }
     };
     value(); ws(); if (i !== text.length) reject('Extstream returned malformed JSON.');
 }
-function parseJson(raw) { try { assertNoDuplicateKeys(raw); return JSON.parse(raw); } catch (error) { reject(error.message.includes('duplicate') ? error.message : 'Extstream returned malformed JSON.'); } }
+function parseJson(raw) {
+    try { assertNoDuplicateKeys(raw); return JSON.parse(raw); }
+    catch (error) { reject(error.message.includes('duplicate') ? error.message : 'Extstream returned malformed JSON.'); }
+}
 
 export function validateResponse(raw, kind) {
     const data = parseJson(raw); const field = kind === 'sources' ? 'sources' : 'pending';
-    if (!data || Array.isArray(data) || data.format !== `extstream-companion-${kind}` || data.version !== 1 || !Array.isArray(data[field])) reject('Extstream returned an unsupported companion response.');
+    if (!data || Array.isArray(data) || data.format !== `extstream-companion-${kind}` ||
+        data.version !== 1 || !Array.isArray(data[field]))
+        reject('Extstream returned an unsupported companion response.');
     const seen = new Set();
     for (const row of data[field]) {
         if (!row || typeof row !== 'object' || !validUuid(row.uuid) || seen.has(row.uuid)) reject('Extstream returned an invalid or duplicate UUID.');
         seen.add(row.uuid);
         if (kind === 'sources') {
-            if (!validUrl(row.url) || !mode(row.mode) || !(row.installed_version === null || typeof row.installed_version === 'string') || !(row.available_version === null || typeof row.available_version === 'string') || !['installed', 'registered', 'pending', 'conflict', 'unknown'].includes(row.state)) reject('Extstream returned an invalid source row.');
+            const validVersions = (row.installed_version === null || typeof row.installed_version === 'string') &&
+                (row.available_version === null || typeof row.available_version === 'string');
+            const validState = ['installed', 'registered', 'pending', 'conflict', 'unknown'].includes(row.state);
+            if (!validUrl(row.url) || !mode(row.mode) || !validVersions || !validState)
+                reject('Extstream returned an invalid source row.');
         } else if (typeof row.version !== 'string') reject('Extstream returned an invalid pending row.');
     }
     return data[field];
@@ -151,7 +208,9 @@ export function validateResponse(raw, kind) {
 function freezeDeep(value) { if (value && typeof value === 'object' && !Object.isFrozen(value)) { Object.freeze(value); Object.values(value).forEach(freezeDeep); } return value; }
 export function validatePreview(raw, expectedUrl) {
     const data = parseJson(raw);
-    if (!data || Array.isArray(data) || Object.keys(data).length !== PREVIEW_FIELDS.length || PREVIEW_FIELDS.some(key => !Object.hasOwn(data, key))) reject('Extstream returned an invalid install preview schema.');
+    if (!data || Array.isArray(data) || Object.keys(data).length !== PREVIEW_FIELDS.length ||
+        PREVIEW_FIELDS.some(key => !Object.hasOwn(data, key)))
+        reject('Extstream returned an invalid install preview schema.');
     if (data.format !== PREVIEW_FORMAT || data.version !== 1 || !validUrl(data.repository_url) || data.repository_url !== expectedUrl ||
         !validId(data.repository_id) || !validId(data.owner_id) || !validUuid(data.uuid) || typeof data.display_name !== 'string' || data.display_name.length === 0 ||
         typeof data.release_tag !== 'string' || data.release_tag.length === 0 || !validId(data.release_id) || typeof data.asset_name !== 'string' || data.asset_name.length === 0 ||
@@ -182,26 +241,61 @@ async function writeInput(stream, input) {
 }
 async function run(executablePath, argv, externalCancellable, input = null, mutation = false) {
     if (activeOwner !== null) reject('An Extstream operation is already in progress.');
-    if (!mutation && externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
+    if (externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
     const owner = {};
     activeOwner = owner;
-    let child; let timeoutId = 0; let cancelled = false; let timedOut = false; let cancelHandler = 0;
+    let child; let cancelled = false; let timedOut = false; let cancelHandler = 0;
+    const sources = new Set();
+    const addTimeout = (milliseconds, callback) => {
+        let id = 0;
+        id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, milliseconds, () => {
+            sources.delete(id);
+            sourceHooks?.removed(id);
+            callback();
+            return GLib.SOURCE_REMOVE;
+        });
+        sources.add(id);
+        sourceHooks?.created(id);
+        return id;
+    };
+    const removeSource = id => {
+        if (id && sources.delete(id)) {
+            GLib.Source.remove(id);
+            sourceHooks?.removed(id);
+        }
+    };
     let operationStarted = false;
     let operation;
     let stdoutPipe; let stderrPipe; let stdinPipe;
     const release = () => releaseOwner(owner);
-    const ioCancellable = mutation ? null : new Gio.Cancellable();
+    const validationCancellable = new Gio.Cancellable();
+    const ioCancellable = mutation ? null : validationCancellable;
     try {
-        const executable = validateExecutable(executablePath);
+        if (externalCancellable) cancelHandler = externalCancellable.connect(() => {
+            cancelled = true;
+            validationCancellable.cancel();
+            if (!mutation) child?.force_exit();
+        });
+        const deadline = new Promise(resolve => addTimeout(deadlineMs, () => {
+            timedOut = true;
+            validationCancellable.cancel();
+            ioCancellable?.cancel();
+            if (child && !mutation) child.force_exit();
+            else if (child && input) { try { child.get_stdin_pipe().close(null); } catch (_) {} }
+            resolve(true);
+        }));
+        const executablePromise = validateExecutable(executablePath, validationCancellable);
+        const validatedExecutable = await Promise.race([
+            executablePromise.then(value => ({value})), deadline.then(() => ({timeout: true})),
+        ]);
+        if (validatedExecutable.timeout) reject('Extstream command timed out after 30 seconds.');
+        if (cancelled) reject('Extstream command was cancelled.');
+        const executable = validatedExecutable.value;
         const flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE | (input ? Gio.SubprocessFlags.STDIN_PIPE : Gio.SubprocessFlags.NONE);
         child = Gio.Subprocess.new([executable, ...argv], flags);
         stdoutPipe = child.get_stdout_pipe();
         stderrPipe = child.get_stderr_pipe();
         if (input) stdinPipe = child.get_stdin_pipe();
-        if (!mutation && externalCancellable) cancelHandler = externalCancellable.connect(() => {
-            cancelled = true;
-            child.force_exit(); ioCancellable.cancel();
-        });
         const stdoutPromise = readBounded(stdoutPipe, ioCancellable);
         const stderrPromise = readBounded(stderrPipe, ioCancellable);
         const waitPromise = new Promise((resolve, rejectPromise) => child.wait_async(null, (proc, result) => { try { proc.wait_finish(result); resolve(); } catch (error) { rejectPromise(error); } }));
@@ -222,16 +316,10 @@ async function run(executablePath, argv, externalCancellable, input = null, muta
         operationStarted = true;
         // The slot belongs to the process and all its pipes, even after the caller's deadline.
         operation.then(release, release);
-        const deadline = new Promise(resolve => { timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, deadlineMs, () => {
-            timeoutId = 0;
-            timedOut = true;
-            if (!mutation) { child.force_exit(); ioCancellable.cancel(); }
-            else if (input) { try { child.get_stdin_pipe().close(null); } catch (_) {} }
-            resolve(true); return GLib.SOURCE_REMOVE;
-        }); });
         const outcome = await Promise.race([operation.then(value => ({value}), error => ({error})), deadline.then(() => ({timeout: true}))]);
         if (outcome.timeout) {
-            if (mutation) reject('Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.');
+            if (mutation) reject('Extstream apply timed out; the installation outcome is uncertain. ' +
+                'Do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.');
             reject('Extstream command timed out after 30 seconds.');
         }
         if (outcome.error) throw outcome.error;
@@ -250,18 +338,38 @@ async function run(executablePath, argv, externalCancellable, input = null, muta
             operation = Promise.allSettled(cleanup);
             operation.then(release, release);
         }
-        if (cancelled && !mutation) reject('Extstream command was cancelled.');
+        if (timedOut) {
+            const timeout = new Error(mutation && child
+                ? 'Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.'
+                : mutation
+                    ? 'Extstream command timed out before launch; no installation change was started.'
+                    : 'Extstream command timed out after 30 seconds.');
+            timeout.beforeLaunch = child === undefined;
+            throw timeout;
+        }
+        if (cancelled) {
+            const cancellation = new Error('Extstream command was cancelled.');
+            cancellation.beforeLaunch = child === undefined;
+            throw cancellation;
+        }
         const cleaned = new Error(cleanError(error.message ?? error));
         if (error.definitiveCliDiagnosis) cleaned.definitiveCliDiagnosis = true;
+        if (error.beforeLaunch) cleaned.beforeLaunch = true;
         throw cleaned;
     } finally {
-        if (timeoutId) GLib.Source.remove(timeoutId);
         if (cancelHandler) externalCancellable.disconnect(cancelHandler);
+        for (const id of sources) GLib.Source.remove(id);
+        for (const id of sources) sourceHooks?.removed(id);
+        sources.clear();
         if (!operationStarted) release();
         else if (!mutation && (cancelled || timedOut)) {
             // Reads are terminated on timeout/cancel. Give wait and both cancelled
             // pipe reads a short chance to settle before returning to the caller.
-            await Promise.race([operation.catch(() => {}), new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { resolve(); return GLib.SOURCE_REMOVE; }))]);
+            let graceId = 0;
+            await Promise.race([operation.catch(() => {}), new Promise(resolve => {
+                graceId = addTimeout(100, resolve);
+            })]);
+            removeSource(graceId);
         }
     }
 }
@@ -276,7 +384,9 @@ export async function previewInstall(executablePath, canonicalUrl, externalCance
 export async function applyInstall(executablePath, preview, requestedMode, externalCancellable = null) {
     if (!mode(requestedMode)) reject('Choose notify or auto explicitly before installing.');
     if (externalCancellable?.is_cancelled()) reject('Extstream command was cancelled.');
-    if (!preview || !reviewedPreviews.has(preview) || !Object.isFrozen(preview) || !Object.isFrozen(preview.available_modes) || !PREVIEW_FIELDS.every(key => Object.hasOwn(preview, key))) reject('Install preview must be the immutable validated preview returned by previewInstall.');
+    if (!preview || !reviewedPreviews.has(preview) || !Object.isFrozen(preview) ||
+        !Object.isFrozen(preview.available_modes) || !PREVIEW_FIELDS.every(key => Object.hasOwn(preview, key)))
+        reject('Install preview must be the immutable validated preview returned by previewInstall.');
     const validated = validatePreview(JSON.stringify(preview), preview.repository_url);
     if (!validated.available_modes.includes(requestedMode)) reject('Requested install mode is not available in the preview.');
     const input = new TextEncoder().encode(`${JSON.stringify(validated)}\n`);
@@ -285,8 +395,9 @@ export async function applyInstall(executablePath, preview, requestedMode, exter
         const stdout = await run(executablePath, ['install', validated.repository_url, '--apply-json', requestedMode], externalCancellable, input, true);
         return validateInstallResult(stdout, validated, requestedMode);
     } catch (error) {
-        if (error.definitiveCliDiagnosis) throw error;
-        throw new Error(`${cleanError(error.message ?? error)} Installation outcome may be uncertain; do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.`);
+        if (error.definitiveCliDiagnosis || error.beforeLaunch) throw error;
+        throw new Error(`${cleanError(error.message ?? error)} Installation outcome may be uncertain; ` +
+            'do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.');
     }
 }
 
@@ -338,14 +449,23 @@ export async function applySourceAction(executablePath, preview, externalCancell
         const stdout = await run(executablePath, ['source-action', validated.uuid, validated.action, '--apply-json'], externalCancellable, input, true);
         return validateSourceActionResult(stdout, validated);
     } catch (error) {
-        if (error.definitiveCliDiagnosis) throw error;
-        throw new Error(`${cleanError(error.message ?? error)} Source action outcome may be uncertain; do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.`);
+        if (error.definitiveCliDiagnosis || error.beforeLaunch) throw error;
+        throw new Error(`${cleanError(error.message ?? error)} Source action outcome may be uncertain; ` +
+            'do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.');
     }
 }
 
 export function _setDeadlineForTests(value) {
     if (!Number.isInteger(value) || value < 1) reject('Invalid test deadline.');
     deadlineMs = value;
+}
+
+// Private module-local fixture seam used only by test-client.js. It can replace metadata
+// queries and observe GLib source ownership; production callers never receive hook state.
+// Tests reset it after each case so trusted-path validation remains the production path.
+export function _setClientTestHooks({query = null, sources = null} = {}) {
+    metadataQuery = query ?? queryMetadata;
+    sourceHooks = sources;
 }
 
 export function _testStaleOwnerRelease() {

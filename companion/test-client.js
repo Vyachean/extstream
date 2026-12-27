@@ -1,7 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {applyInstall, applySourceAction, previewInstall, previewSourceAction, readView, validateExecutable, validatePreview, validateResponse, validateSourceActionPreview, _setDeadlineForTests, _testStaleOwnerRelease} from './client.js';
-import {eligibleNotifications} from './poll.js';
+import {applyInstall, applySourceAction, previewInstall, previewSourceAction, readView, validateExecutable, validatePreview, validateResponse, validateSourceActionPreview, _setDeadlineForTests, _setClientTestHooks, _testStaleOwnerRelease} from './client.js';
+import {clearNotificationError, clearPollError, eligibleNotifications, shouldReportNotificationError, shouldReportPollError} from './poll.js';
 import {sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
@@ -9,7 +9,52 @@ function rejected(fn, fragment) {
     try { fn(); } catch (error) { assert(String(error).includes(fragment), `Unexpected error: ${error}`); return; }
     throw new Error(`Expected rejection containing ${fragment}`);
 }
+async function rejectedAsync(fn, fragment) {
+    try { await fn(); } catch (error) { assert(String(error).includes(fragment), `Unexpected error: ${error}`); return; }
+    throw new Error(`Expected rejection containing ${fragment}`);
+}
 assert(_testStaleOwnerRelease(), 'stale operation owner cleared a newer owner');
+const reportedPollErrors = new Set();
+assert(shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending'),
+    'new poll error was not reported');
+assert(!shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending') &&
+    !shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending'),
+    'persistent poll error was logged on repeated ticks');
+assert(shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:sources') &&
+    shouldReportPollError(reportedPollErrors, new Error('different cause'), 'read:pending'),
+    'different poll error cause was suppressed');
+clearPollError(reportedPollErrors, 'read:pending');
+assert(shouldReportPollError(reportedPollErrors, new Error('unavailable'), 'read:pending'),
+    'poll error was not reported after successful recovery reset');
+
+const notificationErrors = new Set();
+for (let attempt = 0; attempt < 4; attempt++) {
+    // Successful pending and source reads do not clear a notification failure.
+    const report = shouldReportNotificationError(notificationErrors, 'sample@example.org', new Error('Shell rejected update'));
+    assert(report === (attempt === 0),
+        'notification failure did not deduplicate by UUID across successful reads');
+}
+assert(shouldReportNotificationError(notificationErrors, 'other@example.org', new Error('Shell rejected update')),
+    'notification failure for another UUID was suppressed');
+for (let index = 0; index < 80; index++) {
+    const uuid = `pending-${index}@example.org`;
+    assert(shouldReportNotificationError(notificationErrors, uuid, new Error('Shell rejected update')),
+        'distinct pending notification failure was suppressed');
+    assert(!shouldReportNotificationError(notificationErrors, uuid, new Error('Shell rejected update')),
+        'notification failure was evicted while its target remained pending');
+}
+for (let index = 0; index < 40; index++) {
+    const reported = shouldReportNotificationError(notificationErrors, 'sample@example.org',
+        new Error(`changing cause ${index}`));
+    assert(reported === (index < 7), 'changing notification causes were not capped per UUID');
+}
+assert([...notificationErrors].filter(item => item.startsWith('notify:sample@example.org: ')).length === 8,
+    'notification diagnostics exceeded their per-UUID bound');
+assert(notificationErrors.has('notify:pending-79@example.org: Shell rejected update'),
+    'changing causes for one UUID evicted another pending UUID');
+clearNotificationError(notificationErrors, 'sample@example.org');
+assert(shouldReportNotificationError(notificationErrors, 'sample@example.org', new Error('Shell rejected update')),
+    'notification failure was not reported after successful notification recovery/removal');
 
 const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
     {uuid: 'sample@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: null, available_version: 'v2', state: 'pending'},
@@ -112,18 +157,53 @@ const dir = `${GLib.get_home_dir()}/.extstream-companion-test-${GLib.get_monoton
 Gio.File.new_for_path(dir).make_directory(null);
 const executable = `${dir}/extstream-fixture`;
 const argvLog = `${dir}/argv`;
+const validationSpawn = `${dir}/validation-spawn`;
 const pendingValid = JSON.stringify({format: 'extstream-companion-pending', version: 1, pending: []});
 const script = `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvLog}'\nif [ "$1" = pending ] && [ "$2" = --json ]; then printf '%s' '${pendingValid}'; else printf '%s' '${valid}'; fi\n`;
 GLib.file_set_contents(executable, script);
 Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
 try {
-    rejected(() => validateExecutable('/'), 'not a regular executable');
-    try { validateExecutable(`${dir}/absent`); throw new Error('missing executable was accepted'); }
+    let sourceCreated = 0;
+    let sourceRemoved = 0;
+    _setDeadlineForTests(40);
+    _setClientTestHooks({
+        query: (_file, cancellable) => new Promise((_resolve, rejectPromise) => {
+            let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+                timer = 0;
+                rejectPromise(new Error('fixture metadata delay completed'));
+                return GLib.SOURCE_REMOVE;
+            });
+            cancellable.connect(() => {
+                if (timer) GLib.Source.remove(timer);
+                rejectPromise(new Error('fixture metadata query cancelled'));
+            });
+        }),
+        sources: {created: () => sourceCreated++, removed: () => sourceRemoved++},
+    });
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nopen('${validationSpawn}','w').write('spawned')\nprint(${JSON.stringify(valid)})\n`);
+    await rejectedAsync(() => readView(executable, 'sources'), 'Extstream command timed out after 30 seconds.');
+    assert(!GLib.file_test(validationSpawn, GLib.FileTest.EXISTS), 'timed-out metadata validation spawned the executable');
+    assert(sourceCreated === 1 && sourceRemoved === 1, 'deadline source was not removed exactly once after metadata timeout');
+    _setClientTestHooks();
+    _setDeadlineForTests(1_000);
+    const validationCancel = new Gio.Cancellable();
+    _setClientTestHooks({query: (_file, cancellable) => new Promise((_resolve, rejectPromise) => {
+        cancellable.connect(() => rejectPromise(new Error('metadata query cancelled')));
+    })});
+    const validating = readView(executable, 'sources', validationCancel);
+    validationCancel.cancel();
+    await rejectedAsync(() => validating, 'cancelled');
+    assert(!GLib.file_test(validationSpawn, GLib.FileTest.EXISTS), 'cancelled metadata validation spawned the executable');
+    _setClientTestHooks();
+    await rejectedAsync(() => validateExecutable('/'), 'not a regular executable');
+    try { await validateExecutable(`${dir}/absent`); throw new Error('missing executable was accepted'); }
     catch (error) {
         assert(String(error).includes('refresh-companion'), 'missing executable did not explain refresh-only repair');
         assert(!String(error).includes('setup again'), 'missing executable recommended setup');
     }
-    validateExecutable(executable);
+    GLib.file_set_contents(executable, script);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    await validateExecutable(executable);
     const result = await readView(executable, 'sources');
     assert(result.length === 1, 'subprocess result missing source');
     const [ok, args] = GLib.file_get_contents(argvLog);
@@ -149,6 +229,43 @@ try {
     const previewFromChild = await previewInstall(executable, previewValue.repository_url);
     const [previewArgvOk, previewArgvBytes] = GLib.file_get_contents(argvLog);
     assert(previewArgvOk && JSON.stringify(JSON.parse(new TextDecoder().decode(previewArgvBytes))) === JSON.stringify(['install', previewValue.repository_url, '--preview-json']), 'preview argv was not fixed');
+
+    const beforeLaunchMarker = `${dir}/before-launch-mutation`;
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nopen('${beforeLaunchMarker}','w').write('launched')\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    _setDeadlineForTests(40);
+    _setClientTestHooks({query: (_file, cancellable) => new Promise((_resolve, rejectPromise) => {
+        cancellable.connect(() => rejectPromise(new Error('metadata query cancelled')));
+    })});
+    await rejectedAsync(() => applyInstall(executable, preview, 'notify'),
+        'Extstream command timed out before launch; no installation change was started.');
+    assert(!GLib.file_test(beforeLaunchMarker, GLib.FileTest.EXISTS), 'pre-launch timeout spawned a mutation child');
+    _setDeadlineForTests(1_000);
+    _setClientTestHooks();
+    const validatingMutation = new Gio.Cancellable();
+    let validationStartedResolve;
+    const validationStarted = new Promise(resolve => { validationStartedResolve = resolve; });
+    _setClientTestHooks({query: (_file, cancellable) => new Promise((_resolve, rejectPromise) => {
+        validationStartedResolve();
+        cancellable.connect(() => rejectPromise(new Error('metadata query cancelled')));
+    })});
+    const cancelledDuringValidation = applyInstall(executable, preview, 'notify', validatingMutation);
+    await validationStarted;
+    validatingMutation.cancel();
+    try { await cancelledDuringValidation; throw new Error('mutation cancelled during validation was accepted'); }
+    catch (error) {
+        assert(String(error).includes('cancelled') && !String(error).includes('uncertain'),
+            'mutation cancellation during validation claimed an uncertain outcome');
+    }
+    assert(!GLib.file_test(beforeLaunchMarker, GLib.FileTest.EXISTS),
+        'mutation cancellation during validation spawned a child');
+    _setClientTestHooks();
+    const preCancelledMutation = new Gio.Cancellable();
+    preCancelledMutation.cancel();
+    await rejectedAsync(() => applyInstall(executable, preview, 'notify', preCancelledMutation), 'cancelled');
+    assert(!GLib.file_test(beforeLaunchMarker, GLib.FileTest.EXISTS), 'pre-launch cancellation spawned a mutation child');
+    print('Mutation timeout and cancellation before launch started no child and did not claim an uncertain outcome');
+    _setDeadlineForTests(30_000);
     assert(previewFromChild.uuid === preview.uuid, 'preview result identity changed');
     for (const invalid of [
         {...previewValue, digest: 'a'.repeat(64)}, {...previewValue, digest: `sha256:${'A'.repeat(64)}.`,},
@@ -176,7 +293,7 @@ try {
     assert((await applyInstall(executable, preview, 'auto')).mode === 'auto', 'auto apply result rejected');
     try { await applyInstall(executable, preview, 'invalid'); throw new Error('missing mode was accepted'); }
     catch (error) { assert(String(error).includes('notify or auto'), 'missing mode did not fail explicitly'); }
-    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys,time\nsys.stdin.read(); time.sleep(1)\nsys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`);
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys,time\nsys.stdin.read(); time.sleep(0.6)\nsys.stdout.write(${JSON.stringify(JSON.stringify(installResult))})\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     const slowApply = applyInstall(executable, preview, 'notify');
     try { await readView(executable, 'pending'); throw new Error('concurrent operation was accepted'); }
@@ -250,6 +367,12 @@ try {
     const cancellation = new Gio.Cancellable();
     GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport subprocess,time\nsubprocess.Popen(["/bin/sleep","2"])\ntime.sleep(30)\n');
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    let cancellationSourcesCreated = 0;
+    let cancellationSourcesRemoved = 0;
+    _setClientTestHooks({sources: {
+        created: () => cancellationSourcesCreated++,
+        removed: () => cancellationSourcesRemoved++,
+    }});
     const pending = readView(executable, 'sources', cancellation);
     try { await readView(executable, 'pending'); throw new Error('overlapping invocation was accepted'); }
     catch (error) { assert(String(error).includes('already in progress'), 'overlap rejection failed'); }
@@ -258,6 +381,25 @@ try {
     try { await pending; throw new Error('cancelled process was accepted'); }
     catch (error) { assert(String(error).includes('cancelled'), 'cancellation failed'); }
     assert(GLib.get_monotonic_time() - cancelStart < 1_000_000, 'cancelled read waited for descendant-held output pipes');
+    assert(cancellationSourcesCreated === 2 && cancellationSourcesRemoved === 2,
+        'grace-expiry deadline and cleanup sources were not both removed');
+    _setClientTestHooks();
+    const fastCancellation = new Gio.Cancellable();
+    GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport time\ntime.sleep(30)\n');
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    let fastSourcesCreated = 0;
+    let fastSourcesRemoved = 0;
+    _setClientTestHooks({sources: {
+        created: () => fastSourcesCreated++,
+        removed: () => fastSourcesRemoved++,
+    }});
+    const fastRead = readView(executable, 'sources', fastCancellation);
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { fastCancellation.cancel(); return GLib.SOURCE_REMOVE; });
+    await rejectedAsync(() => fastRead, 'cancelled');
+    assert(fastSourcesCreated === 2 && fastSourcesRemoved === 2,
+        'fast-reaping deadline and cleanup sources were not both removed');
+    print('Cancellation cleanup: fast reaping and grace expiry both removed all tracked sources');
+    _setClientTestHooks();
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os\nos.write(1, b'\\xff')\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('invalid UTF-8 was accepted'); }
@@ -265,27 +407,30 @@ try {
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os,time\nos.close(1); os.close(2); time.sleep(60)\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('hanging child was accepted'); }
-    catch (error) { assert(String(error).includes('timed out'), 'deadline did not include child wait'); }
+    catch (error) {
+        assert(String(error) === 'Error: Extstream command timed out after 30 seconds.',
+            'launched read timeout did not preserve its ordinary timeout message');
+    }
     GLib.file_set_contents(executable, `#!/bin/sh\nprintf '%s' '${valid}'\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     assert((await readView(executable, 'sources')).length === 1, 'fresh retry after timeout failed');
     _setDeadlineForTests(30_000);
     const symlink = `${dir}/link`;
     Gio.File.new_for_path(symlink).make_symbolic_link(executable, null);
-    try { validateExecutable(symlink); throw new Error('unsafe launcher was accepted'); }
+    try { await validateExecutable(symlink); throw new Error('unsafe launcher was accepted'); }
     catch (error) {
         assert(String(error).includes('refusing to run it'), 'unsafe launcher did not report trust refusal');
         assert(!String(error).includes('setup'), 'unsafe launcher promised setup repair');
     }
-    rejected(() => validateExecutable(dir), 'not a regular executable');
+    await rejectedAsync(() => validateExecutable(dir), 'not a regular executable');
     const noexec = `${dir}/not-executable`;
     GLib.file_set_contents(noexec, '#!/bin/sh\nexit 0\n');
     Gio.File.new_for_path(noexec).set_attribute_uint32('unix::mode', 0o100600, Gio.FileQueryInfoFlags.NONE, null);
-    rejected(() => validateExecutable(noexec), 'not a regular executable');
+    await rejectedAsync(() => validateExecutable(noexec), 'not a regular executable');
     const writable = `${dir}/writable-executable`;
     GLib.file_set_contents(writable, '#!/bin/sh\nexit 0\n');
     Gio.File.new_for_path(writable).set_attribute_uint32('unix::mode', 0o100777, Gio.FileQueryInfoFlags.NONE, null);
-    try { validateExecutable(writable); throw new Error('writable launcher was accepted'); }
+    try { await validateExecutable(writable); throw new Error('writable launcher was accepted'); }
     catch (error) {
         assert(String(error).includes('unsafe ownership or permissions'), 'writable launcher did not report trust refusal');
         assert(!String(error).includes('setup'), 'writable launcher promised setup repair');

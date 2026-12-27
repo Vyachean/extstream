@@ -181,6 +181,7 @@ struct Metadata {
     uuid: String,
     name: String,
     description: String,
+    url: String,
     #[serde(rename = "shell-version")]
     shell_version: Vec<String>,
     #[serde(rename = "version-name")]
@@ -594,6 +595,8 @@ mod tests {
         let template: Metadata = serde_json::from_slice(METADATA_TEMPLATE).unwrap();
         assert_eq!(template.uuid, "extstream@vyachean.github.io");
         assert_eq!(template.shell_version, ["51"]);
+        assert_eq!(template.url, "https://github.com/Vyachean/extstream");
+        assert!(template.description.contains("Extstream command line tool"));
         assert_eq!(
             CONFIG_JS,
             b"// Replaced by setup/package rendering with the trusted canonical executable.\n// A source checkout deliberately has no executable configured.\nexport const executablePath = null;\n"

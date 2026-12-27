@@ -15,6 +15,8 @@ exec > "$HOME/registered-$phase-test.log" 2>&1
 shell_pid=""
 watch_pid=""
 shell_log="$HOME/notification-shell.log"
+launcher_mode="$(stat -c '%a' "$HOME/extstream")"
+launcher_fixture_active=false
 stop_shell() {
     if [[ -n "$shell_pid" ]]; then
         kill "$shell_pid" 2>/dev/null || true
@@ -32,6 +34,13 @@ stop_watch() {
 on_exit() {
     status=$?
     trap - EXIT
+    if [[ "$launcher_fixture_active" == true ]]; then
+        recovery_launcher="$HOME/.extstream-fixture-recovery"
+        cp -- "$work/extstream-original" "$recovery_launcher"
+        chmod "$launcher_mode" "$recovery_launcher"
+        mv -f -- "$recovery_launcher" "$HOME/extstream"
+        launcher_fixture_active=false
+    fi
     stop_watch
     stop_shell
     if ((status != 0)); then
@@ -249,6 +258,10 @@ opens() {
     cat "$work/opens-count"
 }
 
+poll_diagnostics() {
+    (grep -F -c 'Extstream pending poll failed' "$shell_log" || true) | awk '{total += $1} END {print total + 0}'
+}
+
 # Observer state: `matching created maximum sequence has_update version`. Only stock update notifications count.
 observer_state() {
     python3 -I "$notify_verify" observer-count "$observer_result"
@@ -379,26 +392,59 @@ expect_created 1 1
 notified_sequence=$observed_sequence
 echo "Native notification observed once: created=1 maximum=1 target=v1 hasUpdate=True"
 
-# Stable window: one interval longer than the 60-second companion timer, with no CLI or registry read from this
-# script. The companion must read the registry at least once here; the registry counter is not per poll, so the
-# re-enable window below repeats the check on a separate interval.
-stable_start=$(opens)
-stable_started=$(date +%s)
+# Persistent read failure: substitute a private, same-owner executable fixture at the already trusted path.
+# It logs each child launch and exits with controlled stderr. The fixture keeps the canonical path, owner,
+# executable bit and non-writable parent trust checks intact; the original verified CLI is restored on all exits.
+cp -- "$HOME/extstream" "$work/extstream-original"
+launcher_fixture_active=true
+failure_attempts="$work/failing-poll-attempts"
+failure_launcher="$HOME/.extstream-fixture-launcher"
+cat > "$failure_launcher" <<EOF
+#!/bin/sh
+printf '%s\\n' "\$*" >> '$failure_attempts'
+printf 'controlled native poll failure\\n' >&2
+exit 7
+EOF
+chmod 0700 "$failure_launcher"
+mv -f -- "$failure_launcher" "$HOME/extstream"
+failure_diagnostics_before=$(poll_diagnostics)
+failure_started=$(date +%s)
 sleep 130
-stable_end=$(opens)
-stable_ended=$(date +%s)
-test "$((stable_ended - stable_started))" -gt 60
-if ((stable_end - stable_start < 1)); then
-    echo "Companion poll evidence missing in stable window: reads=$((stable_end - stable_start))" >&2
+failure_ended=$(date +%s)
+test "$((failure_ended - failure_started))" -gt 60
+if [[ ! -f "$failure_attempts" ]] || (( $(wc -l < "$failure_attempts") < 2 )); then
+    echo "Persistent native failure did not reach more than one periodic companion poll" >&2
     exit 1
 fi
+failure_diagnostics_after=$(poll_diagnostics)
+test "$((failure_diagnostics_after - failure_diagnostics_before))" = 1
+grep -F 'Extstream pending poll failed' "$shell_log"
+grep -F 'controlled native poll failure' "$shell_log"
+recovery_launcher="$HOME/.extstream-fixture-recovery"
+cp -- "$work/extstream-original" "$recovery_launcher"
+chmod "$launcher_mode" "$recovery_launcher"
+mv -f -- "$recovery_launcher" "$HOME/extstream"
+cmp -- "$HOME/extstream" "$work/extstream-original"
+test "$(stat -c '%a' "$HOME/extstream")" = "$launcher_mode"
+launcher_fixture_active=false
+recovery_before=$(opens)
+recovered=false
+for ((attempt=0; attempt<70; attempt++)); do
+    if (( $(opens) > recovery_before )); then
+        recovered=true
+        break
+    fi
+    sleep 1
+done
+test "$recovered" = true
+grep -F 'Extstream pending poll failed' "$shell_log" >/dev/null
+test "$(poll_diagnostics)" = "$failure_diagnostics_after"
 expect_created 1 1
 test "$observed_has_update" = 1
-test "$observed_sequence" -gt "$notified_sequence"
 target_is 1 true
 python3 -I "$verify" snapshot "$registry_dir" | cmp - "$work/registry-dir-published.txt"
 python3 -I "$verify" snapshot "$target_dir" | cmp - "$work/target-baseline.txt"
-echo "Stable window: companion registry reads=$((stable_end - stable_start)) over ${stable_started}..${stable_ended}; created=1 maximum=1"
+echo "Persistent native poll failure: attempts=$(wc -l < "$failure_attempts") diagnostics=$((failure_diagnostics_after - failure_diagnostics_before)); recovery read observed; created=1 maximum=1"
 
 # Explicit disable: no companion read may occur while disabled (after a short settling period).
 set_enabled "+$observer_uuid"
