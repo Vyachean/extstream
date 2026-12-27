@@ -43,9 +43,18 @@ for (let index = 0; index < 80; index++) {
     assert(!shouldReportNotificationError(notificationErrors, uuid, new Error('Shell rejected update')),
         'notification failure was evicted while its target remained pending');
 }
+for (let index = 0; index < 40; index++) {
+    const reported = shouldReportNotificationError(notificationErrors, 'sample@example.org',
+        new Error(`changing cause ${index}`));
+    assert(reported === (index < 7), 'changing notification causes were not capped per UUID');
+}
+assert([...notificationErrors].filter(item => item.startsWith('notify:sample@example.org: ')).length === 8,
+    'notification diagnostics exceeded their per-UUID bound');
+assert(notificationErrors.has('notify:pending-79@example.org: Shell rejected update'),
+    'changing causes for one UUID evicted another pending UUID');
 clearNotificationError(notificationErrors, 'sample@example.org');
 assert(shouldReportNotificationError(notificationErrors, 'sample@example.org', new Error('Shell rejected update')),
-    'notification failure was not reported after successful notification recovery');
+    'notification failure was not reported after successful notification recovery/removal');
 
 const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
     {uuid: 'sample@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: null, available_version: 'v2', state: 'pending'},
@@ -172,7 +181,7 @@ try {
         sources: {created: () => sourceCreated++, removed: () => sourceRemoved++},
     });
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nopen('${validationSpawn}','w').write('spawned')\nprint(${JSON.stringify(valid)})\n`);
-    await rejectedAsync(() => readView(executable, 'sources'), 'timed out');
+    await rejectedAsync(() => readView(executable, 'sources'), 'Extstream command timed out after 30 seconds.');
     assert(!GLib.file_test(validationSpawn, GLib.FileTest.EXISTS), 'timed-out metadata validation spawned the executable');
     assert(sourceCreated === 1 && sourceRemoved === 1, 'deadline source was not removed exactly once after metadata timeout');
     _setClientTestHooks();
@@ -228,9 +237,28 @@ try {
     _setClientTestHooks({query: (_file, cancellable) => new Promise((_resolve, rejectPromise) => {
         cancellable.connect(() => rejectPromise(new Error('metadata query cancelled')));
     })});
-    await rejectedAsync(() => applyInstall(executable, preview, 'notify'), 'before launch');
+    await rejectedAsync(() => applyInstall(executable, preview, 'notify'),
+        'Extstream command timed out before launch; no installation change was started.');
     assert(!GLib.file_test(beforeLaunchMarker, GLib.FileTest.EXISTS), 'pre-launch timeout spawned a mutation child');
     _setDeadlineForTests(1_000);
+    _setClientTestHooks();
+    const validatingMutation = new Gio.Cancellable();
+    let validationStartedResolve;
+    const validationStarted = new Promise(resolve => { validationStartedResolve = resolve; });
+    _setClientTestHooks({query: (_file, cancellable) => new Promise((_resolve, rejectPromise) => {
+        validationStartedResolve();
+        cancellable.connect(() => rejectPromise(new Error('metadata query cancelled')));
+    })});
+    const cancelledDuringValidation = applyInstall(executable, preview, 'notify', validatingMutation);
+    await validationStarted;
+    validatingMutation.cancel();
+    try { await cancelledDuringValidation; throw new Error('mutation cancelled during validation was accepted'); }
+    catch (error) {
+        assert(String(error).includes('cancelled') && !String(error).includes('uncertain'),
+            'mutation cancellation during validation claimed an uncertain outcome');
+    }
+    assert(!GLib.file_test(beforeLaunchMarker, GLib.FileTest.EXISTS),
+        'mutation cancellation during validation spawned a child');
     _setClientTestHooks();
     const preCancelledMutation = new Gio.Cancellable();
     preCancelledMutation.cancel();
@@ -379,7 +407,10 @@ try {
     GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os,time\nos.close(1); os.close(2); time.sleep(60)\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     try { await readView(executable, 'sources'); throw new Error('hanging child was accepted'); }
-    catch (error) { assert(String(error).includes('timed out'), 'deadline did not include child wait'); }
+    catch (error) {
+        assert(String(error) === 'Error: Extstream command timed out after 30 seconds.',
+            'launched read timeout did not preserve its ordinary timeout message');
+    }
     GLib.file_set_contents(executable, `#!/bin/sh\nprintf '%s' '${valid}'\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     assert((await readView(executable, 'sources')).length === 1, 'fresh retry after timeout failed');

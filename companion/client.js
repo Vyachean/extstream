@@ -341,7 +341,9 @@ async function run(executablePath, argv, externalCancellable, input = null, muta
         if (timedOut) {
             const timeout = new Error(mutation && child
                 ? 'Extstream apply timed out; the installation outcome is uncertain. Do not retry automatically. Inspect with extstream list, extstream doctor, and extstream recover --dry-run.'
-                : 'Extstream command timed out before launch; no installation change was started.');
+                : mutation
+                    ? 'Extstream command timed out before launch; no installation change was started.'
+                    : 'Extstream command timed out after 30 seconds.');
             timeout.beforeLaunch = child === undefined;
             throw timeout;
         }

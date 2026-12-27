@@ -35,8 +35,10 @@ on_exit() {
     status=$?
     trap - EXIT
     if [[ "$launcher_fixture_active" == true ]]; then
-        cp -- "$work/extstream-original" "$HOME/extstream"
-        chmod "$launcher_mode" "$HOME/extstream"
+        recovery_launcher="$HOME/.extstream-fixture-recovery"
+        cp -- "$work/extstream-original" "$recovery_launcher"
+        chmod "$launcher_mode" "$recovery_launcher"
+        mv -f -- "$recovery_launcher" "$HOME/extstream"
         launcher_fixture_active=false
     fi
     stop_watch
@@ -396,13 +398,15 @@ echo "Native notification observed once: created=1 maximum=1 target=v1 hasUpdate
 cp -- "$HOME/extstream" "$work/extstream-original"
 launcher_fixture_active=true
 failure_attempts="$work/failing-poll-attempts"
-cat > "$HOME/extstream" <<EOF
+failure_launcher="$HOME/.extstream-fixture-launcher"
+cat > "$failure_launcher" <<EOF
 #!/bin/sh
 printf '%s\\n' "\$*" >> '$failure_attempts'
 printf 'controlled native poll failure\\n' >&2
 exit 7
 EOF
-chmod 0700 "$HOME/extstream"
+chmod 0700 "$failure_launcher"
+mv -f -- "$failure_launcher" "$HOME/extstream"
 failure_diagnostics_before=$(poll_diagnostics)
 failure_started=$(date +%s)
 sleep 130
@@ -415,9 +419,13 @@ fi
 failure_diagnostics_after=$(poll_diagnostics)
 test "$((failure_diagnostics_after - failure_diagnostics_before))" = 1
 grep -F 'Extstream pending poll failed' "$shell_log"
-cp -- "$work/extstream-original" "$HOME/extstream"
-chmod "$launcher_mode" "$HOME/extstream"
+grep -F 'controlled native poll failure' "$shell_log"
+recovery_launcher="$HOME/.extstream-fixture-recovery"
+cp -- "$work/extstream-original" "$recovery_launcher"
+chmod "$launcher_mode" "$recovery_launcher"
+mv -f -- "$recovery_launcher" "$HOME/extstream"
 cmp -- "$HOME/extstream" "$work/extstream-original"
+test "$(stat -c '%a' "$HOME/extstream")" = "$launcher_mode"
 launcher_fixture_active=false
 recovery_before=$(opens)
 recovered=false
@@ -429,6 +437,7 @@ for ((attempt=0; attempt<70; attempt++)); do
     sleep 1
 done
 test "$recovered" = true
+grep -F 'Extstream pending poll failed' "$shell_log" >/dev/null
 test "$(poll_diagnostics)" = "$failure_diagnostics_after"
 expect_created 1 1
 test "$observed_has_update" = 1

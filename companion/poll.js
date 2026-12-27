@@ -37,7 +37,17 @@ export function clearPollError(reportedErrors, operation) {
 }
 
 export function shouldReportNotificationError(reportedErrors, uuid, error) {
-    return shouldReportPollError(reportedErrors, error, `notify:${uuid}`);
+    const operation = `notify:${uuid}`;
+    const prefix = `${operation}: `;
+    const reason = `${prefix}${errorReason(error)}`;
+    if (reportedErrors.has(reason)) return false;
+    // Keep a bounded set of distinct causes for each live pending UUID. Never
+    // evict another UUID's causes: it may remain pending across many polls.
+    let count = 0;
+    for (const existing of reportedErrors) if (existing.startsWith(prefix)) count++;
+    if (count >= 8) return false;
+    reportedErrors.add(reason);
+    return true;
 }
 
 export function clearNotificationError(reportedErrors, uuid) {
