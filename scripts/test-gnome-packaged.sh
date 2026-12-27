@@ -922,12 +922,20 @@ python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
 # Keep the authentic Shell session available for both lifecycle operations below.
 upgrade_state_snapshot > "$work/post-D1-state.txt"
 upgrade_data_snapshot > "$work/post-D1-data.txt"
+upgrade_source_settings_snapshot > "$work/post-D1-source-settings.txt"
 run_companion_lifecycle candidate-unsetup 'Companion removed from' "$stable_launcher" unsetup
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
+systemctl --user daemon-reload
 upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
+upgrade_source_settings_snapshot | cmp - "$work/post-D1-source-settings.txt"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.service"
+test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+test ! -e "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/extstream-check.timer"
+test "$(systemctl --user show extstream-check.timer -p LoadState --value)" = not-found
+test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 if post_unsetup_output="$("$stable_launcher" refresh-companion)"; then
     post_unsetup_status=0
 else
@@ -938,7 +946,13 @@ test -z "$post_unsetup_output"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.service"
+test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
+test ! -e "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/extstream-check.timer"
+test "$(systemctl --user show extstream-check.timer -p LoadState --value)" = not-found
+test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
+upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
+upgrade_source_settings_snapshot | cmp - "$work/post-D1-source-settings.txt"
 install -m 0755 "$ordinary_candidate" "$HOME/.extstream-restore"
 mv -fT "$HOME/.extstream-restore" "$HOME/extstream"
 if [[ -L "$stable_launcher" ]]; then
