@@ -10,3 +10,11 @@ export function eligibleNotifications(pending, sources, lookup) {
         return Boolean(extension && !extension.hasUpdate);
     });
 }
+
+export function shouldReportPollError(reportedErrors, error) {
+    const reason = String(error?.message ?? error).replace(/\s+/g, ' ').trim().slice(0, 4096);
+    if (reportedErrors.has(reason)) return false;
+    reportedErrors.add(reason);
+    if (reportedErrors.size > 32) reportedErrors.delete(reportedErrors.values().next().value);
+    return true;
+}

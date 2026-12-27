@@ -45,6 +45,20 @@ function sourceActionDetails(preview) {
         preview.warning ? `Warning: ${preview.warning}` : '',
     ].filter(Boolean).join('\n');
 }
+function installPreviewDetails(preview) {
+    return [
+        `UUID: ${preview.uuid}`,
+        `Repository URL: ${preview.repository_url}`,
+        `Repository ID: ${preview.repository_id}`,
+        `Owner ID: ${preview.owner_id}`,
+        `Release tag: ${preview.release_tag}`,
+        `Release ID: ${preview.release_id}`,
+        `Asset: ${preview.asset_name}`,
+        `Asset ID: ${preview.asset_id}`,
+        `Published digest: ${preview.digest}`,
+        `GNOME major: ${preview.gnome_major}`,
+    ].join('\n');
+}
 function restrictionSummary(restrictions) {
     return restrictions.map(reason => {
         if (reason === 'pending delivery blocks automatic mode' || reason === 'pending delivery blocks source removal')
@@ -788,7 +802,7 @@ export default class ExtstreamPreferences extends ExtensionPreferences {
                 const scope = preview.registered_only ? `Registered source; current mode: ${preview.existing_mode}.` : 'New source.';
                 this._reviewLabel.set_label(`${preview.display_name} · ${preview.release_tag}. ${scope}`);
                 this._reviewLabel.set_visible(true);
-                this._reviewTechnicalText.set_label(`UUID: ${preview.uuid}\nRepository URL: ${preview.repository_url}\nRepository ID: ${preview.repository_id}\nOwner ID: ${preview.owner_id}\nRelease tag: ${preview.release_tag}\nRelease ID: ${preview.release_id}\nAsset: ${preview.asset_name}\nAsset ID: ${preview.asset_id}\nPublished digest: ${preview.digest}\nGNOME major: ${preview.gnome_major}`);
+                this._reviewTechnicalText.set_label(installPreviewDetails(preview));
                 this._reviewTechnical.set_expanded(false);
                 this._reviewTechnical.set_visible(true);
                 this._notifyRow.set_visible(true);

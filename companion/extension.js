@@ -4,11 +4,11 @@ import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {executablePath} from './config.js';
 import {readView} from './client.js';
-import {eligibleNotifications} from './poll.js';
+import {eligibleNotifications, shouldReportPollError} from './poll.js';
 
 export default class ExtstreamExtension extends Extension {
     enable() {
-        const session = {closed: false, timer: 0, idle: 0};
+        const session = {closed: false, timer: 0, idle: 0, reportedErrors: new Set()};
         this._session = session;
         this._poll(session);
         session.timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
@@ -38,6 +38,7 @@ export default class ExtstreamExtension extends Extension {
             if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
             const sources = await readView(executablePath, 'sources', cancellable);
             if (this._session !== session || session.closed || cancellable.is_cancelled()) return;
+            session.reportedErrors.clear();
             for (const item of eligibleNotifications(pending, sources,
                 uuid => Main.extensionManager.lookup(uuid))) {
                 // Shell's native flag is authoritative and is set by the
@@ -50,8 +51,10 @@ export default class ExtstreamExtension extends Extension {
                 }
             }
         } catch (error) {
-            if (this._session === session && !session.closed && !cancellable.is_cancelled())
-                logError(error, 'Extstream pending poll failed');
+            if (this._session === session && !session.closed && !cancellable.is_cancelled()) {
+                if (shouldReportPollError(session.reportedErrors, error))
+                    logError(error, 'Extstream pending poll failed');
+            }
         } finally {
             if (this._cancellable === cancellable) this._cancellable = null;
             this._polling = false;

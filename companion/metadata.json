@@ -1,7 +1,8 @@
 {
   "uuid": "extstream@vyachean.github.io",
   "name": "Extstream",
-  "description": "Manage tracked Extstream sources",
+  "description": "Review and receive GNOME notifications for updates from trusted Extstream sources. Requires the Extstream command line tool.",
+  "url": "https://github.com/Vyachean/extstream",
   "shell-version": ["51"],
   "version-name": "1.3.1",
   "version": 1003001
