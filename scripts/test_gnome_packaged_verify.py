@@ -196,6 +196,26 @@ class SourceStateTest(Fixture):
 class TreeCliTest(unittest.TestCase):
     """Exercise the same isolated CLI command used by test-gnome-packaged.sh."""
 
+    def test_shell_fixture_tree_calls_select_a_profile(self):
+        calls = []
+        for script in sorted(HERE.glob("*.sh")):
+            for line_number, line in enumerate(script.read_text().splitlines(), start=1):
+                marker = '"$verify" tree'
+                if marker not in line:
+                    continue
+                remainder = line.split(marker, 1)[1].strip()
+                profile = remainder.split(maxsplit=1)[0] if remainder else ""
+                self.assertIn(profile, ("current", "legacy"),
+                              f"verifier tree call must select current or legacy at {script}:{line_number}")
+                calls.append((script.name, line_number, profile))
+
+        self.assertTrue(calls, "no shell fixture verifier tree calls were found")
+        profiles_by_script = {}
+        for script_name, _line_number, profile in calls:
+            profiles_by_script.setdefault(script_name, set()).add(profile)
+        self.assertIn("test-gnome-packaged.sh", profiles_by_script)
+        self.assertEqual(profiles_by_script.get("test-gnome-companion-notify.sh"), {"current"})
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)
