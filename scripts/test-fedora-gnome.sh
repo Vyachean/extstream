@@ -48,6 +48,7 @@ cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-reg
     scripts/test-gnome-packaged.sh scripts/gnome-packaged-driver.js scripts/gnome-packaged-verify.py \
     scripts/test-gnome-companion-notify.sh scripts/gnome-notification-verify.py \
     scripts/gnome-companion-installed-client.js scripts/test-install-link.js \
+    scripts/export-gnome-link-captures.py \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config

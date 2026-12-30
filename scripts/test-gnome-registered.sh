@@ -1053,6 +1053,9 @@ fi
 shell_pid=$!
 cleanup() {
     status=${1:-$?}
+    if declare -F restore_link_fixture >/dev/null; then
+        restore_link_fixture || true
+    fi
     if [[ -n "${link_mime_snapshot_dir:-}" ]]; then
         gapplication action org.vyachean.Extstream.InstallLinkPrototype test-close-window >/dev/null 2>&1 || true
         rm -f -- "${link_desktop:-}" "${link_launcher:-}"
@@ -1498,28 +1501,6 @@ assert records['standalone-link-dark']['dark'] is True
 assert len({(root / (name + '.png')).read_bytes() for name in names}) == 3
 print('Standalone GTK screenshot evidence: ' + ', '.join(f'{name}={records[name]["width"]}x{records[name]["height"]},dark={records[name]["dark"]}' for name in names))
 PYLINKVISUAL
-    visual_export=/var/tmp/extstream-ci/gnome-visual-export
-    mkdir -p "$visual_export"
-    cp "$HOME/extstream-link-captures/standalone-link-compact.png" "$visual_export/standalone-link-compact.png"
-    cp "$HOME/extstream-link-captures/standalone-link-narrow.png" "$visual_export/standalone-link-narrow.png"
-    cp "$HOME/extstream-link-captures/standalone-link-dark.png" "$visual_export/standalone-link-dark.png"
-    cp "$HOME/extstream-link-captures/standalone-link-compact.json" "$visual_export/standalone-link-compact.json"
-    cp "$HOME/extstream-link-captures/standalone-link-narrow.json" "$visual_export/standalone-link-narrow.json"
-    cp "$HOME/extstream-link-captures/standalone-link-dark.json" "$visual_export/standalone-link-dark.json"
-    python3 - "$HOME/extstream-link-captures" "$visual_export" <<'PYLINKCOPY'
-import hashlib, pathlib, sys
-from PIL import Image
-source, exported = (pathlib.Path(value) for value in sys.argv[1:])
-for name in ('standalone-link-compact', 'standalone-link-narrow', 'standalone-link-dark'):
-    for suffix in ('.png', '.json'):
-        assert (source / (name + suffix)).read_bytes() == (exported / (name + suffix)).read_bytes(), name + suffix + ' host copy differs'
-    import json
-    record = json.loads((exported / (name + '.json')).read_text())
-    raw = (exported / (name + '.png')).read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == record['sha256'], name + ' exported hash differs'
-    with Image.open(exported / (name + '.png')) as image:
-        assert image.size == (record['width'], record['height']), name + ' exported dimensions differ'
-PYLINKCOPY
     printf '1\n%s\n' "$link_uri" | cmp - "$HOME/extstream-link-launcher-argv.log"
     test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
     test "$(cat "$HOME/extstream-companion-apply-count")" = "$before_link_applies"

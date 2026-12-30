@@ -64,6 +64,8 @@ check(GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, new TextEncoder()
     'GJS SHA-256 helper did not produce a digest');
 Gio.File.new_for_path(specialLauncher).set_attribute_uint32('unix::mode', 0o755, Gio.FileQueryInfoFlags.NONE, null);
 GLib.file_set_contents(desktopPath, desktopEntry(specialLauncher));
+// Fedora 45's GJS exposes this working compatibility API; the migration
+// warning from Gio.DesktopAppInfo is harmless for this test-only smoke.
 const desktopInfo = Gio.DesktopAppInfo.new_from_filename(desktopPath);
 check(desktopInfo !== null && desktopInfo.get_commandline() === `\"${specialLauncher}\" %u`,
     'GIO did not load the generated one-URI desktop command');

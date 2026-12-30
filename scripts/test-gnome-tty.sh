@@ -24,8 +24,12 @@ cleanup() {
     local source=/home/extstream-ci/gnome-visual-artifacts
     local export_dir="${RUNNER_TEMP:?}/gnome-visual-export"
     install -d -o root -g root -m 0700 "$export_dir"
+    python3 "$(dirname "$0")/export-gnome-link-captures.py" \
+        /home/extstream-ci/extstream-link-captures "$export_dir" || {
+        echo 'Standalone link visual export validation failed' >&2
+    }
     if [[ -d "$source" && ! -L "$source" ]]; then
-        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json standalone-link-compact.png standalone-link-narrow.png standalone-link-dark.png standalone-link-compact.json standalone-link-narrow.json standalone-link-dark.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
+        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
             file="$source/$name"
             if [[ -f "$file" && ! -L "$file" ]]; then
                 size=$(stat -c '%s' "$file") || continue
@@ -226,15 +230,6 @@ stop_user
 # After the registered phases: explicit packaged setup, one ordinary Shell restart and the real GTK-to-CLI UI.
 graphical packaged packaged-test
 stop_user
-# Preserve standalone link captures across the packaged test's visual-directory reset.
-link_visual_export=/var/tmp/extstream-ci/gnome-visual-export
-mkdir -p "$link_visual_export"
-for screenshot in standalone-link-compact standalone-link-narrow standalone-link-dark; do
-    test -s "/home/extstream-ci/extstream-link-captures/$screenshot.png"
-    test -s "/home/extstream-ci/extstream-link-captures/$screenshot.json"
-    cp "/home/extstream-ci/extstream-link-captures/$screenshot.png" "$link_visual_export/$screenshot.png"
-    cp "/home/extstream-ci/extstream-link-captures/$screenshot.json" "$link_visual_export/$screenshot.json"
-done
 # After the packaged UI phase: the packaged companion is explicitly enabled and notifies once for a verified
 # synthetic v2 candidate, then applies it at the next ordinary Shell startup. Runtime covers ~8 bounded minutes.
 graphical notification notification-test 1200

@@ -20,17 +20,57 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_link_capture_export_is_root_orchestrated_and_path_bounded(self):
+        registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        fedora = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        helper_path = ROOT / "scripts/export-gnome-link-captures.py"
+        helper_spec = importlib.util.spec_from_file_location("link_capture_export", helper_path)
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(helper)
+        self.assertNotIn("gnome-visual-export", registered)
+        self.assertIn("/home/extstream-ci/extstream-link-captures", tty)
+        self.assertIn("export-gnome-link-captures.py", tty)
+        self.assertIn("scripts/export-gnome-link-captures.py", fedora)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source, destination = root / "user-captures", root / "root-export"
+            source.mkdir(mode=0o700)
+            payload = GnomeVisualDecoderTests.png()
+            for name in helper.NAMES:
+                (source / (name + ".png")).write_bytes(payload)
+                (source / (name + ".json")).write_text(json.dumps({
+                    "width": 2, "height": 3,
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }))
+            (source / "unlisted.png").write_bytes(payload)
+            (source / "standalone-link-compact.json").unlink()
+            (source / "standalone-link-compact.json").symlink_to("unlisted.png")
+            helper.export(source, destination)
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+            self.assertFalse((destination / "unlisted.png").exists())
+            self.assertFalse((destination / "standalone-link-compact.json").exists())
+            for name in helper.NAMES[1:]:
+                image = destination / (name + ".png")
+                record = json.loads((destination / (name + ".json")).read_text())
+                self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), record["sha256"])
+                self.assertEqual((image.stat().st_mode & 0o777), 0o600)
+
     def test_link_visual_artifacts_have_end_to_end_allowlists(self):
         registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
         tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        exporter = (ROOT / "scripts/export-gnome-link-captures.py").read_text()
         host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
         decoder_source = (ROOT / "scripts/decode-gnome-visual-stream.py").read_text()
-        for label, source in (("producer", registered), ("tty staging", tty),
-                              ("guest sender", guest), ("host decoder", decoder_source)):
+        for label, source in (("producer", registered), ("guest sender", guest),
+                              ("host decoder", decoder_source)):
             with self.subTest(stage=label):
                 self.assertTrue(LINK_ARTIFACTS <= {name for name in LINK_ARTIFACTS if name in source},
                                 f"missing link visual artifact in {label}")
+        self.assertIn("export-gnome-link-captures.py", tty)
+        self.assertIn('NAMES = ("standalone-link-compact", "standalone-link-narrow", "standalone-link-dark")', exporter)
         self.assertIn("scripts/decode-gnome-visual-stream.py", host)
         self.assertIn("REQUIRED = {", decoder_source)
         self.assertIn("ALLOWED = REQUIRED |", decoder_source)
