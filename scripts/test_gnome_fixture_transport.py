@@ -1,3 +1,4 @@
+import ast
 import base64
 import hashlib
 import importlib.util
@@ -63,6 +64,39 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                         packaged.index('timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py"'))
         self.assertIn('timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid', registered)
         self.assertIn('test "$link_invalid_status" = 1', registered)
+
+    def test_malformed_link_uses_real_binary_and_snapshot_covers_files_symlinks_and_absence(self):
+        registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
+        malformed_start = registered.index("DBUS_SYSTEM_BUS_ADDRESS=invalid")
+        malformed_end = registered.index("link_app_dir=", malformed_start)
+        malformed_call = registered[malformed_start:malformed_end]
+        self.assertIn('"$HOME/extstream" open-install-link', malformed_call)
+        self.assertNotIn('"$test_binary" open-install-link', malformed_call)
+        self.assertIn('render-dev-fixture.sh" "$test_binary" "$fixture_dir"', registered)
+        self.assertIn('"$fixture_dir/config.js" "$test_binary"', registered)
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        snapshot_function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "snapshot"
+        )
+        snapshot_module = ast.Module(body=[snapshot_function], type_ignores=[])
+        namespace = {"pathlib": pathlib, "os": os, "hashlib": hashlib}
+        exec(compile(snapshot_module, str(driver_path), "exec"), namespace)
+        snapshot = namespace["snapshot"]
+        with tempfile.TemporaryDirectory(prefix="extstream-link-snapshot-") as temporary:
+            root = pathlib.Path(temporary)
+            receipt = root / "receipt.json"
+            receipt.write_text("first")
+            first = snapshot(receipt)
+            receipt.write_text("second")
+            self.assertNotEqual(first, snapshot(receipt))
+            target = root / "target"
+            target.write_text("target")
+            link = root / "foreign-link"
+            link.symlink_to(target)
+            self.assertEqual(snapshot(link), [("", "symlink", str(target))])
+            self.assertIsNone(snapshot(root / "missing"))
 
     @staticmethod
     def _validator_body(source, function_name):

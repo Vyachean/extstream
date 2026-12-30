@@ -1303,7 +1303,7 @@ path.write_text(text)
 PYMIMESEED
     link_before_state=$(sha256sum "$XDG_STATE_HOME/extstream/state.json" 2>/dev/null || true)
     if timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid \
-        "$test_binary" open-install-link 'extstream://install/github/example/repo?extra' \
+        "$HOME/extstream" open-install-link 'extstream://install/github/example/repo?extra' \
         >"$HOME/extstream-link-invalid.stdout" 2>"$HOME/extstream-link-invalid.stderr"; then
         link_invalid_status=0
     else
@@ -1311,11 +1311,21 @@ PYMIMESEED
     fi
     test "$link_invalid_status" = 1 || {
         echo "Malformed link with invalid system bus exited $link_invalid_status (expected CLI status 1, not timeout)" >&2
-        cat "$HOME/extstream-link-invalid.stderr" >&2
+        echo 'stdout (first 8192 bytes):' >&2
+        head -c 8192 "$HOME/extstream-link-invalid.stdout" >&2 || true
+        echo 'stderr (first 8192 bytes):' >&2
+        head -c 8192 "$HOME/extstream-link-invalid.stderr" >&2 || true
         exit 1
     }
-    grep -F 'Open a canonical extstream://install/github/OWNER/REPOSITORY link' "$HOME/extstream-link-invalid.stderr"
-    ! grep -F 'Could not display the Extstream link error window' "$HOME/extstream-link-invalid.stderr"
+    if ! grep -Fq 'Open a canonical extstream://install/github/OWNER/REPOSITORY link' "$HOME/extstream-link-invalid.stderr" || \
+        grep -Fq 'Could not display the Extstream link error window' "$HOME/extstream-link-invalid.stderr"; then
+        echo 'Malformed link did not report the expected parser error cleanly' >&2
+        echo 'stdout (first 8192 bytes):' >&2
+        head -c 8192 "$HOME/extstream-link-invalid.stdout" >&2 || true
+        echo 'stderr (first 8192 bytes):' >&2
+        head -c 8192 "$HOME/extstream-link-invalid.stderr" >&2 || true
+        exit 1
+    fi
     link_app_dir="$HOME/extstream-standalone-link-app"
     link_launcher="$HOME/.local/bin/extstream-link-launcher"
     link_desktop="$XDG_DATA_HOME/applications/org.vyachean.Extstream.InstallLink.desktop"

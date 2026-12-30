@@ -13,8 +13,12 @@ ACTIVE_REVIEW = None
 
 def snapshot(path):
     path = pathlib.Path(path)
-    if not path.exists():
+    if not os.path.lexists(path):
         return None
+    if path.is_symlink():
+        return [("", "symlink", os.readlink(path))]
+    if path.is_file():
+        return [("", "file", hashlib.sha256(path.read_bytes()).hexdigest())]
     records = []
     for item in sorted(path.rglob("*")):
         if item.is_symlink():
