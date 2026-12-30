@@ -6,6 +6,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 import pyatspi
@@ -320,6 +321,29 @@ def stop_child_if_running(child):
     return child.wait(timeout=3)
 
 
+def launch_gio(desktop_file, uri, launch_env, diagnostics_dir, label):
+    stdout_path = diagnostics_dir / f"{label}.stdout.log"
+    stderr_path = diagnostics_dir / f"{label}.stderr.log"
+    with stdout_path.open("wb") as stdout_log, stderr_path.open("wb") as stderr_log:
+        child = subprocess.Popen(
+            ["gio", "launch", str(desktop_file), uri],
+            stdin=subprocess.DEVNULL, stdout=stdout_log, stderr=stderr_log,
+            env=launch_env,
+        )
+        try:
+            status = child.wait(timeout=10)
+        except subprocess.TimeoutExpired as error:
+            stop_child_if_running(child)
+            stdout = stdout_path.read_text(errors="replace")[-2000:]
+            stderr = stderr_path.read_text(errors="replace")[-2000:]
+            raise RuntimeError(
+                f"{label} GIO launcher did not exit within 10s; stdout={stdout!r} stderr={stderr!r}"
+            ) from error
+    stdout = stdout_path.read_text(errors="replace")[-2000:]
+    stderr = stderr_path.read_text(errors="replace")[-2000:]
+    return status, stdout, stderr
+
+
 def main():
     global ACTIVE_REVIEW
     home = pathlib.Path.home()
@@ -412,9 +436,10 @@ def main():
     )
     if owners_before.returncode == 0:
         raise RuntimeError("production review application already had a D-Bus name owner before GIO launch")
-    result = subprocess.run(["gio", "launch", str(desktop_file), first], timeout=10, check=False, capture_output=True, text=True)
-    if result.returncode:
-        raise RuntimeError(f"production GIO launch failed: {result.stderr[-2000:]}")
+    diagnostics_dir = pathlib.Path(tempfile.mkdtemp(prefix="extstream-link-launch-"))
+    status, _stdout, stderr = launch_gio(desktop_file, first, launch_env, diagnostics_dir, "initial")
+    if status:
+        raise RuntimeError(f"production GIO launch failed: {stderr!r}")
 
     deadline = time.monotonic() + 25
     review = None
@@ -457,9 +482,9 @@ def main():
         raise RuntimeError(f"review D-Bus owner pid={owner_pid} was not the exact trusted GJS child launch; production CLI processes={active!r}")
     active_pids = {pid for pid, _ in active}
 
-    result = subprocess.run(["gio", "launch", str(desktop_file), second], timeout=10, check=False, capture_output=True, text=True, env=launch_env)
-    if result.returncode:
-        raise RuntimeError(f"concurrent production GIO launch failed: {result.stderr[-2000:]}")
+    status, _stdout, stderr = launch_gio(desktop_file, second, launch_env, diagnostics_dir, "concurrent")
+    if status:
+        raise RuntimeError(f"concurrent production GIO launch failed: {stderr!r}")
     deadline = time.monotonic() + 10
     refused = False
     while time.monotonic() < deadline:

@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 import zipfile
 import zlib
@@ -157,6 +158,58 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                                                + os.fsencode(uri) + b"\0")
             (owner / "status").write_text("Name:\tgjs\nPPid:\t999\n")
             self.assertFalse(check(411, executable, entrypoint, uri, active, proc, gjs))
+
+    def test_gio_launch_waits_for_launcher_not_child_inheriting_log_descriptors(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        launch_function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "launch_gio"
+        )
+        namespace = {"pathlib": pathlib, "subprocess": subprocess}
+        exec(compile(ast.Module(body=[launch_function], type_ignores=[]), str(driver_path), "exec"), namespace)
+        launch_gio = namespace["launch_gio"]
+
+        with tempfile.TemporaryDirectory(prefix="extstream-gio-launch-test-") as temporary:
+            root = pathlib.Path(temporary)
+            bindir = root / "bin"
+            bindir.mkdir()
+            child_pid_path = root / "child.pid"
+            fake_gio = bindir / "gio"
+            fake_gio.write_text(
+                "#!/usr/bin/env python3\n"
+                "import subprocess, sys\n"
+                f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.5)'])\n"
+                f"open({str(child_pid_path)!r}, 'w').write(str(child.pid))\n"
+                "print('launcher returned')\n"
+            )
+            fake_gio.chmod(0o755)
+            launch_env = os.environ.copy()
+            launch_env["PATH"] = f"{bindir}:{launch_env.get('PATH', '')}"
+            diagnostics = root / "logs"
+            diagnostics.mkdir()
+
+            started = time.monotonic()
+            status, stdout, stderr = launch_gio(
+                root / "handler.desktop", "extstream://install/github/owner/repo",
+                launch_env, diagnostics, "inherited-child",
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(status, 0)
+            self.assertIn("launcher returned", stdout)
+            self.assertEqual(stderr, "")
+            self.assertLess(elapsed, 2)
+            child_pid = int(child_pid_path.read_text())
+            os.kill(child_pid, 0)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("inherited-descriptor child was not cleaned up")
 
     @staticmethod
     def _validator_body(source, function_name):
