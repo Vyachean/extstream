@@ -84,6 +84,7 @@ install -m 0644 "$(dirname "$0")/gnome-packaged-driver.js" "$(dirname "$0")/gnom
 # Companion notification phase: real packaged companion, observer and compiled host helpers; runs after packaged.
 install -m 0755 "$(dirname "$0")/test-gnome-companion-notify.sh" /home/extstream-ci/notification-test
 install -m 0644 "$(dirname "$0")/gnome-notification-verify.py" /home/extstream-ci/
+install -m 0644 "$(dirname "$0")/test-gnome-production-link.py" /home/extstream-ci/
 install -m 0644 "$(dirname "$0")/extstream-check.service" "$(dirname "$0")/extstream-check.timer" /home/extstream-ci/
 stop_user() {
     loginctl terminate-user extstream-ci || true

@@ -1047,11 +1047,17 @@ test -f "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx "Exec=$HOME/extstream open-install-link %u" "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx 'MimeType=x-scheme-handler/extstream;' "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 cmp "$mimeapps" "$work/mimeapps-before-unsetup.list"
-timeout --kill-after=2s 70s python3 "$RUNNER_TEMP/scripts/test-gnome-production-link.py"
 systemctl --user is-enabled --quiet extstream-check.timer
 systemctl --user is-active --quiet extstream-check.timer
-systemctl --user disable --now extstream-check.timer
-systemctl --user stop extstream-check.service
+"$HOME/extstream" pause
+systemctl --user stop extstream-check.service 2>/dev/null || true
+systemctl --user is-active --quiet extstream-check.service && {
+    echo 'Scheduled check service remained active after timer pause' >&2
+    exit 1
+}
+timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py"
+test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
+test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
 upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 stop_shell

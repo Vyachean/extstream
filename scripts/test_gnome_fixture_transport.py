@@ -33,6 +33,37 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertNotIn('cp -R prototype ', host)
         self.assertNotIn('"$seed/prototype/', guest)
 
+    def test_production_link_driver_is_transported_guest_to_tty_to_pam_package_phase(self):
+        host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        self.assertIn("scripts/test-gnome-production-link.py", host)
+        self.assertIn('"$seed/test-gnome-production-link.py" "$RUNNER_TEMP/scripts/"', guest)
+        self.assertIn('install -m 0644 "$(dirname "$0")/test-gnome-production-link.py" /home/extstream-ci/', tty)
+        self.assertIn('python3 "$HOME/test-gnome-production-link.py"', packaged)
+        self.assertNotIn('python3 "$RUNNER_TEMP/scripts/test-gnome-production-link.py"', packaged)
+
+    def test_production_link_acceptance_checks_visible_controls_process_exit_and_timer_pause(self):
+        driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
+        for expected in (
+            'actions.getName(index).lower() in ("click", "activate")',
+            'name not in ("close", "close window")',
+            'def accessible_text(frame):',
+            'snapshot(extension_trees)', 'snapshot(pending_trees)', 'snapshot(receipt)',
+            'settings_after', 'process remained after cancelling the review',
+        ):
+            self.assertIn(expected, driver)
+        self.assertIn('"$HOME/extstream" pause', packaged)
+        self.assertLess(packaged.index('systemctl --user is-enabled --quiet extstream-check.timer', packaged.index('restored-setup')),
+                        packaged.index('"$HOME/extstream" pause'))
+        self.assertLess(packaged.index('"$HOME/extstream" pause'),
+                        packaged.index('timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py"'))
+        self.assertIn('timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid', registered)
+        self.assertIn('test "$link_invalid_status" = 1', registered)
+
     @staticmethod
     def _validator_body(source, function_name):
         match = re.search(
