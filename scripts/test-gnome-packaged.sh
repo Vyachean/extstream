@@ -264,6 +264,35 @@ timer_state() {
     systemctl --user show extstream-check.timer -p ActiveState -p UnitFileState
 }
 
+# Snapshot source and delivery data across the legacy reseed lifecycle. The
+# recognized companion and its own receipt are intentionally excluded because
+# current `unsetup` removes those through the supported lifecycle command.
+legacy_reseed_user_data_snapshot() {
+    python3 -I "$verify" snapshot "$registry"
+    python3 -I "$verify" snapshot "$registry_dir/background.json"
+    python3 -I "$verify" snapshot "$XDG_DATA_HOME/gnome-shell/extension-updates"
+    python3 -I "$verify" snapshot "$XDG_DATA_HOME/extstream"
+    while IFS= read -r tree; do
+        [[ "$tree" = "$companion_dir" ]] && continue
+        printf '%s\n' "${tree#"$extensions"/}"
+        python3 -I "$verify" snapshot "$tree"
+    done < <(find "$extensions" -mindepth 1 -maxdepth 1 -type d -print | LC_ALL=C sort)
+    settings_snapshot
+}
+
+# Remove only the current recognized companion through its normal lifecycle,
+# then prove every source/delivery tree and setting survived the boundary.
+unsetup_current_for_legacy_reseed() {
+    local label="$1"
+    test "$("$stable_launcher" --version)" = "extstream $candidate_version"
+    systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
+    legacy_reseed_user_data_snapshot > "$work/$label-user-data-before.txt"
+    run_companion_lifecycle "$label-current-unsetup" 'Companion removed from' "$stable_launcher" unsetup
+    test ! -e "$companion_dir"
+    test ! -e "$companion_state/receipt.json"
+    legacy_reseed_user_data_snapshot | cmp - "$work/$label-user-data-before.txt"
+}
+
 upgrade_state_snapshot() {
     upgrade_data_snapshot
     timer_state
@@ -492,13 +521,15 @@ python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidat
 # unit proof below. Seed an old recognized receipt with no hook, remove its keg,
 # and let refresh-only bootstrap the hook while scheduling stays paused.
 dormant_keg="$brew_prefix/Cellar/extstream/1.4.0"
+unsetup_current_for_legacy_reseed dormant-reseed
 mkdir -p "$dormant_keg/bin" "$dormant_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$dormant_keg/bin/extstream"
 install -m 0644 "$HOME/companion-v140.zip" "$dormant_keg/share/extstream/companion.zip"
 ln -s ../Cellar/extstream/1.4.0/bin/extstream "$HOME/extstream-dormant-link"
 mv -fT "$HOME/extstream-dormant-link" "$stable_launcher"
 test "$(realpath -e "$stable_launcher")" = "$dormant_keg/bin/extstream"
-run_companion_lifecycle dormant-reseed 'Companion refreshed at' "$stable_launcher" setup
+run_companion_lifecycle dormant-reseed 'Companion installed at' "$stable_launcher" setup
+legacy_reseed_user_data_snapshot | cmp - "$work/dormant-reseed-user-data-before.txt"
 "$stable_launcher" pause | grep -Fx 'Scheduled checks paused; existing deliveries and permissions preserved.'
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
@@ -535,17 +566,34 @@ upgrade_identity_snapshot | cmp - "$work/pre-dormant-identity.txt"
 upgrade_source_settings_snapshot | cmp - "$work/pre-dormant-source-settings.txt"
 
 # Exercise the installed desktop hook through systemd's XDG autostart
-# generator and graphical-session.target. Recreate a recognized v1.4.0 receipt
-# while preserving the hook, pause and disable scheduling, snapshot old state,
+# generator and graphical-session.target. Save the exact generated current hook,
+# cleanly remove the current companion, then independently seed v1.4.0 and
+# restore that genuine hook fixture before snapshotting and migrating it.
+# Pause and disable scheduling before the generated login invocation,
 # replace the stable launcher, and remove the old keg before generated login.
 legacy_keg="$brew_prefix/Cellar/extstream/1.4.0"
+login_hook="$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+saved_login_hook="$work/current-generated-login-hook.desktop"
+test -f "$login_hook" && test ! -L "$login_hook"
+grep -Fx "Exec=/usr/bin/timeout --kill-after=2s 30s $stable_launcher refresh-companion" "$login_hook"
+cp -p -- "$login_hook" "$saved_login_hook"
+saved_login_hook_mode="$(stat -c '%a' "$saved_login_hook")"
+saved_login_hook_sha="$(sha256sum "$saved_login_hook" | cut -d' ' -f1)"
+printf 'sha256=%s\nmode=%s\n' "$saved_login_hook_sha" "$saved_login_hook_mode" > "$work/current-generated-login-hook.evidence"
+unsetup_current_for_legacy_reseed v140-reseed
+test ! -e "$login_hook"
 mkdir -p "$legacy_keg/bin" "$legacy_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$legacy_keg/bin/extstream"
 install -m 0644 "$HOME/companion-v140.zip" "$legacy_keg/share/extstream/companion.zip"
 ln -s ../Cellar/extstream/1.4.0/bin/extstream "$HOME/extstream-old-link"
 mv -fT "$HOME/extstream-old-link" "$stable_launcher"
 test "$(realpath -e "$stable_launcher")" = "$legacy_keg/bin/extstream"
-run_companion_lifecycle v140-reseed 'Companion refreshed at' "$stable_launcher" setup
+run_companion_lifecycle v140-reseed 'Companion installed at' "$stable_launcher" setup
+legacy_reseed_user_data_snapshot | cmp - "$work/v140-reseed-user-data-before.txt"
+install -D -m "$saved_login_hook_mode" "$saved_login_hook" "$login_hook"
+test "$(sha256sum "$login_hook" | cut -d' ' -f1)" = "$saved_login_hook_sha"
+test "$(stat -c '%a' "$login_hook")" = "$saved_login_hook_mode"
+cmp -- "$saved_login_hook" "$login_hook"
 "$stable_launcher" pause
 test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 systemctl --user disable --now extstream-check.timer
