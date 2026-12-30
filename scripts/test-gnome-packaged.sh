@@ -18,6 +18,7 @@ prefs_pid=""
 handoff="$HOME/.config/extstream-packaged"
 shell_log="$HOME/packaged-shell.log"
 visual_dir="$HOME/gnome-visual-artifacts"
+toolkit_accessibility_before=""
 stop_shell() {
     if [[ -n "$shell_pid" ]]; then
         kill "$shell_pid" 2>/dev/null || true
@@ -88,6 +89,9 @@ on_exit() {
         ps -eo pid,ppid,stat,etime,comm | awk '$5 == "extstream" || $5 == "gjs"'
         tail -n 200 "$shell_log" >&2 || true
     fi
+    if [[ -n "$toolkit_accessibility_before" ]]; then
+        gsettings set org.gnome.desktop.interface toolkit-accessibility "$toolkit_accessibility_before" || true
+    fi
     stop_shell
     exit "$status"
 }
@@ -105,9 +109,12 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
 export GNOME_SHELL_SESSION_MODE=user XDG_CURRENT_DESKTOP=GNOME LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 export WAYLAND_DISPLAY=extstream-packaged
+export GTK_A11Y=atspi
+toolkit_accessibility_before="$(gsettings get org.gnome.desktop.interface toolkit-accessibility)"
+gsettings set org.gnome.desktop.interface toolkit-accessibility true
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 # The CI token is never exported here: it reaches only the driver and its CLI children.
-dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND
+dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND GTK_A11Y
 
 verify="$HOME/gnome-packaged-verify.py"
 driver_template="$HOME/gnome-packaged-driver.js"

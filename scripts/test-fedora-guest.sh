@@ -17,7 +17,7 @@ finish() {
     fi
     visual_dir=/var/tmp/extstream-ci/gnome-visual-export
     if [[ -d "$visual_dir" ]]; then
-        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png standalone-link-compact.png standalone-link-narrow.png standalone-link-dark.png standalone-link-compact.json standalone-link-narrow.json standalone-link-dark.json manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
+        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png standalone-link-compact.png standalone-link-narrow.png standalone-link-dark.png standalone-link-compact.json standalone-link-narrow.json standalone-link-dark.json standalone-link-atspi-failure.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
             file="$visual_dir/$name"
             if [[ -f "$file" && ! -L "$file" ]]; then
                 size=$(stat -c '%s' "$file")
@@ -40,7 +40,7 @@ test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
 # Fedora splits util-linux into subpackages. Ask DNF for the actual
 # required executables rather than assuming a package name provides them.
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon mesa-dri-drivers libadwaita glib2 util-linux python3 python3-pyatspi python3-pillow gh curl iproute \
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon at-spi2-core mesa-dri-drivers libadwaita glib2 util-linux python3 python3-pyatspi python3-pillow gh curl iproute \
     /usr/bin/prlimit /usr/bin/glib-compile-schemas /usr/bin/dbus-update-activation-environment \
     /usr/share/applications/org.gnome.Extensions.desktop
 # Native pending updates require a recognized extensions application.

@@ -18,6 +18,7 @@ REQUIRED = {
     "manifest.json",
 }
 ALLOWED = REQUIRED | {
+    "standalone-link-atspi-failure.png",
     "partial-capture.png", "driver-trace.jsonl", "shell-trace.log",
     "driver-heartbeat.txt", "partial-manifest.json",
 }

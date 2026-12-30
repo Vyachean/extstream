@@ -28,8 +28,10 @@ pub(super) fn open_install_link(uri: &std::ffi::OsStr) -> Result<(), Failure> {
     let result = open_install_link_inner(uri);
     if let Err(error) = &result
         && gnome::graphical_major().is_ok_and(|major| major == 51)
+        && let Err(display_error) = show_link_error(error.as_ref())
     {
-        let _ = show_link_error(error.as_ref());
+        let diagnostic: String = display_error.to_string().chars().take(512).collect();
+        eprintln!("Could not display the Extstream link error window: {diagnostic}");
     }
     result
 }

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -91,6 +92,123 @@ def diagnostics(frame):
     return "\n".join(lines)
 
 
+def accessibility_info(desktop):
+    try:
+        address = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path",
+             "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress"],
+            timeout=3, check=False, capture_output=True, text=True,
+        )
+        bus = f"GetAddress status={address.returncode} output={address.stdout[-1000:]!r} error={address.stderr[-1000:]!r}"
+        match = re.search(r"\('([^']+)'", address.stdout)
+        if address.returncode == 0 and match:
+            registry = subprocess.run(
+                ["gdbus", "call", "--address", match.group(1), "--dest", "org.freedesktop.DBus",
+                 "--object-path", "/org/freedesktop/DBus", "--method",
+                 "org.freedesktop.DBus.GetNameOwner", "org.a11y.atspi.Registry"],
+                timeout=3, check=False, capture_output=True, text=True,
+            )
+            bus += (f"\nAT-SPI registry owner status={registry.returncode} "
+                    f"output={registry.stdout[-500:]!r} error={registry.stderr[-500:]!r}")
+        else:
+            bus += "\nAT-SPI registry owner probe skipped: no usable accessibility bus address"
+    except Exception as error:
+        bus = f"GetAddress error={str(error)[:500]!r}"
+    apps = []
+    for node in walk(desktop):
+        try:
+            role = node.getRoleName()
+            if node.getRole() == pyatspi.ROLE_APPLICATION:
+                apps.append(f"application name={(node.name or '')[:100]!r} role={role!r}")
+        except Exception:
+            continue
+        if len(apps) >= 24:
+            apps.append("... applications truncated")
+            break
+    return bus + "\n" + "\n".join(apps)
+
+
+def capture_atspi_failure():
+    destination = pathlib.Path.home() / "extstream-link-captures" / "standalone-link-atspi-failure.png"
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        subprocess.run(["gnome-screenshot", "--file", str(destination)],
+                       timeout=5, check=True, capture_output=True, text=True)
+    except Exception as error:
+        return f" screenshot_error={str(error)[:300]!r}"
+    try:
+        if destination.is_symlink() or not destination.is_file() or destination.stat().st_size > 1_048_576:
+            destination.unlink(missing_ok=True)
+            return " screenshot_error='capture was missing or exceeded the 1 MiB evidence limit'"
+        return f" screenshot={destination.name!r} bytes={destination.stat().st_size}"
+    except OSError as error:
+        return f" screenshot_error={str(error)[:300]!r}"
+
+
+def probe_accessibility(desktop):
+    source = r"""
+imports.gi.versions.Gtk = '4.0';
+const Gtk = imports.gi.Gtk;
+const System = imports.system;
+const app = new Gtk.Application({application_id: 'org.vyachean.Extstream.ATSPIProbe'});
+app.connect('activate', application => {
+    const window = new Gtk.ApplicationWindow({application, title: 'Extstream AT-SPI probe'});
+    const button = new Gtk.Button({label: 'Probe Close'});
+    button.connect('clicked', () => window.close());
+    window.set_child(button);
+    window.present();
+});
+app.run([System.programInvocationName]);
+"""
+    probe = subprocess.Popen(["gjs", "-c", source], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 8
+        found = None
+        while time.monotonic() < deadline:
+            for frame in windows(desktop):
+                if showing(frame) and (frame.name or "") == "Extstream AT-SPI probe":
+                    for node in walk(frame):
+                        if node.getRole() == pyatspi.ROLE_PUSH_BUTTON and (node.name or "") == "Probe Close":
+                            found = (frame, node)
+                            break
+                if found:
+                    break
+            if found:
+                break
+            if probe.poll() is not None:
+                break
+            time.sleep(0.2)
+        if found is None:
+            status = probe.poll()
+            stderr = ""
+            if status is not None:
+                stderr = (probe.stderr.read() or "")[-2000:]
+            raise RuntimeError("mapped Gtk accessibility probe control was not exposed; "
+                               f"probe_status={status!r} stderr={stderr!r}; " + accessibility_info(desktop))
+        frame, button = found
+        actions = button.queryAction()
+        invoked = any(actions.getName(index).lower() in ("click", "activate") and actions.doAction(index)
+                      for index in range(actions.nActions))
+        if not invoked:
+            raise RuntimeError("mapped Gtk accessibility probe button had no usable click action; " +
+                               diagnostics(frame))
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and showing(frame):
+            time.sleep(0.1)
+        if showing(frame):
+            raise RuntimeError("mapped Gtk accessibility probe did not close through its exposed control")
+        return accessibility_info(desktop)
+    finally:
+        if probe.poll() is None:
+            probe.terminate()
+            try:
+                probe.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                probe.kill()
+                probe.wait(timeout=3)
+
+
 def close_frame(frame):
     # GTK buttons normally expose the action as click/activate; Close is the
     # accessible name, not the action name. Restrict this to the real control.
@@ -138,6 +256,12 @@ def process_matches(executable):
     return matches
 
 
+def stop_child_if_running(child):
+    if child.poll() is None:
+        child.kill()
+    return child.wait(timeout=3)
+
+
 def main():
     global ACTIVE_REVIEW
     home = pathlib.Path.home()
@@ -171,19 +295,17 @@ def main():
               snapshot(receipt), settings, tuple(snapshot(path) for path in mimeapps), mime_defaults)
     if process_matches(executable):
         raise RuntimeError("a production Extstream link process was already running before the acceptance launch")
+    desktop = pyatspi.Registry.getDesktop(0)
+    bus_info = probe_accessibility(desktop)
     first = "extstream://install/github/vyachean/extstream"
     second = "extstream://install/github/vyachean/other-extension"
-    result = subprocess.run(["gio", "launch", str(desktop_file), first], timeout=10, check=False, capture_output=True, text=True)
-    if result.returncode:
-        raise RuntimeError(f"production GIO launch failed: {result.stderr[-2000:]}")
-
-    desktop = pyatspi.Registry.getDesktop(0)
     malformed = subprocess.Popen(
         [str(executable), "open-install-link", "extstream://install/github/owner/repo?extra"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
     )
+    malformed_started = time.monotonic()
     deadline = time.monotonic() + 15
     error_window = None
     while time.monotonic() < deadline:
@@ -194,27 +316,45 @@ def main():
                 break
         if error_window:
             break
-        if malformed.poll() is not None:
-            break
         time.sleep(0.2)
     if error_window is None:
-        malformed.kill()
-        malformed.wait(timeout=3)
+        status = malformed.poll()
+        stderr = (malformed.stderr.read() or "")[-2000:] if status is not None else ""
+        if status is None:
+            malformed.kill()
+            status = malformed.wait(timeout=3)
+            stderr = (malformed.stderr.read() or "")[-2000:]
         details = "\n".join(diagnostics(frame) for frame in windows(desktop))[:12000]
-        raise RuntimeError("malformed production link did not show the expected bounded GUI error window; AT-SPI:\n" + details)
+        raise RuntimeError("malformed production link did not show the expected bounded GUI error window; "
+                           f"elapsed={time.monotonic() - malformed_started:.2f}s exit={status!r} "
+                           f"stderr={stderr!r}; {bus_info}; AT-SPI:\n{details}"
+                           + capture_atspi_failure())
     if not close_frame(error_window):
         details = diagnostics(error_window)
-        malformed.kill()
-        malformed.wait(timeout=3)
+        stop_child_if_running(malformed)
         raise RuntimeError("AT-SPI did not expose a GUI close control for malformed-link error window; AT-SPI:\n" + details)
     try:
         malformed_status = malformed.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        malformed.kill()
-        malformed.wait(timeout=3)
+        stop_child_if_running(malformed)
         raise RuntimeError("malformed-link error process did not close after the GUI close action")
     if malformed_status != 1:
         raise RuntimeError(f"malformed production link exited {malformed_status}, expected CLI error status 1")
+    malformed_stderr = malformed.stderr.read() or ""
+    expected_error = "Error: Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
+    if malformed_stderr != expected_error:
+        raise RuntimeError(f"malformed production link stderr mismatch: {malformed_stderr[-2000:]!r}")
+
+    owners_before = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+         "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.GetNameOwner",
+         "org.vyachean.Extstream.InstallLink"], timeout=3, check=False, capture_output=True, text=True,
+    )
+    if owners_before.returncode == 0:
+        raise RuntimeError("production review application already had a D-Bus name owner before GIO launch")
+    result = subprocess.run(["gio", "launch", str(desktop_file), first], timeout=10, check=False, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"production GIO launch failed: {result.stderr[-2000:]}")
 
     deadline = time.monotonic() + 25
     review = None
@@ -230,9 +370,30 @@ def main():
         details = "\n".join(diagnostics(frame) for frame in windows(desktop))[:12000]
         raise RuntimeError("production review window did not expose a showing canonical repository node through AT-SPI; AT-SPI:\n" + details)
     ACTIVE_REVIEW = review
+    owners_after = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+         "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.GetNameOwner",
+         "org.vyachean.Extstream.InstallLink"], timeout=3, check=False, capture_output=True, text=True,
+    )
+    if owners_after.returncode != 0:
+        raise RuntimeError("visible production review has no clean application D-Bus name owner")
+    owner_name = re.search(r"'(:[0-9.]+)'", owners_after.stdout)
+    if owner_name is None:
+        raise RuntimeError(f"could not identify production review D-Bus owner: {owners_after.stdout[-1000:]!r}")
+    owner_pid_result = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+         "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID",
+         owner_name.group(1)], timeout=3, check=False, capture_output=True, text=True,
+    )
+    owner_pid_match = re.search(r"uint32 (\d+)", owner_pid_result.stdout)
+    if owner_pid_result.returncode != 0 or owner_pid_match is None:
+        raise RuntimeError(f"could not identify production review D-Bus owner process: {owner_pid_result.stderr[-1000:]!r}")
+    owner_pid = int(owner_pid_match.group(1))
     active = process_matches(executable)
     if not active:
         raise RuntimeError("visible review was not owned by a running production Extstream CLI process")
+    if owner_pid not in {pid for pid, _ in active}:
+        raise RuntimeError(f"review D-Bus owner pid={owner_pid} did not match production CLI processes={active!r}")
     active_pids = {pid for pid, _ in active}
 
     result = subprocess.run(["gio", "launch", str(desktop_file), second], timeout=10, check=False, capture_output=True, text=True)
@@ -280,7 +441,10 @@ def main():
              snapshot(receipt), settings_after, tuple(snapshot(path) for path in mimeapps), mime_defaults_after)
     if after != before:
         raise RuntimeError("closing the production review changed Extstream state or the companion tree")
-    print("Production URI handler launch, visible canonical target, concurrent refusal, GUI close, and no-mutation checks passed.")
+    print("Production URI handler launch, visible canonical target, concurrent refusal, GUI close, and no-mutation checks passed. "
+          f"target={first!r} app_owner_before={owners_before.stderr[-300:]!r} "
+          f"app_owner_after={owners_after.stdout.strip()!r} app_owner_pid={owner_pid} "
+          f"production_processes={active!r} AT-SPI={bus_info[:1600]!r}")
 
 
 if __name__ == "__main__":

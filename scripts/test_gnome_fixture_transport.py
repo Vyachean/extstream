@@ -55,8 +55,14 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             'def accessible_text(frame):',
             'snapshot(extension_trees)', 'snapshot(pending_trees)', 'snapshot(receipt)',
             'settings_after', 'process remained after cancelling the review',
+            'mapped Gtk accessibility probe control was not exposed',
+            'GetAddress status=', 'AT-SPI registry owner status=', 'owners_before', 'owners_after',
+            'malformed_stderr = malformed.stderr.read() or ""',
         ):
             self.assertIn(expected, driver)
+        self.assertIn('GTK_A11Y=atspi', packaged)
+        self.assertIn('toolkit_accessibility_before=', packaged)
+        self.assertIn('at-spi2-core', (ROOT / "scripts/test-fedora-guest.sh").read_text())
         self.assertIn('"$HOME/extstream" pause', packaged)
         self.assertLess(packaged.index('systemctl --user is-enabled --quiet extstream-check.timer', packaged.index('restored-setup')),
                         packaged.index('"$HOME/extstream" pause'))
@@ -215,6 +221,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                     "width": 2, "height": 3,
                     "sha256": hashlib.sha256(payload).hexdigest(),
                 }))
+            extra_name = helper.EXTRA_FILES[0]
+            (source / extra_name).write_bytes(payload)
             (source / "unlisted.png").write_bytes(payload)
             (source / "standalone-link-compact.json").unlink()
             (source / "standalone-link-compact.json").symlink_to("unlisted.png")
@@ -223,6 +231,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             os.mkfifo(fifo)
             helper.export(source, destination)
             self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((destination / extra_name).read_bytes(), payload)
+            self.assertEqual((destination / extra_name).stat().st_mode & 0o777, 0o600)
             self.assertFalse((destination / "unlisted.png").exists())
             self.assertFalse((destination / "standalone-link-compact.json").exists())
             for name in helper.NAMES[1:]:
