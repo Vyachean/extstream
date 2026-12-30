@@ -166,7 +166,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             node for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "launch_gio"
         )
-        namespace = {"pathlib": pathlib, "subprocess": subprocess}
+        namespace = {"pathlib": pathlib, "subprocess": subprocess,
+                     "FAILURE_CONTEXT": {"launch_logs": []}}
         exec(compile(ast.Module(body=[launch_function], type_ignores=[]), str(driver_path), "exec"), namespace)
         launch_gio = namespace["launch_gio"]
 
@@ -210,6 +211,70 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                 time.sleep(0.02)
             else:
                 self.fail("inherited-descriptor child was not cleaned up")
+
+    def test_atspi_walk_and_reads_tolerate_missing_or_disappearing_nodes(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        wanted = {"safe_read", "safe_role", "safe_name", "safe_state", "walk", "text", "windows", "showing", "accessible_text"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
+
+        class States:
+            def __init__(self, values=()):
+                self.values = set(values)
+
+            def contains(self, value):
+                return value in self.values
+
+        class PyAtspi:
+            ROLE_FRAME = 1
+            ROLE_PUSH_BUTTON = 2
+            ROLE_APPLICATION = 3
+            STATE_SHOWING = "showing"
+            STATE_VISIBLE = "visible"
+
+        class Node:
+            def __init__(self, role=0, name="", children=(), states=()):
+                self.role, self.name = role, name
+                self.children = list(children)
+                self.states = States(states)
+                self.childCount = len(self.children)
+
+            def getRole(self):
+                if self.role == "gone":
+                    raise RuntimeError("defunct")
+                return self.role
+
+            def getRoleName(self):
+                if self.role == "gone":
+                    raise RuntimeError("defunct")
+                return str(self.role)
+
+            def getState(self):
+                if self.states == "gone":
+                    raise RuntimeError("defunct")
+                return self.states
+
+            def getChildAtIndex(self, index):
+                child = self.children[index]
+                if child == "gone":
+                    raise RuntimeError("disappeared")
+                return child
+
+            def queryText(self):
+                raise RuntimeError("text interface disappeared")
+
+        namespace = {"pyatspi": PyAtspi}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+        good = Node(PyAtspi.ROLE_FRAME, "still here", states=("showing", "visible"))
+        vanished_role = Node("gone", "temporary")
+        gone_state = Node(PyAtspi.ROLE_FRAME, "state vanished")
+        gone_state.states = "gone"
+        root = Node(0, children=[None, "gone", vanished_role, gone_state, good])
+        self.assertEqual(list(namespace["walk"](root)), [root, vanished_role, gone_state, good])
+        self.assertEqual(namespace["windows"](root), [gone_state, good])
+        self.assertTrue(namespace["showing"](good))
+        self.assertFalse(namespace["showing"](gone_state))
+        self.assertEqual(namespace["accessible_text"](root), "still here")
 
     @staticmethod
     def _validator_body(source, function_name):

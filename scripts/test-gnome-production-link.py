@@ -12,6 +12,29 @@ import time
 import pyatspi
 
 ACTIVE_REVIEW = None
+FAILURE_CONTEXT = {"desktop": None, "launch_logs": []}
+
+
+def safe_read(node, attribute, default=None):
+    if node is None:
+        return default
+    try:
+        value = getattr(node, attribute)
+        return value() if callable(value) else value
+    except Exception:
+        return default
+
+
+def safe_role(node):
+    return safe_read(node, "getRole")
+
+
+def safe_name(node):
+    return safe_read(node, "name", "") or ""
+
+
+def safe_state(node):
+    return safe_read(node, "getState")
 
 def snapshot(path):
     path = pathlib.Path(path)
@@ -33,22 +56,23 @@ def snapshot(path):
 
 
 def walk(node, depth=0):
-    if depth > 32:
+    if node is None or depth > 32:
         return
     yield node
-    try:
-        count = node.childCount
-    except Exception:
+    count = safe_read(node, "childCount", 0)
+    if not isinstance(count, int) or count < 0:
         return
     for index in range(count):
         try:
-            yield from walk(node.getChildAtIndex(index), depth + 1)
+            child = node.getChildAtIndex(index)
         except Exception:
             continue
+        if child is not None:
+            yield from walk(child, depth + 1)
 
 
 def text(node):
-    values = [node.name or ""]
+    values = [safe_name(node)]
     try:
         iface = node.queryText()
         values.append(iface.getText(0, iface.characterCount))
@@ -58,12 +82,15 @@ def text(node):
 
 
 def windows(desktop):
-    return [node for node in walk(desktop) if node.getRole() == pyatspi.ROLE_FRAME]
+    return [node for node in walk(desktop) if safe_role(node) == pyatspi.ROLE_FRAME]
 
 
 def showing(node):
-    states = node.getState()
-    return states.contains(pyatspi.STATE_SHOWING) and states.contains(pyatspi.STATE_VISIBLE)
+    states = safe_state(node)
+    try:
+        return states is not None and states.contains(pyatspi.STATE_SHOWING) and states.contains(pyatspi.STATE_VISIBLE)
+    except Exception:
+        return False
 
 
 def diagnostics(frame):
@@ -73,14 +100,15 @@ def diagnostics(frame):
             lines.append("... diagnostics truncated")
             break
         try:
-            role = node.getRoleName()
+            role = safe_read(node, "getRoleName", "unknown") or "unknown"
         except Exception:
             role = "unknown"
         try:
+            states = safe_state(node)
             state = ",".join(name for name, flag in (
                 ("showing", pyatspi.STATE_SHOWING), ("visible", pyatspi.STATE_VISIBLE),
                 ("enabled", pyatspi.STATE_ENABLED), ("sensitive", pyatspi.STATE_SENSITIVE),
-            ) if node.getState().contains(flag))
+            ) if states is not None and states.contains(flag))
         except Exception:
             state = "unknown"
         actions = []
@@ -89,7 +117,7 @@ def diagnostics(frame):
             actions = [iface.getName(index) for index in range(iface.nActions)]
         except Exception:
             pass
-        lines.append(f"role={role!r} name={(node.name or '')[:100]!r} actions={actions[:12]!r} state={state!r}")
+        lines.append(f"role={role!r} name={safe_name(node)[:100]!r} actions={actions[:12]!r} state={state!r}")
     return "\n".join(lines)
 
 
@@ -118,9 +146,9 @@ def accessibility_info(desktop):
     apps = []
     for node in walk(desktop):
         try:
-            role = node.getRoleName()
-            if node.getRole() == pyatspi.ROLE_APPLICATION:
-                apps.append(f"application name={(node.name or '')[:100]!r} role={role!r}")
+            role = safe_read(node, "getRoleName", "unknown")
+            if safe_role(node) == pyatspi.ROLE_APPLICATION:
+                apps.append(f"application name={safe_name(node)[:100]!r} role={role!r}")
         except Exception:
             continue
         if len(apps) >= 24:
@@ -168,9 +196,9 @@ app.run([System.programInvocationName]);
         found = None
         while time.monotonic() < deadline:
             for frame in windows(desktop):
-                if showing(frame) and (frame.name or "") == "Extstream AT-SPI probe":
+                if showing(frame) and safe_name(frame) == "Extstream AT-SPI probe":
                     for node in walk(frame):
-                        if node.getRole() == pyatspi.ROLE_PUSH_BUTTON and (node.name or "") == "Probe Close":
+                        if safe_role(node) == pyatspi.ROLE_PUSH_BUTTON and safe_name(node) == "Probe Close":
                             found = (frame, node)
                             break
                 if found:
@@ -188,9 +216,12 @@ app.run([System.programInvocationName]);
             raise RuntimeError("mapped Gtk accessibility probe control was not exposed; "
                                f"probe_status={status!r} stderr={stderr!r}; " + accessibility_info(desktop))
         frame, button = found
-        actions = button.queryAction()
-        invoked = any(actions.getName(index).lower() in ("click", "activate") and actions.doAction(index)
-                      for index in range(actions.nActions))
+        try:
+            actions = button.queryAction()
+            invoked = any(actions.getName(index).lower() in ("click", "activate") and actions.doAction(index)
+                          for index in range(actions.nActions))
+        except Exception:
+            invoked = False
         if not invoked:
             raise RuntimeError("mapped Gtk accessibility probe button had no usable click action; " +
                                diagnostics(frame))
@@ -215,8 +246,8 @@ def close_frame(frame):
     # accessible name, not the action name. Restrict this to the real control.
     for node in walk(frame):
         try:
-            name = (node.name or "").strip().lower()
-            role = node.getRole()
+            name = safe_name(node).strip().lower()
+            role = safe_role(node)
             if name not in ("close", "close window") or role != pyatspi.ROLE_PUSH_BUTTON:
                 continue
             actions = node.queryAction()
@@ -324,6 +355,7 @@ def stop_child_if_running(child):
 def launch_gio(desktop_file, uri, launch_env, diagnostics_dir, label):
     stdout_path = diagnostics_dir / f"{label}.stdout.log"
     stderr_path = diagnostics_dir / f"{label}.stderr.log"
+    FAILURE_CONTEXT["launch_logs"].extend((stdout_path, stderr_path))
     with stdout_path.open("wb") as stdout_log, stderr_path.open("wb") as stderr_log:
         child = subprocess.Popen(
             ["gio", "launch", str(desktop_file), uri],
@@ -378,6 +410,7 @@ def main():
     if process_matches(executable):
         raise RuntimeError("a production Extstream link process was already running before the acceptance launch")
     desktop = pyatspi.Registry.getDesktop(0)
+    FAILURE_CONTEXT["desktop"] = desktop
     bus_info = probe_accessibility(desktop)
     first = "extstream://install/github/vyachean/extstream"
     second = "extstream://install/github/vyachean/other-extension"
@@ -552,6 +585,25 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         if ACTIVE_REVIEW is not None:
-            close_frame(ACTIVE_REVIEW)
+            try:
+                close_frame(ACTIVE_REVIEW)
+            except Exception:
+                pass
+        import traceback
         print(f"Production link acceptance failed: {error}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        desktop = FAILURE_CONTEXT.get("desktop")
+        if desktop is not None:
+            try:
+                frames = windows(desktop)
+                tree = "\n".join(diagnostics(frame) for frame in frames)[:12000]
+                print("Bounded accessible tree:\n" + (tree or "<no accessible frames>"), file=sys.stderr)
+            except Exception as diagnostic_error:
+                print(f"Accessible tree unavailable: {diagnostic_error!r}", file=sys.stderr)
+        for path in FAILURE_CONTEXT.get("launch_logs", []):
+            try:
+                tail = path.read_text(errors="replace")[-2000:]
+                print(f"{path.name} tail: {tail!r}", file=sys.stderr)
+            except OSError as diagnostic_error:
+                print(f"{path.name} unavailable: {diagnostic_error!r}", file=sys.stderr)
         raise SystemExit(1)
