@@ -2,6 +2,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {desktopEntry, parseInstallUri} from '../companion/install-link.js';
 import {canonicalRepository, installUri} from '../prototype/install/bridge.js';
+import {optionalSnapshot} from './gnome-companion-source-scenario.js';
 
 function check(condition, message) {
     if (!condition) throw new Error(message);
@@ -56,6 +57,11 @@ const specialLauncher = GLib.build_filenamev([tempDir, 'extstream launcher']);
 const desktopPath = GLib.build_filenamev([tempDir, 'extstream.desktop']);
 const launchedArgvPath = GLib.build_filenamev([tempDir, 'launcher-argv']);
 GLib.file_set_contents(specialLauncher, `#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > ${launchedArgvPath}\n`);
+check(optionalSnapshot(specialLauncher).exists, 'shared optional snapshot helper missed an existing fixture file');
+check(JSON.stringify(optionalSnapshot(GLib.build_filenamev([tempDir, 'missing']))) ===
+    JSON.stringify({exists: false, value: ''}), 'shared optional snapshot helper missed a missing fixture file');
+check(GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, new TextEncoder().encode('test')).length === 64,
+    'GJS SHA-256 helper did not produce a digest');
 Gio.File.new_for_path(specialLauncher).set_attribute_uint32('unix::mode', 0o755, Gio.FileQueryInfoFlags.NONE, null);
 GLib.file_set_contents(desktopPath, desktopEntry(specialLauncher));
 const desktopInfo = Gio.DesktopAppInfo.new_from_filename(desktopPath);

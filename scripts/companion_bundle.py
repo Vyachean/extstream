@@ -25,7 +25,7 @@ BUNDLE_FILES = COMPANION_FILES + ("LICENSE",)
 # Exact previously published layout. It is accepted only by identity checks for
 # the named releases; candidates always use BUNDLE_FILES byte-for-byte.
 LEGACY_BUNDLE_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE")
-LEGACY_RELEASES = {"1.4.1", "1.4.3"}
+LEGACY_RELEASES = {"1.4.0", "1.4.1", "1.4.2", "1.4.3"}
 CONFIG_PLACEHOLDER = (
     b"// Replaced by setup/package rendering with the trusted canonical executable.\n"
     b"// A source checkout deliberately has no executable configured.\n"

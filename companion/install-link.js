@@ -63,10 +63,16 @@ export function installLinkApplication() {
         });
         app.add_action(closeAction);
         const applyAction = new Gio.SimpleAction({name: 'test-apply-notify'});
-        applyAction.connect('activate', () => reviewWindow?.testApplyNotify?.());
+        applyAction.connect('activate', () => reviewWindow?.testApplyNotify?.().catch(error =>
+            print(`EXTSTREAM_INSTALL_LINK_APPLY_FAILED ${String(error.message ?? error)}`)));
         app.add_action(applyAction);
+        const captureAction = new Gio.SimpleAction({name: 'test-capture-review'});
+        captureAction.connect('activate', () => reviewWindow?.captureReview?.().catch(error =>
+            print(`EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED ${String(error.message ?? error)}`)));
+        app.add_action(captureAction);
         const cancelAction = new Gio.SimpleAction({name: 'test-cancel-review'});
-        cancelAction.connect('activate', () => reviewWindow?.testCancelReview?.());
+        cancelAction.connect('activate', () => reviewWindow?.testCancelReview?.().catch(error =>
+            print(`EXTSTREAM_INSTALL_LINK_CANCEL_FAILED ${String(error.message ?? error)}`)));
         app.add_action(cancelAction);
     }
     let reviewWindow = null;

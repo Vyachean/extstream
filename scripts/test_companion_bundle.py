@@ -297,7 +297,7 @@ class CompanionBundleTest(unittest.TestCase):
     def test_published_identity_accepts_only_exact_known_legacy_layout(self):
         entries = dict(entries_of(self.bundle))
         metadata = json.loads(entries["metadata.json"])
-        for version in ("1.4.1", "1.4.3"):
+        for version in ("1.4.0", "1.4.1", "1.4.2", "1.4.3"):
             with self.subTest(version=version):
                 metadata["version-name"] = version
                 metadata["version"] = 1004000 + int(version[-1])
@@ -311,7 +311,7 @@ class CompanionBundleTest(unittest.TestCase):
         with self.assertRaises(BundleError):
             validate_bundle_identity(mixed, "1.4.3")
         with self.assertRaises(BundleError):
-            validate_bundle_identity(legacy, "1.4.2")
+            validate_bundle_identity(legacy, "1.4.4")
 
     def test_published_identity_rejects_wrong_uuid_and_invalid_gnome_majors(self):
         for label, change, fragment in IDENTITY_DRIFT:

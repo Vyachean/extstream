@@ -362,7 +362,8 @@ function writeState(value) { GLib.file_set_contents(state, value + '\n'); }
 function contains(row, text) { return row.get_subtitle().includes(text); }
 export default class FixturePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
-        const production = new ProductionPreferences(this.metadata);
+        const adapter = new ProductionPreferences(this.metadata);
+        const production = adapter._ui;
         production.fillPreferencesWindow(window);
         GLib.file_set_contents(startedMarker, 'populated-fixture-started\n');
         window.connect('map', () => GLib.file_set_contents(mappedMarker, 'populated-fixture-mapped\n'));
@@ -555,7 +556,8 @@ export default class FixturePreferences extends ExtensionPreferences {
         GLib.file_set_contents(startedBase + count, 'preferences-entrypoint-started\n');
         window.connect('map', () => GLib.file_set_contents(mappedBase + count, 'mapped\n'));
         window.connect('unmap', () => GLib.file_set_contents(closedBase + count, 'unmapped-after-close\n'));
-        const production = new ProductionPreferences(this.metadata);
+        const adapter = new ProductionPreferences(this.metadata);
+        const production = adapter._ui;
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
         let pollTimer = 0;
@@ -1341,6 +1343,38 @@ SHLAUNCH
     test "$(gio mime x-scheme-handler/extstream | grep -F 'Default application for' | grep -F 'org.vyachean.Extstream.InstallLinkPrototype.desktop' | wc -l)" -ge 1
     grep -Fx 'x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;' "$XDG_CONFIG_HOME/mimeapps.list"
     link_uri=extstream://install/github/link-prototype/repository
+    link_fixture_snapshot_dir="$HOME/extstream-link-fixture-snapshot"
+    mkdir -m 0700 "$link_fixture_snapshot_dir"
+    for fixture_name in state apply-count ui-argv ui-stdin preview.json fixture-scenario; do
+        fixture_path="$HOME/extstream-companion-${fixture_name}"
+        test "$fixture_name" = preview.json && fixture_path="$HOME/extstream-companion-preview.json"
+        if [[ -f "$fixture_path" ]]; then
+            cp "$fixture_path" "$link_fixture_snapshot_dir/$fixture_name"
+            : > "$link_fixture_snapshot_dir/$fixture_name.present"
+        fi
+    done
+    restore_link_fixture() {
+        local fixture_name fixture_path
+        for fixture_name in state apply-count ui-argv ui-stdin preview.json fixture-scenario; do
+            fixture_path="$HOME/extstream-companion-${fixture_name}"
+            test "$fixture_name" = preview.json && fixture_path="$HOME/extstream-companion-preview.json"
+            if [[ -f "$link_fixture_snapshot_dir/$fixture_name.present" ]]; then
+                cp "$link_fixture_snapshot_dir/$fixture_name" "$fixture_path"
+            else
+                rm -f "$fixture_path"
+            fi
+        done
+    }
+    trap 'link_fixture_status=$?; restore_link_fixture || true; printf "Graphical fixture failed: status=%s file=%s line=%s command=%s\n" "$link_fixture_status" "${BASH_SOURCE[0]}" "$LINENO" "$BASH_COMMAND" >&2' ERR
+    python3 - "$HOME/extstream-companion-preview.json" <<'PYLINKSEED'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+preview = json.loads(path.read_text())
+preview["repository_url"] = "https://github.com/link-prototype/repository"
+preview["release_tag"] = "<link-v1>&"
+path.write_text(json.dumps(preview) + "\n")
+PYLINKSEED
+    printf 'success\n' > "$HOME/extstream-companion-fixture-scenario"
     before_link_state=$(cat "$HOME/extstream-companion-fixture-state")
     before_link_applies=$(cat "$HOME/extstream-companion-apply-count")
     gio open "$link_uri"
@@ -1349,31 +1383,41 @@ SHLAUNCH
         sleep 1
     done
     grep -Fx EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log"
+    gapplication action org.vyachean.Extstream.InstallLinkPrototype test-capture-review
     for ((attempt=0; attempt<90; attempt++)); do
-        [[ -f "$HOME/extstream-link-captures/standalone-link-compact.png" &&
-            -f "$HOME/extstream-link-captures/standalone-link-narrow.png" &&
-            -f "$HOME/extstream-link-captures/standalone-link-dark.png" ]] && break
+        [[ -f "$HOME/extstream-link-captures/standalone-link-compact.png" && -f "$HOME/extstream-link-captures/standalone-link-compact.json" &&
+            -f "$HOME/extstream-link-captures/standalone-link-narrow.png" && -f "$HOME/extstream-link-captures/standalone-link-narrow.json" &&
+            -f "$HOME/extstream-link-captures/standalone-link-dark.png" && -f "$HOME/extstream-link-captures/standalone-link-dark.json" ]] && break
         grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" && break
         sleep 1
     done
     if grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" ||
+        ! grep -Fq EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE "$HOME/extstream-link-app.log" ||
         [[ ! -f "$HOME/extstream-link-captures/standalone-link-compact.png" ||
+            ! -f "$HOME/extstream-link-captures/standalone-link-compact.json" ||
             ! -f "$HOME/extstream-link-captures/standalone-link-narrow.png" ||
-            ! -f "$HOME/extstream-link-captures/standalone-link-dark.png" ]]; then
+            ! -f "$HOME/extstream-link-captures/standalone-link-narrow.json" ||
+            ! -f "$HOME/extstream-link-captures/standalone-link-dark.png" ||
+            ! -f "$HOME/extstream-link-captures/standalone-link-dark.json" ]]; then
         cat "$HOME/extstream-link-app.log" >&2
         exit 1
     fi
     python3 -I - "$HOME/extstream-link-captures" <<'PYLINKVISUAL'
 from PIL import Image
-import json, pathlib, sys
+import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 names = ('standalone-link-compact', 'standalone-link-narrow', 'standalone-link-dark')
 records = {name: json.loads((root / (name + '.json')).read_text()) for name in names}
 for name in names:
-    image = Image.open(root / (name + '.png')).convert('RGB')
+    image_path = root / (name + '.png')
+    raw = image_path.read_bytes()
+    image = Image.open(image_path).convert('RGB')
     assert image.getbbox() is not None, name + ' screenshot is blank'
     record = records[name]
     assert image.size == (record['width'], record['height']) and record['height'] > 0, name + ' screenshot dimensions differ'
+    assert hashlib.sha256(raw).hexdigest() == record['sha256'], name + ' screenshot hash differs from manifest'
+    assert record['repository_url'] == 'https://github.com/link-prototype/repository'
+    assert record['release_tag'] == '<link-v1>&' and record['review_visible'] is True
 assert records['standalone-link-compact']['width'] > 450
 assert records['standalone-link-narrow']['width'] <= 450
 assert records['standalone-link-dark']['dark'] is True
@@ -1385,6 +1429,23 @@ PYLINKVISUAL
     cp "$HOME/extstream-link-captures/standalone-link-compact.png" "$visual_export/standalone-link-compact.png"
     cp "$HOME/extstream-link-captures/standalone-link-narrow.png" "$visual_export/standalone-link-narrow.png"
     cp "$HOME/extstream-link-captures/standalone-link-dark.png" "$visual_export/standalone-link-dark.png"
+    cp "$HOME/extstream-link-captures/standalone-link-compact.json" "$visual_export/standalone-link-compact.json"
+    cp "$HOME/extstream-link-captures/standalone-link-narrow.json" "$visual_export/standalone-link-narrow.json"
+    cp "$HOME/extstream-link-captures/standalone-link-dark.json" "$visual_export/standalone-link-dark.json"
+    python3 - "$HOME/extstream-link-captures" "$visual_export" <<'PYLINKCOPY'
+import hashlib, pathlib, sys
+from PIL import Image
+source, exported = (pathlib.Path(value) for value in sys.argv[1:])
+for name in ('standalone-link-compact', 'standalone-link-narrow', 'standalone-link-dark'):
+    for suffix in ('.png', '.json'):
+        assert (source / (name + suffix)).read_bytes() == (exported / (name + suffix)).read_bytes(), name + suffix + ' host copy differs'
+    import json
+    record = json.loads((exported / (name + '.json')).read_text())
+    raw = (exported / (name + '.png')).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == record['sha256'], name + ' exported hash differs'
+    with Image.open(exported / (name + '.png')) as image:
+        assert image.size == (record['width'], record['height']), name + ' exported dimensions differ'
+PYLINKCOPY
     printf '1\n%s\n' "$link_uri" | cmp - "$HOME/extstream-link-launcher-argv.log"
     test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
     test "$(cat "$HOME/extstream-companion-apply-count")" = "$before_link_applies"
@@ -1411,21 +1472,27 @@ PYLINKVISUAL
         sleep 1
     done
     grep -Fx EXTSTREAM_INSTALL_LINK_SECOND_LINK_REFUSED "$HOME/extstream-link-app.log"
+    test "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_TARGET https://github.com/link-prototype/repository' "$HOME/extstream-link-app.log")" = 1
+    ! grep -Fq 'EXTSTREAM_INSTALL_LINK_TARGET https://github.com/link-prototype/second' "$HOME/extstream-link-app.log"
     test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
     gapplication action org.vyachean.Extstream.InstallLinkPrototype test-apply-notify
     for ((attempt=0; attempt<60; attempt++)); do
-        [[ "$(cat "$HOME/extstream-companion-fixture-state")" == applied:notify ]] && break
+        grep -Fq EXTSTREAM_INSTALL_LINK_APPLY_COMPLETE "$HOME/extstream-link-app.log" && break
+        grep -Fq EXTSTREAM_INSTALL_LINK_APPLY_FAILED "$HOME/extstream-link-app.log" && break
         sleep 1
     done
     test "$(cat "$HOME/extstream-companion-fixture-state")" = applied:notify
     test "$(cat "$HOME/extstream-companion-apply-count")" = "$((before_link_applies + 1))"
+    grep -Fx EXTSTREAM_INSTALL_LINK_APPLY_COMPLETE "$HOME/extstream-link-app.log"
     printf 'install\nhttps://github.com/link-prototype/repository\n--apply-json\nnotify\n' |
         cmp - "$HOME/extstream-companion-ui-argv"
-    python3 - "$HOME/extstream-companion-ui-stdin" <<'PYLINKAPPLY'
+    python3 - "$HOME/extstream-companion-preview.json" "$HOME/extstream-companion-ui-stdin" <<'PYLINKAPPLY'
 import json, pathlib, sys
-value=json.loads(pathlib.Path(sys.argv[1]).read_text())
-assert value["repository_url"] == "https://github.com/link-prototype/repository"
-assert value["release_tag"] == "<link-v1>&"
+preview = json.loads(pathlib.Path(sys.argv[1]).read_text())
+stdin = pathlib.Path(sys.argv[2]).read_text()
+assert stdin == json.dumps(preview, separators=(",", ":")) + "\n", "apply stdin differs from reviewed preview"
+assert preview["repository_url"] == "https://github.com/link-prototype/repository"
+assert preview["release_tag"] == "<link-v1>&"
 PYLINKAPPLY
     # Canonical Shell preferences remain independently launchable beside the
     # standalone review; closing it is the no-consent/cancel outcome.
@@ -1440,6 +1507,7 @@ PYLINKAPPLY
     test "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log")" -ge 2
     test "$(cat "$HOME/extstream-companion-fixture-state")" = applied:notify
     test "$(cat "$HOME/extstream-companion-apply-count")" = "$((before_link_applies + 1))"
+    restore_link_fixture
     test -s "$HOME/extstream-link-app.log"
     sleep 1
     # Opaque fixture text must stay plain: a markup or Pango warning naming it is a failure.

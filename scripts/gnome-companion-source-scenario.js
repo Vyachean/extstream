@@ -41,6 +41,10 @@ function readText(path) {
     return new TextDecoder().decode(bytes);
 }
 function sameJson(left, right) { return JSON.stringify(JSON.parse(left)) === JSON.stringify(JSON.parse(right)); }
+export function optionalSnapshot(path) {
+    return GLib.file_test(path, GLib.FileTest.EXISTS)
+        ? {exists: true, value: readText(path)} : {exists: false, value: ''};
+}
 
 export async function runSourceScenario(options) {
     const {home} = options;
@@ -54,8 +58,6 @@ export async function runSourceScenario(options) {
     const applyCountPath = `${home}/extstream-companion-apply-count`;
     const installArgvPath = `${home}/extstream-companion-ui-argv`;
     const installStdinPath = `${home}/extstream-companion-ui-stdin`;
-    const optionalSnapshot = path => GLib.file_test(path, GLib.FileTest.EXISTS)
-        ? {exists: true, value: readText(path)} : {exists: false, value: ''};
     const originalFixtureScenario = optionalSnapshot(fixtureScenarioPath);
     const originalApplyCount = optionalSnapshot(applyCountPath);
     const originalInstallArgv = optionalSnapshot(installArgvPath);
