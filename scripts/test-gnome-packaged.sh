@@ -1062,6 +1062,14 @@ systemctl --user is-active --quiet extstream-check.service && {
     echo 'Scheduled check service remained active after timer pause' >&2
     exit 1
 }
+printf '%s\n' 'GJS trusted-path preflight:'
+stat -c '%n type=%F mode=%a uid=%u gid=%g links=%h' / /usr /usr/bin /usr/bin/gjs /usr/bin/gjs-console
+printf 'gjs link target: '
+readlink /usr/bin/gjs || true
+printf 'gjs resolved path: '
+readlink -e /usr/bin/gjs || true
+namei -l /usr/bin/gjs
+rpm -qf /usr/bin/gjs /usr/bin/gjs-console || true
 timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py"
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive

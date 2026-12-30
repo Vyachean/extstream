@@ -7,7 +7,7 @@
 //! applies a changed companion at its next ordinary restart or login.
 
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use extstream::companion_bundle;
@@ -56,6 +56,7 @@ fn open_install_link_inner(uri: &std::ffi::OsStr) -> Result<(), Failure> {
         .arg(entrypoint)
         .arg(uri)
         .stdin(Stdio::null())
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .status()?;
     if !status.success() {
         return Err("The Extstream link review could not be opened; check GNOME and GJS, then run extstream setup.".into());
@@ -63,30 +64,66 @@ fn open_install_link_inner(uri: &std::ffi::OsStr) -> Result<(), Failure> {
     Ok(())
 }
 
-fn trusted_system_gjs() -> Result<&'static Path, Failure> {
+fn trusted_system_gjs() -> Result<PathBuf, Failure> {
+    trusted_system_gjs_at(Path::new("/"))
+}
+
+fn trusted_system_gjs_at(root: &Path) -> Result<PathBuf, Failure> {
+    trusted_system_gjs_at_owner(root, 0)
+}
+
+fn trusted_system_gjs_at_owner(root: &Path, expected_owner: u32) -> Result<PathBuf, Failure> {
     use std::os::unix::fs::MetadataExt;
-    for directory in ["/usr", "/usr/bin"] {
-        let metadata = std::fs::symlink_metadata(directory)?;
+    for directory in ["", "usr", "usr/bin"] {
+        let path = root.join(directory);
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|_| format!("trusted GJS directory is unavailable: {}", path.display()))?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
-            || metadata.uid() != 0
+            || metadata.uid() != expected_owner
             || metadata.mode() & 0o022 != 0
         {
-            return Err("The system GJS path has unsafe directory metadata".into());
+            return Err(format!(
+                "trusted GJS directory has unsafe metadata: {}",
+                path.display()
+            )
+            .into());
         }
     }
-    let gjs = Path::new("/usr/bin/gjs");
-    let metadata = std::fs::symlink_metadata(gjs)?;
-    if !metadata.is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.mode() & 0o111 == 0
-        || metadata.mode() & 0o022 != 0
-        || metadata.uid() != 0
-        || metadata.nlink() != 1
-    {
-        return Err("The trusted system GJS executable is unavailable at /usr/bin/gjs".into());
+    let gjs = root.join("usr/bin/gjs");
+    let metadata = std::fs::symlink_metadata(&gjs)
+        .map_err(|_| "trusted system GJS executable is unavailable at /usr/bin/gjs")?;
+    if metadata.file_type().is_symlink() {
+        if metadata.uid() != expected_owner {
+            return Err("trusted /usr/bin/gjs symlink is not root-owned".into());
+        }
+        let target = std::fs::read_link(&gjs)?;
+        if target != Path::new("gjs-console") && target != Path::new("/usr/bin/gjs-console") {
+            return Err("trusted /usr/bin/gjs symlink has an unexpected target".into());
+        }
+        let console = root.join("usr/bin/gjs-console");
+        let target_meta = std::fs::symlink_metadata(&console)
+            .map_err(|_| "trusted /usr/bin/gjs-console target is unavailable")?;
+        if target_meta.file_type().is_symlink() || !trusted_gjs_file(&target_meta, expected_owner) {
+            return Err("trusted /usr/bin/gjs-console target has unsafe metadata".into());
+        }
+        return Ok(PathBuf::from("/usr/bin/gjs-console"));
     }
-    Ok(gjs)
+    if !trusted_gjs_file(&metadata, expected_owner) {
+        return Err("trusted system GJS executable has unsafe metadata at /usr/bin/gjs".into());
+    }
+    Ok(PathBuf::from("/usr/bin/gjs"))
+}
+
+fn trusted_gjs_file(metadata: &std::fs::Metadata, expected_owner: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // A packaged hardlink is safe under this boundary: every alias in the
+    // trusted, non-writable /usr/bin directory names the same root-owned inode.
+    // This exception applies only to the distro executable, never user files.
+    metadata.is_file()
+        && metadata.mode() & 0o111 != 0
+        && metadata.mode() & 0o022 == 0
+        && metadata.uid() == expected_owner
 }
 
 /// Show bounded plain text when the normal desktop handler has no terminal.
@@ -119,6 +156,7 @@ app.run([System.programInvocationName]);
         .arg(source)
         .arg(message)
         .stdin(Stdio::null())
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
         .status()?;
     if !status.success() {
         return Err("Could not display the Extstream link error window".into());
@@ -409,7 +447,7 @@ mod tests {
     use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
     use extstream::state::{Source, StateError};
     use std::fs::DirBuilder;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::PathBuf;
 
     fn report(path: &str, system: bool, pending: Option<bool>) -> RunningExtension {
@@ -431,6 +469,99 @@ mod tests {
 
     fn accepted() -> [&'static Path; 2] {
         [Path::new(LEXICAL), Path::new(CANONICAL)]
+    }
+
+    fn fake_system(root: &Path, alias: Option<&str>, file_mode: u32) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        for path in [root.to_path_buf(), root.join("usr"), root.join("usr/bin")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let exe = root.join("usr/bin/gjs-console");
+        std::fs::write(&exe, b"fixture").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(file_mode)).unwrap();
+        let gjs = root.join("usr/bin/gjs");
+        if let Some(target) = alias {
+            symlink(target, gjs).unwrap();
+        } else {
+            std::fs::write(gjs, b"fixture").unwrap();
+            std::fs::set_permissions(
+                root.join("usr/bin/gjs"),
+                std::fs::Permissions::from_mode(file_mode),
+            )
+            .unwrap();
+        }
+    }
+
+    fn current_uid(path: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().uid()
+    }
+
+    #[test]
+    fn trusted_gjs_accepts_regular_file_and_exact_distro_alias() {
+        let base = std::env::temp_dir().join(format!("extstream-gjs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let regular = base.join("regular");
+        fake_system(&regular, None, 0o755);
+        assert_eq!(
+            trusted_system_gjs_at_owner(&regular, current_uid(&regular)).unwrap(),
+            Path::new("/usr/bin/gjs")
+        );
+        let alias = base.join("alias");
+        fake_system(&alias, Some("gjs-console"), 0o755);
+        assert_eq!(
+            trusted_system_gjs_at_owner(&alias, current_uid(&alias)).unwrap(),
+            Path::new("/usr/bin/gjs-console")
+        );
+        let hardlink = base.join("hardlink");
+        fake_system(&hardlink, None, 0o755);
+        std::fs::remove_file(hardlink.join("usr/bin/gjs")).unwrap();
+        std::fs::hard_link(
+            hardlink.join("usr/bin/gjs-console"),
+            hardlink.join("usr/bin/gjs"),
+        )
+        .unwrap();
+        assert_eq!(
+            trusted_system_gjs_at_owner(&hardlink, current_uid(&hardlink)).unwrap(),
+            Path::new("/usr/bin/gjs")
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn trusted_gjs_rejects_unexpected_alias_and_unsafe_metadata() {
+        let base = std::env::temp_dir().join(format!("extstream-gjs-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let malicious = base.join("malicious");
+        fake_system(&malicious, Some("../../tmp/attacker"), 0o755);
+        assert!(
+            trusted_system_gjs_at_owner(&malicious, current_uid(&malicious))
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected target")
+        );
+        let mode = base.join("mode");
+        fake_system(&mode, None, 0o777);
+        assert!(
+            trusted_system_gjs_at_owner(&mode, current_uid(&mode))
+                .unwrap_err()
+                .to_string()
+                .contains("unsafe metadata")
+        );
+        let dirs = base.join("dirs");
+        fake_system(&dirs, None, 0o755);
+        std::fs::set_permissions(dirs.join("usr/bin"), std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        assert!(
+            trusted_system_gjs_at_owner(&dirs, current_uid(&dirs))
+                .unwrap_err()
+                .to_string()
+                .contains("directory has unsafe metadata")
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

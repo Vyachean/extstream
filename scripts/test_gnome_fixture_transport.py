@@ -58,12 +58,16 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             'mapped Gtk accessibility probe control was not exposed',
             'GetAddress status=', 'AT-SPI registry owner status=', 'owners_before', 'owners_after',
             'malformed_stderr = malformed.stderr.read() or ""',
+            'def trusted_gjs_path():', 'launch_env.pop("EXTSTREAM_GITHUB_TOKEN", None)',
+            'os.stat(owner_dir / "exe").st_ino',
         ):
             self.assertIn(expected, driver)
         self.assertIn('GTK_A11Y=atspi', packaged)
         self.assertIn('toolkit_accessibility_before=', packaged)
         self.assertIn('at-spi2-core', (ROOT / "scripts/test-fedora-guest.sh").read_text())
         self.assertIn('"$HOME/extstream" pause', packaged)
+        self.assertIn("stat -c '%n type=%F mode=%a uid=%u gid=%g links=%h'", packaged)
+        self.assertIn('rpm -qf /usr/bin/gjs /usr/bin/gjs-console', packaged)
         self.assertLess(packaged.index('systemctl --user is-enabled --quiet extstream-check.timer', packaged.index('restored-setup')),
                         packaged.index('"$HOME/extstream" pause'))
         self.assertLess(packaged.index('"$HOME/extstream" pause'),

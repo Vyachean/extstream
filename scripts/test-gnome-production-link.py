@@ -256,13 +256,33 @@ def process_matches(executable):
     return matches
 
 
+def trusted_gjs_path():
+    """Mirror the CLI's root-owned fixed-path GJS trust decision."""
+    for path in (pathlib.Path("/"), pathlib.Path("/usr"), pathlib.Path("/usr/bin")):
+        info = path.lstat()
+        if not path.is_dir() or path.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError(f"unsafe trusted GJS directory metadata: {path}")
+    gjs = pathlib.Path("/usr/bin/gjs")
+    info = gjs.lstat()
+    if gjs.is_symlink():
+        if info.st_uid != 0 or os.readlink(gjs) not in ("gjs-console", "/usr/bin/gjs-console"):
+            raise RuntimeError("unexpected or unowned /usr/bin/gjs symlink")
+        gjs = pathlib.Path("/usr/bin/gjs-console")
+        info = gjs.lstat()
+        if gjs.is_symlink():
+            raise RuntimeError("/usr/bin/gjs-console must be a direct executable")
+    if not gjs.is_file() or info.st_uid != 0 or info.st_mode & 0o022 or not info.st_mode & 0o111:
+        raise RuntimeError(f"unsafe trusted GJS executable metadata: {gjs}")
+    return gjs
+
+
 def gjs_owner_matches(owner_pid, executable, entrypoint, uri, active, proc_root=pathlib.Path("/proc"), gjs_path="/usr/bin/gjs"):
     """Require the D-Bus owner to be the exact GJS child of a matching CLI."""
-    gjs = pathlib.Path(gjs_path)
+    gjs = trusted_gjs_path() if gjs_path == "/usr/bin/gjs" else pathlib.Path(gjs_path)
     proc_root = pathlib.Path(proc_root)
     try:
         owner_dir = proc_root / str(owner_pid)
-        if os.path.realpath(owner_dir / "exe") != str(gjs):
+        if os.stat(owner_dir / "exe").st_ino != gjs.stat().st_ino or os.stat(owner_dir / "exe").st_dev != gjs.stat().st_dev:
             return False
         argv = (owner_dir / "cmdline").read_bytes().split(b"\0")[:-1]
         expected = [os.fsencode(gjs), b"-m", os.fsencode(entrypoint), os.fsencode(uri)]
@@ -334,11 +354,14 @@ def main():
     bus_info = probe_accessibility(desktop)
     first = "extstream://install/github/vyachean/extstream"
     second = "extstream://install/github/vyachean/other-extension"
+    launch_env = os.environ.copy()
+    launch_env.pop("EXTSTREAM_GITHUB_TOKEN", None)
     malformed = subprocess.Popen(
         [str(executable), "open-install-link", "extstream://install/github/owner/repo?extra"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        env=launch_env,
     )
     malformed_started = time.monotonic()
     deadline = time.monotonic() + 15
@@ -431,7 +454,7 @@ def main():
         raise RuntimeError(f"review D-Bus owner pid={owner_pid} was not the exact trusted GJS child launch; production CLI processes={active!r}")
     active_pids = {pid for pid, _ in active}
 
-    result = subprocess.run(["gio", "launch", str(desktop_file), second], timeout=10, check=False, capture_output=True, text=True)
+    result = subprocess.run(["gio", "launch", str(desktop_file), second], timeout=10, check=False, capture_output=True, text=True, env=launch_env)
     if result.returncode:
         raise RuntimeError(f"concurrent production GIO launch failed: {result.stderr[-2000:]}")
     deadline = time.monotonic() + 10
