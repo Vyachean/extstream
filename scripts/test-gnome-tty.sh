@@ -18,16 +18,15 @@ for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json 
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done
 cleanup() {
-    # The graphical fixture's home is removed below. Export only the fixed,
-    # bounded visual evidence set while it still exists; the guest finish
-    # handler reads this root-owned staging directory after this script exits.
-    local source=/home/extstream-ci/gnome-visual-artifacts
+    # Export only the bounded standalone-link captures while the disposable
+    # user's home still exists; the guest finish handler transports this set.
     local export_dir="${RUNNER_TEMP:?}/gnome-visual-export"
     install -d -o root -g root -m 0700 "$export_dir"
     python3 "$(dirname "$0")/export-gnome-link-captures.py" \
         /home/extstream-ci/extstream-link-captures "$export_dir" || {
         echo 'Standalone link visual export validation failed' >&2
     }
+    local source=/home/extstream-ci/gnome-visual-artifacts
     if [[ -d "$source" && ! -L "$source" ]]; then
         for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
             file="$source/$name"

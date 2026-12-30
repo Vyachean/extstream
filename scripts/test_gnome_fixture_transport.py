@@ -232,7 +232,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         app = (ROOT / "companion/install-link-app.js").read_text()
         self.assertIn("installLinkApplication().run([System.programInvocationName, ...ARGV]);", app)
         self.assertNotIn("installLinkApplication().run(ARGV);", app)
-        self.assertIn('"$seed/gnome-companion-source-scenario.js" "$RUNNER_TEMP/scripts/"', guest)
+        self.assertIn('"$seed/gnome-companion-source-scenario.js"', guest)
+        self.assertIn('"$seed/install-link-test-app.js"', guest)
         self.assertIn('gjs -m "$RUNNER_TEMP/scripts/test-install-link.js"', guest)
         gjs = shutil.which("gjs")
         if gjs is None:
@@ -240,27 +241,43 @@ class GnomeFixtureTransportTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="extstream-gnome-stage-") as temporary:
             stage = pathlib.Path(temporary)
-            scripts, companion, prototype_install = (
-                stage / "scripts", stage / "companion", stage / "prototype/install"
+            scripts, companion, install = (
+                stage / "scripts", stage / "companion", stage / "install"
             )
             scripts.mkdir()
             companion.mkdir()
-            prototype_install.mkdir(parents=True)
+            install.mkdir(parents=True)
             for source, target in (
                 ("scripts/test-install-link.js", scripts / "test-install-link.js"),
                 ("scripts/gnome-companion-source-scenario.js",
                  scripts / "gnome-companion-source-scenario.js"),
                 ("companion/install-link.js", companion / "install-link.js"),
                 ("companion/client.js", companion / "client.js"),
-                ("prototype/install/bridge.js", prototype_install / "bridge.js"),
+                ("install/bridge.js", install / "bridge.js"),
             ):
                 shutil.copyfile(ROOT / source, target)
+            shutil.copyfile(ROOT / "install/repository-corpus.json", install / "repository-corpus.json")
             completed = subprocess.run(
                 [gjs, "-m", str(scripts / "test-install-link.js")],
                 cwd=stage, check=False, capture_output=True, text=True,
             )
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             self.assertIn("install-link URI and desktop-entry checks passed", completed.stdout)
+
+    def test_https_bridge_requires_one_repo_and_only_uses_an_explicit_anchor(self):
+        page = (ROOT / "install/index.html").read_text()
+        script = page.split('<script type="module">', 1)[1].split("</script>", 1)[0]
+        self.assertIn("params.size === 1 && values.length === 1", script)
+        self.assertIn("open.href = installUri(canonical)", script)
+        self.assertIn("repository.textContent", script)
+        self.assertNotIn("location.href =", script)
+        self.assertNotIn("fetch(", script)
+
+    def test_shipped_install_link_has_no_test_driver_or_capture_hooks(self):
+        production = (ROOT / "companion/install-link.js").read_text() + (ROOT / "companion/install-link-app.js").read_text()
+        for token in ("EXTSTREAM_LINK_TEST_DRIVER", "test-apply-notify", "test-capture-review", "captureReview"):
+            self.assertNotIn(token, production)
+        self.assertTrue((ROOT / "scripts/install-link-test-app.js").is_file())
 
 
 class GnomeVisualDecoderTests(unittest.TestCase):

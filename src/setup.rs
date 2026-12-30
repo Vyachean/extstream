@@ -49,6 +49,13 @@ fn command_path(path: &Path) -> Result<&str, Box<dyn std::error::Error>> {
     path.to_str()
         .filter(|value| {
             path.is_absolute()
+                && !value.contains("//")
+                && path.components().all(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    )
+                })
                 && value
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
@@ -675,6 +682,48 @@ pub(super) fn companion_login_hook_preflight() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Install the owned per-user GIO scheme handler from the same stable launcher
+/// accepted by the login hook. It does not change the user's default handler.
+pub(super) fn install_link_handler(install: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (path, applications, content) = install_link_handler_file()?;
+    if install {
+        gnome::setup_directory(
+            applications.parent().ok_or("Missing data parent")?,
+            Path::new("applications"),
+        )?;
+        install_file(&path, content.as_bytes(), None)?;
+    } else if inspect(&path, content.as_bytes())? {
+        fs::remove_file(&path)?;
+        File::open(applications)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn install_link_handler_preflight() -> Result<(), Box<dyn std::error::Error>> {
+    let (path, _, content) = install_link_handler_file()?;
+    let _ = inspect(&path, content.as_bytes())?;
+    Ok(())
+}
+
+fn install_link_handler_file() -> Result<(PathBuf, PathBuf, String), Box<dyn std::error::Error>> {
+    let data = xdg("XDG_DATA_HOME", ".local/share")?;
+    let canonical = fs::canonicalize(std::env::current_exe()?)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let launcher = extstream::companion_location::login_launcher(&canonical, home.as_deref())?;
+    let launcher = command_path(&launcher)?;
+    let applications = gnome::setup_path(&data, Path::new("applications"))?;
+    let path = applications.join("extstream-install-link.desktop");
+    let content = install_link_handler_content(launcher)?;
+    Ok((path, applications, content))
+}
+
+fn install_link_handler_content(executable: &str) -> Result<String, Box<dyn std::error::Error>> {
+    command_path(Path::new(executable))?;
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=Extstream\nExec={executable} open-install-link %u\nTryExec={executable}\nNoDisplay=true\nTerminal=false\nMimeType=x-scheme-handler/extstream;\n"
+    ))
+}
+
 fn companion_login_hook_file() -> Result<(PathBuf, String), Box<dyn std::error::Error>> {
     let config = xdg("XDG_CONFIG_HOME", ".config")?;
     gnome::check_setup_config(&config, false)?;
@@ -930,6 +979,23 @@ mod tests {
             "/tmp/a;cmd",
         ] {
             assert!(command_path(Path::new(path)).is_err());
+        }
+    }
+
+    #[test]
+    fn install_link_handler_is_single_uri_non_default_and_terminal_free() {
+        let content = install_link_handler_content("/home/user/.local/bin/extstream").unwrap();
+        assert!(content.contains("Exec=/home/user/.local/bin/extstream open-install-link %u\n"));
+        assert!(content.contains("MimeType=x-scheme-handler/extstream;\n"));
+        assert!(content.contains("Terminal=false\n"));
+        assert!(!content.contains("%U"));
+        assert!(!content.contains("Default"));
+        for launcher in [
+            "relative/extstream",
+            "/tmp/extstream;sh",
+            "/tmp/extstream %u",
+        ] {
+            assert!(install_link_handler_content(launcher).is_err());
         }
     }
 

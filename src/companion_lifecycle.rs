@@ -8,6 +8,7 @@
 
 use std::error::Error;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use extstream::companion_bundle;
 use extstream::companion_install::{self, Context, Pending, Plan};
@@ -21,6 +22,100 @@ use super::{mutation, setup};
 type Failure = Box<dyn Error>;
 
 const APPLIED_LATER: &str = "GNOME Shell applies this change at its next ordinary restart or login; Extstream does not enable the extension or hot-reload it.";
+
+/// Dispatch exactly one raw URI to the receipt-verified standalone GTK app.
+pub(super) fn open_install_link(uri: &std::ffi::OsStr) -> Result<(), Failure> {
+    let result = open_install_link_inner(uri);
+    if let Err(error) = &result
+        && gnome::graphical_major().is_ok_and(|major| major == 51)
+    {
+        let _ = show_link_error(error.as_ref());
+    }
+    result
+}
+
+fn open_install_link_inner(uri: &std::ffi::OsStr) -> Result<(), Failure> {
+    let uri = uri.to_str().ok_or("Install link must be ASCII")?;
+    extstream::install_link::parse(uri)?;
+    if gnome::graphical_major()? != 51 {
+        return Err("Install links require a supported GNOME 51 graphical session".into());
+    }
+    let installation = companion_location::running()?;
+    let package = companion_location::read_package(installation.package())?;
+    let bundle = companion_bundle::verify(&package)?;
+    let app_source = bundle.file("install-link-app.js").ok_or("The verified Extstream package does not contain the install-link app; reinstall the matching release.")?;
+    let entrypoint =
+        companion_install::recognized_install_link(&Context::from_environment()?, app_source)?;
+    let gjs = trusted_system_gjs()?;
+    let status = Command::new(gjs)
+        .arg("-m")
+        .arg(entrypoint)
+        .arg(uri)
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err("The Extstream link review could not be opened; check GNOME and GJS, then run extstream setup.".into());
+    }
+    Ok(())
+}
+
+fn trusted_system_gjs() -> Result<&'static Path, Failure> {
+    use std::os::unix::fs::MetadataExt;
+    for directory in ["/usr", "/usr/bin"] {
+        let metadata = std::fs::symlink_metadata(directory)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err("The system GJS path has unsafe directory metadata".into());
+        }
+    }
+    let gjs = Path::new("/usr/bin/gjs");
+    let metadata = std::fs::symlink_metadata(gjs)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.mode() & 0o111 == 0
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != 0
+        || metadata.nlink() != 1
+    {
+        return Err("The trusted system GJS executable is unavailable at /usr/bin/gjs".into());
+    }
+    Ok(gjs)
+}
+
+/// Show bounded plain text when the normal desktop handler has no terminal.
+/// The source is a fixed string in this executable; the error is passed as one
+/// argv value and assigned to a Gtk.Label, never evaluated as JavaScript.
+fn show_link_error(error: &(dyn Error + 'static)) -> Result<(), Failure> {
+    let message: String = error.to_string().chars().take(512).collect();
+    let source = r#"
+imports.gi.versions.Gtk = '4.0';
+const Gtk = imports.gi.Gtk;
+const System = imports.system;
+const app = new Gtk.Application({application_id: 'org.vyachean.Extstream.LinkError'});
+app.connect('activate', application => {
+    const window = new Gtk.ApplicationWindow({application, title: 'Extstream link'});
+    window.set_default_size(420, 180);
+    const label = new Gtk.Label({label: ARGV[0] || 'This Extstream link could not be opened safely.',
+        wrap: true, selectable: true, margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24});
+    window.set_child(label);
+    window.present();
+});
+app.run([System.programInvocationName]);
+"#;
+    let status = Command::new(trusted_system_gjs()?)
+        .arg("-c")
+        .arg(source)
+        .arg(message)
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err("Could not display the Extstream link error window".into());
+    }
+    Ok(())
+}
 
 /// Install or refresh the companion from the verified bundled package, then
 /// configure scheduling as `resume` does. A scheduling failure after a companion
@@ -73,6 +168,7 @@ fn refresh_locked(
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     let installation = companion_location::running()?;
     let package = companion_location::read_package(installation.package())?;
     let bundle = companion_bundle::verify(&package)?;
@@ -95,6 +191,7 @@ fn refresh_locked(
     // The receipt establishes prior explicit setup consent. This never changes
     // the systemd timer, source registry or enabled GNOME extension state.
     setup::companion_login_hook(true)?;
+    setup::install_link_handler(true)?;
     if explicit {
         println!("{APPLIED_LATER}");
     }
@@ -120,11 +217,13 @@ fn install_then_schedule() -> Result<(), Failure> {
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     let ctx = Context::from_environment()?;
     recover_companion(&ctx)?;
     companion_install::preflight_install(&ctx, &installation)?;
     let plan = companion_install::install_or_refresh(&ctx, &bundle, &installation)?;
     setup::companion_login_hook(true)?;
+    setup::install_link_handler(true)?;
     let state = match plan {
         Plan::Install => "installed",
         Plan::Refresh => "refreshed",
@@ -164,12 +263,14 @@ pub(super) fn explicit_unsetup() -> Result<(), Failure> {
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     let ctx = Context::from_environment()?;
     refuse_unknown_companion_before_recovery(&ctx)?;
     recover_companion(&ctx)?;
     // Refuse an unknown or tampered companion before pausing any schedule.
     companion_install::preflight_remove(&ctx)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     setup::pause_locked(&session, true)?;
     let plan = companion_install::remove(&ctx).map_err(|error| {
         Failure::from(format!(
@@ -177,6 +278,7 @@ pub(super) fn explicit_unsetup() -> Result<(), Failure> {
         ))
     })?;
     setup::companion_login_hook(false)?;
+    setup::install_link_handler(false)?;
     match plan {
         Plan::Remove => println!("Companion removed from {}.", destination.display()),
         Plan::Absent => println!("No recognized companion was installed."),

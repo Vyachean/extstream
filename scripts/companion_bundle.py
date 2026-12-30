@@ -20,7 +20,7 @@ from pathlib import Path
 
 from versioning import version_number
 
-COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js")
+COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
 BUNDLE_FILES = COMPANION_FILES + ("LICENSE",)
 # Exact previously published layout. It is accepted only by identity checks for
 # the named releases; candidates always use BUNDLE_FILES byte-for-byte.

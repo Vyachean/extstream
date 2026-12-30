@@ -77,9 +77,11 @@ install -m 0644 "$seed/companion/render-dev-fixture.sh" \
     "$seed/companion/install-link.js" "$seed/companion/install-link-app.js" \
     "$seed/companion/test-client.js" "$RUNNER_TEMP/companion/"
 install -d -m 0755 "$RUNNER_TEMP/scripts"
-install -m 0644 "$seed/test-install-link.js" "$seed/gnome-companion-source-scenario.js" "$RUNNER_TEMP/scripts/"
-install -d -m 0755 "$RUNNER_TEMP/prototype/install"
-install -m 0644 "$seed/prototype/install/bridge.js" "$RUNNER_TEMP/prototype/install/bridge.js"
+install -m 0644 "$seed/test-install-link.js" "$seed/gnome-companion-source-scenario.js" \
+    "$seed/install-link-test-app.js" "$RUNNER_TEMP/scripts/"
+install -d -m 0755 "$RUNNER_TEMP/install"
+install -m 0644 "$seed/install/bridge.js" "$seed/install/repository-corpus.json" "$RUNNER_TEMP/install/"
+install -m 0644 "$seed/install/repository-corpus.json" "$RUNNER_TEMP/install/repository-corpus.json"
 gjs -m "$RUNNER_TEMP/scripts/test-install-link.js"
 install -m 0644 "$seed/Cargo.toml" "$RUNNER_TEMP/Cargo.toml"
 gjs -m "$RUNNER_TEMP/companion/test-client.js"

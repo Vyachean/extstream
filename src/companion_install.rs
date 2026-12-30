@@ -58,7 +58,7 @@
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -552,6 +552,58 @@ fn current(scope: &Scope) -> Result<Current, CompanionError> {
                 )))
             }
         }
+    }
+}
+
+/// Return the installed standalone link module only when the complete live tree
+/// still matches its private receipt. The caller may then execute this fixed
+/// entrypoint with the verified system GJS binary.
+pub fn recognized_install_link(ctx: &Context, expected: &[u8]) -> Result<PathBuf, CompanionError> {
+    let scope = ctx.scope()?;
+    match current(&scope)? {
+        Current::Recognized(receipt)
+            if receipt.tree.build.package_version == env!("CARGO_PKG_VERSION") =>
+        {
+            let entrypoint = scope.destination.join("install-link-app.js");
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(&entrypoint)
+                .map_err(|_| CompanionError::new("The installed link app is unavailable"))?;
+            let metadata = file
+                .metadata()
+                .map_err(|_| CompanionError::new("The installed link app is unavailable"))?;
+            if !metadata.is_file()
+                || metadata.nlink() != 1
+                || metadata.mode() & 0o022 != 0
+                || metadata.len() > MAX_FILE_BYTES
+            {
+                return Err(CompanionError::new(
+                    "The installed link app has unsafe file metadata",
+                ));
+            }
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| CompanionError::new("The installed link app is unreadable"))?;
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Err(CompanionError::new(
+                    "The installed link app exceeds its size limit",
+                ));
+            }
+            if bytes != expected {
+                return Err(CompanionError::new(
+                    "The installed link app differs from the verified running package",
+                ));
+            }
+            Ok(entrypoint)
+        }
+        Current::Recognized(_) => Err(CompanionError::new(
+            "The installed Extstream companion is stale; run extstream setup.",
+        )),
+        Current::Absent => Err(CompanionError::new(
+            "The Extstream companion is not installed; run extstream setup.",
+        )),
     }
 }
 
@@ -1485,6 +1537,11 @@ mod tests {
         );
         assert_installed_exactly(&ctx, &bundle, &exe);
         assert_eq!(
+            recognized_install_link(&ctx, bundle.file("install-link-app.js").unwrap()).unwrap(),
+            scope(&ctx).destination.join("install-link-app.js")
+        );
+        assert!(recognized_install_link(&ctx, b"modified").is_err());
+        assert_eq!(
             names(&sandbox.path("data")),
             ["extstream-companion-install", "gnome-shell"]
         );
@@ -1528,7 +1585,12 @@ mod tests {
         let config = companion_bundle::render_config(old_exe.executable()).unwrap();
         let mut old_files: Vec<_> = tree_files(&bundle, &config)
             .into_iter()
-            .filter(|(name, _)| *name != "preferences-ui.js")
+            .filter(|(name, _)| {
+                !matches!(
+                    *name,
+                    "preferences-ui.js" | "install-link.js" | "install-link-app.js"
+                )
+            })
             .collect();
         assert_eq!(old_files.len(), 7);
         let metadata = old_files

@@ -292,6 +292,7 @@ unsetup_current_for_legacy_reseed() {
     test ! -e "$companion_state/receipt.json"
     test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
     test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+    test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
     legacy_reseed_user_data_snapshot | cmp - "$work/$label-user-data-before.txt"
 }
 
@@ -539,6 +540,7 @@ test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$dormant_keg/bin/extstream" "$dormant_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
 python3 -I "$verify" snapshot "$companion_dir" > "$work/pre-dormant-tree.txt"
 python3 -I "$verify" snapshot "$companion_state" > "$work/pre-dormant-receipt.txt"
@@ -1019,6 +1021,9 @@ fi
 rm -rf -- "$candidate_keg" "$old_keg" "$ordinary_candidate"
 rmdir "$brew_prefix/bin" "$brew_prefix/Cellar/extstream" "$brew_prefix/Cellar" "$brew_prefix"
 run_companion_lifecycle restored-setup 'Companion installed at' "$HOME/extstream" setup
+test -f "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+grep -Fx "Exec=$HOME/extstream open-install-link %u" "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+grep -Fx 'MimeType=x-scheme-handler/extstream;' "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 systemctl --user is-enabled --quiet extstream-check.timer
 systemctl --user is-active --quiet extstream-check.timer
 systemctl --user disable --now extstream-check.timer
