@@ -118,8 +118,13 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         error_check = namespace["exact_cli_error"]
         expected_line = "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
         self.assertTrue(error_check(expected_line))
+        self.assertTrue(error_check("Gdk-Message: portal activation warning\n" + expected_line
+                                    + "Another unrelated native warning\n"))
+        self.assertFalse(error_check("Gdk-Message: portal activation warning\n"))
+        self.assertFalse(error_check("Open a canonical extstream://install/github/OWNER/OTHER; no source was changed\n"))
+        self.assertFalse(error_check(expected_line + expected_line))
+        self.assertFalse(error_check("Could not display the Extstream link error window: unavailable\n" + expected_line))
         self.assertFalse(error_check("Error: " + expected_line))
-        self.assertFalse(error_check(expected_line + "GTK warning\n"))
 
         with tempfile.TemporaryDirectory(prefix="extstream-link-owner-") as temporary:
             root = pathlib.Path(temporary)

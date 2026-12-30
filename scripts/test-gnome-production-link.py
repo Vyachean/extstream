@@ -308,7 +308,10 @@ def gjs_owner_matches(owner_pid, executable, entrypoint, uri, active, proc_root=
 
 
 def exact_cli_error(stderr):
-    return stderr == "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
+    expected = "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed"
+    lines = stderr.splitlines()
+    return (lines.count(expected) == 1
+            and not any("Could not display the Extstream link error window" in line for line in lines))
 
 
 def stop_child_if_running(child):
