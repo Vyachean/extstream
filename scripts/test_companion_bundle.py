@@ -12,6 +12,7 @@ from pathlib import Path
 
 from companion_bundle import (
     BUNDLE_FILES, CONFIG_PLACEHOLDER, FIXED_TIME, MAX_BUNDLE_BYTES, BundleError,
+    LEGACY_BUNDLE_FILES,
     bundle_version, main, render_bundle, validate_bundle, validate_bundle_identity,
 )
 from release import ARCHES
@@ -292,6 +293,25 @@ class CompanionBundleTest(unittest.TestCase):
             validate_bundle_identity(buffer.getvalue(), "1.3.1")
         with self.assertRaises(BundleError):
             validate_bundle_identity(self.bundle[:-1], "1.3.1")
+
+    def test_published_identity_accepts_only_exact_known_legacy_layout(self):
+        entries = dict(entries_of(self.bundle))
+        metadata = json.loads(entries["metadata.json"])
+        for version in ("1.4.1", "1.4.3"):
+            with self.subTest(version=version):
+                metadata["version-name"] = version
+                metadata["version"] = 1004000 + int(version[-1])
+                legacy = rebuild([(name, json.dumps(metadata, indent=2).encode() + b"\n"
+                                   if name == "metadata.json" else entries[name])
+                                  for name in LEGACY_BUNDLE_FILES])
+                validate_bundle_identity(legacy, version)
+        mixed = rebuild([(name, (json.dumps(metadata, indent=2).encode() + b"\n"
+                                 if name == "metadata.json" else entries[name]))
+                         for name in (*LEGACY_BUNDLE_FILES, "preferences-ui.js")])
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(mixed, "1.4.3")
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(legacy, "1.4.2")
 
     def test_published_identity_rejects_wrong_uuid_and_invalid_gnome_majors(self):
         for label, change, fragment in IDENTITY_DRIFT:

@@ -13,6 +13,12 @@ export function parseInstallUri(value) {
         throw new Error('This Extstream link is too long or contains invalid characters.');
     const match = URI.exec(value);
     if (!match) throw new Error('This Extstream link is not a supported GitHub repository link.');
+    // Validate the raw path components as ASCII before case folding: Unicode
+    // characters such as Kelvin sign can lowercase into accepted ASCII.
+    const component = /^(?!-)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+    const repository = /^(?!\.)(?!.*\.\.)(?!.*\.$)[A-Za-z0-9._-]{1,100}$/;
+    if (!component.test(match[1]) || !repository.test(match[2]) || match[2].toLowerCase().endsWith('.git'))
+        throw new Error('This Extstream link does not name a canonical GitHub owner and repository.');
     const repositoryUrl = `https://github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}`;
     if (!isValidRepositoryUrl(repositoryUrl))
         throw new Error('This Extstream link does not name a canonical GitHub owner and repository.');
@@ -48,6 +54,21 @@ export function installLinkApplication() {
         application_id: 'org.vyachean.Extstream.InstallLinkPrototype',
         flags: Gio.ApplicationFlags.HANDLES_OPEN,
     });
+    // The native fixture opts into this scoped action to close the real GTK
+    // window through its normal close-request path after checking cancel.
+    if (GLib.getenv('EXTSTREAM_LINK_TEST_DRIVER') === '1') {
+        const closeAction = new Gio.SimpleAction({name: 'test-close-window'});
+        closeAction.connect('activate', () => {
+            for (const window of app.get_windows()) window.close();
+        });
+        app.add_action(closeAction);
+        const applyAction = new Gio.SimpleAction({name: 'test-apply-notify'});
+        applyAction.connect('activate', () => reviewWindow?.testApplyNotify?.());
+        app.add_action(applyAction);
+        const cancelAction = new Gio.SimpleAction({name: 'test-cancel-review'});
+        cancelAction.connect('activate', () => reviewWindow?.testCancelReview?.());
+        app.add_action(cancelAction);
+    }
     let reviewWindow = null;
     app.connect('open', (_app, files) => {
         if (reviewWindow !== null) {
@@ -60,6 +81,7 @@ export function installLinkApplication() {
         try {
             const uri = files.length === 1 ? files[0].get_uri() : '';
             const repositoryUrl = parseInstallUri(uri);
+            print(`EXTSTREAM_INSTALL_LINK_TARGET ${repositoryUrl}`);
             reviewWindow = createReviewWindow(app, repositoryUrl);
             reviewWindow.window.connect('close-request', () => { reviewWindow = null; return false; });
             reviewWindow.present();

@@ -22,6 +22,7 @@ const rejected = [
     'extstream://install:44/github/owner/repository', 'extstream://install/github/owner/%2e%2e',
     'extstream://install/github/owner/repo/extra', 'extstream://install/github/owner/../repo',
     'extstream://install/github/-owner/repo', 'extstream://install/github/owner/repo.git',
+    'extstream://install/github/Kelvin/repository',
     `extstream://install/github/owner/${'r'.repeat(500)}`, 'extstream://install/github/owner/repo --help',
     'extstream://install/owner/repository',
 ];

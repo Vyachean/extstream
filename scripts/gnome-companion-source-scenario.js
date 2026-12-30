@@ -50,21 +50,40 @@ export async function runSourceScenario(options) {
     const previewPath = `${home}/extstream-companion-preview.json`;
     const originalRows = JSON.parse(readText(rowsPath));
     const originalState = readText(statePath);
+    const fixtureScenarioPath = `${home}/extstream-companion-fixture-scenario`;
+    const applyCountPath = `${home}/extstream-companion-apply-count`;
+    const installArgvPath = `${home}/extstream-companion-ui-argv`;
+    const installStdinPath = `${home}/extstream-companion-ui-stdin`;
+    const optionalSnapshot = path => GLib.file_test(path, GLib.FileTest.EXISTS)
+        ? {exists: true, value: readText(path)} : {exists: false, value: ''};
+    const originalFixtureScenario = optionalSnapshot(fixtureScenarioPath);
+    const originalApplyCount = optionalSnapshot(applyCountPath);
+    const originalInstallArgv = optionalSnapshot(installArgvPath);
+    const originalInstallStdin = optionalSnapshot(installStdinPath);
+    const originalSourceCalls = optionalSnapshot(`${home}/extstream-companion-source-calls.jsonl`);
     const hadScenario = GLib.file_test(scenarioPath, GLib.FileTest.EXISTS);
     const originalScenario = hadScenario ? readText(scenarioPath) : '';
     const originalPreview = readText(previewPath);
     try {
-        return await runSourceScenarioBody(options);
+        return await runSourceScenarioBody({...options, originalRows});
     } finally {
         GLib.file_set_contents(rowsPath, `${JSON.stringify(originalRows)}\n`);
         GLib.file_set_contents(statePath, originalState);
         GLib.file_set_contents(previewPath, originalPreview);
+        for (const [path, snapshot] of [
+            [fixtureScenarioPath, originalFixtureScenario], [applyCountPath, originalApplyCount],
+            [installArgvPath, originalInstallArgv], [installStdinPath, originalInstallStdin],
+            [`${home}/extstream-companion-source-calls.jsonl`, originalSourceCalls],
+        ]) {
+            if (snapshot.exists) GLib.file_set_contents(path, snapshot.value);
+            else GLib.unlink(path);
+        }
         if (hadScenario) GLib.file_set_contents(scenarioPath, originalScenario);
         else GLib.unlink(scenarioPath);
     }
 }
 
-async function runSourceScenarioBody({production, window, home}) {
+async function runSourceScenarioBody({production, window, home, originalRows}) {
     const rowsPath = `${home}/extstream-companion-fixture-populated.json`;
     const statePath = `${home}/extstream-companion-fixture-state`;
     const scenarioPath = `${home}/extstream-companion-source-scenario`;
@@ -403,6 +422,9 @@ async function runSourceScenarioBody({production, window, home}) {
         return Number(new TextDecoder().decode(bytes).trim());
     };
     const applyBeforeLink = installApplyCount();
+    const argvBeforeLink = optionalSnapshot(`${home}/extstream-companion-ui-argv`);
+    const stdinBeforeLink = optionalSnapshot(`${home}/extstream-companion-ui-stdin`);
+    GLib.file_set_contents(`${home}/extstream-companion-fixture-scenario`, 'success\n');
     const linkPreview = {
         format: 'extstream-companion-install-preview', version: 1,
         repository_url: LINK_URL, repository_id: '987', owner_id: '654',
@@ -420,8 +442,12 @@ async function runSourceScenarioBody({production, window, home}) {
     const canceledState = readText(statePath);
     production._cancelButton.emit('clicked');
     await goRoot();
-    check(readText(statePath) === canceledState && production._url.get_text() === LINK_URL && callCount() === beforeLink,
+    check(readText(statePath) === canceledState && production._url.get_text() === LINK_URL && callCount() === beforeLink &&
+        installApplyCount() === applyBeforeLink &&
+        JSON.stringify(optionalSnapshot(`${home}/extstream-companion-ui-argv`)) === JSON.stringify(argvBeforeLink) &&
+        JSON.stringify(optionalSnapshot(`${home}/extstream-companion-ui-stdin`)) === JSON.stringify(stdinBeforeLink),
         'canceling link entry started a CLI operation or changed the target');
+    setScenario('success');
     await dispatchInstallUri('extstream://install/github/link-prototype/first', production);
     const refusedSecond = dispatchInstallUri('extstream://install/github/link-prototype/second', production);
     check(refusedSecond === 'https://github.com/link-prototype/second' &&
@@ -443,6 +469,7 @@ async function runSourceScenarioBody({production, window, home}) {
     production._notifyChoice.set_active(true);
     const reviewedLinkPreview = JSON.stringify(production._review);
     production._applyButton.emit('clicked');
+    await until('link install apply to finish', () => installApplyCount() === applyBeforeLink + 1 && !production._busy);
     const applyArgv = readText(`${home}/extstream-companion-ui-argv`);
     const applyStdin = readText(`${home}/extstream-companion-ui-stdin`);
     check(applyArgv === `install\n${LINK_URL}\n--apply-json\nnotify\n`, `link apply argv mismatch: ${JSON.stringify(applyArgv)}`);

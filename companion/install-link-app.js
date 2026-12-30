@@ -76,6 +76,22 @@ function createReviewWindow(app, repositoryUrl) {
         window,
         present: () => window.present(),
         showInstallLinkRefusal: message => preferences.showInstallLinkRefusal(message),
+        testApplyNotify: async () => {
+            preferences._previewButton.emit('clicked');
+            for (let attempt = 0; attempt < 200 && preferences._review === null && preferences._busy; attempt++)
+                await sleep(25);
+            if (preferences._review === null) throw new Error('Test review preview did not complete.');
+            preferences._notifyChoice.set_active(true);
+            preferences._applyButton.emit('clicked');
+        },
+        testCancelReview: async () => {
+            preferences._previewButton.emit('clicked');
+            for (let attempt = 0; attempt < 200 && preferences._review === null && preferences._busy; attempt++)
+                await sleep(25);
+            if (preferences._review === null) throw new Error('Test review preview did not complete.');
+            preferences._cancelReviewButton.emit('clicked');
+            print('EXTSTREAM_INSTALL_LINK_REVIEW_CANCELLED');
+        },
     };
 }
 
