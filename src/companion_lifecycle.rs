@@ -102,7 +102,12 @@ app.connect('activate', application => {
     window.set_default_size(420, 180);
     const label = new Gtk.Label({label: ARGV[0] || 'This Extstream link could not be opened safely.',
         wrap: true, selectable: true, margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24});
-    window.set_child(label);
+    const close = new Gtk.Button({label: 'Close', halign: Gtk.Align.END, margin_bottom: 16, margin_end: 16});
+    close.connect('clicked', () => window.close());
+    const content = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8});
+    content.append(label);
+    content.append(close);
+    window.set_child(content);
     window.present();
 });
 app.run([System.programInvocationName]);
@@ -192,8 +197,16 @@ fn refresh_locked(
     }
     // The receipt establishes prior explicit setup consent. This never changes
     // the systemd timer, source registry or enabled GNOME extension state.
-    setup::companion_login_hook(true)?;
-    setup::install_link_handler(true)?;
+    setup::companion_login_hook(true).map_err(|error| {
+        Failure::from(format!(
+            "The recognized companion is ready, but its login refresh hook was not confirmed: {error}. The install-link handler was not changed. Resolve it, then retry extstream refresh-companion; scheduling was not changed."
+        ))
+    })?;
+    setup::install_link_handler(true).map_err(|error| {
+        Failure::from(format!(
+            "The recognized companion and login refresh hook are ready, but the install-link handler was not confirmed: {error}. Resolve it, then retry extstream refresh-companion; scheduling was not changed."
+        ))
+    })?;
     if explicit {
         println!("{APPLIED_LATER}");
     }
@@ -224,14 +237,22 @@ fn install_then_schedule() -> Result<(), Failure> {
     recover_companion(&ctx)?;
     companion_install::preflight_install(&ctx, &installation)?;
     let plan = companion_install::install_or_refresh(&ctx, &bundle, &installation)?;
-    setup::companion_login_hook(true)?;
-    setup::install_link_handler(true)?;
     let state = match plan {
         Plan::Install => "installed",
         Plan::Refresh => "refreshed",
         Plan::Unchanged => "already current",
         Plan::Remove | Plan::Absent => return Err("Unexpected companion plan during setup".into()),
     };
+    setup::companion_login_hook(true).map_err(|error| {
+        Failure::from(format!(
+            "Companion {state}, but its login refresh hook was not confirmed: {error}. The install-link handler was not changed. Resolve it, then retry extstream setup."
+        ))
+    })?;
+    setup::install_link_handler(true).map_err(|error| {
+        Failure::from(format!(
+            "Companion {state} and its login refresh hook is ready, but the install-link handler was not confirmed: {error}. Resolve it, then retry extstream setup."
+        ))
+    })?;
     println!(
         "Companion {state} at {} (package {}).",
         destination.display(),
@@ -279,8 +300,16 @@ pub(super) fn explicit_unsetup() -> Result<(), Failure> {
             "Scheduling integration was removed, but the companion was not: {error}. Retry extstream unsetup after resolving it; scheduling needs no retry."
         ))
     })?;
-    setup::companion_login_hook(false)?;
-    setup::install_link_handler(false)?;
+    setup::companion_login_hook(false).map_err(|error| {
+        Failure::from(format!(
+            "The companion was removed, but its login refresh hook was not confirmed removed: {error}. The install-link handler removal was not attempted and it may remain. Resolve it, then retry extstream unsetup."
+        ))
+    })?;
+    setup::install_link_handler(false).map_err(|error| {
+        Failure::from(format!(
+            "The companion and login refresh hook were removed, but its install-link handler may remain: {error}. Resolve it, then retry extstream unsetup."
+        ))
+    })?;
     match plan {
         Plan::Remove => println!("Companion removed from {}.", destination.display()),
         Plan::Absent => println!("No recognized companion was installed."),

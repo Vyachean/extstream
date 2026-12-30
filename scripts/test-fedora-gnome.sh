@@ -45,6 +45,7 @@ cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-reg
     scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
     scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \
     scripts/test-gnome-packaged.sh scripts/gnome-packaged-driver.js scripts/gnome-packaged-verify.py \
+    scripts/test-gnome-production-link.py \
     scripts/test-gnome-companion-notify.sh scripts/gnome-notification-verify.py \
     scripts/gnome-companion-installed-client.js scripts/test-install-link.js \
     scripts/install-link-test-app.js scripts/export-gnome-link-captures.py \

@@ -979,6 +979,24 @@ python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
 upgrade_state_snapshot > "$work/post-D1-state.txt"
 upgrade_data_snapshot > "$work/post-D1-data.txt"
 upgrade_source_settings_snapshot > "$work/post-D1-source-settings.txt"
+mimeapps="$XDG_CONFIG_HOME/mimeapps.list"
+owned_association="$XDG_DATA_HOME/applications/user-owned-link-target.desktop"
+cat > "$owned_association" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=User owned URI target
+Exec=/usr/bin/true %u
+MimeType=x-scheme-handler/extstream;
+DESKTOP
+python3 - "$mimeapps" <<'PYMIME'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text('[Default Applications]\nx-scheme-handler/extstream=user-owned-link-target.desktop;\n\n'
+                '[Added Associations]\nx-scheme-handler/extstream=user-owned-link-target.desktop;org.gnome.Software.desktop;\n'
+                'x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;\n')
+PYMIME
+cp "$mimeapps" "$work/mimeapps-before-unsetup.list"
 run_companion_lifecycle candidate-unsetup 'Companion removed from' "$stable_launcher" unsetup
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
 systemctl --user daemon-reload
@@ -991,6 +1009,8 @@ test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.service"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/extstream-check.timer"
+cmp "$mimeapps" "$work/mimeapps-before-unsetup.list"
+test -f "$owned_association"
 test "$(systemctl --user show extstream-check.timer -p LoadState --value)" = not-found
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 if post_unsetup_output="$("$stable_launcher" refresh-companion)"; then
@@ -1002,11 +1022,13 @@ test "$post_unsetup_status" = 0
 test -z "$post_unsetup_output"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
+test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.service"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/extstream-check.timer"
+cmp "$mimeapps" "$work/mimeapps-before-unsetup.list"
 test "$(systemctl --user show extstream-check.timer -p LoadState --value)" = not-found
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 upgrade_data_snapshot | cmp - "$work/post-D1-data.txt"
@@ -1024,6 +1046,8 @@ run_companion_lifecycle restored-setup 'Companion installed at' "$HOME/extstream
 test -f "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx "Exec=$HOME/extstream open-install-link %u" "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx 'MimeType=x-scheme-handler/extstream;' "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+cmp "$mimeapps" "$work/mimeapps-before-unsetup.list"
+timeout --kill-after=2s 70s python3 "$RUNNER_TEMP/scripts/test-gnome-production-link.py"
 systemctl --user is-enabled --quiet extstream-check.timer
 systemctl --user is-active --quiet extstream-check.timer
 systemctl --user disable --now extstream-check.timer

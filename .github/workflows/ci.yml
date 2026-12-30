@@ -56,6 +56,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gjs nodejs
           python3 scripts/lint_companion.py
+          node scripts/test-install-page.mjs
           bash companion/test-client.sh
           package="$RUNNER_TEMP/extstream-companion-fixture"
           bash companion/render-dev-fixture.sh "$PWD/target/debug/extstream" "$package"

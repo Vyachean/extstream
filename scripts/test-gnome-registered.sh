@@ -1302,11 +1302,12 @@ else:
 path.write_text(text)
 PYMIMESEED
     link_before_state=$(sha256sum "$XDG_STATE_HOME/extstream/state.json" 2>/dev/null || true)
-    if "$test_binary" open-install-link 'extstream://install/github/example/repo?extra' \
+    if DBUS_SYSTEM_BUS_ADDRESS=invalid "$test_binary" open-install-link 'extstream://install/github/example/repo?extra' \
         >"$HOME/extstream-link-invalid.stdout" 2>"$HOME/extstream-link-invalid.stderr"; then
         echo 'Production CLI accepted a malformed Extstream install link' >&2
         exit 1
     fi
+    grep -F 'Open a canonical extstream://install/github/OWNER/REPOSITORY link' "$HOME/extstream-link-invalid.stderr"
     link_app_dir="$HOME/extstream-standalone-link-app"
     link_launcher="$HOME/.local/bin/extstream-link-launcher"
     link_desktop="$XDG_DATA_HOME/applications/org.vyachean.Extstream.InstallLink.desktop"

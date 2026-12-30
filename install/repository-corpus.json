@@ -3,11 +3,15 @@
     {"input":"owner/repository","canonical":"owner/repository"},
     {"input":"a1/repo.name_2","canonical":"a1/repo.name_2"},
     {"input":"OWNER/REPOSITORY","canonical":"owner/repository"},
-    {"input":"owner/repo..name-","canonical":"owner/repo..name-"}
+    {"input":"owner/repo..name-","canonical":"owner/repo..name-"},
+    {"input":"Vyachean/extstream","canonical":"vyachean/extstream"},
+    {"input":"Vyachean/gnome-extension-transcode-searchapp","canonical":"vyachean/gnome-extension-transcode-searchapp"},
+    {"input":"GNOME/gnome-shell-extensions","canonical":"gnome/gnome-shell-extensions"},
+    {"input":"flathub/org.gnome.Extensions","canonical":"flathub/org.gnome.extensions"}
   ],
   "invalid": [
     "owner/repo.git", "owner/.", "owner/..", "owner/-repo", "owner/.repo", "a--b/repository",
     "Kelvin/repository", "owner/repository/extra", "owner/repository?x=1",
-    "owner/repository#part", "<img src=x>"
+    "owner/repository#part", "<img src=x>", "owner/_repo", "owner/repo\n"
   ]
 }
