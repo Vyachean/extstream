@@ -104,6 +104,51 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             self.assertEqual(snapshot(link), [("", "symlink", str(target))])
             self.assertIsNone(snapshot(root / "missing"))
 
+    def test_production_link_error_text_and_gjs_child_ownership_are_exact(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        names = {"gjs_owner_matches", "exact_cli_error"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        namespace = {"pathlib": pathlib, "os": os, "re": re}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+        error_check = namespace["exact_cli_error"]
+        expected_line = "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
+        self.assertTrue(error_check(expected_line))
+        self.assertFalse(error_check("Error: " + expected_line))
+        self.assertFalse(error_check(expected_line + "GTK warning\n"))
+
+        with tempfile.TemporaryDirectory(prefix="extstream-link-owner-") as temporary:
+            root = pathlib.Path(temporary)
+            proc = root / "proc"
+            gjs = root / "usr/bin/gjs"
+            executable = root / "home/extstream"
+            entrypoint = root / "data/gnome-shell/extensions/extstream@vyachean.github.io/install-link-app.js"
+            for path in (gjs, executable, entrypoint):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture")
+            launcher = proc / "410"
+            owner = proc / "411"
+            for path in (launcher, owner):
+                path.mkdir(parents=True)
+            (launcher / "exe").symlink_to(executable)
+            (owner / "exe").symlink_to(gjs)
+            (launcher / "cmdline").write_bytes(os.fsencode(executable) + b"\0open-install-link\0")
+            (launcher / "status").write_text("Name:\textstream\nPPid:\t1\n")
+            (owner / "cmdline").write_bytes(os.fsencode(gjs) + b"\0-m\0" + os.fsencode(entrypoint) + b"\0"
+                                               b"extstream://install/github/vyachean/extstream\0")
+            (owner / "status").write_text("Name:\tgjs\nPPid:\t410\n")
+            active = [(410, str(executable) + " open-install-link")]
+            check = namespace["gjs_owner_matches"]
+            uri = "extstream://install/github/vyachean/extstream"
+            self.assertTrue(check(411, executable, entrypoint, uri, active, proc, gjs))
+            (owner / "cmdline").write_bytes(os.fsencode(gjs) + b"\0-m\0" + os.fsencode(entrypoint) + b"\0"
+                                               b"extstream://install/github/other/repo\0")
+            self.assertFalse(check(411, executable, entrypoint, uri, active, proc, gjs))
+            (owner / "cmdline").write_bytes(os.fsencode(gjs) + b"\0-m\0" + os.fsencode(entrypoint) + b"\0"
+                                               + os.fsencode(uri) + b"\0")
+            (owner / "status").write_text("Name:\tgjs\nPPid:\t999\n")
+            self.assertFalse(check(411, executable, entrypoint, uri, active, proc, gjs))
+
     @staticmethod
     def _validator_body(source, function_name):
         match = re.search(

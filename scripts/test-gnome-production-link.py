@@ -256,6 +256,41 @@ def process_matches(executable):
     return matches
 
 
+def gjs_owner_matches(owner_pid, executable, entrypoint, uri, active, proc_root=pathlib.Path("/proc"), gjs_path="/usr/bin/gjs"):
+    """Require the D-Bus owner to be the exact GJS child of a matching CLI."""
+    gjs = pathlib.Path(gjs_path)
+    proc_root = pathlib.Path(proc_root)
+    try:
+        owner_dir = proc_root / str(owner_pid)
+        if os.path.realpath(owner_dir / "exe") != str(gjs):
+            return False
+        argv = (owner_dir / "cmdline").read_bytes().split(b"\0")[:-1]
+        expected = [os.fsencode(gjs), b"-m", os.fsencode(entrypoint), os.fsencode(uri)]
+        if argv != expected:
+            return False
+        active_pids = {pid for pid, _ in active}
+        current = owner_pid
+        seen = set()
+        while current > 1 and current not in seen:
+            seen.add(current)
+            status = (proc_root / str(current) / "status").read_text()
+            parent_match = re.search(r"^PPid:\s+(\d+)$", status, re.MULTILINE)
+            if parent_match is None:
+                return False
+            current = int(parent_match.group(1))
+            if current in active_pids:
+                parent_cmdline = (proc_root / str(current) / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+                return (os.path.realpath(proc_root / str(current) / "exe") == str(executable)
+                        and "open-install-link" in parent_cmdline)
+        return False
+    except (OSError, ValueError, PermissionError):
+        return False
+
+
+def exact_cli_error(stderr):
+    return stderr == "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
+
+
 def stop_child_if_running(child):
     if child.poll() is None:
         child.kill()
@@ -341,8 +376,7 @@ def main():
     if malformed_status != 1:
         raise RuntimeError(f"malformed production link exited {malformed_status}, expected CLI error status 1")
     malformed_stderr = malformed.stderr.read() or ""
-    expected_error = "Error: Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
-    if malformed_stderr != expected_error:
+    if not exact_cli_error(malformed_stderr):
         raise RuntimeError(f"malformed production link stderr mismatch: {malformed_stderr[-2000:]!r}")
 
     owners_before = subprocess.run(
@@ -392,8 +426,9 @@ def main():
     active = process_matches(executable)
     if not active:
         raise RuntimeError("visible review was not owned by a running production Extstream CLI process")
-    if owner_pid not in {pid for pid, _ in active}:
-        raise RuntimeError(f"review D-Bus owner pid={owner_pid} did not match production CLI processes={active!r}")
+    installed_entrypoint = extension / "install-link-app.js"
+    if not gjs_owner_matches(owner_pid, executable, installed_entrypoint, first, active):
+        raise RuntimeError(f"review D-Bus owner pid={owner_pid} was not the exact trusted GJS child launch; production CLI processes={active!r}")
     active_pids = {pid for pid, _ in active}
 
     result = subprocess.run(["gio", "launch", str(desktop_file), second], timeout=10, check=False, capture_output=True, text=True)
@@ -428,6 +463,20 @@ def main():
         time.sleep(0.1)
     if any(pid in {p for p, _ in process_matches(executable)} for pid in active_pids):
         raise RuntimeError("production Extstream CLI process remained after cancelling the review")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (pathlib.Path("/proc") / str(owner_pid)).exists():
+        time.sleep(0.1)
+    if (pathlib.Path("/proc") / str(owner_pid)).exists():
+        raise RuntimeError(f"production GJS owner process {owner_pid} remained after cancelling the review")
+    owners_closed = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+         "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.GetNameOwner",
+         "org.vyachean.Extstream.InstallLink"], timeout=3, check=False, capture_output=True, text=True,
+    )
+    if owners_closed.returncode == 0:
+        raise RuntimeError(f"production review D-Bus name still has an owner after close: {owners_closed.stdout[-500:]!r}")
+    if process_matches(executable):
+        raise RuntimeError(f"production launcher processes remained after close: {process_matches(executable)!r}")
     ACTIVE_REVIEW = None
     settings_after = subprocess.run(
         ["gsettings", "list-recursively", "org.gnome.shell"],
