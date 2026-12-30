@@ -1461,22 +1461,40 @@ PYLINKSEED
     grep -Fx 'EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED' "$HOME/extstream-link-app.log"
     grep -Fx "EXTSTREAM_INSTALL_LINK_RAW_URI $link_uri" "$HOME/extstream-link-app.log"
     gapplication action org.vyachean.Extstream.InstallLinkPrototype test-capture-review
+    link_capture_complete() {
+        local capture_dir="$1" app_log="$2" name
+        [[ -f "$app_log" ]] && grep -Fq EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE "$app_log" || return 1
+        for name in standalone-link-compact standalone-link-narrow standalone-link-dark; do
+            [[ -f "$capture_dir/$name.png" && -f "$capture_dir/$name.json" ]] || return 1
+        done
+    }
+    link_capture_terminal() {
+        local app_log="$1"
+        [[ -f "$app_log" ]] || return 1
+        grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$app_log" ||
+            grep -Fq EXTSTREAM_INSTALL_LINK_PROCESS_EXIT "$app_log"
+    }
     for ((attempt=0; attempt<90; attempt++)); do
-        [[ -f "$HOME/extstream-link-captures/standalone-link-compact.png" && -f "$HOME/extstream-link-captures/standalone-link-compact.json" &&
-            -f "$HOME/extstream-link-captures/standalone-link-narrow.png" && -f "$HOME/extstream-link-captures/standalone-link-narrow.json" &&
-            -f "$HOME/extstream-link-captures/standalone-link-dark.png" && -f "$HOME/extstream-link-captures/standalone-link-dark.json" ]] && break
-        grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" && break
+        if link_capture_complete "$HOME/extstream-link-captures" "$HOME/extstream-link-app.log"; then
+            break
+        fi
+        if link_capture_terminal "$HOME/extstream-link-app.log"; then
+            break
+        fi
         sleep 1
     done
-    if grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" ||
-        ! grep -Fq EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE "$HOME/extstream-link-app.log" ||
-        [[ ! -f "$HOME/extstream-link-captures/standalone-link-compact.png" ||
-            ! -f "$HOME/extstream-link-captures/standalone-link-compact.json" ||
-            ! -f "$HOME/extstream-link-captures/standalone-link-narrow.png" ||
-            ! -f "$HOME/extstream-link-captures/standalone-link-narrow.json" ||
-            ! -f "$HOME/extstream-link-captures/standalone-link-dark.png" ||
-            ! -f "$HOME/extstream-link-captures/standalone-link-dark.json" ]]; then
-        cat "$HOME/extstream-link-app.log" >&2
+    if ! link_capture_complete "$HOME/extstream-link-captures" "$HOME/extstream-link-app.log"; then
+        printf 'Standalone GTK capture did not complete within 90 seconds: marker=%s terminal=%s process_state=%s\n' \
+            "$(grep -Fq EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE "$HOME/extstream-link-app.log" && echo present || echo missing)" \
+            "$(grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" && echo capture-failed ||
+                grep -Fq EXTSTREAM_INSTALL_LINK_PROCESS_EXIT "$HOME/extstream-link-app.log" && echo process-exited || echo none)" \
+            "$(pgrep -u "$(id -u)" -af 'extstream standalone link app/install-link-app.js' || echo not-running)" >&2
+        for capture_name in standalone-link-compact.png standalone-link-compact.json standalone-link-narrow.png \
+            standalone-link-narrow.json standalone-link-dark.png standalone-link-dark.json; do
+            [[ -f "$HOME/extstream-link-captures/$capture_name" ]] || printf 'Missing capture artifact: %s\n' "$capture_name" >&2
+        done
+        printf 'Standalone GTK app log:\n' >&2
+        cat "$HOME/extstream-link-app.log" >&2 || true
         exit 1
     fi
     python3 -I - "$HOME/extstream-link-captures" <<'PYLINKVISUAL'

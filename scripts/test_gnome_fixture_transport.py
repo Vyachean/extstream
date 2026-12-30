@@ -158,6 +158,47 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), record["sha256"])
                 self.assertEqual((image.stat().st_mode & 0o777), 0o600)
 
+    def test_link_capture_wait_requires_marker_and_all_files_and_stops_on_failure(self):
+        registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
+        functions = []
+        for name in ("link_capture_complete", "link_capture_terminal"):
+            match = re.search(rf"^    {name}\(\) \{{\n(.*?)^    \}}$", registered,
+                              re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(match, f"could not find {name}")
+            functions.append(name + "() {\n" + match.group(1) + "}\n")
+        shell = "\n".join(functions)
+
+        def predicate(name, *args):
+            result = subprocess.run(["bash", "-c", shell + f"\n{name} \"$@\"", "test", *map(str, args)],
+                                    capture_output=True, text=True, check=False)
+            return result.returncode == 0
+
+        with tempfile.TemporaryDirectory(prefix="extstream-link-capture-wait-") as temporary:
+            root = pathlib.Path(temporary)
+            captures, log = root / "captures", root / "app.log"
+            captures.mkdir()
+            names = ("standalone-link-compact", "standalone-link-narrow", "standalone-link-dark")
+            for name in names:
+                (captures / (name + ".png")).write_bytes(b"png")
+                (captures / (name + ".json")).write_text("{}\n")
+
+            # The six files can precede the marker; that state must keep polling.
+            self.assertFalse(predicate("link_capture_complete", captures, log))
+            log.write_text("EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED\n")
+            self.assertFalse(predicate("link_capture_complete", captures, log))
+            self.assertFalse(predicate("link_capture_terminal", log))
+            with log.open("a") as stream:
+                stream.write("EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE\n")
+            self.assertTrue(predicate("link_capture_complete", captures, log))
+            (captures / "standalone-link-dark.json").unlink()
+            self.assertFalse(predicate("link_capture_complete", captures, log))
+            self.assertFalse(predicate("link_capture_terminal", log))
+            log.write_text("EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED\n")
+            self.assertTrue(predicate("link_capture_terminal", log))
+            self.assertFalse(predicate("link_capture_complete", captures, log))
+            log.write_text("EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=1\n")
+            self.assertTrue(predicate("link_capture_terminal", log))
+
     def test_link_visual_artifacts_have_end_to_end_allowlists(self):
         registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
         tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
