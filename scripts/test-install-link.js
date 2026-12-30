@@ -1,3 +1,5 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import {desktopEntry, parseInstallUri} from '../companion/install-link.js';
 import {canonicalRepository, installUri} from '../prototype/install/bridge.js';
 
@@ -6,20 +8,22 @@ function check(condition, message) {
 }
 
 const accepted = [
-    ['extstream://install/owner/repository', 'https://github.com/owner/repository'],
-    ['extstream://install/a1/repo.name_2', 'https://github.com/a1/repo.name_2'],
+    ['extstream://install/github/owner/repository', 'https://github.com/owner/repository'],
+    ['extstream://install/github/a1/repo.name_2', 'https://github.com/a1/repo.name_2'],
+    ['extstream://install/github/OWNER/REPOSITORY', 'https://github.com/owner/repository'],
 ];
 for (const [uri, expected] of accepted)
     check(parseInstallUri(uri) === expected, `valid URI did not canonicalize: ${uri}`);
 
 const rejected = [
     'https://github.com/owner/repository', 'extstream://other/owner/repository',
-    'extstream://install/Owner/repository', 'extstream://install/owner/repository?x=1',
-    'extstream://install/owner/repository#fragment', 'extstream://user@install/owner/repository',
-    'extstream://install:44/owner/repository', 'extstream://install/owner/%2e%2e',
-    'extstream://install/owner/repo/extra', 'extstream://install/owner/../repo',
-    'extstream://install/-owner/repo', 'extstream://install/owner/repo.git',
-    `extstream://install/owner/${'r'.repeat(500)}`, 'extstream://install/owner/repo --help',
+    'extstream://install/github/owner/repository?x=1',
+    'extstream://install/github/owner/repository#fragment', 'extstream://user@install/github/owner/repository',
+    'extstream://install:44/github/owner/repository', 'extstream://install/github/owner/%2e%2e',
+    'extstream://install/github/owner/repo/extra', 'extstream://install/github/owner/../repo',
+    'extstream://install/github/-owner/repo', 'extstream://install/github/owner/repo.git',
+    `extstream://install/github/owner/${'r'.repeat(500)}`, 'extstream://install/github/owner/repo --help',
+    'extstream://install/owner/repository',
 ];
 for (const uri of rejected) {
     let refused = false;
@@ -32,18 +36,44 @@ check(entry.includes('Exec="/home/test/.local/bin/extstream" %u\n'),
     'desktop entry does not provide one URI argument to the absolute launcher');
 check(entry.includes('MimeType=x-scheme-handler/extstream;\n') && !entry.includes('%U'),
     'desktop entry registered an unexpected handler or multiple-URI placeholder');
-for (const path of ['relative/extstream', '/tmp/extstream\nExec=/bin/sh', '/tmp/extstream%u', '/tmp/../tmp/extstream']) {
+for (const path of ['relative/extstream', '/tmp/extstream\nExec=/bin/sh', '/tmp/extstream%u', '/tmp/extstream$bad', '/tmp/extstream\"bad', '/tmp/extstream\\bad', "/tmp/extstream'bad", '/tmp/extstream`bad', '/tmp/../tmp/extstream']) {
     let refused = false;
     try { desktopEntry(path); } catch { refused = true; }
     check(refused, `unsafe launcher path was accepted: ${JSON.stringify(path)}`);
 }
-check(canonicalRepository('vyachean/extstream') === 'vyachean/extstream' &&
-    installUri('vyachean/extstream') === 'extstream://install/vyachean/extstream',
+check(canonicalRepository('Vyachean/Extstream') === 'vyachean/extstream' &&
+    installUri('vyachean/extstream') === 'extstream://install/github/vyachean/extstream',
     'bridge did not display and encode a valid repository');
-for (const value of ['<img src=x>', 'Owner/repo', 'owner/repo.git', 'owner/../repo',
+for (const value of ['<img src=x>', 'owner/repo.git', 'owner/../repo',
     'owner/repo?x=1', 'owner/repo#x', 'owner/repo/extra', 'owner/' + 'r'.repeat(101),
     'a'.repeat(40) + '/repo', 'owner/repo --help']) {
     check(canonicalRepository(value) === null && installUri(value) === null,
         `bridge accepted unsafe repository text: ${value}`);
+}
+const tempDir = GLib.dir_make_tmp('extstream-desktop-test-XXXXXX');
+const specialLauncher = GLib.build_filenamev([tempDir, 'extstream launcher']);
+const desktopPath = GLib.build_filenamev([tempDir, 'extstream.desktop']);
+const launchedArgvPath = GLib.build_filenamev([tempDir, 'launcher-argv']);
+GLib.file_set_contents(specialLauncher, `#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > ${launchedArgvPath}\n`);
+Gio.File.new_for_path(specialLauncher).set_attribute_uint32('unix::mode', 0o755, Gio.FileQueryInfoFlags.NONE, null);
+GLib.file_set_contents(desktopPath, desktopEntry(specialLauncher));
+const desktopInfo = Gio.DesktopAppInfo.new_from_filename(desktopPath);
+check(desktopInfo !== null && desktopInfo.get_commandline() === `\"${specialLauncher}\" %u`,
+    'GIO did not load the generated one-URI desktop command');
+const launchUri = 'extstream://install/github/owner/repository';
+check(desktopInfo.launch_uris([launchUri], null), 'GIO could not launch the desktop entry');
+for (let attempt = 0; attempt < 100 && !GLib.file_test(launchedArgvPath, GLib.FileTest.EXISTS); attempt++)
+    GLib.usleep(10_000);
+const [argvOk, launchedArgv] = GLib.file_get_contents(launchedArgvPath);
+check(argvOk && new TextDecoder().decode(launchedArgv) === `1\n${launchUri}\n`,
+    `GIO desktop Exec did not pass one unmodified URI argument: ${argvOk ? new TextDecoder().decode(launchedArgv) : 'no launch record'}`);
+GLib.unlink(launchedArgvPath);
+GLib.unlink(desktopPath);
+GLib.unlink(specialLauncher);
+GLib.rmdir(tempDir);
+if (ARGV.length === 3 && ARGV[0] === '--write-desktop') {
+    GLib.file_set_contents(ARGV[1], desktopEntry(ARGV[2]));
+} else {
+    check(ARGV.length === 0, 'unexpected desktop-entry test arguments');
 }
 print('Extstream install-link URI and desktop-entry checks passed.');

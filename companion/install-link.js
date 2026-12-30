@@ -4,7 +4,7 @@ import GLib from 'gi://GLib';
 import {isValidRepositoryUrl} from './client.js';
 
 const MAX_URI_LENGTH = 512;
-const URI = /^extstream:\/\/install\/([^/?#]+)\/([^/?#]+)$/;
+const URI = /^extstream:\/\/install\/github\/([^/?#]+)\/([^/?#]+)$/;
 
 // Accept only the versioned GitHub repository form. Checking the raw URI before
 // constructing a URL rejects normalization, escapes, credentials and ports.
@@ -13,16 +13,17 @@ export function parseInstallUri(value) {
         throw new Error('This Extstream link is too long or contains invalid characters.');
     const match = URI.exec(value);
     if (!match) throw new Error('This Extstream link is not a supported GitHub repository link.');
-    const repositoryUrl = `https://github.com/${match[1]}/${match[2]}`;
+    const repositoryUrl = `https://github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}`;
     if (!isValidRepositoryUrl(repositoryUrl))
         throw new Error('This Extstream link does not name a canonical GitHub owner and repository.');
     return repositoryUrl;
 }
 
 function desktopQuote(value) {
-    if (typeof value !== 'string' || !value.startsWith('/') || /[\0\r\n%]/.test(value) ||
+    if (typeof value !== 'string' || !value.startsWith('/') || /[\0\r\n%\\]/.test(value) ||
+        ['\"', "'", '$', '`'].some(character => value.includes(character)) ||
         GLib.canonicalize_filename(value, null) !== value)
-        throw new Error('The trusted Extstream launcher path must be absolute and contain no line breaks.');
+        throw new Error('The trusted Extstream launcher path must be absolute and use supported Desktop Entry characters.');
     return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 }
 
@@ -51,6 +52,7 @@ export function installLinkApplication() {
     app.connect('open', (_app, files) => {
         if (reviewWindow !== null) {
             // A second process cannot overwrite the current review target.
+            print('EXTSTREAM_INSTALL_LINK_SECOND_LINK_REFUSED');
             reviewWindow.showInstallLinkRefusal('Another Extstream review is already open. Finish or close it before opening this link.');
             reviewWindow.present();
             return;

@@ -237,7 +237,7 @@ SH
     test -r "$HOME/gnome-companion-source-scenario.js"
     mkdir -p "$fixture_dir/scripts" "$fixture_dir/companion"
     cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/scripts/gnome-companion-source-scenario.js"
-    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/client.js" "$fixture_dir/companion/"
+    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$fixture_dir/companion/"
     chmod 0644 "$fixture_dir/scripts/gnome-companion-source-scenario.js" "$fixture_dir/companion/"*.js
     python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
 import json, pathlib, sys
@@ -1037,6 +1037,23 @@ fi
 shell_pid=$!
 cleanup() {
     status=${1:-$?}
+    if [[ -n "${link_mime_snapshot_dir:-}" ]]; then
+        gapplication quit org.vyachean.Extstream.InstallLinkPrototype >/dev/null 2>&1 || true
+        rm -f -- "${link_desktop:-}" "${link_launcher:-}"
+        rm -rf -- "${link_app_dir:-}"
+        for mime_file in "$XDG_CONFIG_HOME/mimeapps.list" "$XDG_DATA_HOME/applications/mimeapps.list"; do
+            snapshot="$link_mime_snapshot_dir/$(test "$mime_file" = "$XDG_CONFIG_HOME/mimeapps.list" && echo config || echo data)"
+            if [[ -f "$snapshot" ]]; then
+                mkdir -p "$(dirname "$mime_file")"
+                cp "$snapshot" "$mime_file"
+                cmp "$snapshot" "$mime_file"
+            else
+                rm -f "$mime_file"
+                test ! -e "$mime_file"
+            fi
+        done
+        rm -rf -- "$link_mime_snapshot_dir"
+    fi
     trap - EXIT
     if [[ -n "${proxy_pid:-}" ]]; then
         kill "$proxy_pid" 2>/dev/null || true
@@ -1240,6 +1257,135 @@ PY
     grep -Fx ui-source-scenario-complete "$XDG_CONFIG_HOME/extstream-companion-populated-source"
     grep -Fx source-calls-27 "$XDG_CONFIG_HOME/extstream-companion-populated-source"
     grep -Fx 'phase 19' "$XDG_CONFIG_HOME/extstream-companion-populated-phase"
+
+    # Exercise the standalone GTK entry through GIO with a trusted launcher path
+    # containing spaces. Keep the handler preference transaction local and restore
+    # both XDG mimeapps files from exact snapshots in cleanup, including failures.
+    link_mime_snapshot_dir="$HOME/extstream-link-mime-snapshot"
+    mkdir -m 0700 "$link_mime_snapshot_dir"
+    for mime_file in "$XDG_CONFIG_HOME/mimeapps.list" "$XDG_DATA_HOME/applications/mimeapps.list"; do
+        name=config
+        test "$mime_file" = "$XDG_CONFIG_HOME/mimeapps.list" || name=data
+        test ! -f "$mime_file" || cp "$mime_file" "$link_mime_snapshot_dir/$name"
+    done
+    python3 -I - "$XDG_CONFIG_HOME/mimeapps.list" <<'PYMIMESEED'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text() if path.exists() else ''
+key = 'x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;'
+assert key not in text
+section = '[Added Associations]'
+if section not in text:
+    text = text.rstrip() + ('\n\n' if text.strip() else '') + section + '\n' + key + '\n'
+else:
+    start = text.index(section) + len(section)
+    end = text.find('\n[', start)
+    if end < 0:
+        end = len(text)
+    text = text[:end].rstrip() + '\n' + key + '\n' + text[end:]
+path.write_text(text)
+PYMIMESEED
+    link_app_dir="$HOME/extstream standalone link app"
+    link_launcher="$HOME/.local/bin/extstream link launcher"
+    link_desktop="$XDG_DATA_HOME/applications/org.vyachean.Extstream.InstallLinkPrototype.desktop"
+    test ! -e "$link_desktop" && test ! -e "$link_launcher" && test ! -e "$link_app_dir"
+    rm -f "$HOME/extstream-link-launcher-argv.log" "$HOME/extstream-link-app.log"
+    test ! -e "$HOME/extstream-link-captures"
+    mkdir -p "$link_app_dir" "$(dirname "$link_launcher")" "$XDG_DATA_HOME/applications"
+    cp "$seed_dir/companion/install-link-app.js" "$seed_dir/companion/install-link.js" \
+        "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$link_app_dir/"
+    printf 'export const executablePath = %s;\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$test_binary")" > "$link_app_dir/config.js"
+    cat > "$link_launcher" <<'SHLAUNCH'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$#" "$@" >> "$HOME/extstream-link-launcher-argv.log"
+if EXTSTREAM_LINK_CAPTURE_DIR="$HOME/extstream-link-captures" \
+    gjs -m "$HOME/extstream standalone link app/install-link-app.js" "$@" >> "$HOME/extstream-link-app.log" 2>&1; then
+    app_status=0
+else
+    app_status=$?
+fi
+printf 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=%s\n' "$app_status" >> "$HOME/extstream-link-app.log"
+exit "$app_status"
+SHLAUNCH
+    chmod 0755 "$link_launcher"
+    test -f "$link_launcher" && test ! -L "$link_launcher" && test -x "$link_launcher" && test -O "$link_launcher"
+    test "$(realpath -e "$link_launcher")" = "$link_launcher"
+    gjs -m "$seed_dir/scripts/test-install-link.js" --write-desktop "$link_desktop" "$link_launcher"
+    chmod 0644 "$link_desktop"
+    gio mime x-scheme-handler/extstream org.vyachean.Extstream.InstallLinkPrototype.desktop
+    test "$(gio mime x-scheme-handler/extstream | grep -F 'Default application for' | grep -F 'org.vyachean.Extstream.InstallLinkPrototype.desktop' | wc -l)" -ge 1
+    grep -Fx 'x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;' "$XDG_CONFIG_HOME/mimeapps.list"
+    link_uri=extstream://install/github/link-prototype/repository
+    before_link_state=$(cat "$HOME/extstream-companion-fixture-state")
+    before_link_applies=$(cat "$HOME/extstream-companion-apply-count")
+    gio open "$link_uri"
+    for ((attempt=0; attempt<60; attempt++)); do
+        grep -Fq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    grep -Fx EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log"
+    for ((attempt=0; attempt<90; attempt++)); do
+        [[ -f "$HOME/extstream-link-captures/standalone-link-compact.png" &&
+            -f "$HOME/extstream-link-captures/standalone-link-narrow.png" &&
+            -f "$HOME/extstream-link-captures/standalone-link-dark.png" ]] && break
+        grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    if grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" ||
+        [[ ! -f "$HOME/extstream-link-captures/standalone-link-compact.png" ||
+            ! -f "$HOME/extstream-link-captures/standalone-link-narrow.png" ||
+            ! -f "$HOME/extstream-link-captures/standalone-link-dark.png" ]]; then
+        cat "$HOME/extstream-link-app.log" >&2
+        exit 1
+    fi
+    python3 -I - "$HOME/extstream-link-captures" <<'PYLINKVISUAL'
+from PIL import Image
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+names = ('standalone-link-compact', 'standalone-link-narrow', 'standalone-link-dark')
+records = {name: json.loads((root / (name + '.json')).read_text()) for name in names}
+for name in names:
+    image = Image.open(root / (name + '.png')).convert('RGB')
+    assert image.getbbox() is not None, name + ' screenshot is blank'
+    record = records[name]
+    assert image.size == (record['width'], record['height']) and record['height'] > 0, name + ' screenshot dimensions differ'
+assert records['standalone-link-compact']['width'] > 450
+assert records['standalone-link-narrow']['width'] <= 450
+assert records['standalone-link-dark']['dark'] is True
+assert len({(root / (name + '.png')).read_bytes() for name in names}) == 3
+print('Standalone GTK screenshot evidence: ' + ', '.join(f'{name}={records[name]["width"]}x{records[name]["height"]},dark={records[name]["dark"]}' for name in names))
+PYLINKVISUAL
+    visual_export=/var/tmp/extstream-ci/gnome-visual-export
+    mkdir -p "$visual_export"
+    cp "$HOME/extstream-link-captures/standalone-link-compact.png" "$visual_export/standalone-link-compact.png"
+    cp "$HOME/extstream-link-captures/standalone-link-narrow.png" "$visual_export/standalone-link-narrow.png"
+    cp "$HOME/extstream-link-captures/standalone-link-dark.png" "$visual_export/standalone-link-dark.png"
+    printf '1\n%s\n' "$link_uri" | cmp - "$HOME/extstream-link-launcher-argv.log"
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$before_link_applies"
+    # A second real handler activation must be delivered to the already-running
+    # app and visibly refused without changing its first target or fixture state.
+    gio open extstream://install/github/link-prototype/second
+    for ((attempt=0; attempt<20; attempt++)); do
+        grep -Fq EXTSTREAM_INSTALL_LINK_SECOND_LINK_REFUSED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    grep -Fx EXTSTREAM_INSTALL_LINK_SECOND_LINK_REFUSED "$HOME/extstream-link-app.log"
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
+    # Canonical Shell preferences remain independently launchable beside the
+    # standalone review; closing it is the no-consent/cancel outcome.
+    launch_empty_preferences "$companion_uuid" 3
+    wait_preferences_closed 3
+    gapplication quit org.vyachean.Extstream.InstallLinkPrototype
+    for ((attempt=0; attempt<20; attempt++)); do
+        [[ "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log" || true)" -ge 2 ]] && break
+        sleep 1
+    done
+    test "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log")" -ge 2
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$before_link_applies"
+    test -s "$HOME/extstream-link-app.log"
     sleep 1
     # Opaque fixture text must stay plain: a markup or Pango warning naming it is a failure.
     journalctl --user -b --no-pager -o cat > "$HOME/registered-$phase-journal.txt"

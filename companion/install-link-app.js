@@ -1,20 +1,77 @@
 import Adw from 'gi://Adw';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
-import ExtstreamPreferences from './prefs.js';
-import {setReviewWindowFactory, installLinkApplication} from './install-link.js';
+import System from 'system';
+import ExtstreamPreferencesUI from './preferences-ui.js';
+import {setReviewWindowFactory, installLinkApplication, parseInstallUri} from './install-link.js';
 
-const metadata = {
-    uuid: 'extstream@vyachean.github.io',
-    name: 'Extstream',
-    version: 1,
-};
+function sleep(milliseconds) {
+    return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, milliseconds, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
+}
+
+async function captureWindow(window, name, directory) {
+    await sleep(200);
+    const width = window.get_width();
+    const height = window.get_height();
+    if (!window.get_mapped() || width <= 0 || height <= 0)
+        throw new Error(`Standalone link window was not mapped for ${name} capture.`);
+    const snapshot = new Gtk.Snapshot();
+    Gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height);
+    const node = snapshot.to_node();
+    if (node === null)
+        throw new Error(`GTK produced no render node for ${name} capture.`);
+    const texture = window.get_native().get_renderer().render_texture(node, null);
+    const path = GLib.build_filenamev([directory, `${name}.png`]);
+    if (texture === null || !texture.save_to_png(path))
+        throw new Error(`Could not save the ${name} standalone link screenshot.`);
+    GLib.file_set_contents(GLib.build_filenamev([directory, `${name}.json`]),
+        JSON.stringify({name, width, height, dark: Adw.StyleManager.get_default().get_dark()}) + '\n');
+}
+
+async function captureLinkVariants(window, directory) {
+    const style = Adw.StyleManager.get_default();
+    const originalScheme = style.get_color_scheme();
+    const directoryFile = Gio.File.new_for_path(directory);
+    directoryFile.make_directory_with_parents(null);
+    try {
+        style.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT);
+        window.set_default_size(620, 680);
+        await captureWindow(window, 'standalone-link-compact', directory);
+        window.set_default_size(430, 680);
+        for (let attempt = 0; attempt < 30 && window.get_width() > 450; attempt++)
+            await sleep(100);
+        if (window.get_width() > 450)
+            throw new Error(`Standalone link window did not narrow; width=${window.get_width()}.`);
+        await captureWindow(window, 'standalone-link-narrow', directory);
+        style.set_color_scheme(Adw.ColorScheme.FORCE_DARK);
+        for (let attempt = 0; attempt < 30 && !style.get_dark(); attempt++)
+            await sleep(100);
+        if (!style.get_dark())
+            throw new Error('Standalone link window did not apply the dark GTK theme.');
+        await captureWindow(window, 'standalone-link-dark', directory);
+    } finally {
+        style.set_color_scheme(originalScheme);
+    }
+}
 
 function createReviewWindow(app, repositoryUrl) {
     const window = new Adw.PreferencesWindow({title: 'Extstream', default_width: 620, default_height: 680});
     app.add_window(window);
-    const preferences = new ExtstreamPreferences(metadata);
+    const preferences = new ExtstreamPreferencesUI();
     preferences.fillPreferencesWindow(window);
     preferences.openInstallReview(repositoryUrl);
+    window.connect('map', () => {
+        print('EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED');
+        const captureDirectory = GLib.getenv('EXTSTREAM_LINK_CAPTURE_DIR');
+        if (captureDirectory !== null) {
+            captureLinkVariants(window, captureDirectory).catch(error =>
+                print(`EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED ${String(error.message ?? error)}`));
+        }
+    });
     return {
         window,
         present: () => window.present(),
@@ -32,4 +89,15 @@ function createErrorWindow(app, message) {
 }
 
 setReviewWindowFactory(createReviewWindow, createErrorWindow);
+// Validate the raw launcher argument before GApplication turns it into a GFile.
+if (ARGV.length !== 1) {
+    print('Extstream link launcher requires exactly one URI argument.');
+    System.exit(2);
+}
+try {
+    parseInstallUri(ARGV[0]);
+} catch (error) {
+    print(String(error.message ?? error));
+    System.exit(2);
+}
 installLinkApplication().run(ARGV);

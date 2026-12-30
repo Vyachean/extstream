@@ -226,6 +226,13 @@ stop_user
 # After the registered phases: explicit packaged setup, one ordinary Shell restart and the real GTK-to-CLI UI.
 graphical packaged packaged-test
 stop_user
+# Preserve standalone link captures across the packaged test's visual-directory reset.
+link_visual_export=/var/tmp/extstream-ci/gnome-visual-export
+mkdir -p "$link_visual_export"
+for screenshot in standalone-link-compact standalone-link-narrow standalone-link-dark; do
+    test -s "/home/extstream-ci/extstream-link-captures/$screenshot.png"
+    cp "/home/extstream-ci/extstream-link-captures/$screenshot.png" "$link_visual_export/$screenshot.png"
+done
 # After the packaged UI phase: the packaged companion is explicitly enabled and notifies once for a verified
 # synthetic v2 candidate, then applies it at the next ordinary Shell startup. Runtime covers ~8 bounded minutes.
 graphical notification notification-test 1200

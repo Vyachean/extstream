@@ -17,7 +17,7 @@ from companion_bundle import (
 from release import ARCHES
 
 REPO = Path(__file__).resolve().parents[1]
-SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js")
+SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js")
 
 
 def make_root(directory, version="1.3.1"):
@@ -336,7 +336,8 @@ class CompanionBundleTest(unittest.TestCase):
             "bd07af760127f4e7070c4d1580dfe6364cf8d2cf46f93412ef84e404b429c6c6",
         )
         with zipfile.ZipFile(fixture) as archive:
-            self.assertEqual(archive.namelist(), list(BUNDLE_FILES))
+            historical_files = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE")
+            self.assertEqual(archive.namelist(), list(historical_files))
             metadata = json.loads(archive.read("metadata.json"))
             self.assertEqual(metadata["version-name"], "1.3.1")
 

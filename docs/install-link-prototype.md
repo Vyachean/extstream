@@ -4,24 +4,28 @@ Status: test-only prototype. Extstream does not register `extstream:` links, shi
 the standalone entry module, or publish the HTTPS bridge. The parser and
 desktop-entry checks run in the existing GNOME 51 guest job. Actual GIO handler
 dispatch, browser behavior, handler lifecycle and standalone-window acceptance
-remain unverified. The existing GTK scenario exercises the shared preferences
-review from a parsed link and applies the deterministic notify fixture only
-after an explicit mode choice.
+remain unverified until the GNOME guest runs. Unit coverage exercises the
+GIO desktop command and exact one-URI argv. The guest fixture opens the mapped
+standalone application, checks a second-link refusal, keeps state unchanged on
+close, and independently launches canonical preferences. The shared GTK scenario
+applies the deterministic notify fixture only after an explicit mode choice.
 
 ## Prototype contract
 
 The accepted source URI is exactly
-`extstream://install/OWNER/REPOSITORY`. It is capped at 512 characters and
-must contain canonical lowercase GitHub owner and repository names accepted by
-the companion's existing repository validator. It rejects authority userinfo,
-ports, query strings, fragments, escapes, whitespace, traversal, extra path
-components and option-like suffixes. A rejected URI is not passed to the CLI.
+`extstream://install/github/OWNER/REPOSITORY`. It is capped at 512 characters.
+Owner and repository casing is deliberately normalized to lowercase before
+constructing the public GitHub URL; the lowercase form is the canonical review
+target. The names must pass the companion's existing repository validator. The
+parser rejects authority userinfo, ports, query strings, fragments, escapes,
+whitespace, traversal, extra path components and option-like suffixes. A rejected URI is not passed to the CLI.
 The desktop entry generator uses one `%u` argument and requires a canonical
-absolute launcher path with no line break or Desktop Entry field-code marker.
+absolute launcher path. Paths with spaces are supported; control characters,
+field-code markers, quotes, backslashes, dollar signs and backticks are refused.
 Tests use no handler registration outside the isolated guest.
 
-The native module creates an on-demand Adw application and reuses the existing
-Extstream preferences class, opening its Add page with the validated repository
+The native module creates an on-demand Adw application and reuses the shared
+GTK preferences controller, opening its Add page with the validated repository
 prefilled. It never applies an install from link dispatch. The same explicit
 release review, mode choice and Add action remain in place. A second open while
 the window is active is refused visibly rather than replacing the current
@@ -36,9 +40,11 @@ argument channel. The preferences API also controls one preferences dialog per
 extension. A source URL cannot be reliably delivered to a dialog that is
 already open without adding a separate mailbox or patching Shell behavior. The
 bounded prototype therefore uses an on-demand GTK4/libadwaita application
-window and leaves canonical prefs behavior intact. This is a source/API design
-decision; the existing GNOME 51 test job has not yet launched this standalone
-module through GIO or tested a real browser click.
+window and leaves canonical prefs behavior intact. The canonical Shell preferences
+class is a thin adapter over the shared GTK controller. The standalone module
+validates its raw single URI argument before GApplication constructs GFiles. The
+GNOME guest is wired to launch a local trusted desktop entry through GIO and check
+the mapped window and launcher arguments. Browser and portal behavior remain separate evidence and are not claimed by that test.
 
 ## GitHub README bridge
 
@@ -67,16 +73,13 @@ recognized companion exists. Preserve unknown or modified desktop files and
 the user's default-handler preference. `unsetup` may remove only an exact
 owned entry. None of this lifecycle is implemented here.
 
-Before production integration, the selected path needs a final GNOME 51 guest
-fixture that registers a private desktop entry and uses GIO/`xdg-open` to
-dispatch a URI into a mapped standalone window. It must cover repeated dispatch
-with prefs already open, multiple links, cancel, successful review and explicit
-apply against deterministic local CLI fixtures, and prove no state change
-before apply. Also test malformed links, missing GUI/handler, untrusted or
-mismatched launcher, stale version, canceled and concurrent review, registry
-and extension tree outcomes, and normal restart semantics. Add desktop-entry
-lifecycle fixtures for explicit setup, migration, refresh, custom-file
-preservation and owned-file removal. Capture compact review screenshots plus
-narrow and dark variants. Report GIO, browser and portal proof separately; a
-GIO test is not browser proof. Do not add production registration until those
-gates and the approved static HTTPS publishing method are available.
+Before production integration, rerun the GNOME 51 guest on the exact final head.
+The current fixture covers GIO dispatch into a mapped window, exact launcher argv,
+a second-link refusal, unchanged state on close, and canonical preferences opening
+while the standalone review is open. The shared GTK scenario covers explicit
+notify review and apply with deterministic local CLI fixtures. Browser and portal
+behavior remain untested. The guest fixture captures compact, narrow and dark standalone screenshots;
+those artifacts still need an exact-head native run. Missing GUI/handler behavior,
+stale or mismatched launcher cases, and test-only handler preservation alongside
+unrelated associations still need additional evidence. No
+production desktop registration or lifecycle changes are included here.

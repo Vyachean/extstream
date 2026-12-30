@@ -17,7 +17,7 @@ finish() {
     fi
     visual_dir=/var/tmp/extstream-ci/gnome-visual-export
     if [[ -d "$visual_dir" ]]; then
-        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
+        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png standalone-link-compact.png standalone-link-narrow.png standalone-link-dark.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
             file="$visual_dir/$name"
             if [[ -f "$file" && ! -L "$file" ]]; then
                 size=$(stat -c '%s' "$file")
@@ -73,7 +73,7 @@ install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
 install -d -m 0755 "$RUNNER_TEMP/companion"
 install -m 0644 "$seed/companion/render-dev-fixture.sh" \
     "$seed/companion/metadata.json" "$seed/companion/extension.js" \
-    "$seed/companion/prefs.js" "$seed/companion/client.js" "$seed/companion/poll.js" \
+    "$seed/companion/prefs.js" "$seed/companion/preferences-ui.js" "$seed/companion/client.js" "$seed/companion/poll.js" \
     "$seed/companion/install-link.js" "$seed/companion/install-link-app.js" \
     "$seed/companion/test-client.js" "$RUNNER_TEMP/companion/"
 install -d -m 0755 "$RUNNER_TEMP/scripts"
