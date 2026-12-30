@@ -17,7 +17,7 @@ finish() {
     fi
     visual_dir=/var/tmp/extstream-ci/gnome-visual-export
     if [[ -d "$visual_dir" ]]; then
-        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png standalone-link-compact.png standalone-link-narrow.png standalone-link-dark.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
+        for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png standalone-link-compact.png standalone-link-narrow.png standalone-link-dark.png standalone-link-compact.json standalone-link-narrow.json standalone-link-dark.json manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
             file="$visual_dir/$name"
             if [[ -f "$file" && ! -L "$file" ]]; then
                 size=$(stat -c '%s' "$file")
@@ -77,7 +77,7 @@ install -m 0644 "$seed/companion/render-dev-fixture.sh" \
     "$seed/companion/install-link.js" "$seed/companion/install-link-app.js" \
     "$seed/companion/test-client.js" "$RUNNER_TEMP/companion/"
 install -d -m 0755 "$RUNNER_TEMP/scripts"
-install -m 0644 "$seed/test-install-link.js" "$RUNNER_TEMP/scripts/test-install-link.js"
+install -m 0644 "$seed/test-install-link.js" "$seed/gnome-companion-source-scenario.js" "$RUNNER_TEMP/scripts/"
 install -d -m 0755 "$RUNNER_TEMP/prototype/install"
 install -m 0644 "$seed/prototype/install/bridge.js" "$RUNNER_TEMP/prototype/install/bridge.js"
 gjs -m "$RUNNER_TEMP/scripts/test-install-link.js"

@@ -152,6 +152,25 @@ while i < len(lines):
     if len(data) != size or hashlib.sha256(data).hexdigest() != expected_hash:
         raise SystemExit("Guest visual artifact size or SHA-256 mismatch")
     found[name] = data
+link_names = ("standalone-link-compact", "standalone-link-narrow", "standalone-link-dark")
+for name in link_names:
+    png_name, record_name = name + ".png", name + ".json"
+    if png_name not in found or record_name not in found:
+        continue
+    try:
+        record = json.loads(found[record_name])
+        png = found[png_name]
+        if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR":
+            raise ValueError("invalid PNG header")
+        width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+        if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= 16777216):
+            raise ValueError("PNG dimensions outside bounds")
+        if record.get("width") != width or record.get("height") != height:
+            raise ValueError("PNG dimensions differ from capture record")
+        if record.get("sha256") != hashlib.sha256(png).hexdigest():
+            raise ValueError("PNG SHA-256 differs from capture record")
+    except (ValueError, TypeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"Invalid standalone link visual evidence {name}: {error}")
 guest_passed = os.environ.get("EXTSTREAM_GUEST_PASSED") == "true"
 if guest_passed and not required <= found.keys():
     raise SystemExit("The GNOME guest did not transfer every required visual artifact")
