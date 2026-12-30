@@ -290,6 +290,8 @@ unsetup_current_for_legacy_reseed() {
     run_companion_lifecycle "$label-current-unsetup" 'Companion removed from' "$stable_launcher" unsetup
     test ! -e "$companion_dir"
     test ! -e "$companion_state/receipt.json"
+    test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+    test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
     legacy_reseed_user_data_snapshot | cmp - "$work/$label-user-data-before.txt"
 }
 
@@ -535,8 +537,8 @@ systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
-rm -- "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$dormant_keg/bin/extstream" "$dormant_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
 python3 -I "$verify" snapshot "$companion_dir" > "$work/pre-dormant-tree.txt"
 python3 -I "$verify" snapshot "$companion_state" > "$work/pre-dormant-receipt.txt"
@@ -550,6 +552,7 @@ test ! -e "$dormant_keg"
 test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 "$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion refreshed from verified local package.'
 test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
@@ -582,6 +585,7 @@ saved_login_hook_sha="$(sha256sum "$saved_login_hook" | cut -d' ' -f1)"
 printf 'sha256=%s\nmode=%s\n' "$saved_login_hook_sha" "$saved_login_hook_mode" > "$work/current-generated-login-hook.evidence"
 unsetup_current_for_legacy_reseed v140-reseed
 test ! -e "$login_hook"
+test ! -L "$login_hook"
 mkdir -p "$legacy_keg/bin" "$legacy_keg/share/extstream"
 install -m 0755 "$HOME/extstream-v140" "$legacy_keg/bin/extstream"
 install -m 0644 "$HOME/companion-v140.zip" "$legacy_keg/share/extstream/companion.zip"
@@ -591,11 +595,13 @@ test "$(realpath -e "$stable_launcher")" = "$legacy_keg/bin/extstream"
 run_companion_lifecycle v140-reseed 'Companion installed at' "$stable_launcher" setup
 legacy_reseed_user_data_snapshot | cmp - "$work/v140-reseed-user-data-before.txt"
 install -D -m "$saved_login_hook_mode" "$saved_login_hook" "$login_hook"
+test -f "$login_hook" && test ! -L "$login_hook"
 test "$(sha256sum "$login_hook" | cut -d' ' -f1)" = "$saved_login_hook_sha"
 test "$(stat -c '%a' "$login_hook")" = "$saved_login_hook_mode"
 cmp -- "$saved_login_hook" "$login_hook"
 "$stable_launcher" pause
 test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
 gnome-extensions disable "$canonical_uuid"
@@ -979,6 +985,7 @@ upgrade_source_settings_snapshot | cmp - "$work/post-D1-source-settings.txt"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.service"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/extstream-check.timer"
@@ -994,6 +1001,7 @@ test -z "$post_unsetup_output"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -L "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.service"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/extstream-check.timer"
