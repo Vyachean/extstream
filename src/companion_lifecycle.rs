@@ -43,9 +43,11 @@ fn open_install_link_inner(uri: &std::ffi::OsStr) -> Result<(), Failure> {
     let installation = companion_location::running()?;
     let package = companion_location::read_package(installation.package())?;
     let bundle = companion_bundle::verify(&package)?;
-    let app_source = bundle.file("install-link-app.js").ok_or("The verified Extstream package does not contain the install-link app; reinstall the matching release.")?;
-    let entrypoint =
-        companion_install::recognized_install_link(&Context::from_environment()?, app_source)?;
+    let entrypoint = companion_install::recognized_install_link(
+        &Context::from_environment()?,
+        &bundle,
+        installation.executable(),
+    )?;
     let gjs = trusted_system_gjs()?;
     let status = Command::new(gjs)
         .arg("-m")

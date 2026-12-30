@@ -27,6 +27,12 @@ for (const {input, canonical} of corpus.valid) {
     check(canonicalRepository(input) === canonical && installUri(input) === `extstream://install/github/${canonical}`,
         `bridge differs from shared valid corpus value: ${input}`);
 }
+for (const input of corpus.invalid) {
+    const uri = `extstream://install/github/${input}`;
+    let refused = false;
+    try { parseInstallUri(uri); } catch { refused = true; }
+    check(refused, `native parser accepted shared invalid corpus value: ${input}`);
+}
 
 const rejected = [
     'https://github.com/owner/repository', 'extstream://other/owner/repository',
@@ -60,7 +66,7 @@ check(canonicalRepository('Vyachean/Extstream') === 'vyachean/extstream' &&
     installUri('owner/repo..name-') === 'extstream://install/github/owner/repo..name-',
     'bridge did not display and encode a valid repository');
 for (const value of [...corpus.invalid, 'owner/' + 'r'.repeat(101),
-    'a'.repeat(40) + '/repo', 'owner/repo --help']) {
+    'a'.repeat(40) + '/repo', 'owner/repo --help', 'owner/.repo', 'owner/-repo']) {
     check(canonicalRepository(value) === null && installUri(value) === null,
         `bridge accepted unsafe repository text: ${value}`);
 }

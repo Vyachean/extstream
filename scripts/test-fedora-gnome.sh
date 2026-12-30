@@ -30,7 +30,6 @@ tar -xzf "$5" -C "$root/seed/v140"
 (cd "$root/seed/v140" && sha256sum -c SHA256SUMS)
 test "$(cat "$root/seed/v140/SOURCE_COMMIT")" = f3495c79d3bda6b24993547a0cabc20162e66ff8
 cp -R companion "$root/seed/companion"
-cp -R prototype "$root/seed/prototype"
 cp Cargo.toml "$root/seed/Cargo.toml"
 # Render the packaged companion from the checked sources and this Cargo version,
 # validate it byte-for-byte against a fresh render, then record its identity for
@@ -51,7 +50,7 @@ cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-reg
     scripts/install-link-test-app.js scripts/export-gnome-link-captures.py \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 install -d -m 0755 "$root/seed/install"
-install -m 0644 install/bridge.js install/repository-corpus.json "$root/seed/install/"
+install -m 0644 install/index.html install/bridge.js install/repository-corpus.json "$root/seed/install/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config
 ssh_pwauth: false

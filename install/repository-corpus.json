@@ -6,7 +6,7 @@
     {"input":"owner/repo..name-","canonical":"owner/repo..name-"}
   ],
   "invalid": [
-    "owner/repo.git", "owner/.", "owner/..", "a--b/repository",
+    "owner/repo.git", "owner/.", "owner/..", "owner/-repo", "owner/.repo", "a--b/repository",
     "Kelvin/repository", "owner/repository/extra", "owner/repository?x=1",
     "owner/repository#part", "<img src=x>"
   ]

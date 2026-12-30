@@ -15,7 +15,7 @@ export function parseInstallUri(value) {
     // Validate the raw path components as ASCII before case folding: Unicode
     // characters such as Kelvin sign can lowercase into accepted ASCII.
     const component = /^(?!-)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-    const repository = /^[A-Za-z0-9._-]{1,100}$/;
+    const repository = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
     if (!component.test(match[1]) || !repository.test(match[2]) || match[2] === '.' ||
         match[2] === '..' || match[2].toLowerCase().endsWith('.git'))
         throw new Error('This Extstream link does not name a canonical GitHub owner and repository.');

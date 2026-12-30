@@ -558,11 +558,23 @@ fn current(scope: &Scope) -> Result<Current, CompanionError> {
 /// Return the installed standalone link module only when the complete live tree
 /// still matches its private receipt. The caller may then execute this fixed
 /// entrypoint with the verified system GJS binary.
-pub fn recognized_install_link(ctx: &Context, expected: &[u8]) -> Result<PathBuf, CompanionError> {
+pub fn recognized_install_link(
+    ctx: &Context,
+    bundle: &VerifiedBundle,
+    executable: &Path,
+) -> Result<PathBuf, CompanionError> {
     let scope = ctx.scope()?;
+    require_clear(&scope)?;
+    let config = companion_bundle::render_config(executable)?;
+    let expected_members = members_of(&tree_files(bundle, &config));
+    let expected_app = bundle
+        .file("install-link-app.js")
+        .ok_or_else(|| CompanionError::new("The verified package has no install-link app"))?;
     match current(&scope)? {
         Current::Recognized(receipt)
-            if receipt.tree.build.package_version == env!("CARGO_PKG_VERSION") =>
+            if receipt.tree.build.package_version == bundle.version()
+                && receipt.tree.build.executable == executable
+                && receipt.tree.build.members == expected_members =>
         {
             let entrypoint = scope.destination.join("install-link-app.js");
             let file = OpenOptions::new()
@@ -591,7 +603,7 @@ pub fn recognized_install_link(ctx: &Context, expected: &[u8]) -> Result<PathBuf
                     "The installed link app exceeds its size limit",
                 ));
             }
-            if bytes != expected {
+            if bytes != expected_app {
                 return Err(CompanionError::new(
                     "The installed link app differs from the verified running package",
                 ));
@@ -599,7 +611,7 @@ pub fn recognized_install_link(ctx: &Context, expected: &[u8]) -> Result<PathBuf
             Ok(entrypoint)
         }
         Current::Recognized(_) => Err(CompanionError::new(
-            "The installed Extstream companion is stale; run extstream setup.",
+            "The installed Extstream companion or its executable-bound configuration is stale; run extstream setup.",
         )),
         Current::Absent => Err(CompanionError::new(
             "The Extstream companion is not installed; run extstream setup.",
@@ -1537,10 +1549,18 @@ mod tests {
         );
         assert_installed_exactly(&ctx, &bundle, &exe);
         assert_eq!(
-            recognized_install_link(&ctx, bundle.file("install-link-app.js").unwrap()).unwrap(),
+            recognized_install_link(&ctx, &bundle, exe.executable()).unwrap(),
             scope(&ctx).destination.join("install-link-app.js")
         );
-        assert!(recognized_install_link(&ctx, b"modified").is_err());
+        assert!(recognized_install_link(&ctx, &bundle, exe.executable()).is_ok());
+        let stale_exe = installation(&sandbox, "different", "1.3.1");
+        assert!(recognized_install_link(&ctx, &bundle, stale_exe.executable()).is_err());
+        let candidate = private_state(&ctx).join(CANDIDATE);
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("foreign"), b"preserve").unwrap();
+        assert!(recognized_install_link(&ctx, &bundle, exe.executable()).is_err());
+        assert_eq!(fs::read(candidate.join("foreign")).unwrap(), b"preserve");
+        fs::remove_dir_all(candidate).unwrap();
         assert_eq!(
             names(&sandbox.path("data")),
             ["extstream-companion-install", "gnome-shell"]

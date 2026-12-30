@@ -7,7 +7,7 @@ pub struct InstallLinkError;
 impl fmt::Display for InstallLinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "Expected extstream://install/github/OWNER/REPOSITORY with a valid GitHub repository",
+            "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed",
         )
     }
 }

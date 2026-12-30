@@ -25,6 +25,14 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_fedora_seed_transports_current_install_page_and_bridge_without_prototype_tree(self):
+        host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        self.assertIn("install/index.html install/bridge.js install/repository-corpus.json", host)
+        self.assertIn('"$seed/install/bridge.js" "$seed/install/repository-corpus.json"', guest)
+        self.assertNotIn('cp -R prototype ', host)
+        self.assertNotIn('"$seed/prototype/', guest)
+
     @staticmethod
     def _validator_body(source, function_name):
         match = re.search(
