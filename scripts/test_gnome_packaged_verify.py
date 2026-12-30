@@ -459,7 +459,13 @@ class ExpectTest(Fixture):
         return str(path)
 
     def fake_github(self, release_overrides=None, assets=None):
-        asset = {"id": 4004, "name": UUID + ".shell-extension.zip", "state": "uploaded", "digest": DIGEST}
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("metadata.json", json.dumps({"uuid": UUID, "shell-version": ["51"]}))
+        self.archive = archive.getvalue()
+        asset = {"id": 4004, "name": UUID + ".shell-extension.zip", "state": "uploaded",
+                 "digest": "sha256:" + hashlib.sha256(self.archive).hexdigest(),
+                 "browser_download_url": "https://fixture.invalid/asset.zip"}
         release = {"id": 3003, "tag_name": "v9.9.9", "draft": False, "prerelease": False,
                    "assets": assets if assets is not None else [asset]}
         release.update(release_overrides or {})
@@ -474,8 +480,11 @@ class ExpectTest(Fixture):
     def run_expect(self, get):
         out = self.root / "out.json"
         with mock.patch.object(verify, "github_json", side_effect=get):
-            verify.expect(self.token(), "Vyachean/gnome-extension-dash-suggestions", UUID,
-                          self.manifest(), str(out))
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = getattr(self, "archive", b"")
+            with mock.patch.object(verify.urllib.request, "urlopen", return_value=response):
+                verify.expect(self.token(), "Vyachean/gnome-extension-dash-suggestions", UUID,
+                              self.manifest(), str(out))
         return json.loads(out.read_text())
 
     def test_resolves_exact_identities_as_strings(self):
@@ -484,7 +493,8 @@ class ExpectTest(Fixture):
         self.assertEqual(resolved["asset_id"], "4004")
         self.assertEqual(resolved["repository_id"], "1001")
         self.assertEqual(resolved["owner_id"], "2002")
-        self.assertEqual(resolved["digest"], DIGEST)
+        self.assertEqual(resolved["digest"], "sha256:" + hashlib.sha256(self.archive).hexdigest())
+        self.assertEqual(resolved["gnome_major"], "51")
         self.assertEqual(resolved["repository_url"], EXPECTED["repository_url"])
         self.assertEqual(resolved["canonical_version"], 1007)
 

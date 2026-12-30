@@ -15,18 +15,7 @@ import pyatspi
 ACTIVE_REVIEW = None
 FAILURE_CONTEXT = {"desktop": None, "launch_logs": []}
 
-PINNED_RELEASE = {
-    "repository_url": "https://github.com/vyachean/gnome-extension-transcode-searchapp",
-    "repository_id": "1238782084",
-    "owner_id": "66068072",
-    "uuid": "transcode-appsearch@vyachean.github.io",
-    "release_tag": "v0.2.1",
-    "release_id": "471167130",
-    "asset_name": "transcode-appsearch.shell-extension.zip",
-    "asset_id": "840842645",
-    "digest": "sha256:18661881827891e42316111b14e9ca976908bc2c284c95f074692471eb9e0ccd",
-    "gnome_major": "51",
-}
+PINNED_RELEASE = None
 
 
 def safe_read(node, attribute, default=None):
@@ -69,6 +58,39 @@ def snapshot(path):
     return records
 
 
+def installed_fingerprint(root):
+    """Mirror src/prepare.rs fingerprint_installed's deterministic tree encoding."""
+    root = pathlib.Path(root)
+    root_meta = root.stat(follow_symlinks=False)
+    digest = hashlib.sha256(b"extstream-candidate-v1\0")
+
+    def visit(path, relative):
+        meta = path.stat(follow_symlinks=False)
+        if meta.st_uid != os.geteuid() or meta.st_dev != root_meta.st_dev:
+            raise RuntimeError(f"installed tree has an unexpected owner or filesystem: {path}")
+        mode = meta.st_mode & 0o7777
+        name = os.fsencode(relative)
+        digest.update(len(name).to_bytes(8, "big"))
+        digest.update(name)
+        digest.update(mode.to_bytes(4, "big"))
+        if path.is_dir() and not path.is_symlink() and mode & 0o7022 == 0 and mode & 0o500 == 0o500:
+            digest.update(b"D")
+            for child in sorted(path.iterdir(), key=lambda item: os.fsencode(item.name)):
+                visit(child, child.name if not relative else str(pathlib.PurePosixPath(relative) / child.name))
+        elif path.is_file() and not path.is_symlink() and mode & 0o7022 == 0 and mode & 0o400 and meta.st_nlink == 1:
+            contents = path.read_bytes()
+            if len(contents) != meta.st_size:
+                raise RuntimeError(f"installed file changed while fingerprinting: {path}")
+            digest.update(b"F")
+            digest.update(len(contents).to_bytes(8, "big"))
+            digest.update(contents)
+        else:
+            raise RuntimeError(f"installed tree contains an unsupported or unsafe node: {path}")
+
+    visit(root, "")
+    return "sha256:" + digest.hexdigest()
+
+
 def walk(node, depth=0):
     if node is None or depth > 32:
         return
@@ -83,6 +105,23 @@ def walk(node, depth=0):
             continue
         if child is not None:
             yield from walk(child, depth + 1)
+
+
+def walk_with_ancestors(node, ancestors=(), depth=0):
+    if node is None or depth > 32:
+        return
+    yield node, ancestors
+    count = safe_read(node, "childCount", 0)
+    if not isinstance(count, int) or count < 0:
+        return
+    next_ancestors = ancestors + (node,)
+    for index in range(count):
+        try:
+            child = node.getChildAtIndex(index)
+        except Exception:
+            continue
+        if child is not None:
+            yield from walk_with_ancestors(child, next_ancestors, depth + 1)
 
 
 def text(node):
@@ -287,7 +326,58 @@ def accessible_text(frame):
 
 
 def accessible_dump(frame):
-    return "\n".join(text(node) for node in walk(frame) if showing(node))
+    lines = []
+    seen = set()
+    for node in walk(frame):
+        if not showing(node):
+            continue
+        for line in text(node).splitlines():
+            if line not in seen:
+                seen.add(line)
+                lines.append(line)
+    return "\n".join(lines)
+
+
+def mode_checkbox(frame, title):
+    """Find the real check button nested under its exact ActionRow title."""
+    matches = []
+    for node, ancestors in walk_with_ancestors(frame):
+        if safe_role(node) != pyatspi.ROLE_CHECK_BOX or not showing(node):
+            continue
+        if any(safe_name(parent).strip() == title or
+               any(line.strip() == title for line in text(parent).splitlines()) for parent in ancestors):
+            matches.append(node)
+    if len(matches) != 1:
+        raise RuntimeError(f"expected one visible checkbox under {title!r}, found {len(matches)}")
+    return matches[0]
+
+
+def apply_completion(text_value, uuid, release_tag):
+    expected = f"Added {uuid} at {release_tag} with notify mode."
+    return re.search(rf"(?:^|\s){re.escape(expected)}(?:$|\s)", text_value, re.IGNORECASE) is not None
+
+
+def verify_apply_fixture(data, state, uuid):
+    """Require the separate disposable XDG roots to start without the target."""
+    data = pathlib.Path(data)
+    state = pathlib.Path(state)
+    target = data / "gnome-shell/extensions" / uuid
+    registry = state / "state.json"
+    if os.path.lexists(target):
+        raise RuntimeError(f"isolated apply fixture already contains target tree: {target}")
+    if os.path.lexists(registry):
+        if registry.is_symlink() or not registry.is_file():
+            raise RuntimeError(f"isolated apply fixture has a non-regular registry: {registry}")
+        value = json.loads(registry.read_text())
+        sources = value.get("sources", []) if isinstance(value, dict) else None
+        if not isinstance(sources, list):
+            raise RuntimeError("isolated apply fixture has an invalid registry source list")
+        if any(isinstance(row, dict) and row.get("uuid") == uuid for row in sources):
+            raise RuntimeError(f"isolated apply fixture already registers target UUID: {uuid}")
+    companion = data / "gnome-shell/extensions/extstream@vyachean.github.io"
+    receipt = data / "extstream-companion-install/receipt.json"
+    if not companion.is_dir() or not receipt.is_file():
+        raise RuntimeError("isolated apply fixture lacks its copied recognized companion and receipt")
 
 
 def require_pinned_preview(details):
@@ -315,6 +405,12 @@ def require_single_registered_source(before_bytes, after_bytes):
     """Require exactly the reviewed release to be added, with notify mode only."""
     before = json.loads(before_bytes) if before_bytes else {"version": 1, "sources": [], "automatic": [], "deliveries": []}
     after = json.loads(after_bytes)
+    if (not isinstance(after, dict) or after.get("version") != 1 or
+            set(after) - {"version", "sources", "deliveries", "automatic"} or
+            not isinstance(after.get("sources"), list) or
+            not isinstance(after.get("deliveries", []), list) or
+            not isinstance(after.get("automatic", []), list)):
+        raise RuntimeError(f"production apply wrote an unexpected registry schema: {after!r}")
     sources_before = before.get("sources", [])
     sources_after = after.get("sources", [])
     uuid = PINNED_RELEASE["uuid"]
@@ -325,6 +421,16 @@ def require_single_registered_source(before_bytes, after_bytes):
         raise RuntimeError(f"production apply did not add exactly one reviewed source: {len(added)} matching, "
                            f"{len(sources_before)} before, {len(sources_after)} after")
     source = added[0]
+    if (not isinstance(source, dict) or
+            set(source) - {"uuid", "repository", "asset_name", "release_tag", "accepted_asset", "installed", "previous"} or
+            not {"uuid", "repository", "asset_name", "release_tag", "accepted_asset", "installed"}.issubset(source) or
+            not isinstance(source.get("repository"), dict) or
+            set(source["repository"]) != {"repository_id", "owner_id", "url"} or
+            not isinstance(source.get("accepted_asset"), dict) or
+            set(source["accepted_asset"]) != {"release_id", "asset_id", "digest"} or
+            not isinstance(source.get("installed"), dict) or
+            set(source["installed"]) != {"path", "fingerprint", "asset"} or source.get("previous") is not None):
+        raise RuntimeError(f"registered source does not match the serialized Rust state schema: {source!r}")
     expected = {
         "uuid": uuid,
         "repository": {"repository_id": int(PINNED_RELEASE["repository_id"]),
@@ -425,10 +531,10 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     details = ""
     while time.monotonic() < deadline:
         details = accessible_dump(review)
-        if "technical details" in details.lower() and "notify me (recommended)" in details.lower():
+        if "technical details" in details.casefold() and "notify me (recommended)" in details.casefold():
             break
         time.sleep(0.2)
-    if "technical details" not in details.lower() or "notify me (recommended)" not in details.lower():
+    if "technical details" not in details.casefold() or "notify me (recommended)" not in details.casefold():
         raise RuntimeError("production preview did not expose its technical details and Notify choice through AT-SPI; "
                            + diagnostics(review))
     # The technical identity is exposed by the accessible expander after preview.
@@ -443,18 +549,18 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
         time.sleep(0.1)
     require_pinned_preview(details)
 
-    if "notify me (recommended)" not in details:
-        raise RuntimeError("the real Notify me choice was not visible in the production review")
-    checkboxes = [node for node in walk(review) if safe_role(node) == pyatspi.ROLE_CHECK_BOX and showing(node)]
-    if len(checkboxes) != 2:
-        raise RuntimeError(f"expected Notify and automatic mode checkboxes, found {len(checkboxes)}; AT-SPI:\n"
-                           + diagnostics(review))
-    if not activate(checkboxes[0]):
+    try:
+        notify_checkbox = mode_checkbox(review, "Notify me (recommended)")
+        auto_checkbox = mode_checkbox(review, "Apply automatically")
+    except RuntimeError as error:
+        raise RuntimeError(f"could not identify mode choices by their actual ActionRow titles: {error}; AT-SPI:\n"
+                           + diagnostics(review)) from error
+    if not activate(notify_checkbox):
         raise RuntimeError("accessible Notify me checkbox did not activate")
     try:
-        if not safe_state(checkboxes[0]).contains(pyatspi.STATE_CHECKED):
+        if not safe_state(notify_checkbox).contains(pyatspi.STATE_CHECKED):
             raise RuntimeError("Notify me checkbox did not become selected")
-        if safe_state(checkboxes[1]).contains(pyatspi.STATE_CHECKED):
+        if safe_state(auto_checkbox).contains(pyatspi.STATE_CHECKED):
             raise RuntimeError("Apply automatically became selected instead of Notify me")
     except AttributeError as error:
         raise RuntimeError("AT-SPI did not expose mode checkbox selection state") from error
@@ -466,11 +572,13 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     result_message = ""
     while time.monotonic() < deadline:
         result_message = accessible_text(review)
-        if f"added {uuid} at v0.2.1 with notify mode" in result_message:
-            break
-        if registry.exists() and registry.read_bytes() != registry_before:
+        if apply_completion(result_message, uuid, PINNED_RELEASE["release_tag"]):
             break
         time.sleep(0.2)
+    if not apply_completion(result_message, uuid, PINNED_RELEASE["release_tag"]):
+        raise RuntimeError(f"production apply did not show its explicit completion message: {result_message!r}")
+    if not registry.exists() or registry.read_bytes() == registry_before:
+        raise RuntimeError("production apply showed completion without writing the registry")
     registry_after = registry.read_bytes()
     source = require_single_registered_source(registry_before, registry_after)
     if result_message and "could not confirm installation" in result_message:
@@ -487,7 +595,9 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     if unrelated_before != unrelated_after:
         raise RuntimeError("production add changed an unrelated installed extension tree")
     installed_path = pathlib.Path(source["installed"]["path"])
-    if installed_path != extension or not re.fullmatch(r"sha256:[0-9a-f]{64}", source["installed"]["fingerprint"]):
+    actual_fingerprint = installed_fingerprint(extension)
+    if (installed_path != extension or source["installed"]["fingerprint"] != actual_fingerprint or
+            not re.fullmatch(r"sha256:[0-9a-f]{64}", source["installed"]["fingerprint"])):
         raise RuntimeError(f"installed identity does not point to the intended fingerprinted extension tree: {source['installed']!r}")
     enabled_after = subprocess.run(
         ["gsettings", "get", "org.gnome.shell", "enabled-extensions"],
@@ -495,9 +605,6 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     ).stdout
     if enabled_after != enabled_before or uuid in enabled_after:
         raise RuntimeError(f"production add changed GNOME enabled extensions: before={enabled_before!r} after={enabled_after!r}")
-    if (f"added {uuid} at v0.2.1 with notify mode" not in result_message and
-            source.get("installed", {}).get("asset") != source.get("accepted_asset")):
-        raise RuntimeError(f"production apply lacked both its completion message and release-bound fingerprint: {result_message!r}")
     if not close_frame(review):
         raise RuntimeError("AT-SPI did not expose a real close control after the production apply; AT-SPI:\n"
                            + diagnostics(review))
@@ -507,7 +614,7 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     if process_matches(executable):
         raise RuntimeError(f"production apply review process remained after GUI close: {process_matches(executable)!r}")
     ACTIVE_REVIEW = None
-    print("Production reviewed apply passed: exact pinned public release preview, explicit Notify mode, one added source, "
+    print("Production reviewed apply passed: exact current public release preview, explicit Notify mode, one added source, "
           f"installed fingerprint, unchanged pending tree, and unchanged GNOME enabled set. uuid={uuid!r} "
           f"release={PINNED_RELEASE['release_tag']!r} digest={PINNED_RELEASE['digest']!r}")
 
@@ -616,8 +723,9 @@ def launch_gio(desktop_file, uri, launch_env, diagnostics_dir, label):
     return status, stdout, stderr
 
 
-def main():
+def main(phase="cancel"):
     global ACTIVE_REVIEW
+    global PINNED_RELEASE
     home = pathlib.Path.home()
     desktop_file = home / ".local/share/applications/extstream-install-link.desktop"
     expected_exec = f"Exec={home}/extstream open-install-link %u"
@@ -626,6 +734,25 @@ def main():
     executable = home / "extstream"
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise RuntimeError("verified production CLI is unavailable")
+
+    if phase == "apply":
+        expected_path = pathlib.Path(os.environ["EXTSTREAM_APPLY_EXPECTED"])
+        PINNED_RELEASE = json.loads(expected_path.read_text())
+        required = ("repository_url", "repository_id", "owner_id", "uuid", "release_tag", "release_id",
+                    "asset_name", "asset_id", "digest", "gnome_major")
+        if any(not PINNED_RELEASE.get(key) for key in required):
+            raise RuntimeError("resolved apply release expectation is incomplete")
+        data = pathlib.Path(os.environ["XDG_DATA_HOME"])
+        state = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "extstream"
+        verify_apply_fixture(data, state, PINNED_RELEASE["uuid"])
+        launch_env = os.environ.copy()
+        launch_env.pop("EXTSTREAM_GITHUB_TOKEN", None)
+        diagnostics_dir = pathlib.Path(tempfile.mkdtemp(prefix="extstream-link-apply-"))
+        apply_reviewed_release(
+            pyatspi.Registry.getDesktop(0), desktop_file, launch_env, diagnostics_dir, executable,
+            state, data / "gnome-shell/extensions", data / "gnome-shell/extension-updates",
+        )
+        return
 
     state = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "extstream"
     data = pathlib.Path(os.environ["XDG_DATA_HOME"])
@@ -818,13 +945,14 @@ def main():
           f"target={first!r} app_owner_before={owners_before.stderr[-300:]!r} "
           f"app_owner_after={owners_after.stdout.strip()!r} app_owner_pid={owner_pid} "
           f"production_processes={active!r} AT-SPI={bus_info[:1600]!r}")
-    apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, executable,
-                           state, extension_trees, pending_trees)
+    print("Production cancel-only review passed with exact no-mutation snapshots.")
 
 
 if __name__ == "__main__":
     try:
-        main()
+        if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] not in ("cancel", "apply")):
+            raise RuntimeError("usage: test-gnome-production-link.py [cancel|apply]")
+        main(sys.argv[1] if len(sys.argv) == 2 else "cancel")
     except Exception as error:
         if ACTIVE_REVIEW is not None:
             try:

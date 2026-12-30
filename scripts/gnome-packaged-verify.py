@@ -5,6 +5,7 @@ Run as `python3 -I`. Every subcommand either prints an observation or raises,
 so the calling shell fails closed. Nothing here mutates installed state.
 """
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -159,7 +160,7 @@ def github_json(api_path, token):
         return json.loads(response.read())
 
 
-def expect(token_path, repository, uuid, manifest, out):
+def expect(token_path, repository, uuid, manifest, out, gnome_major="51"):
     """Resolve the observed latest stable release and its unique compatible asset from GitHub directly.
 
     This does not use the CLI under test. It fails on drafts, prereleases, a missing or
@@ -181,6 +182,21 @@ def expect(token_path, repository, uuid, manifest, out):
     assert asset["state"] == "uploaded", "compatible asset is not fully uploaded"
     digest = asset.get("digest") or ""
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "compatible asset digest is missing or malformed"
+    asset_request = urllib.request.Request(asset["browser_download_url"],
+                                           headers={"Accept": "application/octet-stream",
+                                                    "User-Agent": "extstream-packaged-ci"})
+    with urllib.request.urlopen(asset_request, timeout=30) as response:
+        archive = response.read(64 * 1024 * 1024 + 1)
+    assert len(archive) <= 64 * 1024 * 1024, "compatible asset exceeds fixture size limit"
+    assert "sha256:" + hashlib.sha256(archive).hexdigest() == digest, "downloaded asset differs from release API digest"
+    with zipfile.ZipFile(io.BytesIO(archive)) as package:
+        metadata_names = [name for name in package.namelist() if name == "metadata.json" or name.endswith("/metadata.json")]
+        assert len(metadata_names) == 1, "compatible asset must contain exactly one metadata.json"
+        metadata = json.loads(package.read(metadata_names[0]))
+    assert metadata.get("uuid") == uuid, "asset metadata UUID differs from requested UUID"
+    shell_versions = metadata.get("shell-version")
+    assert isinstance(shell_versions, list) and gnome_major in shell_versions, \
+        f"latest release asset does not declare GNOME {gnome_major} compatibility"
     version_name, numeric = expected_version(manifest)
     expected = {
         "uuid": uuid,
@@ -192,6 +208,7 @@ def expect(token_path, repository, uuid, manifest, out):
         "asset_name": asset_name,
         "asset_id": str(asset["id"]),
         "digest": digest,
+        "gnome_major": gnome_major,
         "canonical_version_name": version_name,
         "canonical_version": numeric,
     }

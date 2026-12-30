@@ -1070,11 +1070,32 @@ printf 'gjs resolved path: '
 readlink -e /usr/bin/gjs || true
 namei -l /usr/bin/gjs
 rpm -qf /usr/bin/gjs /usr/bin/gjs-console || true
-timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py"
+timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py" cancel
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+# Cancellation is still required to leave the original packaged fixture byte-for-byte unchanged.
 upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
+# Apply runs in separate disposable XDG roots. Copy only the already verified companion so the
+# production resolver still exercises its installed entrypoint; the target UUID/tree and registry
+# begin absent, while all seeded fixture data above remains untouched.
+apply_data="$HOME/apply-fixture/data"
+apply_state="$HOME/apply-fixture/state"
+apply_config="$HOME/apply-fixture/config"
+test ! -e "$HOME/apply-fixture" || { echo 'Disposable apply fixture already exists' >&2; exit 1; }
+mkdir -p "$apply_data/gnome-shell/extensions" "$apply_data/extstream-companion-install" "$apply_state" "$apply_config"
+cp -a -- "$companion_dir" "$apply_data/gnome-shell/extensions/"
+cp -p -- "$companion_state/receipt.json" "$apply_data/extstream-companion-install/receipt.json"
+test ! -e "$apply_data/gnome-shell/extensions/transcode-appsearch@vyachean.github.io"
+test ! -e "$apply_state/extstream/state.json"
+apply_expected="$HOME/apply-fixture/expected.json"
+python3 -I "$verify" expect "$HOME/.extstream-ci-token" Vyachean/gnome-extension-transcode-searchapp \
+    transcode-appsearch@vyachean.github.io "$candidate_manifest" "$apply_expected" 51
+env XDG_DATA_HOME="$apply_data" XDG_STATE_HOME="$apply_state" XDG_CONFIG_HOME="$apply_config" \
+    EXTSTREAM_APPLY_EXPECTED="$apply_expected" \
+    timeout --kill-after=2s 140s python3 "$HOME/test-gnome-production-link.py" apply
+test ! -e "$apply_data/gnome-shell/extension-updates/transcode-appsearch@vyachean.github.io"
+rm -rf -- "$HOME/apply-fixture"
 stop_shell
 touch "$HOME/registered-$phase-passed"
 echo "Packaged companion UI phase passed: uuid=$canonical_uuid driver=$driver_uuid dash=$dash_uuid"
