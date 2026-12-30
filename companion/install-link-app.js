@@ -133,4 +133,7 @@ try {
     print(String(error.message ?? error));
     System.exit(2);
 }
-installLinkApplication().run(ARGV);
+// GApplication.run() takes argv including argv[0], while GJS exposes user
+// arguments only in ARGV. Passing ARGV directly treats the first URI as the
+// executable name, so the open signal is never emitted for gio open.
+installLinkApplication().run([System.programInvocationName, ...ARGV]);

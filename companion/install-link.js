@@ -87,6 +87,7 @@ export function installLinkApplication() {
         try {
             const uri = files.length === 1 ? files[0].get_uri() : '';
             const repositoryUrl = parseInstallUri(uri);
+            print(`EXTSTREAM_INSTALL_LINK_RAW_URI ${uri}`);
             print(`EXTSTREAM_INSTALL_LINK_TARGET ${repositoryUrl}`);
             reviewWindow = createReviewWindow(app, repositoryUrl);
             reviewWindow.window.connect('close-request', () => { reviewWindow = null; return false; });

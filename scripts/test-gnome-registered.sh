@@ -1343,6 +1343,47 @@ SHLAUNCH
     test "$(gio mime x-scheme-handler/extstream | grep -F 'Default application for' | grep -F 'org.vyachean.Extstream.InstallLinkPrototype.desktop' | wc -l)" -ge 1
     grep -Fx 'x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;' "$XDG_CONFIG_HOME/mimeapps.list"
     link_uri=extstream://install/github/link-prototype/repository
+    link_preflight_uri=extstream://install/github/link-prototype/preflight
+    # Prove that the exact trusted launcher and app can initialize and map in
+    # this session before asking GIO to resolve and dispatch the default URI.
+    preflight_state=$(cat "$HOME/extstream-companion-fixture-state")
+    preflight_applies=$(cat "$HOME/extstream-companion-apply-count")
+    "$link_launcher" "$link_preflight_uri" > "$HOME/extstream-link-preflight-stdout.log" \
+        2> "$HOME/extstream-link-preflight-stderr.log" &
+    link_preflight_pid=$!
+    link_preflight_status=running
+    for ((attempt=0; attempt<30; attempt++)); do
+        [[ -f "$HOME/extstream-link-app.log" ]] && grep -Fq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    if [[ ! -f "$HOME/extstream-link-app.log" ]] || ! grep -Fxq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" ||
+        ! grep -Fxq "EXTSTREAM_INSTALL_LINK_RAW_URI $link_preflight_uri" "$HOME/extstream-link-app.log" ||
+        ! grep -Fxq "EXTSTREAM_INSTALL_LINK_TARGET https://github.com/link-prototype/preflight" "$HOME/extstream-link-app.log"; then
+        printf 'Standalone direct-launch preflight failed: status=%s\n' "$link_preflight_status" >&2
+        cat "$HOME/extstream-link-preflight-stdout.log" "$HOME/extstream-link-preflight-stderr.log" >&2 || true
+        cat "$HOME/extstream-link-app.log" >&2 || true
+        pkill -TERM -P "$link_preflight_pid" 2>/dev/null || true
+        kill "$link_preflight_pid" 2>/dev/null || true
+        wait "$link_preflight_pid" 2>/dev/null || true
+        exit 1
+    fi
+    printf '1\n%s\n' "$link_preflight_uri" | cmp - "$HOME/extstream-link-launcher-argv.log"
+    gapplication action org.vyachean.Extstream.InstallLinkPrototype test-close-window
+    if wait "$link_preflight_pid"; then
+        link_preflight_status=0
+    else
+        link_preflight_status=$?
+    fi
+    test "$link_preflight_status" = 0
+    for ((attempt=0; attempt<30; attempt++)); do
+        grep -Fxq 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    grep -Fx 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log"
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$preflight_state"
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$preflight_applies"
+    ! pgrep -u "$(id -u)" -f 'extstream standalone link app/install-link-app.js'
+    rm -f "$HOME/extstream-link-launcher-argv.log" "$HOME/extstream-link-app.log"
     link_fixture_snapshot_dir="$HOME/extstream-link-fixture-snapshot"
     mkdir -m 0700 "$link_fixture_snapshot_dir"
     for fixture_name in state apply-count ui-argv ui-stdin preview.json fixture-scenario; do
@@ -1377,12 +1418,45 @@ PYLINKSEED
     printf 'success\n' > "$HOME/extstream-companion-fixture-scenario"
     before_link_state=$(cat "$HOME/extstream-companion-fixture-state")
     before_link_applies=$(cat "$HOME/extstream-companion-apply-count")
-    gio open "$link_uri"
+    if gio open "$link_uri" > "$HOME/extstream-link-gio-open.stdout" 2> "$HOME/extstream-link-gio-open.stderr"; then
+        link_gio_status=0
+    else
+        link_gio_status=$?
+    fi
     for ((attempt=0; attempt<60; attempt++)); do
-        grep -Fq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" && break
+        [[ -f "$HOME/extstream-link-app.log" ]] && grep -Fq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" && break
         sleep 1
     done
-    grep -Fx EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log"
+    if [[ ! -f "$HOME/extstream-link-app.log" ]] ||
+        ! grep -Fxq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" ||
+        ! grep -Fxq "EXTSTREAM_INSTALL_LINK_RAW_URI $link_uri" "$HOME/extstream-link-app.log" ||
+        [[ "$link_gio_status" != 0 ]]; then
+        printf 'GIO standalone dispatch failed: gio-open-status=%s\n' "$link_gio_status" >&2
+        printf 'Selected desktop file: %s\n' "$link_desktop" >&2
+        cat "$link_desktop" >&2 || true
+        printf 'GIO default resolution:\n' >&2
+        gio mime x-scheme-handler/extstream >&2 || true
+        printf 'GIO stdout:\n' >&2
+        cat "$HOME/extstream-link-gio-open.stdout" >&2 || true
+        printf 'GIO stderr:\n' >&2
+        cat "$HOME/extstream-link-gio-open.stderr" >&2 || true
+        printf 'Launcher argv log (%s):\n' "$HOME/extstream-link-launcher-argv.log" >&2
+        cat "$HOME/extstream-link-launcher-argv.log" >&2 || true
+        printf 'App log (%s):\n' "$HOME/extstream-link-app.log" >&2
+        cat "$HOME/extstream-link-app.log" >&2 || true
+        printf 'Session environment:\n' >&2
+        for env_name in HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY; do
+            printf '%s=%s\n' "$env_name" "${!env_name-<unset>}" >&2
+        done
+        printf 'App DBus name owner:\n' >&2
+        gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.NameHasOwner org.vyachean.Extstream.InstallLinkPrototype >&2 || true
+        printf 'Recent user journal:\n' >&2
+        journalctl --user -b --since '-3 minutes' --no-pager -o cat >&2 || true
+        exit 1
+    fi
+    grep -Fx 'EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED' "$HOME/extstream-link-app.log"
+    grep -Fx "EXTSTREAM_INSTALL_LINK_RAW_URI $link_uri" "$HOME/extstream-link-app.log"
     gapplication action org.vyachean.Extstream.InstallLinkPrototype test-capture-review
     for ((attempt=0; attempt<90; attempt++)); do
         [[ -f "$HOME/extstream-link-captures/standalone-link-compact.png" && -f "$HOME/extstream-link-captures/standalone-link-compact.json" &&

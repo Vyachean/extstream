@@ -1,9 +1,14 @@
+import base64
+import hashlib
+import importlib.util
+import json
 import pathlib
-import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -20,22 +25,31 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
         host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        decoder_source = (ROOT / "scripts/decode-gnome-visual-stream.py").read_text()
         for label, source in (("producer", registered), ("tty staging", tty),
-                              ("guest sender", guest), ("host decoder", host)):
+                              ("guest sender", guest), ("host decoder", decoder_source)):
             with self.subTest(stage=label):
                 self.assertTrue(LINK_ARTIFACTS <= {name for name in LINK_ARTIFACTS if name in source},
                                 f"missing link visual artifact in {label}")
-        self.assertIn("required <= found.keys()", host)
-        self.assertIn("name not in allowed", host)
-        self.assertIn("set(names) != set(found)", host)
-        required_line = re.search(r"^required = \{([^\n]+)\}$", host, re.MULTILINE)
-        self.assertIsNotNone(required_line, "host decoder required-artifact set was not found")
-        required_names = set(re.findall(r'"([^"]+)"', required_line.group(1)))
+        self.assertIn("scripts/decode-gnome-visual-stream.py", host)
+        self.assertIn("REQUIRED = {", decoder_source)
+        self.assertIn("ALLOWED = REQUIRED |", decoder_source)
+        self.assertIn("REQUIRED <= found.keys()", decoder_source)
+        self.assertIn("name not in ALLOWED", decoder_source)
+        self.assertIn("set(names) != set(found)", decoder_source)
+        decoder_path = ROOT / "scripts/decode-gnome-visual-stream.py"
+        spec = importlib.util.spec_from_file_location("transport_visual_decoder", decoder_path)
+        decoder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(decoder)
+        required_names = decoder.REQUIRED
         self.assertTrue(LINK_ARTIFACTS <= required_names,
                         "host decoder does not require all standalone link evidence")
 
     def test_guest_gjs_smoke_test_runs_from_staged_relative_paths(self):
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        app = (ROOT / "companion/install-link-app.js").read_text()
+        self.assertIn("installLinkApplication().run([System.programInvocationName, ...ARGV]);", app)
+        self.assertNotIn("installLinkApplication().run(ARGV);", app)
         self.assertIn('"$seed/gnome-companion-source-scenario.js" "$RUNNER_TEMP/scripts/"', guest)
         self.assertIn('gjs -m "$RUNNER_TEMP/scripts/test-install-link.js"', guest)
         gjs = shutil.which("gjs")
@@ -65,6 +79,74 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             )
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             self.assertIn("install-link URI and desktop-entry checks passed", completed.stdout)
+
+
+class GnomeVisualDecoderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = ROOT / "scripts/decode-gnome-visual-stream.py"
+        spec = importlib.util.spec_from_file_location("gnome_visual_decoder", path)
+        cls.decoder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.decoder)
+
+    @staticmethod
+    def png(width=2, height=3):
+        def chunk(kind, payload):
+            body = kind + payload
+            return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
+
+        pixels = b"".join(b"\0" + bytes((20 + row, 80, 140, 255)) * width for row in range(height))
+        header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+    @staticmethod
+    def stream(records, *, bad_hash=False, bad_size=False):
+        lines = []
+        for name, data in records.items():
+            digest = hashlib.sha256(data).hexdigest()
+            if bad_hash:
+                digest = "0" * 64
+            size = len(data) + (1 if bad_size else 0)
+            lines.extend((f"EXTSTREAM_VISUAL_BEGIN {name} {size} {digest}",
+                          base64.b64encode(data).decode(), f"EXTSTREAM_VISUAL_END {name}"))
+        return "\n".join(lines) + "\n"
+
+    def test_actual_decoder_accepts_complete_bounded_png_json_stream(self):
+        png = self.png()
+        record = json.dumps({"width": 2, "height": 3,
+                             "sha256": hashlib.sha256(png).hexdigest()}).encode()
+        records = {"standalone-link-compact.png": png,
+                   "standalone-link-compact.json": record}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            serial = root / "stream"
+            serial.write_text(self.stream(records))
+            self.decoder.decode(serial, root / "artifacts", False)
+            self.assertEqual((root / "artifacts/standalone-link-compact.png").read_bytes(), png)
+            self.assertEqual(json.loads((root / "artifacts/standalone-link-compact.json").read_bytes()),
+                             json.loads(record))
+
+    def test_actual_decoder_rejects_hash_and_size_mismatches(self):
+        data = self.png()
+        for options in ({"bad_hash": True}, {"bad_size": True}):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as temporary:
+                root = pathlib.Path(temporary)
+                serial = root / "stream"
+                serial.write_text(self.stream({"standalone-link-compact.png": data}, **options))
+                with self.assertRaisesRegex(ValueError, "size or SHA-256 mismatch"):
+                    self.decoder.decode(serial, root / "artifacts", False)
+
+    def test_actual_decoder_rejects_malformed_json(self):
+        png = self.png()
+        records = {"standalone-link-compact.png": png,
+                   "standalone-link-compact.json": b"{not-json"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            serial = root / "stream"
+            serial.write_text(self.stream(records))
+            with self.assertRaisesRegex(ValueError, "Invalid standalone link visual evidence"):
+                self.decoder.decode(serial, root / "artifacts", False)
 
 
 if __name__ == "__main__":
