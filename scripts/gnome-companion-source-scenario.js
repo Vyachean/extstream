@@ -1,5 +1,6 @@
 // Test-only native source-action scenario shared by GNOME CI and the GTK harness.
 import GLib from 'gi://GLib';
+import {dispatchInstallUri} from '../companion/install-link.js';
 
 const TIMEOUT_MS = 20_000;
 const REGISTERED = 'registered@example.org';
@@ -367,5 +368,48 @@ export async function runSourceScenario({production, window, home}) {
             item.argv[1] === call.argv[1] && item.argv[2] === call.argv[2]).at(-1);
         check(preview && sameJson(call.stdin, preview.stdout), `apply stdin was not reviewed preview for ${call.argv[1]}`);
     }
+    // A link opens the same reviewed Add page, and never starts a preview or
+    // apply until the user presses the existing controls.
+    await goRoot();
+    const beforeLink = callCount();
+    const applyCountPath = `${home}/extstream-companion-apply-count`;
+    const installApplyCount = () => {
+        if (!GLib.file_test(applyCountPath, GLib.FileTest.EXISTS)) return 0;
+        const [ok, bytes] = GLib.file_get_contents(applyCountPath);
+        check(ok, 'cannot read install apply count');
+        return Number(new TextDecoder().decode(bytes).trim());
+    };
+    const applyBeforeLink = installApplyCount();
+    check(dispatchInstallUri('extstream://install/owner/repository', production) === 'https://github.com/owner/repository',
+        'valid link did not dispatch its canonical GitHub repository');
+    check(production._url.get_text() === 'https://github.com/owner/repository' &&
+        production._activeSubpage === production._addNavigationPage && callCount() === beforeLink,
+        'link did not prefill the Add page or started network/state work');
+    production._cancelButton.emit('clicked');
+    await goRoot();
+    check(production._url.get_text() === 'https://github.com/owner/repository' && callCount() === beforeLink,
+        'canceling link entry started a CLI operation or changed the target');
+    await dispatchInstallUri('extstream://install/owner/first', production);
+    const refusedSecond = dispatchInstallUri('extstream://install/owner/second', production);
+    check(refusedSecond === 'https://github.com/owner/second' &&
+        production._url.get_text() === 'https://github.com/owner/first' &&
+        production._reviewStatus.get_label().includes('Another Extstream review is active') && callCount() === beforeLink,
+        'second link overwrote an active preview target or started CLI work');
+    production._cancelReviewButton.emit('clicked');
+    await goRoot();
+
+    await dispatchInstallUri('extstream://install/owner/repository', production);
+    check(installApplyCount() === applyBeforeLink, 'link dispatch applied a source before user review');
+    production._previewButton.emit('clicked');
+    await until('link-prefilled release preview', () => !production._busy && production._review !== null);
+    check(production._review.repository_url === 'https://github.com/owner/repository' &&
+        !production._applyButton.get_sensitive() && installApplyCount() === applyBeforeLink,
+        'link preview changed source identity or enabled apply without an explicit mode');
+    production._notifyChoice.set_active(true);
+    production._applyButton.emit('clicked');
+    await until('explicit apply from link review', () => !production._busy && production._review === null &&
+        installApplyCount() === applyBeforeLink + 1);
+    const installedState = readText(`${home}/extstream-companion-fixture-state`).trim();
+    check(installedState === 'applied:notify', 'link review did not apply the explicit notify mode');
     return callSummary().length;
 }

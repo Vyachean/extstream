@@ -72,6 +72,33 @@ function restrictionSummary(restrictions) {
 }
 
 export default class ExtstreamPreferences extends ExtensionPreferences {
+    openInstallReview(repositoryUrl) {
+        if (!isValidRepositoryUrl(repositoryUrl)) {
+            this.showInstallLinkRefusal('This link does not name a canonical GitHub repository. No source was added.');
+            return false;
+        }
+        if (this._activeSubpage !== null || this._applying || this._review !== null || this._sourceReview !== null) {
+            this.showInstallLinkRefusal('Another Extstream review is active. Finish or close it before opening this link.');
+            return false;
+        }
+        this._sourceActionResult = null;
+        this._sourceActionResultKind = null;
+        this._sourceActionResultRefreshPending = false;
+        this._status.set_label('');
+        this._status.set_visible(false);
+        this._clearReview('');
+        this._url.set_text(repositoryUrl);
+        this._window.push_subpage(this._addNavigationPage);
+        return true;
+    }
+
+    showInstallLinkRefusal(message) {
+        const target = this._activeSubpage === this._addNavigationPage ? this._reviewStatus
+            : this._activeSubpage === this._detailPage ? this._sourceReviewStatus : this._status;
+        target.set_label(message);
+        target.set_visible(true);
+    }
+
     fillPreferencesWindow(window) {
         window.set_title('Extstream');
         window.set_default_size(620, 680);

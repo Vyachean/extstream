@@ -235,8 +235,10 @@ SH
     # are installed in this disposable home by test-gnome-tty.sh from the CI seed.
     test -r "$HOME/gnome-companion-source-fixture.py"
     test -r "$HOME/gnome-companion-source-scenario.js"
-    cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/gnome-companion-source-scenario.js"
-    chmod 0644 "$fixture_dir/gnome-companion-source-scenario.js"
+    mkdir -p "$fixture_dir/scripts" "$fixture_dir/companion"
+    cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/scripts/gnome-companion-source-scenario.js"
+    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/client.js" "$fixture_dir/companion/"
+    chmod 0644 "$fixture_dir/scripts/gnome-companion-source-scenario.js" "$fixture_dir/companion/"*.js
     python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
@@ -332,7 +334,7 @@ PY
 import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import ProductionPreferences from './prefs-production.js';
-import {runSourceScenario} from './gnome-companion-source-scenario.js';
+import {runSourceScenario} from './scripts/gnome-companion-source-scenario.js';
 
 const config = GLib.get_user_config_dir();
 const marker = GLib.build_filenamev([config, 'extstream-companion-populated']);

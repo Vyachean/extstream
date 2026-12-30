@@ -30,6 +30,7 @@ tar -xzf "$5" -C "$root/seed/v140"
 (cd "$root/seed/v140" && sha256sum -c SHA256SUMS)
 test "$(cat "$root/seed/v140/SOURCE_COMMIT")" = f3495c79d3bda6b24993547a0cabc20162e66ff8
 cp -R companion "$root/seed/companion"
+cp -R prototype "$root/seed/prototype"
 cp Cargo.toml "$root/seed/Cargo.toml"
 # Render the packaged companion from the checked sources and this Cargo version,
 # validate it byte-for-byte against a fresh render, then record its identity for
@@ -46,7 +47,7 @@ cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-reg
     scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \
     scripts/test-gnome-packaged.sh scripts/gnome-packaged-driver.js scripts/gnome-packaged-verify.py \
     scripts/test-gnome-companion-notify.sh scripts/gnome-notification-verify.py \
-    scripts/gnome-companion-installed-client.js \
+    scripts/gnome-companion-installed-client.js scripts/test-install-link.js \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config
