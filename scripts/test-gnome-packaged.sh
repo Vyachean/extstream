@@ -419,7 +419,7 @@ test "$(readlink "$stable_launcher")" = '../Cellar/extstream/1.4.1/bin/extstream
 test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
 test "$("$stable_launcher" --version)" = 'extstream 1.4.1'
 run_companion_lifecycle v141-setup 'Companion installed at' "$stable_launcher" setup
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
+python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
 stop_shell
 start_shell
 systemctl --user stop extstream-check.service
@@ -461,7 +461,7 @@ refresh_line="$(grep -nF 'Recognized GNOME companion refreshed from verified loc
 source_phase_line="$(grep -nE 'GitHub API authentication:|No background checks due or checks deferred; no network requests\.' "$HOME/packaged-background-migration.journal" | head -n1 | cut -d: -f1)"
 test -n "$source_phase_line"
 test "$refresh_line" -lt "$source_phase_line"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_identity_snapshot > "$work/post-background-identity.txt"
 upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"
 timer_state | cmp - "$work/pre-background-timer.txt"
@@ -486,7 +486,7 @@ refusal_log="$HOME/packaged-background-local-refusal.log"
 grep -F 'Automatic companion refresh deferred:' "$refusal_log"
 grep -E 'No background checks due or checks deferred; no network requests\.|^GitHub API authentication:|^Background check:' "$refusal_log"
 mv -f -- "$work/metadata-before-refusal.json" "$refusal_file"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 
 # Keep the dormant legacy migration proof separate from the generated login
 # unit proof below. Seed an old recognized receipt with no hook, remove its keg,
@@ -506,7 +506,7 @@ test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 rm -- "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$dormant_keg/bin/extstream" "$dormant_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
+python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$dormant_keg/bin/extstream" "$dormant_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
 python3 -I "$verify" snapshot "$companion_dir" > "$work/pre-dormant-tree.txt"
 python3 -I "$verify" snapshot "$companion_state" > "$work/pre-dormant-receipt.txt"
 upgrade_identity_snapshot > "$work/pre-dormant-identity.txt"
@@ -519,7 +519,7 @@ test ! -e "$dormant_keg"
 test "$(realpath -e "$stable_launcher")" = "$candidate_keg/bin/extstream"
 "$stable_launcher" refresh-companion | grep -F 'Recognized GNOME companion refreshed from verified local package.'
 test -f "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
 timer_state | cmp - "$work/pre-dormant-timer.txt"
@@ -553,7 +553,7 @@ systemctl --user stop extstream-check.service
 gnome-extensions disable "$canonical_uuid"
 test "$(systemctl --user is-enabled extstream-check.timer || true)" = disabled
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$legacy_keg/bin/extstream" "$legacy_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
+python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$legacy_keg/bin/extstream" "$legacy_keg/share/extstream/companion.zip" "$HOME/v140/Cargo.toml"
 # Ensure the GUI extension stays disabled through package refresh; login refresh
 # must not enable or otherwise change Shell extension settings.
 gnome-extensions disable "$canonical_uuid"
@@ -618,7 +618,7 @@ grep -F 'Recognized GNOME companion refreshed from verified local package.' "$HO
 settings_after="$(gsettings get org.gnome.shell enabled-extensions)|$(gsettings get org.gnome.shell disabled-extensions)|$(gsettings get org.gnome.shell disable-user-extensions)"
 test "$settings_after" = "$settings_before"
 timer_state | cmp - "$work/paused-timer-state.txt"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_identity_snapshot | cmp - "$work/pre-login-identity.txt"
 upgrade_source_settings_snapshot | cmp - "$work/pre-login-source-settings.txt"
 stop_shell
@@ -848,7 +848,7 @@ handle_checkpoint() {
             check_pending removed
             check_unrelated_state
             capture_window_theme empty prefer-light "$handoff/visual-state-removed.json"
-            python3 -I "$verify" tree "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
+            python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
             ;;
         restrictions-seeded)
             # Before the seed: the synthetic trees are absent, and the registry and background state are recorded.
@@ -967,7 +967,7 @@ systemctl --user is-enabled --quiet extstream-check.timer
 systemctl --user is-active --quiet extstream-check.timer
 systemctl --user disable --now extstream-check.timer
 systemctl --user stop extstream-check.service
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
+python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$manifest"
 upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 stop_shell
 touch "$HOME/registered-$phase-passed"
