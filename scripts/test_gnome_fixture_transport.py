@@ -80,27 +80,34 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         source = driver_path.read_text()
         for expected in (
-            '"release_tag": "v0.2.1"',
-            '"release_id": "471167130"',
-            '"asset_id": "840842645"',
-            '"digest": "sha256:18661881827891e42316111b14e9ca976908bc2c284c95f074692471eb9e0ccd"',
             'visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Review release")',
             'visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")',
             'pyatspi.ROLE_CHECK_BOX',
+            'mode_checkbox(review, "Notify me (recommended)")',
+            'mode_checkbox(review, "Apply automatically")',
+            'if safe_state(auto_checkbox).contains(pyatspi.STATE_CHECKED):',
             'snapshot(pending_trees) != pending_before',
             'enabled_after != enabled_before',
             'apply_reviewed_release(desktop, desktop_file',
+            'PINNED_RELEASE = json.loads(expected_path.read_text())',
+            'EXTSTREAM_APPLY_EXPECTED',
         ):
             self.assertIn(expected, source)
         tree = ast.parse(source)
         wanted = {"require_pinned_preview", "require_single_registered_source"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
-        constants = next(node for node in tree.body if isinstance(node, ast.Assign)
-                         and any(isinstance(target, ast.Name) and target.id == "PINNED_RELEASE"
-                                 for target in node.targets))
         namespace = {"json": json, "re": re, "RuntimeError": RuntimeError}
-        exec(compile(ast.Module(body=[constants, *functions], type_ignores=[]), str(driver_path), "exec"), namespace)
-        pinned = namespace["PINNED_RELEASE"]
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+        # The native fixture supplies this identity from the release resolved at runtime.
+        pinned = {
+            "uuid": "resolved-fixture@example.org",
+            "repository_url": "https://github.com/example/resolved-fixture",
+            "repository_id": "123456789", "owner_id": "987654321",
+            "release_tag": "resolved-current-tag", "release_id": "31415926",
+            "asset_name": "resolved-fixture.shell-extension.zip", "asset_id": "27182818",
+            "digest": "sha256:" + "ab" * 32, "gnome_major": "51",
+        }
+        namespace["PINNED_RELEASE"] = pinned
         preview = "\n".join((
             f"UUID: {pinned['uuid']}", f"Repository URL: {pinned['repository_url']}",
             f"Repository ID: {pinned['repository_id']}", f"Owner ID: {pinned['owner_id']}",
@@ -111,6 +118,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         namespace["require_pinned_preview"](preview)
         with self.assertRaisesRegex(RuntimeError, "pinned production preview drift"):
             namespace["require_pinned_preview"](preview.replace(pinned["digest"], "sha256:" + "0" * 64))
+        with self.assertRaisesRegex(RuntimeError, "pinned production preview drift"):
+            namespace["require_pinned_preview"](preview + f"\nRelease tag: {pinned['release_tag']}")
 
         accepted_asset = {"release_id": int(pinned["release_id"]), "asset_id": int(pinned["asset_id"]),
                           "digest": pinned["digest"]}
@@ -120,7 +129,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                            "url": pinned["repository_url"]},
             "asset_name": pinned["asset_name"], "release_tag": pinned["release_tag"],
             "accepted_asset": accepted_asset,
-            "installed": {"asset": accepted_asset, "fingerprint": "sha256:" + "a" * 64},
+            "installed": {"path": "/isolated/extensions/resolved-fixture@example.org",
+                          "asset": accepted_asset, "fingerprint": "sha256:" + "a" * 64},
         }
         before = {"version": 1, "sources": [], "automatic": [], "deliveries": []}
         after = {"version": 1, "sources": [source], "automatic": [], "deliveries": []}
