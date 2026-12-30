@@ -2,13 +2,18 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 import zlib
+
+from companion_bundle import render_bundle
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -20,6 +25,99 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    @staticmethod
+    def _validator_body(source, function_name):
+        match = re.search(
+            rf"{function_name}\(\) \{{\n\s*python3 -I - .*?<<'PY'\n(.*?)^PY$",
+            source, re.MULTILINE | re.DOTALL,
+        )
+        if match is None:
+            raise AssertionError(f"could not find executable body for {function_name}")
+        return match.group(1)
+
+    def test_current_candidate_validators_accept_only_rendered_eight_member_tree(self):
+        setup = (ROOT / "scripts/gnome-scenario-setup.sh").read_text()
+        validators = {
+            "packaged": self._validator_body(setup, "companion_expect_packaged"),
+            "exact": self._validator_body(setup, "companion_expect_exact"),
+        }
+        with tempfile.TemporaryDirectory(prefix="extstream-gnome-bundle-") as temporary:
+            root = pathlib.Path(temporary)
+            tree, state = root / "tree", root / "state"
+            tree.mkdir(mode=0o755)
+            state.mkdir()
+            executable = root / "extstream"
+            executable.write_text("fixture executable\n")
+            executable.chmod(0o755)
+            package = root / "companion.zip"
+            package.write_bytes(render_bundle(ROOT))
+            manifest = root / "Cargo.toml"
+            shutil.copyfile(ROOT / "Cargo.toml", manifest)
+            with zipfile.ZipFile(package) as archive:
+                members = {name: archive.read(name) for name in archive.namelist()}
+            canonical_exe = os.path.realpath(executable)
+            members["config.js"] = (
+                "// Rendered by extstream from the verified installation executable.\n"
+                "export const executablePath = " + json.dumps(canonical_exe) + ";\n"
+            ).encode()
+            for name, data in members.items():
+                (tree / name).write_bytes(data)
+                (tree / name).chmod(0o644)
+            tree.chmod(0o755)
+            version_match = re.search(r'^version = "([0-9]+\.[0-9]+\.[0-9]+)"$',
+                                      manifest.read_text(), re.MULTILINE)
+            self.assertIsNotNone(version_match)
+            version = version_match.group(1)
+            receipt = {
+                "format": "extstream-companion-receipt", "version": 1,
+                "uuid": "extstream@vyachean.github.io", "destination": str(tree),
+                "tree": {"build": {
+                    "package_version": version, "executable": canonical_exe,
+                    "members": [{"name": name, "len": len(data),
+                                 "sha256": "sha256:" + hashlib.sha256(data).hexdigest()}
+                                for name, data in members.items()],
+                }},
+            }
+            (state / "receipt.json").write_text(json.dumps(receipt))
+
+            def run_validator(kind, *, tree_path=tree, package_path=package):
+                args = [str(tree_path), str(state), str(executable), str(package_path)]
+                if kind == "packaged":
+                    args.append(str(manifest))
+                else:
+                    args.append(version)
+                return subprocess.run(
+                    ["python3", "-I", "-c", validators[kind], *args],
+                    capture_output=True, text=True, check=False,
+                )
+
+            for kind in validators:
+                with self.subTest(validator=kind):
+                    accepted = run_validator(kind)
+                    self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+
+            missing = root / "missing-tree"
+            shutil.copytree(tree, missing)
+            (missing / "preferences-ui.js").unlink()
+            extra = root / "extra-tree"
+            shutil.copytree(tree, extra)
+            (extra / "unexpected.js").write_text("unexpected\n")
+            for kind in validators:
+                with self.subTest(validator=kind, invalid="missing"):
+                    self.assertNotEqual(run_validator(kind, tree_path=missing).returncode, 0)
+                with self.subTest(validator=kind, invalid="extra"):
+                    self.assertNotEqual(run_validator(kind, tree_path=extra).returncode, 0)
+
+            wrong_order = root / "wrong-order.zip"
+            with zipfile.ZipFile(package) as archive, zipfile.ZipFile(wrong_order, "w") as output:
+                entries = [(item.filename, archive.read(item)) for item in archive.infolist()]
+                entries[2], entries[3] = entries[3], entries[2]
+                for name, data in entries:
+                    output.writestr(name, data)
+            for kind in validators:
+                with self.subTest(validator=kind, invalid="order"):
+                    self.assertNotEqual(run_validator(kind, package_path=wrong_order).returncode, 0)
+
     def test_link_capture_export_is_root_orchestrated_and_path_bounded(self):
         registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
         tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
@@ -47,6 +145,9 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             (source / "unlisted.png").write_bytes(payload)
             (source / "standalone-link-compact.json").unlink()
             (source / "standalone-link-compact.json").symlink_to("unlisted.png")
+            fifo = source / "standalone-link-compact.json"
+            fifo.unlink()
+            os.mkfifo(fifo)
             helper.export(source, destination)
             self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
             self.assertFalse((destination / "unlisted.png").exists())

@@ -215,13 +215,13 @@ PY
         systemctl --user is-enabled extstream-check.timer || true
         systemctl --user is-active extstream-check.timer || true
     }
-    # Exact packaged tree: the seven fixed regular files only, the rendered config for
+    # Exact packaged tree: the eight fixed regular files only, the rendered config for
     # this executable, the version from Cargo, and a receipt that names every member.
     companion_expect_packaged() {
         python3 -I - "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" /var/tmp/extstream-ci/Cargo.toml <<'PY'
 import hashlib, json, os, pathlib, re, stat, sys, zipfile
 tree, state, executable, package, manifest = (pathlib.Path(arg) for arg in sys.argv[1:6])
-names = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE"]
+names = ["metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "LICENSE"]
 cargo = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', manifest.read_text(), re.M)
 assert cargo, "Cargo version"
 version = ".".join(cargo.groups())
@@ -362,14 +362,14 @@ PY
     ln -s "$cellar/$predecessor_version/bin/extstream" "$launcher"
     # setup accepts the stable launcher only when it resolves to the running binary.
     scenario_cli() { env PATH="$HOME/bin:$PATH" "$@"; }
-    # Exact tree for one executable and package: seven fixed regular files, config.js
+    # Exact tree for one executable and package: eight fixed regular files, config.js
     # rendered for that canonical executable, the given version, and a matching receipt.
     companion_expect_exact() {
         python3 -I - "$companion_dir" "$companion_state" "$1" "$2" "$3" <<'PY'
 import hashlib, json, os, pathlib, re, stat, sys, zipfile
 tree, state, executable, package, version = (pathlib.Path(arg) for arg in sys.argv[1:6])
 version = str(version)
-names = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE"]
+names = ["metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "LICENSE"]
 match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version)
 assert match, version
 numeric = int(match.group(1)) * 1000000 + int(match.group(2)) * 1000 + int(match.group(3))

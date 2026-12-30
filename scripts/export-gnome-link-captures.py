@@ -23,34 +23,42 @@ def export(source: pathlib.Path, destination: pathlib.Path) -> None:
     owner = os.geteuid()
     if os.stat(destination).st_uid != owner:
         raise ValueError("visual export directory is not owned by the orchestrator")
+    try:
+        source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                            getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return
 
     copied = set()
-    for name in NAMES:
-        for suffix in (".png", ".json"):
-            filename = name + suffix
-            incoming = source / filename
-            try:
-                descriptor = os.open(incoming, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            except (FileNotFoundError, OSError):
-                continue
-            try:
-                info = os.fstat(descriptor)
-                if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > MAX_SIZE:
+    try:
+        for name in NAMES:
+            for suffix in (".png", ".json"):
+                filename = name + suffix
+                try:
+                    descriptor = os.open(filename, os.O_RDONLY | os.O_NONBLOCK |
+                                         getattr(os, "O_NOFOLLOW", 0), dir_fd=source_fd)
+                except OSError:
                     continue
-                with os.fdopen(descriptor, "rb", closefd=False) as stream:
-                    raw = stream.read(MAX_SIZE + 1)
-                if len(raw) != info.st_size:
-                    continue
-                outgoing = destination / filename
-                output = os.open(outgoing, os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
-                                 getattr(os, "O_NOFOLLOW", 0), 0o600)
-                with os.fdopen(output, "wb") as stream:
-                    stream.write(raw)
-                os.chown(outgoing, owner, os.getegid())
-                os.chmod(outgoing, 0o600)
-                copied.add(filename)
-            finally:
-                os.close(descriptor)
+                try:
+                    info = os.fstat(descriptor)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > MAX_SIZE:
+                        continue
+                    with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                        raw = stream.read(MAX_SIZE + 1)
+                    if len(raw) != info.st_size:
+                        continue
+                    outgoing = destination / filename
+                    output = os.open(outgoing, os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
+                                     getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    with os.fdopen(output, "wb") as stream:
+                        stream.write(raw)
+                    os.chown(outgoing, owner, os.getegid())
+                    os.chmod(outgoing, 0o600)
+                    copied.add(filename)
+                finally:
+                    os.close(descriptor)
+    finally:
+        os.close(source_fd)
 
     # Validate complete pairs after the copy. Incomplete pairs remain available
     # as partial failure evidence and are not required to decode as a pair.
