@@ -1090,7 +1090,8 @@ test ! -e "$apply_data/gnome-shell/extensions/transcode-appsearch@vyachean.githu
 test ! -e "$apply_state/extstream/state.json"
 apply_expected="$HOME/apply-fixture/expected.json"
 python3 -I "$verify" expect "$HOME/.extstream-ci-token" Vyachean/gnome-extension-transcode-searchapp \
-    transcode-appsearch@vyachean.github.io "$candidate_manifest" "$apply_expected" 51
+    transcode-appsearch@vyachean.github.io "$candidate_manifest" "$apply_expected" 51 \
+    transcode-appsearch.shell-extension.zip
 env XDG_DATA_HOME="$apply_data" XDG_STATE_HOME="$apply_state" XDG_CONFIG_HOME="$apply_config" \
     EXTSTREAM_APPLY_EXPECTED="$apply_expected" \
     timeout --kill-after=2s 140s python3 "$HOME/test-gnome-production-link.py" apply

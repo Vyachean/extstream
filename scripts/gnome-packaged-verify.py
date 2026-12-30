@@ -160,7 +160,7 @@ def github_json(api_path, token):
         return json.loads(response.read())
 
 
-def expect(token_path, repository, uuid, manifest, out, gnome_major="51"):
+def expect(token_path, repository, uuid, manifest, out, gnome_major="51", asset_name=None):
     """Resolve the observed latest stable release and its unique compatible asset from GitHub directly.
 
     This does not use the CLI under test. It fails on drafts, prereleases, a missing or
@@ -175,7 +175,9 @@ def expect(token_path, repository, uuid, manifest, out, gnome_major="51"):
     assert repo["private"] is False, "repository is not public"
     release = github_json(base + "/releases/latest", token)
     assert release["draft"] is False and release["prerelease"] is False, "latest release is not a stable published release"
-    asset_name = f"{uuid}.shell-extension.zip"
+    asset_name = asset_name if asset_name is not None else f"{uuid}.shell-extension.zip"
+    assert isinstance(asset_name, str) and asset_name and "/" not in asset_name, \
+        "asset name must be a non-empty exact filename"
     matches = [item for item in release["assets"] if item["name"] == asset_name]
     assert len(matches) == 1, f"expected exactly one {asset_name} asset, found {len(matches)}"
     asset = matches[0]
