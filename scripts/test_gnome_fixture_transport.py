@@ -76,6 +76,69 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid', registered)
         self.assertIn('test "$link_invalid_status" = 1', registered)
 
+    def test_production_apply_is_a_separate_real_pinned_review_and_local_identity_logic_fails_closed(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        source = driver_path.read_text()
+        for expected in (
+            '"release_tag": "v0.2.1"',
+            '"release_id": "471167130"',
+            '"asset_id": "840842645"',
+            '"digest": "sha256:18661881827891e42316111b14e9ca976908bc2c284c95f074692471eb9e0ccd"',
+            'visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Review release")',
+            'visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")',
+            'pyatspi.ROLE_CHECK_BOX',
+            'snapshot(pending_trees) != pending_before',
+            'enabled_after != enabled_before',
+            'apply_reviewed_release(desktop, desktop_file',
+        ):
+            self.assertIn(expected, source)
+        tree = ast.parse(source)
+        wanted = {"require_pinned_preview", "require_single_registered_source"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
+        constants = next(node for node in tree.body if isinstance(node, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == "PINNED_RELEASE"
+                                 for target in node.targets))
+        namespace = {"json": json, "re": re, "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=[constants, *functions], type_ignores=[]), str(driver_path), "exec"), namespace)
+        pinned = namespace["PINNED_RELEASE"]
+        preview = "\n".join((
+            f"UUID: {pinned['uuid']}", f"Repository URL: {pinned['repository_url']}",
+            f"Repository ID: {pinned['repository_id']}", f"Owner ID: {pinned['owner_id']}",
+            f"Release tag: {pinned['release_tag']}", f"Release ID: {pinned['release_id']}",
+            f"Asset: {pinned['asset_name']}", f"Asset ID: {pinned['asset_id']}",
+            f"Published digest: {pinned['digest']}", f"GNOME major: {pinned['gnome_major']}",
+        ))
+        namespace["require_pinned_preview"](preview)
+        with self.assertRaisesRegex(RuntimeError, "pinned production preview drift"):
+            namespace["require_pinned_preview"](preview.replace(pinned["digest"], "sha256:" + "0" * 64))
+
+        accepted_asset = {"release_id": int(pinned["release_id"]), "asset_id": int(pinned["asset_id"]),
+                          "digest": pinned["digest"]}
+        source = {
+            "uuid": pinned["uuid"],
+            "repository": {"repository_id": int(pinned["repository_id"]), "owner_id": int(pinned["owner_id"]),
+                           "url": pinned["repository_url"]},
+            "asset_name": pinned["asset_name"], "release_tag": pinned["release_tag"],
+            "accepted_asset": accepted_asset,
+            "installed": {"asset": accepted_asset, "fingerprint": "sha256:" + "a" * 64},
+        }
+        before = {"version": 1, "sources": [], "automatic": [], "deliveries": []}
+        after = {"version": 1, "sources": [source], "automatic": [], "deliveries": []}
+        validate = namespace["require_single_registered_source"]
+        self.assertEqual(validate(json.dumps(before).encode(), json.dumps(after).encode()), source)
+        invalid_release = json.loads(json.dumps(after))
+        invalid_release["sources"][0]["accepted_asset"]["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(RuntimeError, "pinned reviewed identity"):
+            validate(json.dumps(before).encode(), json.dumps(invalid_release).encode())
+        auto = json.loads(json.dumps(after))
+        auto["automatic"] = [pinned["uuid"]]
+        with self.assertRaisesRegex(RuntimeError, "automatic authorization"):
+            validate(json.dumps(before).encode(), json.dumps(auto).encode())
+        unrelated = json.loads(json.dumps(after))
+        unrelated["sources"].append({"uuid": "other@example.org"})
+        with self.assertRaisesRegex(RuntimeError, "exactly one reviewed source"):
+            validate(json.dumps(before).encode(), json.dumps(unrelated).encode())
+
     def test_malformed_link_uses_real_binary_and_snapshot_covers_files_symlinks_and_absence(self):
         registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()
         malformed_start = registered.index("DBUS_SYSTEM_BUS_ADDRESS=invalid")
