@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open a GitHub extension with Extstream</title>
+<main>
+  <h1>Open a GitHub extension with Extstream</h1>
+  <p id="status">Checking the repository link…</p>
+  <p id="repository" hidden></p>
+  <p><a id="open" hidden>Open in Extstream</a></p>
+  <p id="fallback" hidden>
+    If Extstream is not installed, see the
+    <a href="https://github.com/Vyachean/extstream#install">installation instructions</a>.
+  </p>
+</main>
+<script type="module">
+import {canonicalRepository, installUri} from './bridge.js';
+
+const status = document.querySelector('#status');
+const repository = document.querySelector('#repository');
+const open = document.querySelector('#open');
+const fallback = document.querySelector('#fallback');
+const candidate = new URLSearchParams(window.location.search).get('repo');
+const canonical = canonicalRepository(candidate);
+
+if (canonical === null) {
+    status.textContent = 'This link does not contain a valid GitHub owner and repository.';
+    fallback.hidden = false;
+} else {
+    repository.textContent = `GitHub repository: ${canonical}`;
+    repository.hidden = false;
+    open.href = installUri(canonical);
+    open.textContent = 'Open in Extstream';
+    open.hidden = false;
+    status.textContent = 'Choose the link below to open the existing Extstream application.';
+    fallback.hidden = false;
+}
+</script>
+</html>

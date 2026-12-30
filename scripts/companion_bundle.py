@@ -20,8 +20,12 @@ from pathlib import Path
 
 from versioning import version_number
 
-COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js")
+COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js")
 BUNDLE_FILES = COMPANION_FILES + ("LICENSE",)
+# Exact previously published layout. It is accepted only by identity checks for
+# the named releases; candidates always use BUNDLE_FILES byte-for-byte.
+LEGACY_BUNDLE_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE")
+LEGACY_RELEASES = {"1.4.0", "1.4.1", "1.4.2", "1.4.3"}
 CONFIG_PLACEHOLDER = (
     b"// Replaced by setup/package rendering with the trusted canonical executable.\n"
     b"// A source checkout deliberately has no executable configured.\n"
@@ -143,7 +147,7 @@ def render_bundle(root):
     return data
 
 
-def _read_entries(data):
+def _read_entries(data, allowed_layouts=(BUNDLE_FILES,)):
     """Return (name, bytes) pairs after container, allowlist and stored-only checks."""
     if not isinstance(data, bytes):
         raise BundleError("Companion bundle must be bytes")
@@ -162,12 +166,12 @@ def _read_entries(data):
             mode = info.external_attr >> 16
             if info.filename.endswith("/") or not stat.S_ISREG(mode):
                 raise BundleError(f"Companion bundle entry is not a regular file: {info.filename!r}")
-            if info.filename not in BUNDLE_FILES:
+            if not any(info.filename in layout for layout in allowed_layouts):
                 raise BundleError(f"Unexpected companion bundle entry: {info.filename!r}")
             # Canonical entries are stored; this also bounds every read below.
             if info.compress_type != zipfile.ZIP_STORED or info.file_size > MAX_SOURCE_BYTES:
                 raise BundleError(f"Companion bundle entry is not canonical stored data: {info.filename!r}")
-        if names != list(BUNDLE_FILES):
+        if not any(names == list(layout) for layout in allowed_layouts):
             raise BundleError("Companion bundle entries differ from the fixed allowlist")
         try:
             return [(info.filename, archive.read(info)) for info in infos]
@@ -191,7 +195,9 @@ def validate_bundle_identity(data, version):
     against checked-out sources.
     """
     _, numeric = numeric_version(version)
-    entries = dict(_read_entries(data))
+    legacy = version in LEGACY_RELEASES
+    entries_list = _read_entries(data, (BUNDLE_FILES, LEGACY_BUNDLE_FILES) if legacy else (BUNDLE_FILES,))
+    entries = dict(entries_list)
     if entries["config.js"] != CONFIG_PLACEHOLDER:
         raise BundleError("Published companion bundle has a configured executable path")
     try:

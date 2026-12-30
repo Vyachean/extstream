@@ -193,7 +193,12 @@ if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
     populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
     failed) printf 'fixture command failed\n' >&2; exit 7 ;;
     changed) cat "$HOME/extstream-companion-fixture-changed.json" ;;
-    applied:*) mode=${state#applied:}; printf '{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"literal@example.org","url":"https://github.com/owner/repo","mode":"%s","installed_version":"<v1>&","available_version":null,"state":"installed"}]}' "$mode" ;;
+    applied:*) mode=${state#applied:}; python3 - "$HOME/extstream-companion-preview.json" "$mode" <<'PYSOURCES'
+import json, pathlib, sys
+p=json.loads(pathlib.Path(sys.argv[1]).read_text())
+print(json.dumps({"format":"extstream-companion-sources","version":1,"sources":[{"uuid":p["uuid"],"url":p["repository_url"],"mode":sys.argv[2],"installed_version":p["release_tag"],"available_version":None,"state":"installed"}]}))
+PYSOURCES
+    ;;
     *) exit 9 ;;
   esac
 elif test "$#" = 3 && test "$1" = install && test "$3" = --preview-json; then
@@ -204,7 +209,12 @@ elif test "$#" = 3 && test "$1" = install && test "$3" = --preview-json; then
     preview-malformed) printf '{not-json}\n'; exit 0 ;;
     slow-preview) : > "$HOME/extstream-companion-slow-preview-reached"; sleep 2 ;;
   esac
-  cat "$HOME/extstream-companion-preview.json"
+  python3 - "$HOME/extstream-companion-preview.json" "$2" <<'PYPREVIEW'
+import json, pathlib, sys
+path=pathlib.Path(sys.argv[1]); value=json.loads(path.read_text()); value["repository_url"]=sys.argv[2]
+path.write_text(json.dumps(value)+"\n")
+print(json.dumps(value))
+PYPREVIEW
 elif test "$#" = 4 && test "$1" = install && test "$3" = --apply-json; then
   printf '%s\n' "$@" > "$HOME/extstream-companion-ui-argv"
   cat > "$HOME/extstream-companion-ui-stdin"
@@ -225,7 +235,11 @@ PYAPPLY
     slow-apply) sleep 2 ;;
   esac
   printf 'applied:%s\n' "$4" > "$HOME/extstream-companion-fixture-state"
-  printf '{"format":"extstream-companion-install-result","version":1,"uuid":"literal@example.org","installed_tag":"<v1>&","mode":"%s"}' "$4"
+  python3 - "$HOME/extstream-companion-preview.json" "$4" <<'PYRESULT'
+import json, pathlib, sys
+p=json.loads(pathlib.Path(sys.argv[1]).read_text())
+print(json.dumps({"format":"extstream-companion-install-result","version":1,"uuid":p["uuid"],"installed_tag":p["release_tag"],"mode":sys.argv[2]}))
+PYRESULT
 else exit 9; fi
 SH
     chmod 0755 "$test_binary"
@@ -235,8 +249,10 @@ SH
     # are installed in this disposable home by test-gnome-tty.sh from the CI seed.
     test -r "$HOME/gnome-companion-source-fixture.py"
     test -r "$HOME/gnome-companion-source-scenario.js"
-    cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/gnome-companion-source-scenario.js"
-    chmod 0644 "$fixture_dir/gnome-companion-source-scenario.js"
+    mkdir -p "$fixture_dir/scripts" "$fixture_dir/companion"
+    cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/scripts/gnome-companion-source-scenario.js"
+    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$fixture_dir/companion/"
+    chmod 0644 "$fixture_dir/scripts/gnome-companion-source-scenario.js" "$fixture_dir/companion/"*.js
     python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d["uuid"]=sys.argv[2]; p.write_text(json.dumps(d)+"\n")
@@ -332,7 +348,7 @@ PY
 import GLib from 'gi://GLib';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import ProductionPreferences from './prefs-production.js';
-import {runSourceScenario} from './gnome-companion-source-scenario.js';
+import {runSourceScenario} from './scripts/gnome-companion-source-scenario.js';
 
 const config = GLib.get_user_config_dir();
 const marker = GLib.build_filenamev([config, 'extstream-companion-populated']);
@@ -346,7 +362,8 @@ function writeState(value) { GLib.file_set_contents(state, value + '\n'); }
 function contains(row, text) { return row.get_subtitle().includes(text); }
 export default class FixturePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
-        const production = new ProductionPreferences(this.metadata);
+        const adapter = new ProductionPreferences(this.metadata);
+        const production = adapter._ui;
         production.fillPreferencesWindow(window);
         GLib.file_set_contents(startedMarker, 'populated-fixture-started\n');
         window.connect('map', () => GLib.file_set_contents(mappedMarker, 'populated-fixture-mapped\n'));
@@ -539,7 +556,8 @@ export default class FixturePreferences extends ExtensionPreferences {
         GLib.file_set_contents(startedBase + count, 'preferences-entrypoint-started\n');
         window.connect('map', () => GLib.file_set_contents(mappedBase + count, 'mapped\n'));
         window.connect('unmap', () => GLib.file_set_contents(closedBase + count, 'unmapped-after-close\n'));
-        const production = new ProductionPreferences(this.metadata);
+        const adapter = new ProductionPreferences(this.metadata);
+        const production = adapter._ui;
         production.fillPreferencesWindow(window);
         const started = GLib.get_monotonic_time();
         let pollTimer = 0;
@@ -1035,6 +1053,26 @@ fi
 shell_pid=$!
 cleanup() {
     status=${1:-$?}
+    if declare -F restore_link_fixture >/dev/null; then
+        restore_link_fixture || true
+    fi
+    if [[ -n "${link_mime_snapshot_dir:-}" ]]; then
+        gapplication action org.vyachean.Extstream.InstallLinkPrototype test-close-window >/dev/null 2>&1 || true
+        rm -f -- "${link_desktop:-}" "${link_launcher:-}"
+        rm -rf -- "${link_app_dir:-}"
+        for mime_file in "$XDG_CONFIG_HOME/mimeapps.list" "$XDG_DATA_HOME/applications/mimeapps.list"; do
+            snapshot="$link_mime_snapshot_dir/$(test "$mime_file" = "$XDG_CONFIG_HOME/mimeapps.list" && echo config || echo data)"
+            if [[ -f "$snapshot" ]]; then
+                mkdir -p "$(dirname "$mime_file")"
+                cp "$snapshot" "$mime_file"
+                cmp "$snapshot" "$mime_file"
+            else
+                rm -f "$mime_file"
+                test ! -e "$mime_file"
+            fi
+        done
+        rm -rf -- "$link_mime_snapshot_dir"
+    fi
     trap - EXIT
     if [[ -n "${proxy_pid:-}" ]]; then
         kill "$proxy_pid" 2>/dev/null || true
@@ -1238,6 +1276,312 @@ PY
     grep -Fx ui-source-scenario-complete "$XDG_CONFIG_HOME/extstream-companion-populated-source"
     grep -Fx source-calls-27 "$XDG_CONFIG_HOME/extstream-companion-populated-source"
     grep -Fx 'phase 19' "$XDG_CONFIG_HOME/extstream-companion-populated-phase"
+
+    # Exercise the standalone GTK entry through GIO with a trusted launcher path
+    # containing spaces. Keep the handler preference transaction local and restore
+    # both XDG mimeapps files from exact snapshots in cleanup, including failures.
+    link_mime_snapshot_dir="$HOME/extstream-link-mime-snapshot"
+    mkdir -m 0700 "$link_mime_snapshot_dir"
+    for mime_file in "$XDG_CONFIG_HOME/mimeapps.list" "$XDG_DATA_HOME/applications/mimeapps.list"; do
+        name=config
+        test "$mime_file" = "$XDG_CONFIG_HOME/mimeapps.list" || name=data
+        test ! -f "$mime_file" || cp "$mime_file" "$link_mime_snapshot_dir/$name"
+    done
+    python3 -I - "$XDG_CONFIG_HOME/mimeapps.list" <<'PYMIMESEED'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text() if path.exists() else ''
+key = 'x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;'
+assert key not in text
+section = '[Added Associations]'
+if section not in text:
+    text = text.rstrip() + ('\n\n' if text.strip() else '') + section + '\n' + key + '\n'
+else:
+    start = text.index(section) + len(section)
+    end = text.find('\n[', start)
+    if end < 0:
+        end = len(text)
+    text = text[:end].rstrip() + '\n' + key + '\n' + text[end:]
+path.write_text(text)
+PYMIMESEED
+    link_app_dir="$HOME/extstream standalone link app"
+    link_launcher="$HOME/.local/bin/extstream link launcher"
+    link_desktop="$XDG_DATA_HOME/applications/org.vyachean.Extstream.InstallLinkPrototype.desktop"
+    test ! -e "$link_desktop" && test ! -e "$link_launcher" && test ! -e "$link_app_dir"
+    rm -f "$HOME/extstream-link-launcher-argv.log" "$HOME/extstream-link-app.log"
+    test ! -e "$HOME/extstream-link-captures"
+    mkdir -p "$link_app_dir" "$(dirname "$link_launcher")" "$XDG_DATA_HOME/applications"
+    cp "$seed_dir/companion/install-link-app.js" "$seed_dir/companion/install-link.js" \
+        "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$link_app_dir/"
+    printf 'export const executablePath = %s;\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$test_binary")" > "$link_app_dir/config.js"
+    cat > "$link_launcher" <<'SHLAUNCH'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$#" "$@" >> "$HOME/extstream-link-launcher-argv.log"
+if EXTSTREAM_LINK_TEST_DRIVER=1 EXTSTREAM_LINK_CAPTURE_DIR="$HOME/extstream-link-captures" \
+    gjs -m "$HOME/extstream standalone link app/install-link-app.js" "$@" >> "$HOME/extstream-link-app.log" 2>&1; then
+    app_status=0
+else
+    app_status=$?
+fi
+printf 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=%s\n' "$app_status" >> "$HOME/extstream-link-app.log"
+exit "$app_status"
+SHLAUNCH
+    chmod 0755 "$link_launcher"
+    test -f "$link_launcher" && test ! -L "$link_launcher" && test -x "$link_launcher" && test -O "$link_launcher"
+    test "$(realpath -e "$link_launcher")" = "$link_launcher"
+    gjs -m "$seed_dir/scripts/test-install-link.js" --write-desktop "$link_desktop" "$link_launcher"
+    chmod 0644 "$link_desktop"
+    invalid_launch_log="$HOME/extstream-link-invalid-launch.log"
+    if EXTSTREAM_LINK_TEST_DRIVER=1 gjs -m "$link_app_dir/install-link-app.js" \
+        'extstream://install/github/%2e%2e/repository' >"$invalid_launch_log" 2>&1; then
+        echo 'Standalone entry accepted an invalid raw URI argument' >&2
+        exit 1
+    else
+        invalid_launch_status=$?
+    fi
+    test "$invalid_launch_status" = 2
+    ! grep -Eq 'EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED|EXTSTREAM_INSTALL_LINK_TARGET' "$invalid_launch_log"
+    gio mime x-scheme-handler/extstream org.vyachean.Extstream.InstallLinkPrototype.desktop
+    test "$(gio mime x-scheme-handler/extstream | grep -F 'Default application for' | grep -F 'org.vyachean.Extstream.InstallLinkPrototype.desktop' | wc -l)" -ge 1
+    grep -Fx 'x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;' "$XDG_CONFIG_HOME/mimeapps.list"
+    link_uri=extstream://install/github/link-prototype/repository
+    link_preflight_uri=extstream://install/github/link-prototype/preflight
+    # Prove that the exact trusted launcher and app can initialize and map in
+    # this session before asking GIO to resolve and dispatch the default URI.
+    preflight_state=$(cat "$HOME/extstream-companion-fixture-state")
+    preflight_applies=$(cat "$HOME/extstream-companion-apply-count")
+    "$link_launcher" "$link_preflight_uri" > "$HOME/extstream-link-preflight-stdout.log" \
+        2> "$HOME/extstream-link-preflight-stderr.log" &
+    link_preflight_pid=$!
+    link_preflight_status=running
+    for ((attempt=0; attempt<30; attempt++)); do
+        [[ -f "$HOME/extstream-link-app.log" ]] && grep -Fq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    if [[ ! -f "$HOME/extstream-link-app.log" ]] || ! grep -Fxq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" ||
+        ! grep -Fxq "EXTSTREAM_INSTALL_LINK_RAW_URI $link_preflight_uri" "$HOME/extstream-link-app.log" ||
+        ! grep -Fxq "EXTSTREAM_INSTALL_LINK_TARGET https://github.com/link-prototype/preflight" "$HOME/extstream-link-app.log"; then
+        printf 'Standalone direct-launch preflight failed: status=%s\n' "$link_preflight_status" >&2
+        cat "$HOME/extstream-link-preflight-stdout.log" "$HOME/extstream-link-preflight-stderr.log" >&2 || true
+        cat "$HOME/extstream-link-app.log" >&2 || true
+        pkill -TERM -P "$link_preflight_pid" 2>/dev/null || true
+        kill "$link_preflight_pid" 2>/dev/null || true
+        wait "$link_preflight_pid" 2>/dev/null || true
+        exit 1
+    fi
+    printf '1\n%s\n' "$link_preflight_uri" | cmp - "$HOME/extstream-link-launcher-argv.log"
+    gapplication action org.vyachean.Extstream.InstallLinkPrototype test-close-window
+    if wait "$link_preflight_pid"; then
+        link_preflight_status=0
+    else
+        link_preflight_status=$?
+    fi
+    test "$link_preflight_status" = 0
+    for ((attempt=0; attempt<30; attempt++)); do
+        grep -Fxq 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    grep -Fx 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log"
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$preflight_state"
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$preflight_applies"
+    ! pgrep -u "$(id -u)" -f 'extstream standalone link app/install-link-app.js'
+    rm -f "$HOME/extstream-link-launcher-argv.log" "$HOME/extstream-link-app.log"
+    link_fixture_snapshot_dir="$HOME/extstream-link-fixture-snapshot"
+    mkdir -m 0700 "$link_fixture_snapshot_dir"
+    for fixture_name in state apply-count ui-argv ui-stdin preview.json fixture-scenario; do
+        fixture_path="$HOME/extstream-companion-${fixture_name}"
+        test "$fixture_name" = preview.json && fixture_path="$HOME/extstream-companion-preview.json"
+        if [[ -f "$fixture_path" ]]; then
+            cp "$fixture_path" "$link_fixture_snapshot_dir/$fixture_name"
+            : > "$link_fixture_snapshot_dir/$fixture_name.present"
+        fi
+    done
+    restore_link_fixture() {
+        local fixture_name fixture_path
+        for fixture_name in state apply-count ui-argv ui-stdin preview.json fixture-scenario; do
+            fixture_path="$HOME/extstream-companion-${fixture_name}"
+            test "$fixture_name" = preview.json && fixture_path="$HOME/extstream-companion-preview.json"
+            if [[ -f "$link_fixture_snapshot_dir/$fixture_name.present" ]]; then
+                cp "$link_fixture_snapshot_dir/$fixture_name" "$fixture_path"
+            else
+                rm -f "$fixture_path"
+            fi
+        done
+    }
+    trap 'link_fixture_status=$?; restore_link_fixture || true; printf "Graphical fixture failed: status=%s file=%s line=%s command=%s\n" "$link_fixture_status" "${BASH_SOURCE[0]}" "$LINENO" "$BASH_COMMAND" >&2' ERR
+    python3 - "$HOME/extstream-companion-preview.json" <<'PYLINKSEED'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+preview = json.loads(path.read_text())
+preview["repository_url"] = "https://github.com/link-prototype/repository"
+preview["release_tag"] = "<link-v1>&"
+path.write_text(json.dumps(preview) + "\n")
+PYLINKSEED
+    printf 'success\n' > "$HOME/extstream-companion-fixture-scenario"
+    before_link_state=$(cat "$HOME/extstream-companion-fixture-state")
+    before_link_applies=$(cat "$HOME/extstream-companion-apply-count")
+    if gio open "$link_uri" > "$HOME/extstream-link-gio-open.stdout" 2> "$HOME/extstream-link-gio-open.stderr"; then
+        link_gio_status=0
+    else
+        link_gio_status=$?
+    fi
+    for ((attempt=0; attempt<60; attempt++)); do
+        [[ -f "$HOME/extstream-link-app.log" ]] && grep -Fq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    if [[ ! -f "$HOME/extstream-link-app.log" ]] ||
+        ! grep -Fxq EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED "$HOME/extstream-link-app.log" ||
+        ! grep -Fxq "EXTSTREAM_INSTALL_LINK_RAW_URI $link_uri" "$HOME/extstream-link-app.log" ||
+        [[ "$link_gio_status" != 0 ]]; then
+        printf 'GIO standalone dispatch failed: gio-open-status=%s\n' "$link_gio_status" >&2
+        printf 'Selected desktop file: %s\n' "$link_desktop" >&2
+        cat "$link_desktop" >&2 || true
+        printf 'GIO default resolution:\n' >&2
+        gio mime x-scheme-handler/extstream >&2 || true
+        printf 'GIO stdout:\n' >&2
+        cat "$HOME/extstream-link-gio-open.stdout" >&2 || true
+        printf 'GIO stderr:\n' >&2
+        cat "$HOME/extstream-link-gio-open.stderr" >&2 || true
+        printf 'Launcher argv log (%s):\n' "$HOME/extstream-link-launcher-argv.log" >&2
+        cat "$HOME/extstream-link-launcher-argv.log" >&2 || true
+        printf 'App log (%s):\n' "$HOME/extstream-link-app.log" >&2
+        cat "$HOME/extstream-link-app.log" >&2 || true
+        printf 'Session environment:\n' >&2
+        for env_name in HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY; do
+            printf '%s=%s\n' "$env_name" "${!env_name-<unset>}" >&2
+        done
+        printf 'App DBus name owner:\n' >&2
+        gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.NameHasOwner org.vyachean.Extstream.InstallLinkPrototype >&2 || true
+        printf 'Recent user journal:\n' >&2
+        journalctl --user -b --since '-3 minutes' --no-pager -o cat >&2 || true
+        exit 1
+    fi
+    grep -Fx 'EXTSTREAM_INSTALL_LINK_WINDOW_MAPPED' "$HOME/extstream-link-app.log"
+    grep -Fx "EXTSTREAM_INSTALL_LINK_RAW_URI $link_uri" "$HOME/extstream-link-app.log"
+    gapplication action org.vyachean.Extstream.InstallLinkPrototype test-capture-review
+    link_capture_complete() {
+        local capture_dir="$1" app_log="$2" name
+        [[ -f "$app_log" ]] && grep -Fq EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE "$app_log" || return 1
+        for name in standalone-link-compact standalone-link-narrow standalone-link-dark; do
+            [[ -f "$capture_dir/$name.png" && -f "$capture_dir/$name.json" ]] || return 1
+        done
+    }
+    link_capture_terminal() {
+        local app_log="$1"
+        [[ -f "$app_log" ]] || return 1
+        grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$app_log" ||
+            grep -Fq EXTSTREAM_INSTALL_LINK_PROCESS_EXIT "$app_log"
+    }
+    for ((attempt=0; attempt<90; attempt++)); do
+        if link_capture_complete "$HOME/extstream-link-captures" "$HOME/extstream-link-app.log"; then
+            break
+        fi
+        if link_capture_terminal "$HOME/extstream-link-app.log"; then
+            break
+        fi
+        sleep 1
+    done
+    if ! link_capture_complete "$HOME/extstream-link-captures" "$HOME/extstream-link-app.log"; then
+        printf 'Standalone GTK capture did not complete within 90 seconds: marker=%s terminal=%s process_state=%s\n' \
+            "$(grep -Fq EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE "$HOME/extstream-link-app.log" && echo present || echo missing)" \
+            "$(grep -Fq EXTSTREAM_INSTALL_LINK_CAPTURE_FAILED "$HOME/extstream-link-app.log" && echo capture-failed ||
+                grep -Fq EXTSTREAM_INSTALL_LINK_PROCESS_EXIT "$HOME/extstream-link-app.log" && echo process-exited || echo none)" \
+            "$(pgrep -u "$(id -u)" -af 'extstream standalone link app/install-link-app.js' || echo not-running)" >&2
+        for capture_name in standalone-link-compact.png standalone-link-compact.json standalone-link-narrow.png \
+            standalone-link-narrow.json standalone-link-dark.png standalone-link-dark.json; do
+            [[ -f "$HOME/extstream-link-captures/$capture_name" ]] || printf 'Missing capture artifact: %s\n' "$capture_name" >&2
+        done
+        printf 'Standalone GTK app log:\n' >&2
+        cat "$HOME/extstream-link-app.log" >&2 || true
+        exit 1
+    fi
+    python3 -I - "$HOME/extstream-link-captures" <<'PYLINKVISUAL'
+from PIL import Image
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+names = ('standalone-link-compact', 'standalone-link-narrow', 'standalone-link-dark')
+records = {name: json.loads((root / (name + '.json')).read_text()) for name in names}
+for name in names:
+    image_path = root / (name + '.png')
+    raw = image_path.read_bytes()
+    image = Image.open(image_path).convert('RGB')
+    assert image.getbbox() is not None, name + ' screenshot is blank'
+    record = records[name]
+    assert image.size == (record['width'], record['height']) and record['height'] > 0, name + ' screenshot dimensions differ'
+    assert hashlib.sha256(raw).hexdigest() == record['sha256'], name + ' screenshot hash differs from manifest'
+    assert record['repository_url'] == 'https://github.com/link-prototype/repository'
+    assert record['release_tag'] == '<link-v1>&' and record['review_visible'] is True
+assert records['standalone-link-compact']['width'] > 450
+assert records['standalone-link-narrow']['width'] <= 450
+assert records['standalone-link-dark']['dark'] is True
+assert len({(root / (name + '.png')).read_bytes() for name in names}) == 3
+print('Standalone GTK screenshot evidence: ' + ', '.join(f'{name}={records[name]["width"]}x{records[name]["height"]},dark={records[name]["dark"]}' for name in names))
+PYLINKVISUAL
+    printf '1\n%s\n' "$link_uri" | cmp - "$HOME/extstream-link-launcher-argv.log"
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$before_link_applies"
+    gapplication action org.vyachean.Extstream.InstallLinkPrototype test-cancel-review
+    for ((attempt=0; attempt<20; attempt++)); do
+        grep -Fq -- '--preview-json' "$HOME/extstream-companion-ui-argv" && break
+        sleep 1
+    done
+    printf 'install\nhttps://github.com/link-prototype/repository\n--preview-json\n' |
+        cmp - "$HOME/extstream-companion-ui-argv"
+    for ((attempt=0; attempt<20; attempt++)); do
+        grep -Fq EXTSTREAM_INSTALL_LINK_REVIEW_CANCELLED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    grep -Fx EXTSTREAM_INSTALL_LINK_REVIEW_CANCELLED "$HOME/extstream-link-app.log"
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$before_link_applies"
+    # A second real handler activation must be delivered to the already-running
+    # app after cancelling its first release review, and must be refused without
+    # changing that target or fixture state.
+    gio open extstream://install/github/link-prototype/second
+    for ((attempt=0; attempt<20; attempt++)); do
+        grep -Fq EXTSTREAM_INSTALL_LINK_SECOND_LINK_REFUSED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    grep -Fx EXTSTREAM_INSTALL_LINK_SECOND_LINK_REFUSED "$HOME/extstream-link-app.log"
+    test "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_TARGET https://github.com/link-prototype/repository' "$HOME/extstream-link-app.log")" = 1
+    ! grep -Fq 'EXTSTREAM_INSTALL_LINK_TARGET https://github.com/link-prototype/second' "$HOME/extstream-link-app.log"
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = "$before_link_state"
+    gapplication action org.vyachean.Extstream.InstallLinkPrototype test-apply-notify
+    for ((attempt=0; attempt<60; attempt++)); do
+        grep -Fq EXTSTREAM_INSTALL_LINK_APPLY_COMPLETE "$HOME/extstream-link-app.log" && break
+        grep -Fq EXTSTREAM_INSTALL_LINK_APPLY_FAILED "$HOME/extstream-link-app.log" && break
+        sleep 1
+    done
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = applied:notify
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$((before_link_applies + 1))"
+    grep -Fx EXTSTREAM_INSTALL_LINK_APPLY_COMPLETE "$HOME/extstream-link-app.log"
+    printf 'install\nhttps://github.com/link-prototype/repository\n--apply-json\nnotify\n' |
+        cmp - "$HOME/extstream-companion-ui-argv"
+    python3 - "$HOME/extstream-companion-preview.json" "$HOME/extstream-companion-ui-stdin" <<'PYLINKAPPLY'
+import json, pathlib, sys
+preview = json.loads(pathlib.Path(sys.argv[1]).read_text())
+stdin = pathlib.Path(sys.argv[2]).read_text()
+assert stdin == json.dumps(preview, separators=(",", ":")) + "\n", "apply stdin differs from reviewed preview"
+assert preview["repository_url"] == "https://github.com/link-prototype/repository"
+assert preview["release_tag"] == "<link-v1>&"
+PYLINKAPPLY
+    # Canonical Shell preferences remain independently launchable beside the
+    # standalone review; closing it is the no-consent/cancel outcome.
+    launch_empty_preferences "$companion_uuid" 3
+    wait_preferences_closed 3
+    test "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_TARGET https://github.com/link-prototype/repository' "$HOME/extstream-link-app.log")" = 1
+    gapplication action org.vyachean.Extstream.InstallLinkPrototype test-close-window
+    for ((attempt=0; attempt<20; attempt++)); do
+        [[ "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log" || true)" -ge 2 ]] && break
+        sleep 1
+    done
+    test "$(grep -Fc 'EXTSTREAM_INSTALL_LINK_PROCESS_EXIT status=0' "$HOME/extstream-link-app.log")" -ge 2
+    test "$(cat "$HOME/extstream-companion-fixture-state")" = applied:notify
+    test "$(cat "$HOME/extstream-companion-apply-count")" = "$((before_link_applies + 1))"
+    restore_link_fixture
+    test -s "$HOME/extstream-link-app.log"
     sleep 1
     # Opaque fixture text must stay plain: a markup or Pango warning naming it is a failure.
     journalctl --user -b --no-pager -o cat > "$HOME/registered-$phase-journal.txt"

@@ -12,12 +12,13 @@ from pathlib import Path
 
 from companion_bundle import (
     BUNDLE_FILES, CONFIG_PLACEHOLDER, FIXED_TIME, MAX_BUNDLE_BYTES, BundleError,
+    LEGACY_BUNDLE_FILES,
     bundle_version, main, render_bundle, validate_bundle, validate_bundle_identity,
 )
 from release import ARCHES
 
 REPO = Path(__file__).resolve().parents[1]
-SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js")
+SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js")
 
 
 def make_root(directory, version="1.3.1"):
@@ -293,6 +294,25 @@ class CompanionBundleTest(unittest.TestCase):
         with self.assertRaises(BundleError):
             validate_bundle_identity(self.bundle[:-1], "1.3.1")
 
+    def test_published_identity_accepts_only_exact_known_legacy_layout(self):
+        entries = dict(entries_of(self.bundle))
+        metadata = json.loads(entries["metadata.json"])
+        for version in ("1.4.0", "1.4.1", "1.4.2", "1.4.3"):
+            with self.subTest(version=version):
+                metadata["version-name"] = version
+                metadata["version"] = 1004000 + int(version[-1])
+                legacy = rebuild([(name, json.dumps(metadata, indent=2).encode() + b"\n"
+                                   if name == "metadata.json" else entries[name])
+                                  for name in LEGACY_BUNDLE_FILES])
+                validate_bundle_identity(legacy, version)
+        mixed = rebuild([(name, (json.dumps(metadata, indent=2).encode() + b"\n"
+                                 if name == "metadata.json" else entries[name]))
+                         for name in (*LEGACY_BUNDLE_FILES, "preferences-ui.js")])
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(mixed, "1.4.3")
+        with self.assertRaises(BundleError):
+            validate_bundle_identity(legacy, "1.4.4")
+
     def test_published_identity_rejects_wrong_uuid_and_invalid_gnome_majors(self):
         for label, change, fragment in IDENTITY_DRIFT:
             with self.subTest(change=label), self.assertRaisesRegex(BundleError, fragment):
@@ -336,7 +356,8 @@ class CompanionBundleTest(unittest.TestCase):
             "bd07af760127f4e7070c4d1580dfe6364cf8d2cf46f93412ef84e404b429c6c6",
         )
         with zipfile.ZipFile(fixture) as archive:
-            self.assertEqual(archive.namelist(), list(BUNDLE_FILES))
+            historical_files = ("metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE")
+            self.assertEqual(archive.namelist(), list(historical_files))
             metadata = json.loads(archive.read("metadata.json"))
             self.assertEqual(metadata["version-name"], "1.3.1")
 

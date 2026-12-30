@@ -13,7 +13,8 @@ fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
 for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
-    companion/extension.js companion/prefs.js companion/client.js companion/poll.js companion/test-client.js; do
+    companion/extension.js companion/prefs.js companion/client.js companion/poll.js \
+    companion/install-link.js companion/test-client.js; do
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done
 cleanup() {
@@ -23,6 +24,10 @@ cleanup() {
     local source=/home/extstream-ci/gnome-visual-artifacts
     local export_dir="${RUNNER_TEMP:?}/gnome-visual-export"
     install -d -o root -g root -m 0700 "$export_dir"
+    python3 "$(dirname "$0")/export-gnome-link-captures.py" \
+        /home/extstream-ci/extstream-link-captures "$export_dir" || {
+        echo 'Standalone link visual export validation failed' >&2
+    }
     if [[ -d "$source" && ! -L "$source" ]]; then
         for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
             file="$source/$name"

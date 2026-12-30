@@ -30,6 +30,7 @@ tar -xzf "$5" -C "$root/seed/v140"
 (cd "$root/seed/v140" && sha256sum -c SHA256SUMS)
 test "$(cat "$root/seed/v140/SOURCE_COMMIT")" = f3495c79d3bda6b24993547a0cabc20162e66ff8
 cp -R companion "$root/seed/companion"
+cp -R prototype "$root/seed/prototype"
 cp Cargo.toml "$root/seed/Cargo.toml"
 # Render the packaged companion from the checked sources and this Cargo version,
 # validate it byte-for-byte against a fresh render, then record its identity for
@@ -46,7 +47,8 @@ cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-reg
     scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \
     scripts/test-gnome-packaged.sh scripts/gnome-packaged-driver.js scripts/gnome-packaged-verify.py \
     scripts/test-gnome-companion-notify.sh scripts/gnome-notification-verify.py \
-    scripts/gnome-companion-installed-client.js \
+    scripts/gnome-companion-installed-client.js scripts/test-install-link.js \
+    scripts/export-gnome-link-captures.py \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config
@@ -107,74 +109,8 @@ guest_passed=false
 if tr -d '\r' < "$logs/serial.txt" | grep -Fx 'EXTSTREAM_GUEST_RESULT=0'; then
     guest_passed=true
 fi
-EXTSTREAM_GUEST_PASSED="$guest_passed" python3 - "$logs/visual-stream.bin" "$logs/visual-artifacts" <<'PY'
-import base64
-import hashlib
-import os
-import pathlib
-import sys
-import zipfile
-
-serial, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-required = {"overview.png", "add-review.png", "add-review-dark.png", "source-review.png", "source-review-light.png", "restricted-remove.png", "empty.png", "manifest.json"}
-allowed = required | {"partial-capture.png", "driver-trace.jsonl", "shell-trace.log", "driver-heartbeat.txt", "partial-manifest.json"}
-if serial.stat().st_size > 12 * 1024 * 1024:
-    raise SystemExit("Dedicated visual stream exceeded its aggregate transfer bound")
-lines = serial.read_text(errors="strict").splitlines()
-found = {}
-i = 0
-while i < len(lines):
-    parts = lines[i].split()
-    i += 1
-    if len(parts) != 4 or parts[0] != "EXTSTREAM_VISUAL_BEGIN":
-        raise SystemExit("Unexpected bytes in the dedicated visual stream")
-    name = parts[1]
-    if name not in allowed or name in found:
-        raise SystemExit("Unexpected or duplicate guest visual artifact")
-    try:
-        size = int(parts[2])
-        expected_hash = parts[3]
-    except ValueError:
-        raise SystemExit("Malformed guest visual artifact header")
-    if not 0 < size <= 1048576:
-        raise SystemExit("Guest visual artifact exceeded its transfer bound")
-    chunks = []
-    while i < len(lines) and lines[i] != f"EXTSTREAM_VISUAL_END {name}":
-        if not lines[i] or any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" for char in lines[i]):
-            raise SystemExit("Malformed screenshot base64 framing")
-        chunks.append(lines[i])
-        i += 1
-    if i == len(lines):
-        raise SystemExit("Incomplete guest visual artifact transfer")
-    i += 1
-    data = base64.b64decode("".join(chunks), validate=True)
-    if len(data) != size or hashlib.sha256(data).hexdigest() != expected_hash:
-        raise SystemExit("Guest visual artifact size or SHA-256 mismatch")
-    found[name] = data
-guest_passed = os.environ.get("EXTSTREAM_GUEST_PASSED") == "true"
-if guest_passed and not required <= found.keys():
-    raise SystemExit("The GNOME guest did not transfer every required visual artifact")
-if guest_passed and serial.stat().st_size == 0:
-    raise SystemExit("The GNOME guest visual stream was empty")
-target.mkdir(parents=True, exist_ok=True)
-for name, data in found.items():
-    (target / name).write_bytes(data)
-archive = target.parent / "visual-artifacts.zip"
-with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
-    for name in sorted(found):
-        output.writestr(name, found[name])
-with zipfile.ZipFile(archive) as check:
-    names = check.namelist()
-    if len(names) != len(set(names)) or set(names) != set(found):
-        raise SystemExit("Visual evidence archive entries do not match the verified guest files")
-    for name in names:
-        payload = check.read(name)
-        if not payload or hashlib.sha256(payload).hexdigest() != hashlib.sha256(found[name]).hexdigest():
-            raise SystemExit(f"Visual evidence archive payload mismatch: {name}")
-if guest_passed and not required <= set(names):
-    raise SystemExit("Visual evidence archive is missing required successful-run entries")
-print("Verified visual evidence archive entries: " + ", ".join(names))
-PY
+EXTSTREAM_GUEST_PASSED="$guest_passed" python3 scripts/decode-gnome-visual-stream.py \
+    "$logs/visual-stream.bin" "$logs/visual-artifacts"
 if [[ "$guest_passed" != true ]]; then
     echo 'GNOME guest failed; partial screenshots, manifest and trace were extracted for diagnosis.' >&2
     exit 1

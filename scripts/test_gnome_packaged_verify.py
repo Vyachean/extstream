@@ -1,11 +1,17 @@
 """Deterministic checks for the CI-only packaged phase observations (no network, no GNOME)."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -185,6 +191,175 @@ class SourceStateTest(Fixture):
             verify.source_state(str(path), row["uuid"], "registered")
         with self.assertRaises(AssertionError):
             verify.source_state(str(path), "missing@example.org", "conflict")
+
+
+class TreeCliTest(unittest.TestCase):
+    """Exercise the same isolated CLI command used by test-gnome-packaged.sh."""
+
+    def test_shell_fixture_tree_calls_select_a_profile(self):
+        calls = []
+        for script in sorted(HERE.glob("*.sh")):
+            for line_number, line in enumerate(script.read_text().splitlines(), start=1):
+                marker = '"$verify" tree'
+                if marker not in line:
+                    continue
+                remainder = line.split(marker, 1)[1].strip()
+                profile = remainder.split(maxsplit=1)[0] if remainder else ""
+                self.assertIn(profile, ("current", "legacy"),
+                              f"verifier tree call must select current or legacy at {script}:{line_number}")
+                calls.append((script.name, line_number, profile))
+
+        self.assertTrue(calls, "no shell fixture verifier tree calls were found")
+        profiles_by_script = {}
+        for script_name, _line_number, profile in calls:
+            profiles_by_script.setdefault(script_name, set()).add(profile)
+        self.assertIn("test-gnome-packaged.sh", profiles_by_script)
+        self.assertEqual(profiles_by_script.get("test-gnome-companion-notify.sh"), {"current"})
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temp.name)
+        self.exe = self.root / "extstream"
+        self.exe.write_text("fixture executable\n")
+        self.exe.chmod(0o755)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_tree(self, profile, version, *, archive_order=None, archive_members=None):
+        names = verify.CURRENT_MEMBERS if profile == "current" else verify.LEGACY_MEMBERS
+        names = list(archive_order or names)
+        archive_names = list(archive_members or names)
+        payloads = {name: (f"fixture {name} {version}\n").encode()
+                    for name in set(names) | set(archive_names)}
+        numeric_parts = tuple(int(part) for part in version.split("."))
+        payloads["metadata.json"] = (json.dumps({
+            "uuid": verify.CANONICAL_UUID, "version-name": version,
+            "version": numeric_parts[0] * 1000000 + numeric_parts[1] * 1000 + numeric_parts[2],
+        }) + "\n").encode()
+        package = self.root / f"{profile}-{version}.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name in archive_names:
+                archive.writestr(name, payloads[name])
+        tree = self.root / f"tree-{profile}-{version}"
+        tree.mkdir(mode=0o755)
+        canonical_exe = os.path.realpath(self.exe)
+        for name in verify.CURRENT_MEMBERS if profile == "current" else verify.LEGACY_MEMBERS:
+            data = payloads[name]
+            if name == "config.js":
+                data = ('// Rendered by extstream from the verified installation executable.\n'
+                        'export const executablePath = ' + json.dumps(canonical_exe) + ';\n').encode()
+            (tree / name).write_bytes(data)
+            (tree / name).chmod(0o644)
+        state = self.root / f"state-{profile}-{version}"
+        state.mkdir(mode=0o755)
+        names_expected = verify.CURRENT_MEMBERS if profile == "current" else verify.LEGACY_MEMBERS
+        record = [{"name": name, "len": len((tree / name).read_bytes()),
+                   "sha256": "sha256:" + hashlib.sha256((tree / name).read_bytes()).hexdigest()}
+                  for name in names_expected]
+        receipt = {"format": "extstream-companion-receipt", "version": 1,
+                   "uuid": verify.CANONICAL_UUID, "destination": str(tree),
+                   "tree": {"build": {"package_version": version, "executable": canonical_exe,
+                                      "members": record}}}
+        (state / "receipt.json").write_text(json.dumps(receipt))
+        manifest = self.root / f"Cargo-{version}.toml"
+        manifest.write_text(f'[package]\nversion = "{version}"\n')
+        return tree, state, package, manifest, receipt
+
+    def run_tree(self, profile, paths):
+        tree, state, package, manifest = paths[:4]
+        return subprocess.run([sys.executable, "-I", str(HERE / "gnome-packaged-verify.py"), "tree",
+                               profile, str(tree), str(state), str(self.exe), str(package), str(manifest)],
+                              text=True, capture_output=True)
+
+    def make_rendered_candidate(self, version):
+        """Render through companion_bundle, then model setup's executable-bound config and receipt."""
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import companion_bundle
+        source_root = self.root / f"source-{version}"
+        (source_root / "companion").mkdir(parents=True)
+        for name in companion_bundle.COMPANION_FILES:
+            shutil.copyfile(HERE.parent / "companion" / name, source_root / "companion" / name)
+        shutil.copyfile(HERE.parent / "LICENSE", source_root / "LICENSE")
+        manifest = source_root / "Cargo.toml"
+        manifest.write_text(f'[package]\nversion = "{version}"\n')
+        package = self.root / f"rendered-{version}.zip"
+        package.write_bytes(companion_bundle.render_bundle(source_root))
+        tree = self.root / f"rendered-tree-{version}"
+        tree.mkdir(mode=0o755)
+        canonical_exe = os.path.realpath(self.exe)
+        with zipfile.ZipFile(package) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        for name, data in members.items():
+            if name == "config.js":
+                data = ('// Rendered by extstream from the verified installation executable.\n'
+                        'export const executablePath = ' + json.dumps(canonical_exe) + ';\n').encode()
+            (tree / name).write_bytes(data)
+            (tree / name).chmod(0o644)
+        state = self.root / f"rendered-state-{version}"
+        state.mkdir(mode=0o755)
+        records = [{"name": name, "len": len((tree / name).read_bytes()),
+                    "sha256": "sha256:" + hashlib.sha256((tree / name).read_bytes()).hexdigest()}
+                   for name in companion_bundle.BUNDLE_FILES]
+        (state / "receipt.json").write_text(json.dumps({
+            "format": "extstream-companion-receipt", "version": 1,
+            "uuid": verify.CANONICAL_UUID, "destination": str(tree),
+            "tree": {"build": {"package_version": version, "executable": canonical_exe,
+                               "members": records}},
+        }))
+        return tree, state, package, manifest
+
+    def test_current_and_next_patch_candidate_cli_pass(self):
+        for version in ("1.4.3", "1.4.4"):
+            with self.subTest(version=version):
+                result = self.run_tree("current", self.make_rendered_candidate(version))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"profile=current version={version}", result.stdout)
+
+    def test_pinned_historical_shapes_pass_as_legacy_even_at_current_version(self):
+        for version in ("1.4.0", "1.4.1", "1.4.2", "1.4.3"):
+            with self.subTest(version=version):
+                result = self.run_tree("legacy", self.make_tree("legacy", version))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_wrong_profile_is_rejected_in_actual_cli(self):
+        result = self.run_tree("legacy", self.make_tree("current", "1.4.3"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AssertionError", result.stderr)
+
+    def test_wrong_order_missing_extra_and_receipt_digest_are_rejected(self):
+        normal = list(verify.CURRENT_MEMBERS)
+        reordered = [normal[0], normal[1], normal[3], normal[2], *normal[4:]]
+        result = self.run_tree("current", self.make_tree("current", "1.4.3", archive_order=reordered))
+        self.assertNotEqual(result.returncode, 0)
+
+        missing_archive = self.make_tree("current", "1.4.7",
+                                         archive_members=normal[:-1])
+        result = self.run_tree("current", missing_archive)
+        self.assertNotEqual(result.returncode, 0)
+
+        extra_archive = self.make_tree("current", "1.4.8",
+                                       archive_members=[*normal, "unexpected.js"])
+        result = self.run_tree("current", extra_archive)
+        self.assertNotEqual(result.returncode, 0)
+
+        missing = self.make_tree("current", "1.4.4")
+        (missing[0] / "preferences-ui.js").unlink()
+        result = self.run_tree("current", missing)
+        self.assertNotEqual(result.returncode, 0)
+
+        extra = self.make_tree("current", "1.4.5")
+        (extra[0] / "unexpected.js").write_text("extra")
+        result = self.run_tree("current", extra)
+        self.assertNotEqual(result.returncode, 0)
+
+        altered = self.make_tree("current", "1.4.6")
+        receipt = altered[4]
+        receipt["tree"]["build"]["members"][2]["sha256"] = "sha256:" + "00" * 32
+        (altered[1] / "receipt.json").write_text(json.dumps(receipt))
+        result = self.run_tree("current", altered)
+        self.assertNotEqual(result.returncode, 0)
 
 
 PENDING_UUID = "extstream-restriction-pending@example.org"

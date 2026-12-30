@@ -1,7 +1,10 @@
 // Test-only native source-action scenario shared by GNOME CI and the GTK harness.
 import GLib from 'gi://GLib';
+import {dispatchInstallUri} from '../companion/install-link.js';
 
 const TIMEOUT_MS = 20_000;
+const LINK_URI = 'extstream://install/github/link-prototype/repository';
+const LINK_URL = 'https://github.com/link-prototype/repository';
 const REGISTERED = 'registered@example.org';
 const INSTALLED = 'installed@example.org';
 const PENDING = 'pending@example.org';
@@ -38,13 +41,55 @@ function readText(path) {
     return new TextDecoder().decode(bytes);
 }
 function sameJson(left, right) { return JSON.stringify(JSON.parse(left)) === JSON.stringify(JSON.parse(right)); }
+export function optionalSnapshot(path) {
+    return GLib.file_test(path, GLib.FileTest.EXISTS)
+        ? {exists: true, value: readText(path)} : {exists: false, value: ''};
+}
 
-export async function runSourceScenario({production, window, home}) {
+export async function runSourceScenario(options) {
+    const {home} = options;
+    const rowsPath = `${home}/extstream-companion-fixture-populated.json`;
+    const statePath = `${home}/extstream-companion-fixture-state`;
+    const scenarioPath = `${home}/extstream-companion-source-scenario`;
+    const previewPath = `${home}/extstream-companion-preview.json`;
+    const originalRows = JSON.parse(readText(rowsPath));
+    const originalState = readText(statePath);
+    const fixtureScenarioPath = `${home}/extstream-companion-fixture-scenario`;
+    const applyCountPath = `${home}/extstream-companion-apply-count`;
+    const installArgvPath = `${home}/extstream-companion-ui-argv`;
+    const installStdinPath = `${home}/extstream-companion-ui-stdin`;
+    const originalFixtureScenario = optionalSnapshot(fixtureScenarioPath);
+    const originalApplyCount = optionalSnapshot(applyCountPath);
+    const originalInstallArgv = optionalSnapshot(installArgvPath);
+    const originalInstallStdin = optionalSnapshot(installStdinPath);
+    const originalSourceCalls = optionalSnapshot(`${home}/extstream-companion-source-calls.jsonl`);
+    const hadScenario = GLib.file_test(scenarioPath, GLib.FileTest.EXISTS);
+    const originalScenario = hadScenario ? readText(scenarioPath) : '';
+    const originalPreview = readText(previewPath);
+    try {
+        return await runSourceScenarioBody({...options, originalRows});
+    } finally {
+        GLib.file_set_contents(rowsPath, `${JSON.stringify(originalRows)}\n`);
+        GLib.file_set_contents(statePath, originalState);
+        GLib.file_set_contents(previewPath, originalPreview);
+        for (const [path, snapshot] of [
+            [fixtureScenarioPath, originalFixtureScenario], [applyCountPath, originalApplyCount],
+            [installArgvPath, originalInstallArgv], [installStdinPath, originalInstallStdin],
+            [`${home}/extstream-companion-source-calls.jsonl`, originalSourceCalls],
+        ]) {
+            if (snapshot.exists) GLib.file_set_contents(path, snapshot.value);
+            else GLib.unlink(path);
+        }
+        if (hadScenario) GLib.file_set_contents(scenarioPath, originalScenario);
+        else GLib.unlink(scenarioPath);
+    }
+}
+
+async function runSourceScenarioBody({production, window, home, originalRows}) {
     const rowsPath = `${home}/extstream-companion-fixture-populated.json`;
     const statePath = `${home}/extstream-companion-fixture-state`;
     const scenarioPath = `${home}/extstream-companion-source-scenario`;
     const callsPath = `${home}/extstream-companion-source-calls.jsonl`;
-    const originalRows = JSON.parse(readText(rowsPath));
     const setScenario = value => GLib.file_set_contents(scenarioPath, `${value}\n`);
     const writeRows = value => GLib.file_set_contents(rowsPath, `${JSON.stringify(value)}\n`);
     const calls = () => GLib.file_test(callsPath, GLib.FileTest.EXISTS)
@@ -58,7 +103,7 @@ export async function runSourceScenario({production, window, home}) {
         const started = GLib.get_monotonic_time();
         while (!predicate()) {
             if (GLib.get_monotonic_time() - started > TIMEOUT_MS * 1000)
-                throw new Error(`timed out waiting for ${description}`);
+                throw new Error(`timed out waiting for ${description}; busy=${production._busy}; review=${JSON.stringify(production._review)}; status=${JSON.stringify(production._reviewStatus?.get_label?.() ?? '')}; visible=${production._reviewStatus?.get_visible?.()}`);
             await sleep(50);
         }
     };
@@ -367,5 +412,73 @@ export async function runSourceScenario({production, window, home}) {
             item.argv[1] === call.argv[1] && item.argv[2] === call.argv[2]).at(-1);
         check(preview && sameJson(call.stdin, preview.stdout), `apply stdin was not reviewed preview for ${call.argv[1]}`);
     }
+    // A link opens the same reviewed Add page, and never starts a preview or
+    // apply until the user presses the existing controls.
+    await goRoot();
+    const beforeLink = callCount();
+    const applyCountPath = `${home}/extstream-companion-apply-count`;
+    const installApplyCount = () => {
+        if (!GLib.file_test(applyCountPath, GLib.FileTest.EXISTS)) return 0;
+        const [ok, bytes] = GLib.file_get_contents(applyCountPath);
+        check(ok, 'cannot read install apply count');
+        return Number(new TextDecoder().decode(bytes).trim());
+    };
+    const applyBeforeLink = installApplyCount();
+    const argvBeforeLink = optionalSnapshot(`${home}/extstream-companion-ui-argv`);
+    const stdinBeforeLink = optionalSnapshot(`${home}/extstream-companion-ui-stdin`);
+    GLib.file_set_contents(`${home}/extstream-companion-fixture-scenario`, 'success\n');
+    const linkPreview = {
+        format: 'extstream-companion-install-preview', version: 1,
+        repository_url: LINK_URL, repository_id: '987', owner_id: '654',
+        uuid: 'literal@example.org', display_name: '<link name>&',
+        release_tag: '<link-v1>&', release_id: '989', asset_name: 'link-asset.zip', asset_id: '990',
+        digest: `sha256:${'b'.repeat(64)}`, gnome_major: 51,
+        registered_only: false, existing_mode: null, available_modes: ['notify', 'auto'],
+    };
+    GLib.file_set_contents(`${home}/extstream-companion-preview.json`, JSON.stringify(linkPreview));
+    check(dispatchInstallUri(LINK_URI, production) === LINK_URL,
+        'valid link did not dispatch its canonical GitHub repository');
+    check(production._url.get_text() === LINK_URL &&
+        production._activeSubpage === production._addNavigationPage && callCount() === beforeLink,
+        'link did not prefill the Add page or started network/state work');
+    const canceledState = readText(statePath);
+    production._cancelButton.emit('clicked');
+    await goRoot();
+    check(readText(statePath) === canceledState && production._url.get_text() === LINK_URL && callCount() === beforeLink &&
+        installApplyCount() === applyBeforeLink &&
+        JSON.stringify(optionalSnapshot(`${home}/extstream-companion-ui-argv`)) === JSON.stringify(argvBeforeLink) &&
+        JSON.stringify(optionalSnapshot(`${home}/extstream-companion-ui-stdin`)) === JSON.stringify(stdinBeforeLink),
+        'canceling link entry started a CLI operation or changed the target');
+    setScenario('success');
+    await dispatchInstallUri('extstream://install/github/link-prototype/first', production);
+    const refusedSecond = dispatchInstallUri('extstream://install/github/link-prototype/second', production);
+    check(refusedSecond === 'https://github.com/link-prototype/second' &&
+        production._url.get_text() === 'https://github.com/link-prototype/first' &&
+        production._reviewStatus.get_label().includes('Another Extstream review is active') && callCount() === beforeLink,
+        'second link overwrote an active preview target or started CLI work');
+    production._cancelReviewButton.emit('clicked');
+    await goRoot();
+
+    await dispatchInstallUri(LINK_URI, production);
+    check(installApplyCount() === applyBeforeLink, 'link dispatch applied a source before user review');
+    production._previewButton.emit('clicked');
+    await until('link-prefilled release preview', () => !production._busy && production._review !== null);
+    const previewArgv = readText(`${home}/extstream-companion-ui-argv`);
+    check(previewArgv === `install\n${LINK_URL}\n--preview-json\n`, `link preview argv mismatch: ${JSON.stringify(previewArgv)}`);
+    check(production._review.repository_url === LINK_URL &&
+        !production._applyButton.get_sensitive() && installApplyCount() === applyBeforeLink,
+        'link preview changed source identity or enabled apply without an explicit mode');
+    production._notifyChoice.set_active(true);
+    const reviewedLinkPreview = JSON.stringify(production._review);
+    production._applyButton.emit('clicked');
+    await until('link install apply to finish', () => installApplyCount() === applyBeforeLink + 1 && !production._busy);
+    const applyArgv = readText(`${home}/extstream-companion-ui-argv`);
+    const applyStdin = readText(`${home}/extstream-companion-ui-stdin`);
+    check(applyArgv === `install\n${LINK_URL}\n--apply-json\nnotify\n`, `link apply argv mismatch: ${JSON.stringify(applyArgv)}`);
+    check(sameJson(applyStdin, reviewedLinkPreview), 'link apply stdin was not the exact reviewed preview');
+    await until('explicit apply from link review', () => !production._busy && production._review === null &&
+        installApplyCount() === applyBeforeLink + 1);
+    const installedState = readText(`${home}/extstream-companion-fixture-state`).trim();
+    check(installedState === 'applied:notify', 'link review did not apply the explicit notify mode');
     return callSummary().length;
 }

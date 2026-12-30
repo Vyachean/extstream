@@ -301,7 +301,7 @@ start_watch() {
 start_shell
 shell_info "$canonical_uuid" > "$work/shell-info-canonical-start.json"
 python3 -I "$verify" info "$work/shell-info-canonical-start.json" "$canonical_uuid" "$companion_dir" "$cargo_manifest"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$cargo_manifest"
+python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$cargo_manifest"
 "$HOME/extstream" pending --json > "$work/pending-start.json"
 python3 -I "$notify_verify" pending-none "$work/pending-start.json"
 target_is 1 false
@@ -519,7 +519,7 @@ python3 -I "$notify_verify" target-identity "$work/registry-baseline.json" "$reg
 python3 -I "$notify_verify" registry-except-target "$work/registry-baseline.json" "$registry" "$target_uuid"
 python3 -I "$verify" snapshot "$companion_dir" | cmp - "$work/companion-baseline.txt"
 python3 -I "$verify" snapshot "$companion_state" | cmp - "$work/companion-state-baseline.txt"
-python3 -I "$verify" tree "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$cargo_manifest"
+python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" "$cargo_manifest"
 unrelated_snapshot | cmp - "$work/unrelated-baseline.txt"
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/$target_uuid"
 stop_watch

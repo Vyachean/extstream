@@ -17,7 +17,12 @@ import zipfile
 
 CANONICAL_UUID = "extstream@vyachean.github.io"
 GITHUB_API = "https://api.github.com"
-MEMBERS = ["metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE"]
+LEGACY_MEMBERS = [
+    "metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE",
+]
+CURRENT_MEMBERS = [
+    "metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "LICENSE",
+]
 # GNOME Shell extension state values: ENABLED is 1. DISABLED and INITIALIZED are not enabled.
 NOT_ENABLED_STATES = (2, 6)
 
@@ -54,17 +59,19 @@ def expected_version(manifest):
     return ".".join(match.groups()), major * 1000000 + minor * 1000 + patch
 
 
-def tree(tree_dir, state_dir, executable, package, manifest):
+def tree(profile, tree_dir, state_dir, executable, package, manifest):
     """Verify the installed companion against the package, the executable and the receipt."""
+    assert profile in ("legacy", "current"), f"unknown companion tree profile: {profile}"
+    members_expected = LEGACY_MEMBERS if profile == "legacy" else CURRENT_MEMBERS
     tree_path, state_path = pathlib.Path(tree_dir), pathlib.Path(state_dir)
     version, numeric = expected_version(manifest)
     canonical_exe = os.path.realpath(executable)
     with zipfile.ZipFile(package) as archive:
-        assert archive.namelist() == MEMBERS, archive.namelist()
-        members = {name: archive.read(name) for name in MEMBERS}
-    assert sorted(os.listdir(tree_path)) == sorted(MEMBERS), sorted(os.listdir(tree_path))
+        assert archive.namelist() == members_expected, archive.namelist()
+        members = {name: archive.read(name) for name in members_expected}
+    assert sorted(os.listdir(tree_path)) == sorted(members_expected), sorted(os.listdir(tree_path))
     assert stat.S_IMODE(os.lstat(tree_path).st_mode) == 0o755
-    for name in MEMBERS:
+    for name in members_expected:
         path = tree_path / name
         st = os.lstat(path)
         assert stat.S_ISREG(st.st_mode) and st.st_nlink == 1, name
@@ -83,13 +90,13 @@ def tree(tree_dir, state_dir, executable, package, manifest):
     assert os.path.realpath(receipt["destination"]) == os.path.realpath(tree_path)
     build = receipt["tree"]["build"]
     assert build["package_version"] == version and build["executable"] == canonical_exe
-    assert [member["name"] for member in build["members"]] == MEMBERS
+    assert [member["name"] for member in build["members"]] == members_expected
     for member in build["members"]:
         data = (tree_path / member["name"]).read_bytes()
         assert member["len"] == len(data), member["name"]
         assert member["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest(), member["name"]
     assert sorted(os.listdir(state_path)) == ["receipt.json"], sorted(os.listdir(state_path))
-    print(f"packaged companion tree verified: version={version} numeric={numeric}")
+    print(f"packaged companion tree verified: profile={profile} version={version} numeric={numeric}")
 
 
 def info(busctl_json, uuid, tree_dir, manifest):

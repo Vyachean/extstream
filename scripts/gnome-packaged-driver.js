@@ -630,7 +630,8 @@ export default class PackagedDriverPreferences extends ExtensionPreferences {
             expected = readExpected();
             // Scoped before the first refresh so every CLI child spawned by this window inherits it.
             check(GLib.setenv(TOKEN_ENV, readCredential(), true), 'could not scope the CI credential to the preferences process');
-            production = new ProductionPreferences(readCanonicalMetadata(expected));
+            const adapter = new ProductionPreferences(readCanonicalMetadata(expected));
+            production = adapter._ui;
             production.fillPreferencesWindow(window);
             window.set_default_size(420, 680);
         } catch (error) {

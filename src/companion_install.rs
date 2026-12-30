@@ -21,7 +21,8 @@
 //! or removal.
 //!
 //! Recognition. A live tree is the companion only when a valid receipt names
-//! the same destination, the tree has exactly the seven fixed names with safe
+//! the same destination, the tree has exactly the current fixed names or an
+//! explicitly recognized historical seven-name layout, all with safe
 //! owner, mode (0644 files) and link count, its fingerprint equals the receipt,
 //! and every member matches the receipt's exact name, length and SHA-256.
 //! Nothing else, including an existing tree without a receipt, is adopted or
@@ -144,11 +145,31 @@ impl Build {
         numeric_version(&self.package_version)?;
         companion_bundle::render_config(&self.executable)?;
         let malformed = || CompanionError::new("The companion member list is malformed");
-        if self.members.len() != FILES.len() {
+        const LEGACY_FILES: [&str; 7] = [
+            "metadata.json",
+            "extension.js",
+            "prefs.js",
+            "client.js",
+            "poll.js",
+            "config.js",
+            "LICENSE",
+        ];
+        let names: Vec<&str> = self
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        let current = names == FILES;
+        let legacy_version = matches!(
+            self.package_version.as_str(),
+            "1.4.0" | "1.4.1" | "1.4.2" | "1.4.3"
+        );
+        let legacy = legacy_version && names == LEGACY_FILES;
+        if !current && !legacy {
             return Err(malformed());
         }
-        for (member, name) in self.members.iter().zip(FILES) {
-            if member.name != name || member.len > MAX_FILE_BYTES {
+        for member in &self.members {
+            if member.len > MAX_FILE_BYTES {
                 return Err(malformed());
             }
         }
@@ -829,14 +850,15 @@ enum Owned {
     Absent,
     /// A proper subset of the members, every present one exactly matching.
     Partial,
-    /// All seven members, every one exactly matching.
+    /// All expected members, every one exactly matching.
     Full,
     /// Anything else: unknown names, types, modes, owners or bytes.
     Foreign,
 }
 
 fn owned_members(path: &Path, expected: &[Member]) -> Result<Owned, CompanionError> {
-    let observed = shape(path)?;
+    let names: Vec<&str> = expected.iter().map(|member| member.name.as_str()).collect();
+    let observed = shape_for(path, &names)?;
     match observed {
         Shape::Missing => return Ok(Owned::Absent),
         Shape::Invalid => return Ok(Owned::Foreign),
@@ -912,7 +934,7 @@ fn exact_tree(path: &Path, tree: &Tree) -> Result<bool, CompanionError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Missing,
-    /// Exactly the seven fixed names, all safe regular files.
+    /// Exactly the expected fixed names, all safe regular files.
     Full,
     /// Some of the fixed names, all safe regular files.
     Subset,
@@ -920,9 +942,13 @@ enum Shape {
     Invalid,
 }
 
-/// Inspect a directory without following links. Only the fixed member names
+/// Inspect a directory without following links. Only the expected member names
 /// with safe regular-file attributes are accepted; any other entry is invalid.
 fn shape(path: &Path) -> Result<Shape, CompanionError> {
+    shape_for(path, &FILES)
+}
+
+fn shape_for(path: &Path, names: &[&str]) -> Result<Shape, CompanionError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Shape::Missing),
@@ -931,11 +957,11 @@ fn shape(path: &Path) -> Result<Shape, CompanionError> {
     if !meta.is_dir() || !owned_by_user(&meta) || meta.mode() & 0o022 != 0 {
         return Ok(Shape::Invalid);
     }
-    let mut present = [false; FILES.len()];
+    let mut present = vec![false; names.len()];
     for entry in fs::read_dir(path).map_err(to_error)? {
         let entry = entry.map_err(to_error)?;
         let name = entry.file_name();
-        let Some(index) = FILES
+        let Some(index) = names
             .iter()
             .position(|known| name.as_os_str() == OsStr::new(known))
         else {
@@ -1260,6 +1286,108 @@ mod tests {
         names
     }
 
+    #[test]
+    fn receipt_member_layout_accepts_only_current_or_named_historical_shape() {
+        fn build(version: &str, names: &[&str]) -> Build {
+            Build {
+                package_version: version.to_owned(),
+                executable: PathBuf::from("/home/test/bin/extstream"),
+                members: names
+                    .iter()
+                    .map(|name| Member {
+                        name: (*name).to_owned(),
+                        len: 1,
+                        sha256: Sha256Digest::from_bytes([0; 32]),
+                    })
+                    .collect(),
+            }
+        }
+        const LEGACY: [&str; 7] = [
+            "metadata.json",
+            "extension.js",
+            "prefs.js",
+            "client.js",
+            "poll.js",
+            "config.js",
+            "LICENSE",
+        ];
+        assert!(build("1.4.3", &FILES).check().is_ok());
+        for version in ["1.4.0", "1.4.1", "1.4.2", "1.4.3"] {
+            assert!(build(version, &LEGACY).check().is_ok(), "{version}");
+        }
+        assert!(build("1.4.4", &LEGACY).check().is_err());
+        let mut mixed = LEGACY.to_vec();
+        mixed.push("preferences-ui.js");
+        assert!(build("1.4.3", &mixed).check().is_err());
+        let mut tampered = LEGACY;
+        tampered[2] = "unknown.js";
+        assert!(build("1.4.1", &tampered).check().is_err());
+    }
+
+    #[test]
+    fn all_four_historical_builds_are_valid_in_receipt_stage_and_intent_records() {
+        let destination = PathBuf::from("/home/test/extensions").join(UUID);
+        const LEGACY: [&str; 7] = [
+            "metadata.json",
+            "extension.js",
+            "prefs.js",
+            "client.js",
+            "poll.js",
+            "config.js",
+            "LICENSE",
+        ];
+        for version in ["1.4.0", "1.4.1", "1.4.2", "1.4.3"] {
+            let build = Build {
+                package_version: version.to_owned(),
+                executable: PathBuf::from("/home/test/bin/extstream"),
+                members: LEGACY
+                    .iter()
+                    .map(|name| Member {
+                        name: (*name).to_owned(),
+                        len: 1,
+                        sha256: Sha256Digest::from_bytes([0; 32]),
+                    })
+                    .collect(),
+            };
+            let tree = Tree {
+                build: build.clone(),
+                tree_sha256: Sha256Digest::from_bytes([0; 32]),
+            };
+            Receipt {
+                format: RECEIPT_FORMAT.to_owned(),
+                version: RECORD_VERSION,
+                uuid: fixed_uuid().unwrap(),
+                destination: destination.clone(),
+                tree: tree.clone(),
+            }
+            .check(&destination)
+            .unwrap();
+            Stage {
+                format: STAGE_FORMAT.to_owned(),
+                version: RECORD_VERSION,
+                uuid: fixed_uuid().unwrap(),
+                destination: destination.clone(),
+                build,
+            }
+            .check(&destination)
+            .unwrap();
+            Intent {
+                format: INTENT_FORMAT.to_owned(),
+                version: RECORD_VERSION,
+                operation: Operation::Install,
+                uuid: fixed_uuid().unwrap(),
+                destination: destination.clone(),
+                old: Some(tree.clone()),
+                new: Some(Tree {
+                    build: tree.build.clone(),
+                    tree_sha256: Sha256Digest::from_bytes([1; 32]),
+                }),
+            }
+            .check(&destination)
+            .unwrap();
+        }
+    }
+
     /// Every path below `root` with its bytes (`None` for directories), sorted.
     fn snapshot(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
@@ -1381,6 +1509,61 @@ mod tests {
         );
         assert_eq!(fs::read(state_dir(&ctx).join(RECEIPT)).unwrap(), receipt);
         assert_installed_exactly(&ctx, &bundle, &exe);
+    }
+
+    #[test]
+    fn refresh_migrates_a_recognized_historical_seven_member_receipt() {
+        let sandbox = Sandbox::new("historical-seven-member-refresh");
+        let ctx = context(&sandbox);
+        let bundle = bundle();
+        let old_exe = installation(&sandbox, "old", "1.4.2");
+        let new_exe = installation(&sandbox, "new", bundle.version());
+        let scope = scope(&ctx);
+        ensure_state_directory(&scope).unwrap();
+        ensure_extension_parent(&scope).unwrap();
+        DirBuilder::new()
+            .mode(DIRECTORY_MODE)
+            .create(&scope.destination)
+            .unwrap();
+        let config = companion_bundle::render_config(old_exe.executable()).unwrap();
+        let mut old_files: Vec<_> = tree_files(&bundle, &config)
+            .into_iter()
+            .filter(|(name, _)| *name != "preferences-ui.js")
+            .collect();
+        assert_eq!(old_files.len(), 7);
+        let metadata = old_files
+            .iter_mut()
+            .find(|(name, _)| *name == "metadata.json")
+            .unwrap();
+        let mut metadata_value: serde_json::Value = serde_json::from_slice(&metadata.1).unwrap();
+        metadata_value["version-name"] = serde_json::Value::String("1.4.2".to_owned());
+        metadata_value["version"] = serde_json::json!(1_004_002);
+        metadata.1 = serde_json::to_vec(&metadata_value).unwrap();
+        for (name, bytes) in &old_files {
+            fs::write(scope.destination.join(name), bytes).unwrap();
+            fs::set_permissions(
+                scope.destination.join(name),
+                Permissions::from_mode(FILE_MODE),
+            )
+            .unwrap();
+        }
+        let old_build = Build {
+            package_version: "1.4.2".to_owned(),
+            executable: old_exe.executable().to_path_buf(),
+            members: members_of(&old_files),
+        };
+        let old_tree = Tree {
+            build: old_build,
+            tree_sha256: observe_tree(&scope.destination).unwrap().unwrap(),
+        };
+        write_receipt(&scope, &old_tree).unwrap();
+
+        assert_eq!(
+            refresh_if_newer(&ctx, &bundle, &new_exe).unwrap(),
+            Plan::Refresh
+        );
+        assert_installed_exactly(&ctx, &bundle, &new_exe);
+        assert_eq!(pending(&ctx).unwrap(), Pending::Clear);
     }
 
     #[test]
