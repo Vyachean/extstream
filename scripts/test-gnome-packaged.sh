@@ -19,6 +19,8 @@ handoff="$HOME/.config/extstream-packaged"
 shell_log="$HOME/packaged-shell.log"
 visual_dir="$HOME/gnome-visual-artifacts"
 toolkit_accessibility_before=""
+input_fixture_active=0
+enabled_before_input_fixture=""
 stop_shell() {
     if [[ -n "$shell_pid" ]]; then
         kill "$shell_pid" 2>/dev/null || true
@@ -92,6 +94,17 @@ on_exit() {
     if [[ -n "$toolkit_accessibility_before" ]]; then
         gsettings set org.gnome.desktop.interface toolkit-accessibility "$toolkit_accessibility_before" || true
     fi
+    if ((input_fixture_active)); then
+        gnome-extensions disable "$input_fixture_uuid" >/dev/null 2>&1 || true
+        rm -rf -- "$input_fixture_dir"
+        if [[ -n "$enabled_before_input_fixture" ]]; then
+            current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+            if [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
+                echo 'Test-only input fixture cleanup did not restore the exact GNOME enabled-extension set' >&2
+                status=1
+            fi
+        fi
+    fi
     stop_shell
     exit "$status"
 }
@@ -103,6 +116,8 @@ test "$(loginctl show-session "$XDG_SESSION_ID" -p Remote --value)" = no
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_CONFIG_HOME="$HOME/.config"
+input_fixture_uuid=extstream-ci-input-fixture@example.org
+input_fixture_dir="$XDG_DATA_HOME/gnome-shell/extensions/$input_fixture_uuid"
 export XDG_DATA_DIRS=/usr/share
 test "${XDG_RUNTIME_DIR:?}" = "/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -1084,8 +1099,30 @@ upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 apply_expected="$work/apply-expected.json"
 python3 -I "$verify" expect "$HOME/.extstream-ci-token" Vyachean/gnome-extension-market-quotes \
     market-quotes@vyachean.github.io "$candidate_manifest" "$apply_expected" 51 market-quotes.shell-extension.zip
+# Install and enable the distinct CI-side compositor fixture after the exact
+# cancel no-mutation comparison. The apply driver's baseline includes it.
+test ! -e "$input_fixture_dir" || { echo 'CI input fixture UUID already exists' >&2; exit 1; }
+input_fixture_active=1
+install -d -m 0755 "$input_fixture_dir"
+install -m 0644 "$HOME/gnome-input-fixture/metadata.json" "$HOME/gnome-input-fixture/extension.js" \
+    "$input_fixture_dir/"
+enabled_before_input_fixture="$(gsettings get org.gnome.shell enabled-extensions)"
+gnome-extensions enable "$input_fixture_uuid"
+for attempt in {1..50}; do
+    if gdbus introspect --session --dest org.vyachean.Extstream.CiInputFixture \
+        --object-path /org/vyachean/Extstream/CiInputFixture >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
+gdbus introspect --session --dest org.vyachean.Extstream.CiInputFixture \
+    --object-path /org/vyachean/Extstream/CiInputFixture >/dev/null
 EXTSTREAM_APPLY_EXPECTED="$apply_expected" \
     timeout --kill-after=2s 165s python3 "$HOME/test-gnome-production-link.py" apply
+gnome-extensions disable "$input_fixture_uuid"
+rm -rf -- "$input_fixture_dir"
+input_fixture_active=0
+test "$(gsettings get org.gnome.shell enabled-extensions)" = "$enabled_before_input_fixture"
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/market-quotes@vyachean.github.io"
 stop_shell
 touch "$HOME/registered-$phase-passed"

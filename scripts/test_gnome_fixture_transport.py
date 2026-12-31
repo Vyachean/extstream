@@ -32,6 +32,23 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_shell_input_fixture_is_test_only_and_excluded_from_companion_archive(self):
+        fixture = ROOT / "scripts/gnome-input-fixture"
+        metadata = json.loads((fixture / "metadata.json").read_text())
+        self.assertEqual(metadata["uuid"], "extstream-ci-input-fixture@example.org")
+        self.assertNotEqual(metadata["uuid"], "extstream@vyachean.github.io")
+        with zipfile.ZipFile(io.BytesIO(render_bundle(ROOT))) as archive:
+            names = archive.namelist()
+        self.assertNotIn("extension.js", [name for name in names if "input-fixture" in name])
+        self.assertFalse(any("gnome-input-fixture" in name or metadata["uuid"] in name for name in names))
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        self.assertIn('"$(dirname "$0")/gnome-input-fixture/extension.js"', tty)
+        self.assertLess(packaged.index('upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"'),
+                        packaged.index('gnome-extensions enable "$input_fixture_uuid"'))
+        self.assertIn('gnome-extensions disable "$input_fixture_uuid"', packaged)
+        self.assertIn('rm -rf -- "$input_fixture_dir"', packaged)
+
     def test_driver_entrypoint_executes_gi_preflight_and_rejects_unknown_phase(self):
         calls = []
 
@@ -166,18 +183,18 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('"Start", "")', driver)
         self.assertIn('"Stop", "")', driver)
         self.assertIn('def close_virtual_keyboard(keyboard):', driver)
-        self.assertIn('finally:\n        if owned_keyboard:', driver)
+        self.assertIn('finally:\n        if owned_keyboard and keyboard is not None:', driver)
         self.assertIn('def _require_mutter_method(', driver)
         self.assertIn('"NotifyKeyboardKeycode", "ub"', driver)
         self.assertNotIn("grabFocus", driver)
-        self.assertIn('keyboard_activate(button, frame, "Return", keyboard)', driver)
+        self.assertIn('keyboard_activate(button, frame, identity, "Return", keyboard)', driver)
         self.assertIn('elif not activate(button):', driver)
         self.assertIn('probe_accessibility(desktop, prove_virtual_input=False)', driver)
         self.assertIn('mapped Gtk accessibility probe did not close through its real focused control', driver)
         self.assertIn('wait_state(expander, pyatspi.STATE_EXPANDED, True', driver)
         self.assertIn('node_extents(digest_node)', driver)
         self.assertIn('require_pinned_preview(details)', driver)
-        self.assertIn('keyboard_activate(notify_radio, review, "Space")', driver)
+        self.assertIn('keyboard_activate(notify_radio, review, review_identity, "Space")', driver)
         self.assertIn('if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):', driver)
         self.assertIn('actions.doAction(index)', driver)  # cancel keeps the native AT-SPI click path
 
@@ -253,7 +270,7 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertEqual([call[4].value for call in calls], [(15, True), (15, False)])
         self.assertTrue(all(call[4].signature == "(ub)" for call in calls))
 
-    def test_tab_traversal_avoids_broken_atspi_grab_focus_and_activates_only_unique_target(self):
+    def test_focus_checked_single_tab_then_real_pointer_fallback(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         tree = ast.parse(driver_path.read_text())
         wanted = {"safe_read", "safe_role", "safe_name", "safe_state", "walk", "showing",
@@ -299,13 +316,18 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             if code == 15:
                 focus[0].states = States(("showing", "visible", "sensitive", "enabled"))
                 target.states = States(("showing", "visible", "sensitive", "enabled", "focused"))
+        clicks = []
         namespace = {"pyatspi": Atspi, "RuntimeError": RuntimeError, "time": time,
                      "safe_read": None, "safe_role": None, "safe_name": None, "safe_state": None,
                      "walk": None, "showing": None, "focused": None, "diagnostics": lambda _f: "fixture tree",
                      "tap_virtual_key": fake_tap, "create_virtual_keyboard": lambda: object(),
-                     "close_virtual_keyboard": lambda _k: None}
+                     "close_virtual_keyboard": lambda _k: None,
+                     "require_window_focus": lambda _identity: {"bounds": (10, 20, 400, 300), "pointer": (20, 30)},
+                     "create_virtual_pointer": lambda: object(), "close_virtual_pointer": lambda _p: None,
+                     "compositor_window_call": lambda *_args: {"focused": True, "pointer": (20, 30)},
+                     "click_virtual_target": lambda *_args: clicks.append("click")}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
-        namespace["keyboard_activate"](target, frame, "Return", object())
+        namespace["keyboard_activate"](target, frame, ("review", 42), "Return", object())
         self.assertEqual(emitted, [15, 28])
         self.assertEqual([node.name for node in (first, target) if namespace["focused"](node)], ["Target"])
 
@@ -315,8 +337,38 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         stuck_frame.children = [stuck, Node("Other")]
         stuck_frame.childCount = 2
         stuck_frame.getChildAtIndex = lambda index: stuck_frame.children[index]
-        with self.assertRaisesRegex(RuntimeError, "did not uniquely focus intended control"):
-            namespace["keyboard_activate"](stuck_frame.children[1], stuck_frame, "Space", object())
+        namespace["keyboard_activate"](stuck_frame.children[1], stuck_frame, ("review", 42), "Space", object())
+        self.assertEqual(clicks, ["click"])
+        emitted.clear()
+        namespace["require_window_focus"] = lambda _identity: (_ for _ in ()).throw(
+            RuntimeError("focus refused"))
+        with self.assertRaisesRegex(RuntimeError, "focus refused"):
+            namespace["keyboard_activate"](target, frame, ("review", 42), "Return", object())
+        self.assertEqual(emitted, [], "keyboard events must not be sent after compositor focus refusal")
+
+    def test_compositor_target_uniqueness_pointer_translation_and_focus_refusal(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"unique_window_target", "pointer_delta", "require_window_focus"}]
+        namespace = {"RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+        self.assertEqual(namespace["unique_window_target"](
+            [{"title": "Review", "pid": 77}], "Review", 77), {"title": "Review", "pid": 77})
+        for rows in (
+            [], [{"title": "Review", "pid": 77}, {"title": "Review", "pid": 77}],
+            [{"title": "Other", "pid": 77}],
+        ):
+            with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "expected one compositor target"):
+                namespace["unique_window_target"](rows, "Review", 77)
+        self.assertEqual(namespace["pointer_delta"]((100, 50, 400, 300), (150, 100, 40, 20), (120, 90)), (50, 20))
+        self.assertEqual(namespace["pointer_delta"]((100, 50, 400, 300), (150, 100, 40, 20), (20, 30)), (150, 80))
+        with self.assertRaisesRegex(RuntimeError, "outside the verified compositor window"):
+            namespace["pointer_delta"]((100, 50, 400, 300), (490, 100, 40, 20), (120, 90))
+        namespace["compositor_window_call"] = lambda *_args: {
+            "focused": False, "bounds": (100, 50, 400, 300)}
+        with self.assertRaisesRegex(RuntimeError, "did not focus the exact review window"):
+            namespace["require_window_focus"](("Review", 77))
 
     def test_production_apply_is_a_separate_real_pinned_review_and_local_identity_logic_fails_closed(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
