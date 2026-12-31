@@ -728,6 +728,69 @@ class BrowserChromeObserver:
             raise RuntimeError("WebDriver did not remain on the exact controlled HTTPS fixture URL")
         self._request("Marionette:SetContext", {"value": "chrome"})
 
+    def current_url(self):
+        """Read the selected content URL from the active disposable session."""
+        self._request("Marionette:SetContext", {"value": "content"})
+        try:
+            result = self._request("WebDriver:ExecuteScript", {
+                "script": "return window.location.href;", "args": [], "sandbox": "default",
+                "newSandbox": True, "scriptTimeout": 1000,
+            })
+            return self._wrapped_value(result, "WebDriver:ExecuteScript")
+        finally:
+            self._request("Marionette:SetContext", {"value": "chrome"})
+
+    def back_to_fixture(self, url, expected_browser_title):
+        """Use one ordinary browser Back only after a verified Firefox error page."""
+        if self.current_url() == url:
+            raise RuntimeError("refusing browser Back while the exact HTTPS fixture is still selected")
+        current = self.current_url()
+        if not isinstance(current, str) or not current.startswith("about:neterror?"):
+            raise RuntimeError(f"refusing browser Back from an unverified protocol error page: {current!r}")
+        self._request("Marionette:SetContext", {"value": "content"})
+        try:
+            result = self._request("WebDriver:ExecuteScript", {
+                "script": "return document.body?.innerText || '';", "args": [], "sandbox": "default",
+                "newSandbox": True, "scriptTimeout": 1000,
+            })
+            error_text = self._wrapped_value(result, "WebDriver:ExecuteScript")
+            if not isinstance(error_text, str) or "extstream" not in error_text.casefold():
+                raise RuntimeError("Firefox protocol error page did not identify the extstream scheme")
+            self._request("WebDriver:Back", {})
+        finally:
+            self._request("Marionette:SetContext", {"value": "chrome"})
+        wait_for(lambda: self.current_url() == url, "ordinary Back to the exact HTTPS fixture", 5)
+        self.preflight(canonical_fixture_origin(url), expected_browser_title, url)
+
+    def verify_fallback_instructions(self, url):
+        """Require the exact copy command and installation link to be visibly rendered."""
+        self._request("Marionette:SetContext", {"value": "content"})
+        try:
+            result = self._request("WebDriver:ExecuteScript", {
+                "script": """return (() => {
+                  const commandLine = document.querySelector('#command-line');
+                  const command = document.querySelector('#command');
+                  const instructions = [...document.querySelectorAll('a')].filter(a =>
+                    a.textContent.trim() === 'installation instructions' &&
+                    a.href === 'https://github.com/Vyachean/extstream#install');
+                  const visible = e => !!e && !e.hidden && getComputedStyle(e).display !== 'none' &&
+                    getComputedStyle(e).visibility !== 'hidden' && e.getClientRects().length > 0;
+                  return {url: location.href, command: command?.textContent || '',
+                    commandVisible: visible(commandLine) && visible(command),
+                    instructionsCount: instructions.length,
+                    instructionsVisible: instructions.length === 1 && visible(instructions[0])};
+                })();""", "args": [], "sandbox": "default", "newSandbox": True,
+                "scriptTimeout": 1000,
+            })
+            value = self._wrapped_value(result, "WebDriver:ExecuteScript")
+        finally:
+            self._request("Marionette:SetContext", {"value": "chrome"})
+        expected = "extstream install https://github.com/vyachean/gnome-extension-market-quotes"
+        if value != {"url": url, "command": expected, "commandVisible": True,
+                     "instructionsCount": 1, "instructionsVisible": True}:
+            raise RuntimeError(f"fallback command/instructions are not exact and visibly usable: {value!r}")
+        return value
+
     def click_fixture_link(self, url, live_accessible_link, expected_browser_title, desktop=None):
         """Verify the fixture's real link and perform one WebDriver pointer click."""
         expected_href = "extstream://install/github/vyachean/gnome-extension-market-quotes"
@@ -1751,13 +1814,17 @@ def main():
             update_cache = run(["/usr/bin/update-desktop-database", str(handler.parent)], check=False)
             if update_cache.returncode != 0:
                 raise RuntimeError(f"fresh missing-handler MIME cache regeneration failed: {update_cache.stderr[-1000:]!r}")
+            require_missing_owned_handler()
             fallback_profile = firefox_profile(temp / "fallback-profile", ca)
             fallback_state_before = [driver.snapshot(path) for path in before_paths]
             fallback_settings_before = run(["gsettings", "list-recursively", "org.gnome.shell"]).stdout
             fallback_timer_before = tuple(run(["systemctl", "--user", action, "extstream-check.timer"],
                                               check=False).stdout for action in ("is-active", "is-enabled"))
-            fallback = launch_firefox(fallback_profile, url)
+            fallback = launch_firefox(fallback_profile, url, marionette=True)
+            fallback_observer = None
             try:
+                fallback_observer = BrowserChromeObserver(fallback)
+                fallback_observer.navigate_fixture(url)
                 fallback_frame = wait_for(lambda: accessible_browser_frame(desktop, fallback, fallback_profile),
                                           "fallback Firefox page window")
                 command_text = driver.accessible_text(fallback_frame)
@@ -1770,8 +1837,29 @@ def main():
                 live_frame = accessible_browser_frame(desktop, fallback, fallback_profile)
                 fallback_identity = (driver.safe_name(live_frame).strip(),
                                      driver.safe_read(live_frame, "get_process_id"))
-                activate_firefox_link(desktop, live_frame, fallback_link, fallback, fallback_profile)
+                if fallback_observer.current_url() != url:
+                    raise RuntimeError("fresh fallback Firefox profile did not remain on the exact HTTPS fixture")
+                require_missing_owned_handler()
+                fallback_observer.click_fixture_link(url, fallback_link, fallback_identity[0], desktop=desktop)
                 outcome = wait_missing_handler_terminal(desktop, fallback, fallback_profile, fallback_identity)
+                current_url = fallback_observer.current_url()
+                chrome_after_fallback = fallback_observer.chrome_inventory()
+                if current_url != url:
+                    # Only a visible Firefox protocol error page with extstream-specific text
+                    # permits ordinary browser Back to restore the fixture instructions.
+                    fallback_observer.back_to_fixture(url, fallback_identity[0])
+                live_frame = wait_for(lambda: accessible_browser_frame(desktop, fallback, fallback_profile),
+                                      "fallback Firefox page after chooser dismissal")
+                fallback_identity_after = (driver.safe_name(live_frame).strip(),
+                                           driver.safe_read(live_frame, "get_process_id"))
+                if fallback_identity_after != fallback_identity or fallback_observer.current_url() != url:
+                    raise RuntimeError("fallback did not return to the exact active HTTPS fixture page")
+                fallback_observer.preflight(canonical_fixture_origin(url), fallback_identity[0], url)
+                fallback_observer.verify_fallback_instructions(url)
+                wait_for(lambda: exact_link(live_frame, "installation instructions"),
+                         "visible fallback installation instructions after chooser dismissal")
+                wait_for(lambda: exact_link(live_frame, "Open in Extstream"),
+                         "visible fallback link after chooser dismissal")
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline and driver.process_matches(home / "extstream"):
                     time.sleep(0.1)
@@ -1787,9 +1875,14 @@ def main():
                 if "extstream install https://github.com/vyachean/gnome-extension-market-quotes" not in driver.accessible_text(live_frame):
                     raise RuntimeError("fallback click did not leave a usable exact copy command visible")
                 print(f"Browser fallback terminal prompt dismissed with handler absent; no native launch; "
-                      f"exact copy command remains usable; prompt={outcome!r}")
+                      f"exact copy command remains usable; selected_uri={current_url!r}; "
+                      f"prompt={outcome!r}; chrome_inventory={chrome_after_fallback!r}")
             finally:
-                stop_firefox(fallback)
+                try:
+                    if fallback_observer is not None:
+                        fallback_observer.close()
+                finally:
+                    stop_firefox(fallback)
         finally:
             handler.write_bytes(saved.read_bytes())
             handler.chmod(handler_mode)
@@ -1808,6 +1901,16 @@ def main():
 def link_if_live(desktop, process, profile, label):
     frame = accessible_browser_frame(desktop, process, profile)
     return exact_link(frame, label) if frame is not None else None
+
+
+def require_missing_owned_handler():
+    """Require the regenerated GIO database to contain no owned Extstream handler."""
+    result = run(["gio", "mime", "x-scheme-handler/extstream"], check=False)
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"could not inspect fresh missing-handler GIO state: {result.stderr[-800:]!r}")
+    if "extstream-install-link.desktop" in result.stdout:
+        raise RuntimeError("GIO still discovers the owned Extstream handler after cache regeneration")
+    return result.stdout
 
 
 if __name__ == "__main__":

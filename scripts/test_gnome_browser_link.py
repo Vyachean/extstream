@@ -16,6 +16,8 @@ OBSERVER_NODES = [node for node in TREE.body if isinstance(node, ast.ClassDef)
                  and node.name in {"MarionetteCommandTimeout", "BrowserChromeObserver"}]
 OBSERVER_NODES.extend(node for node in TREE.body if isinstance(node, ast.FunctionDef)
                       and node.name == "canonical_fixture_origin")
+OBSERVER_NODES.extend(node for node in TREE.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "require_missing_owned_handler")
 
 
 class BrowserLinkObserverTests(unittest.TestCase):
@@ -69,6 +71,58 @@ class BrowserLinkObserverTests(unittest.TestCase):
         self.assertEqual(self.requests[7][1], {"id": self.element_id})
         self.assertEqual(commands.count("WebDriver:ElementClick"), 1)
         self.assertNotIn("WebDriver:ExecuteScript", commands[commands.index("WebDriver:ElementClick"):])
+
+    def test_fallback_uses_fresh_marionette_profile_and_same_single_pointer_click(self):
+        main = next(node for node in TREE.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        fallback_launches = [node.value for node in ast.walk(main)
+                             if isinstance(node, ast.Assign)
+                             and any(isinstance(target, ast.Name) and target.id == "fallback"
+                                     for target in node.targets)
+                             and isinstance(node.value, ast.Call)
+                             and isinstance(node.value.func, ast.Name)
+                             and node.value.func.id == "launch_firefox"]
+        self.assertEqual(len(fallback_launches), 1)
+        self.assertEqual(fallback_launches[0].args[0].id, "fallback_profile")
+        self.assertTrue(any(keyword.arg == "marionette" and keyword.value.value is True
+                            for keyword in fallback_launches[0].keywords))
+        main_calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Attribute)]
+        self.assertTrue(any(node.func.attr == "click_fixture_link"
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "fallback_observer" for node in main_calls))
+        self.assertFalse(any(node.func.attr == "activate_firefox_link"
+                             for node in main_calls
+                             if any(isinstance(child, ast.Name) and child.id == "fallback"
+                                    for child in ast.walk(node))))
+        source = SOURCE.read_text()
+        self.assertIn('temp / "fallback-profile"', source)
+        self.assertIn("fallback_observer.close()", source)
+        self.assertIn("stop_firefox(fallback)", source)
+        self.assertIn("require_missing_owned_handler()", source)
+
+    def test_fallback_handler_absence_requires_gio_database_not_to_list_owned_entry(self):
+        namespace["run"] = lambda *_args, **_kwargs: types.SimpleNamespace(
+            returncode=0, stdout="Registered Applications:\n", stderr="")
+        self.assertEqual(namespace["require_missing_owned_handler"](), "Registered Applications:\n")
+        namespace["run"] = lambda *_args, **_kwargs: types.SimpleNamespace(
+            returncode=0, stdout="extstream-install-link.desktop\n", stderr="")
+        with self.assertRaisesRegex(RuntimeError, "GIO still discovers"):
+            namespace["require_missing_owned_handler"]()
+
+    def test_fallback_instruction_check_requires_exact_visible_command_and_link(self):
+        observed = {"url": FIXTURE_URL,
+                    "command": "extstream install https://github.com/vyachean/gnome-extension-market-quotes",
+                    "commandVisible": True, "instructionsCount": 1, "instructionsVisible": True}
+        self.observer._request = lambda command, _payload: (
+            self.requests.append(command) or {"value": observed})
+        self.assertEqual(self.observer.verify_fallback_instructions(FIXTURE_URL), observed)
+        self.assertEqual(self.requests, ["Marionette:SetContext", "WebDriver:ExecuteScript",
+                                         "Marionette:SetContext"])
+        observed["commandVisible"] = False
+        self.requests.clear()
+        with self.assertRaisesRegex(RuntimeError, "not exact and visibly usable"):
+            self.observer.verify_fallback_instructions(FIXTURE_URL)
+        self.assertEqual(self.requests[-1], "Marionette:SetContext")
 
     def test_preflight_rejects_wrong_window_or_missing_services_before_click(self):
         link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,

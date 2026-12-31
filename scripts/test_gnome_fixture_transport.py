@@ -989,12 +989,12 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertEqual(len(launch_calls), 3)
         self.assertEqual(sum(any(keyword.arg == "marionette" and isinstance(keyword.value, ast.Constant)
                                  and keyword.value.value is True for keyword in call.keywords)
-                             for call in launch_calls), 1,
-                         "only the affirmative permission journey may enable Marionette")
+                             for call in launch_calls), 2,
+                         "only affirmative and missing-handler observer journeys may enable Marionette")
         plain_calls = [call for call in launch_calls
                        if not any(keyword.arg == "marionette" for keyword in call.keywords)]
-        self.assertEqual(len(plain_calls), 2,
-                         "page readiness and missing-handler journeys must retain plain Firefox launch")
+        self.assertEqual(len(plain_calls), 1,
+                         "ordinary page readiness must retain plain Firefox launch")
         popen_calls, popen_kwargs, socket_calls = [], [], []
         class Executable:
             def is_file(self): return True
@@ -1035,7 +1035,13 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             self.assertEqual(namespace["os"].environ["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"], "inherited",
                              "launch scoping must not modify the driver or production environment")
             self.assertEqual(socket_calls, [("127.0.0.1", 2828)])
-            for process in (plain, controlled):
+            fallback = namespace["launch_firefox"](profile, "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes",
+                                                    marionette=True)
+            self.assertIn("--marionette", popen_calls[-1])
+            self.assertEqual(popen_kwargs[-1]["env"].get("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"), "1",
+                             "fallback observer must use the same isolated test-only mode")
+            self.assertEqual(socket_calls, [("127.0.0.1", 2828), ("127.0.0.1", 2828)])
+            for process in (plain, controlled, fallback):
                 process.extstream_stdout_file.close()
                 process.extstream_stderr_file.close()
 
