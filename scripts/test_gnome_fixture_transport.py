@@ -908,33 +908,45 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             def __init__(self, values): self.values = set(values)
             def contains(self, value): return value in self.values
         constants = types.SimpleNamespace(ROLE_DIALOG=1, ROLE_LABEL=2, ROLE_TEXT=3,
-                                          ROLE_PUSH_BUTTON=4, ROLE_CHECK_BOX=5,
+                                          ROLE_PUSH_BUTTON=4, ROLE_CHECK_BOX=5, ROLE_LINK=6,
                                           STATE_ENABLED=10, STATE_SENSITIVE=11, STATE_CHECKED=12)
         origin = "https://127.0.0.1:45678"
         permission_title = "chrome://mozapps/content/handling/permissionDialog.xhtml"
         process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
 
-        def execute(*, enabled_after=0, origin_text=origin, app_text="Extstream", extra_buttons=0, identity=None):
+        def execute(*, enabled_after=0, origin_text=origin, app_text="Extstream", extra_buttons=0,
+                    extra_checkboxes=0, identity=None):
             state = {"poll": 0, "enabled_after": enabled_after, "focus": [], "proxies": []}
             class Node:
                 def __init__(self, role, name): self.role, self.name = role, name
             frame = Node(constants.ROLE_DIALOG, permission_title)
             def walk(_frame):
+                state["poll"] += 1
                 enabled = state["poll"] > state["enabled_after"]
                 button_states = {20, 21} | ({constants.STATE_ENABLED, constants.STATE_SENSITIVE} if enabled else set())
                 button = Node(constants.ROLE_PUSH_BUTTON, "Open Link")
-                checkbox = Node(constants.ROLE_CHECK_BOX, "Always allow")
+                checkbox = Node(constants.ROLE_CHECK_BOX,
+                                f"Always allow {origin_text} to open extstream links")
                 button._states = button_states
                 checkbox._states = {20, 21}
                 state["proxies"].append(button)
-                return [Node(constants.ROLE_LABEL, "Extstream"),
-                        Node(constants.ROLE_TEXT, f"Allow this site to open the extstream link with {app_text}? {origin_text}"),
-                        button, checkbox] + [Node(constants.ROLE_PUSH_BUTTON, "Open Link")
-                                             for _ in range(extra_buttons)]
+                prompt = Node(constants.ROLE_LABEL,
+                              f"Allow this site to open the extstream link with {app_text}?")
+                return [prompt,
+                        Node(constants.ROLE_LINK, "Choose a different application."),
+                        Node(constants.ROLE_LABEL,
+                             f"Always allow {origin_text} to open extstream links"),
+                        checkbox, Node(constants.ROLE_PUSH_BUTTON, "Cancel"),
+                        Node(constants.ROLE_LABEL, "Cancel"), button,
+                        Node(constants.ROLE_LABEL, "Open Link")] + [
+                            Node(constants.ROLE_PUSH_BUTTON, "Open Link") for _ in range(extra_buttons)
+                        ] + [Node(constants.ROLE_CHECK_BOX,
+                                  f"Always allow {origin_text} to open extstream links")
+                             for _ in range(extra_checkboxes)]
             fake_driver = types.SimpleNamespace(
                 safe_read=lambda node, method: 44 if method == "get_process_id" else "dialog",
                 safe_name=lambda node: node.name,
-                accessible_text=lambda _frame: state.update(poll=state["poll"] + 1) or (
+                accessible_text=lambda _frame: (
                     f"Allow this site to open the extstream link with {app_text}? " + origin_text),
                 walk=walk, showing=lambda _node: True,
                 safe_role=lambda node: node.role,
@@ -962,12 +974,13 @@ test "$disabled" = "['extstream@vyachean.github.io']"
 
         result, state = execute(enabled_after=2)
         self.assertEqual(state["poll"], 4, "disabled button was not acted on; fresh validation followed readiness")
-        self.assertIs(result[1], state["proxies"][-2], "returned button must be the freshly reacquired proxy")
+        self.assertIs(result[1], state["proxies"][-1], "returned button must be the freshly reacquired proxy")
         self.assertEqual(state["focus"], [("Firefox Test", 44)])
         for kwargs, message in (({"enabled_after": 99}, "bounded"),
-                                ({"origin_text": "https://attacker.invalid"}, "bounded"),
-                                ({"app_text": "Other Handler"}, "bounded"),
-                                ({"extra_buttons": 1}, "ambiguous"),
+                                ({"origin_text": "https://attacker.invalid"}, "control counts mismatch"),
+                                ({"app_text": "Other Handler"}, "control counts mismatch"),
+                                ({"extra_buttons": 1}, "control counts mismatch"),
+                                ({"extra_checkboxes": 1}, "control counts mismatch"),
                                 ({"identity": (permission_title, 45)}, "bounded")):
             with self.assertRaisesRegex(RuntimeError, message):
                 execute(**kwargs)

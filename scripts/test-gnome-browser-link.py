@@ -699,6 +699,7 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
                             permission_identity, seconds=10):
     """Wait for Firefox's exact transient site permission and an enabled Open Link control."""
     expected_prompt = "allow this site to open the extstream link with extstream?"
+    expected_remember = f"always allow {expected_origin} to open extstream links".casefold()
     def find():
         browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
         matches = []
@@ -706,26 +707,28 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
             pid = driver.safe_read(frame, "get_process_id")
             if pid not in browser_pids:
                 continue
-            content = driver.accessible_text(frame).casefold()
             title = driver.safe_name(frame).strip()
             # Firefox exposes the nested XUL dialog URI as its AT-SPI name. Do
             # not confuse that URI with the Mutter browser window identity.
             if ("chrome://mozapps/content/handling/permissiondialog.xhtml" not in title.casefold()
-                    or (title, pid) != permission_identity
-                    or expected_prompt not in content or expected_origin.casefold() not in content):
+                    or (title, pid) != permission_identity):
                 continue
-            labels = [node for node in driver.walk(frame) if driver.showing(node)
-                      and driver.safe_role(node) in (pyatspi.ROLE_LABEL, pyatspi.ROLE_TEXT)
-                      and driver.safe_name(node).strip().casefold() == "extstream"]
-            buttons = [node for node in driver.walk(frame) if driver.showing(node)
-                       and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
+            visible_nodes = [node for node in driver.walk(frame) if driver.showing(node)]
+            labels = [node for node in visible_nodes
+                      if driver.safe_role(node) in (pyatspi.ROLE_LABEL, pyatspi.ROLE_TEXT)
+                      and driver.safe_name(node).strip().casefold() == expected_prompt]
+            buttons = [node for node in visible_nodes
+                       if driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
                        and driver.safe_name(node).strip().casefold() == "open link"]
-            remembers = [node for node in driver.walk(frame) if driver.showing(node)
-                         and driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX
-                         and any(word in driver.safe_name(node).casefold() for word in ("always", "remember"))]
+            remembers = [node for node in visible_nodes
+                         if driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX
+                         and driver.safe_name(node).strip().casefold() == expected_remember]
             if len(labels) != 1 or len(buttons) != 1 or len(remembers) != 1:
-                raise RuntimeError("Firefox permission dialog has ambiguous handler, Open Link, or remember controls: "
-                                   + driver.diagnostics(frame))
+                raise RuntimeError(
+                    "Firefox permission dialog control counts mismatch "
+                    f"(exact prompt labels={len(labels)}, Open Link push buttons={len(buttons)}, "
+                    f"exact-origin remember checkboxes={len(remembers)}; expected 1 each): "
+                    + driver.diagnostics(frame))
             if not actionable(buttons[0]):
                 continue
             try:
