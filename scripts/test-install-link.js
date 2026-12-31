@@ -1,6 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {parseInstallUri} from '../companion/install-link.js';
+import {isValidRepositoryUrl} from '../companion/client.js';
 import {canonicalRepository, installUri} from '../install/bridge.js';
 import {optionalSnapshot} from './gnome-companion-source-scenario.js';
 
@@ -26,12 +27,16 @@ for (const {input, canonical} of corpus.valid) {
     check(parseInstallUri(uri) === `https://github.com/${canonical}`, `valid URI did not canonicalize: ${uri}`);
     check(canonicalRepository(input) === canonical && installUri(input) === `extstream://install/github/${canonical}`,
         `bridge differs from shared valid corpus value: ${input}`);
+    check(isValidRepositoryUrl(`https://github.com/${canonical}`),
+        `companion client rejected shared valid corpus value: ${input}`);
 }
 for (const input of corpus.invalid) {
     const uri = `extstream://install/github/${input}`;
     let refused = false;
     try { parseInstallUri(uri); } catch { refused = true; }
     check(refused, `native parser accepted shared invalid corpus value: ${input}`);
+    check(!isValidRepositoryUrl(`https://github.com/${input}`),
+        `companion client accepted shared invalid corpus value: ${input}`);
 }
 
 const rejected = [

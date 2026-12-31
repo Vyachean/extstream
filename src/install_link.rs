@@ -6,9 +6,7 @@ pub struct InstallLinkError;
 
 impl fmt::Display for InstallLinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed",
-        )
+        f.write_str("This install link is invalid or incomplete. Reopen a canonical GitHub repository link from the Extstream install page; no source was changed.")
     }
 }
 impl std::error::Error for InstallLinkError {}
@@ -75,6 +73,7 @@ mod tests {
                 "{input}"
             );
         }
+        let oversized = format!("extstream://install/github/owner/{}", "r".repeat(500));
         for value in [
             "",
             "extstream://install/github/a/b?x",
@@ -86,8 +85,14 @@ mod tests {
             "extstream://install/github/--a/b",
             "extstream://install/github/a/repo.git",
             "extstream://install/github/K/b",
+            oversized.as_str(),
         ] {
             assert!(parse(value).is_err(), "{value}");
         }
+        assert!(
+            InstallLinkError
+                .to_string()
+                .contains("no source was changed")
+        );
     }
 }

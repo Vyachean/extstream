@@ -137,6 +137,10 @@ struct Member {
 struct Build {
     package_version: String,
     executable: PathBuf,
+    // Old receipts did not bind the launcher bytes. They remain readable for
+    // explicit refresh/removal, but cannot authorize a link launch.
+    #[serde(default)]
+    executable_sha256: Option<Sha256Digest>,
     members: Vec<Member>,
 }
 
@@ -430,6 +434,7 @@ pub fn install_or_refresh(
     let build = Build {
         package_version: bundle.version().to_owned(),
         executable: installation.executable().to_path_buf(),
+        executable_sha256: Some(executable_digest(installation.executable())?),
         members: members_of(&files),
     };
     build.check()?;
@@ -523,7 +528,7 @@ pub fn remove(ctx: &Context) -> Result<Plan, CompanionError> {
 
 enum Current {
     Absent,
-    Recognized(Receipt),
+    Recognized(Box<Receipt>),
 }
 
 /// The only state in which the companion is installed: a receipt and an
@@ -544,7 +549,7 @@ fn current(scope: &Scope) -> Result<Current, CompanionError> {
         (Some(digest), Some(receipt)) => {
             if digest == receipt.tree.tree_sha256 && exact_tree(&scope.destination, &receipt.tree)?
             {
-                Ok(Current::Recognized(receipt))
+                Ok(Current::Recognized(Box::new(receipt)))
             } else {
                 Err(CompanionError::new(format!(
                     "{} does not match its companion receipt; refusing to overwrite or remove it",
@@ -566,6 +571,7 @@ pub fn recognized_install_link(
     let scope = ctx.scope()?;
     require_clear(&scope)?;
     let config = companion_bundle::render_config(executable)?;
+    let executable_sha256 = executable_digest(executable)?;
     let expected_members = members_of(&tree_files(bundle, &config));
     let expected_app = bundle
         .file("install-link-app.js")
@@ -574,6 +580,7 @@ pub fn recognized_install_link(
         Current::Recognized(receipt)
             if receipt.tree.build.package_version == bundle.version()
                 && receipt.tree.build.executable == executable
+                && receipt.tree.build.executable_sha256 == Some(executable_sha256)
                 && receipt.tree.build.members == expected_members =>
         {
             let entrypoint = scope.destination.join("install-link-app.js");
@@ -617,6 +624,52 @@ pub fn recognized_install_link(
             "The Extstream companion is not installed; run extstream setup.",
         )),
     }
+}
+
+/// Hash a launcher without following its final path component or allowing an
+/// unbounded file read. The receipt binds both its canonical path and bytes.
+fn executable_digest(path: &Path) -> Result<Sha256Digest, CompanionError> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    const MAX_EXECUTABLE_BYTES: u64 = 128 * 1024 * 1024;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| CompanionError::new("The trusted Extstream executable is unavailable"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| CompanionError::new("The trusted Extstream executable is unavailable"))?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o022 != 0
+        || metadata.mode() & 0o111 == 0
+        || metadata.len() > MAX_EXECUTABLE_BYTES
+    {
+        return Err(CompanionError::new(
+            "The trusted Extstream executable has unsafe file metadata",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|_| CompanionError::new("The trusted Extstream executable is unreadable"))?;
+        if count == 0 {
+            break;
+        }
+        total = total.saturating_add(count as u64);
+        if total > MAX_EXECUTABLE_BYTES {
+            return Err(CompanionError::new(
+                "The trusted Extstream executable exceeds its size limit",
+            ));
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
 fn pending_in(scope: &Scope) -> Result<Pending, CompanionError> {
@@ -1356,6 +1409,7 @@ mod tests {
             Build {
                 package_version: version.to_owned(),
                 executable: PathBuf::from("/home/test/bin/extstream"),
+                executable_sha256: None,
                 members: names
                     .iter()
                     .map(|name| Member {
@@ -1404,6 +1458,7 @@ mod tests {
             let build = Build {
                 package_version: version.to_owned(),
                 executable: PathBuf::from("/home/test/bin/extstream"),
+                executable_sha256: None,
                 members: LEGACY
                     .iter()
                     .map(|name| Member {
@@ -1498,6 +1553,10 @@ mod tests {
         assert_eq!(receipt.tree.build.package_version, bundle.version());
         assert_eq!(receipt.tree.build.executable, exe.executable());
         assert_eq!(
+            receipt.tree.build.executable_sha256,
+            Some(executable_digest(exe.executable()).unwrap())
+        );
+        assert_eq!(
             receipt.tree.build.members,
             members_of(&tree_files(bundle, &config))
         );
@@ -1555,6 +1614,16 @@ mod tests {
         assert!(recognized_install_link(&ctx, &bundle, exe.executable()).is_ok());
         let stale_exe = installation(&sandbox, "different", "1.3.1");
         assert!(recognized_install_link(&ctx, &bundle, stale_exe.executable()).is_err());
+        let executable = exe.executable();
+        let original_executable = fs::read(executable).unwrap();
+        fs::write(executable, b"#!/bin/sh\nchanged bytes\n").unwrap();
+        assert!(
+            recognized_install_link(&ctx, &bundle, executable).is_err(),
+            "same-path executable replacement was accepted"
+        );
+        fs::write(executable, original_executable).unwrap();
+        fs::set_permissions(executable, Permissions::from_mode(0o755)).unwrap();
+        assert!(recognized_install_link(&ctx, &bundle, executable).is_ok());
         let candidate = private_state(&ctx).join(CANDIDATE);
         fs::create_dir(&candidate).unwrap();
         fs::write(candidate.join("foreign"), b"preserve").unwrap();
@@ -1702,6 +1771,7 @@ mod tests {
         let old_build = Build {
             package_version: "1.4.3".to_owned(),
             executable: old_exe.executable().to_path_buf(),
+            executable_sha256: None,
             members: members_of(&old_files),
         };
         let old_tree = Tree {

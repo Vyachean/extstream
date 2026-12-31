@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Exercise the checked HTTPS bridge in Firefox inside the disposable GNOME guest."""
 import importlib.util
+import json
 import mimetypes
 import os
 import pathlib
+import socket
+import struct
 import ssl
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -439,13 +441,146 @@ def launch_firefox(profile, url):
     env = dict(os.environ)
     env["MOZ_ACCESSIBILITY_ATK2"] = "1"
     env["MOZ_ENABLE_WAYLAND"] = "1"
-    process = subprocess.Popen([str(executable), "--no-remote", "--profile", str(profile), url],
+    marionette_port = 2828
+    port_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        port_socket.bind(("127.0.0.1", marionette_port))
+    except OSError as error:
+        port_socket.close()
+        raise RuntimeError("Firefox Marionette loopback port 2828 is already occupied") from error
+    port_socket.close()
+    process = subprocess.Popen([str(executable), "--no-remote", "--marionette",
+                                "--profile", str(profile), url],
                                stdin=subprocess.DEVNULL, stdout=stdout_file,
                                stderr=stderr_file, env=env, close_fds=True)
     process.extstream_firefox_executable = str(executable)
+    process.extstream_marionette_port = marionette_port
     process.extstream_stdout_path, process.extstream_stderr_path = stdout_path, stderr_path
     process.extstream_stdout_file, process.extstream_stderr_file = stdout_file, stderr_file
     return process
+
+
+class BrowserChromeObserver:
+    """Small test-only Marionette client, restricted to this guest's loopback."""
+    OBSERVE = r'''(() => {
+      const {Services} = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs");
+      const windows = Services.wm.getEnumerator(null);
+      let dialog = null;
+      while (windows.hasMoreElements()) {
+        const candidate = windows.getNext();
+        if (candidate.document?.documentURI === "chrome://mozapps/content/handling/permissionDialog.xhtml") {
+          dialog = candidate;
+          break;
+        }
+      }
+      if (!dialog) return null;
+      const document = dialog.document;
+      const button = [...document.querySelectorAll("button")].find(node =>
+        (node.label || node.getAttribute("label") || node.textContent || "").trim() === "Open Link");
+      const remember = [...document.querySelectorAll("checkbox")].find(node =>
+        (node.label || node.getAttribute("label") || "").trim().startsWith("Always allow "));
+      const prompt = document.querySelector("#prompt")?.textContent?.trim() || "";
+      const active = Services.focus.activeWindow;
+      const browser = dialog.opener || dialog;
+      const focused = document.activeElement;
+      return {
+        uri: document.documentURI,
+        prompt,
+        rememberLabel: remember?.label || remember?.getAttribute("label") || "",
+        rememberChecked: !!remember?.checked,
+        buttonLabel: button?.label || button?.getAttribute("label") || button?.textContent?.trim() || "",
+        buttonDisabled: !button || !!button.disabled,
+        delayMs: Services.prefs.getIntPref("security.dialog_enable_delay"),
+        activeWindowTitle: active?.document?.title || "",
+        activeIsBrowser: active === browser,
+        documentHasFocus: browser.document?.hasFocus() || false,
+        focusedId: focused?.id || "",
+        focusedLabel: focused?.label || focused?.getAttribute?.("label") || ""
+      };
+    })()'''
+
+    def __init__(self, process):
+        self.port = process.extstream_marionette_port
+        self.connection = None
+        self.sequence = 0
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"Firefox exited before Marionette readiness: {process.returncode}")
+            try:
+                self.connection = socket.create_connection(("127.0.0.1", self.port), timeout=0.5)
+                self.connection.settimeout(2)
+                if self.connection.getpeername()[0] != "127.0.0.1":
+                    raise RuntimeError("Marionette peer was not loopback")
+                hello = self._read_packet()
+                if hello.get("applicationType") != "gecko" or hello.get("marionetteProtocol") != 3:
+                    raise RuntimeError(f"unexpected Marionette greeting: {hello!r}")
+                self._request("WebDriver:NewSession", {
+                    "capabilities": {"alwaysMatch": {}, "firstMatch": [{}]},
+                })
+                self._request("Marionette:SetContext", {"value": "chrome"})
+                return
+            except (OSError, TimeoutError):
+                if self.connection is not None:
+                    self.connection.close()
+                    self.connection = None
+                time.sleep(0.1)
+            except Exception:
+                if self.connection is not None:
+                    self.connection.close()
+                    self.connection = None
+                raise
+        raise RuntimeError("Firefox Marionette did not become ready on loopback")
+
+    def _read_exact(self, count):
+        data = bytearray()
+        while len(data) < count:
+            chunk = self.connection.recv(count - len(data))
+            if not chunk:
+                raise RuntimeError("Marionette closed its loopback connection")
+            data.extend(chunk)
+        return bytes(data)
+
+    def _read_packet(self):
+        size = struct.unpack(">I", self._read_exact(4))[0]
+        if size < 2 or size > 65536:
+            raise RuntimeError(f"Marionette packet size is outside bounds: {size}")
+        return json.loads(self._read_exact(size).decode("utf-8"))
+
+    def _request(self, name, parameters):
+        self.sequence += 1
+        payload = json.dumps([0, self.sequence, name, parameters], separators=(",", ":")).encode()
+        if len(payload) > 65536:
+            raise RuntimeError("Marionette request exceeded its size bound")
+        self.connection.sendall(struct.pack(">I", len(payload)) + payload)
+        response = self._read_packet()
+        if not isinstance(response, list) or len(response) != 4 or response[0] != 1 or response[1] != self.sequence:
+            raise RuntimeError(f"unexpected Marionette response for {name}: {response!r}")
+        if response[2] is not None:
+            raise RuntimeError(f"Marionette command {name} failed: {response[2]!r}")
+        return response[3]
+
+    def observe(self):
+        result = self._request("WebDriver:ExecuteScript", {
+            "script": f"return {self.OBSERVE};", "args": [], "sandbox": "default",
+            "newSandbox": False, "scriptTimeout": 1000,
+        })
+        return result.get("value") if isinstance(result, dict) else result
+
+    def blur_active_window(self):
+        return self._request("WebDriver:ExecuteScript", {
+            "script": 'const {Services}=ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs"); Services.focus.activeWindow.blur(); return true;',
+            "args": [], "sandbox": "default", "newSandbox": False, "scriptTimeout": 1000,
+        })
+
+    def close(self):
+        if self.connection is None:
+            return
+        try:
+            self._request("WebDriver:DeleteSession", {})
+        finally:
+            self.connection.close()
+            self.connection = None
 
 
 def stop_firefox(process):
@@ -787,7 +922,7 @@ def wait_final_chooser_transition(desktop, frame, previous):
 
 
 def wait_firefox_permission(desktop, browser_identity, process, profile, expected_origin,
-                            permission_identity, seconds=10):
+                            permission_identity, observer, seconds=10):
     """Wait for Firefox's exact transient site permission and an enabled Open Link control."""
     expected_prompt = "allow this site to open the extstream link with extstream?"
     expected_remember = f"always allow {expected_origin} to open extstream links".casefold()
@@ -838,9 +973,8 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
             return frame, buttons[0], remembers[0], cancels[0], pid
         return None
 
-    # Firefox's normal security.dialog_enable_delay only advances while the
-    # top browser window is foreground. Focus it before observing sensitivity,
-    # then move focus to a real safe dialog control without activating it.
+    # Read the real XUL control and focus owner in browser chrome. AT-SPI can
+    # lag Gecko's disabled property; it is diagnostic only for that case.
     foreground = driver.require_window_focus(browser_identity)
     try:
         initial = wait_for(find, "same exact Firefox permission dialog before focus setup", seconds)
@@ -850,10 +984,7 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
     if initial is None:
         raise RuntimeError("exact Firefox permission dialog disappeared before focus setup")
     frame, _button, _remember, _cancel, pid = initial
-    focus_chain = focus_permission_dialog(frame, browser_identity,
-                                          lambda: (find() or (None,))[0])
     started = time.monotonic()
-    deadline = started + seconds
     recovered = False
     last_observation = "<no dialog observation>"
     while True:
@@ -861,14 +992,31 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
         if fresh is None:
             raise RuntimeError("exact Firefox permission dialog disappeared during enable delay")
         frame, button, remember, _cancel, pid = fresh
+        authority = observer.observe()
+        if not isinstance(authority, dict):
+            raise RuntimeError("Firefox browser-chrome observation is missing for the exact permission dialog")
+        if (authority.get("uri") != "chrome://mozapps/content/handling/permissionDialog.xhtml"
+                or authority.get("prompt", "").strip().casefold() != expected_prompt
+                or authority.get("rememberLabel", "").strip().casefold() != expected_remember
+                or authority.get("buttonLabel", "").strip().casefold() != "open link"
+                or authority.get("rememberChecked") is not False
+                or type(authority.get("delayMs")) is not int
+                or not 0 <= authority["delayMs"] <= 5000):
+            raise RuntimeError(f"Firefox browser-chrome identity/focus observation mismatch: {authority!r}")
         foreground = driver.compositor_window_call("InspectWindow", *browser_identity)
         focus_chain = permission_focus_chain(frame)
         button_states = state_names(button)
         remember_states = state_names(remember)
         last_observation = (f"elapsed={time.monotonic() - started:.2f}s "
                             f"button_states={button_states!r} remember_states={remember_states!r} "
+                            f"gecko_disabled={authority['buttonDisabled']!r} "
+                            f"gecko_active_is_browser={authority['activeIsBrowser']!r} "
+                            f"gecko_document_has_focus={authority['documentHasFocus']!r} "
+                            f"gecko_active_title={authority['activeWindowTitle'][:160]!r} "
+                            f"gecko_focused={authority['focusedId'][:100]!r}/{authority['focusedLabel'][:160]!r} "
+                            f"normal_enable_delay_ms={authority['delayMs']} "
                             f"compositor_foreground={foreground!r} dialog_focus_chain={focus_chain!r}")
-        if not foreground["focused"]:
+        if not foreground["focused"] or not authority["activeIsBrowser"] or not authority["documentHasFocus"]:
             if recovered:
                 raise RuntimeError("Firefox foreground was lost again after the single permitted recovery; "
                                    + last_observation)
@@ -878,23 +1026,43 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
             if fresh is None:
                 raise RuntimeError("permission dialog disappeared during the single foreground recovery")
             frame, _button, _remember, _cancel, pid = fresh
-            focus_chain = focus_permission_dialog(frame, browser_identity,
-                                                  lambda: (find() or (None,))[0])
-            # Start a full fresh normal delay after refocus; no key events are
-            # emitted while waiting for Firefox to make Open Link sensitive.
             started = time.monotonic()
-            deadline = started + seconds
             time.sleep(0.2)
             continue
-        if not focus_chain:
-            raise RuntimeError("Firefox is foreground but the exact permission dialog has no focused AT-SPI node; "
-                               + last_observation)
-        if actionable(button):
+        normal_delay_elapsed = time.monotonic() - started >= authority["delayMs"] / 1000
+        if not authority["buttonDisabled"] and normal_delay_elapsed:
             break
-        if time.monotonic() >= deadline:
-            raise RuntimeError("Firefox permission did not become actionable within the bounded quiescent wait; "
-                               f"browser_identity={browser_identity!r}; {last_observation}; "
-                               f"AT-SPI={browser_inventory(desktop)}")
+        if time.monotonic() - started >= seconds:
+            if recovered:
+                raise RuntimeError("Firefox's actual Open Link control stayed disabled after one verified focus recovery; "
+                                   f"browser_identity={browser_identity!r}; {last_observation}; "
+                                   f"AT-SPI={browser_inventory(desktop)}")
+            # Measure exactly one normal blur/refocus cycle. Blur through
+            # Gecko, verify it observed the loss, then refocus the verified
+            # profile/PID in Mutter and verify Gecko observed focus again.
+            recovered = True
+            observer.blur_active_window()
+            blur_deadline = time.monotonic() + 2
+            while time.monotonic() < blur_deadline:
+                blurred = observer.observe()
+                if isinstance(blurred, dict) and not blurred.get("activeIsBrowser"):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Firefox did not expose the measured browser blur in browser-chrome state")
+            driver.require_window_focus(browser_identity)
+            started = time.monotonic()
+            refocus_deadline = time.monotonic() + 3
+            while time.monotonic() < refocus_deadline:
+                refocused = observer.observe()
+                if isinstance(refocused, dict) and refocused.get("activeIsBrowser") and refocused.get("documentHasFocus"):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Firefox did not observe the single verified compositor refocus")
+            print(f"Firefox permission measured one real blur/refocus; delay_ms={refocused['delayMs']} "
+                  f"actual_disabled_after_refocus={refocused['buttonDisabled']!r}")
+            continue
         time.sleep(0.2)
     browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
     if pid not in browser_pids:
@@ -902,19 +1070,31 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
     # Reacquire the frame and button immediately before input. The original
     # proxies may have become stale during Firefox's security delay.
     fresh = find()
-    if fresh is None or fresh[4] != pid or not actionable(fresh[1]):
-        raise RuntimeError("Firefox permission identity or enabled Open Link state changed before consent")
+    authority = observer.observe()
+    if (fresh is None or fresh[4] != pid or not isinstance(authority, dict)
+            or authority.get("uri") != "chrome://mozapps/content/handling/permissionDialog.xhtml"
+            or not isinstance(authority.get("prompt"), str)
+            or authority["prompt"].strip().casefold() != expected_prompt
+            or not isinstance(authority.get("rememberLabel"), str)
+            or authority["rememberLabel"].strip().casefold() != expected_remember
+            or not isinstance(authority.get("buttonLabel"), str)
+            or authority["buttonLabel"].strip().casefold() != "open link"
+            or authority.get("rememberChecked") is not False
+            or authority.get("buttonDisabled") is not False):
+        raise RuntimeError("Firefox permission identity or actual enabled Open Link state changed before consent")
     foreground = driver.compositor_window_call("InspectWindow", *browser_identity)
     final_focus_chain = permission_focus_chain(fresh[0])
-    if not foreground["focused"] or not final_focus_chain:
+    if not foreground["focused"] or not authority.get("activeIsBrowser") or not authority.get("documentHasFocus"):
         raise RuntimeError("Firefox foreground/dialog focus changed before the single consent; "
                            f"compositor_foreground={foreground!r} dialog_focus_chain={final_focus_chain!r}")
     elapsed = time.monotonic() - started
+    atspi_actionable = actionable(fresh[1])
     print(f"Firefox permission enabled observation elapsed={elapsed:.2f}s recovered_focus={recovered} "
+          f"authoritative_disabled={authority['buttonDisabled']!r} atspi_actionable={atspi_actionable!r} "
           f"button_states={state_names(fresh[1])!r} remember_states={state_names(fresh[2])!r} "
           f"compositor_foreground={foreground!r} dialog_focus_chain={final_focus_chain!r} "
           f"consent_ready=True")
-    return fresh[0], fresh[1]
+    return fresh[0], fresh[1], atspi_actionable
 
 
 def portal_service_pids():
@@ -942,7 +1122,7 @@ def portal_service_pids():
     return pids
 
 
-def complete_external_chooser(desktop, process, profile, browser_identity, expected_origin):
+def complete_external_chooser(desktop, process, profile, browser_identity, expected_origin, observer):
     """Use the real chooser's application list and confirmation, bounded to three screens."""
     last_activated_choice = None
     for _step in range(3):
@@ -965,13 +1145,19 @@ def complete_external_chooser(desktop, process, profile, browser_identity, expec
         print(f"Firefox native chooser owner: role={driver.safe_read(frame, 'getRoleName')!r} "
               f"title={identity[0]!r} pid={pid} owner_kind={'firefox' if pid in browser_pids else 'portal'}")
         if "chrome://mozapps/content/handling/permissiondialog.xhtml" in identity[0].casefold():
-            frame, button = wait_firefox_permission(desktop, browser_identity, process, profile, expected_origin,
-                                                     identity)
+            frame, button, atspi_actionable = wait_firefox_permission(
+                desktop, browser_identity, process, profile, expected_origin, identity, observer)
             fresh_identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
-            if fresh_identity[1] != pid or not actionable(button):
+            if fresh_identity[1] != pid:
                 raise RuntimeError("Firefox permission changed before the single Open Link consent")
             previous = chooser_control_state(frame)
-            activate_chooser_control(button, frame, browser_identity)
+            if atspi_actionable:
+                activate_chooser_control(button, frame, browser_identity)
+            else:
+                # Gecko is authoritative when AT-SPI sensitivity is stale. A
+                # single real compositor pointer consent targets the exact
+                # verified Firefox button after fresh identity/focus checks.
+                driver.activate_compositor_control(button, frame, browser_identity)
             next_frame, _transition = wait_final_chooser_transition(desktop, frame, previous)
             if next_frame is None:
                 def distinct_chooser():
@@ -1239,6 +1425,7 @@ def main():
                                f"requests={QuietHandler.requests[-20:]!r}") from error
         print(f"Browser HTTPS stage passed: exact checked bytes and MIME {fixture_response!r}")
         firefox = launch_firefox(profile, url)
+        observer = None
         try:
             try:
                 wait_for_browser_launch(desktop, firefox, profile, 45)
@@ -1254,6 +1441,9 @@ def main():
             print(f"Firefox native Wayland launch passed: executable={firefox.extstream_firefox_executable!r} "
                   f"pid={firefox.pid} descendants={sorted(descendants)[:40]!r}; "
                   f"AT-SPI applications={[(driver.safe_name(node), driver.safe_read(node, 'get_process_id')) for node in apps]!r}")
+            observer = BrowserChromeObserver(firefox)
+            print("Firefox browser-chrome Marionette observation ready on verified loopback only; "
+                  "authoritative DOM state is read-only and security preferences are unchanged.")
             try:
                 frame, open_link = wait_for_open_link(desktop, firefox, profile, 30)
             except Exception as error:
@@ -1264,11 +1454,15 @@ def main():
             identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
             activate_firefox_link(desktop, frame, open_link, firefox, profile)
             complete_external_chooser(desktop, firefox, profile, identity,
-                                      canonical_fixture_origin(url))
+                                      canonical_fixture_origin(url), observer)
             uri = "extstream://install/github/vyachean/gnome-extension-market-quotes"
             verify_native_review(desktop, uri, "https://github.com/vyachean/gnome-extension-market-quotes")
         finally:
-            stop_firefox(firefox)
+            try:
+                if observer is not None:
+                    observer.close()
+            finally:
+                stop_firefox(firefox)
         after = [driver.snapshot(path) for path in before_paths]
         settings_after = run(["gsettings", "list-recursively", "org.gnome.shell"]).stdout
         timer_after = tuple(run(["systemctl", "--user", action, "extstream-check.timer"],

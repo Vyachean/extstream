@@ -897,7 +897,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         fixture_url = "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes"
         expected_origin = namespace["canonical_fixture_origin"](fixture_url)
         namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"),
-                                                ("Firefox", 44), expected_origin)
+                                                ("Firefox", 44), expected_origin, object())
         self.assertEqual([name for name, _identity in activated], ["Choose Application", "Extstream", "Open"])
 
         permission_title = "chrome://mozapps/content/handling/permissionDialog.xhtml"
@@ -909,15 +909,16 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace["wait_dialog"] = lambda *_args, **_kwargs: permission
         namespace["chooser_candidates"] = lambda _desktop: []
         namespace["wait_firefox_permission"] = lambda *_args, **_kwargs: (
-            setattr(permission_button, "enabled", True) or (permission, permission_button))
+            setattr(permission_button, "enabled", True) or (permission, permission_button, False))
         namespace["chooser_control_state"] = lambda _frame: ("Open Link", permission_button.enabled)
         namespace["activate_chooser_control"] = lambda node, *_args: (
             consent_calls.append(node.name) if node.enabled else
             (_ for _ in ()).throw(AssertionError("consent before enabled transition")))
+        namespace["driver"].activate_compositor_control = lambda node, *_args: consent_calls.append(node.name)
         namespace["wait_final_chooser_transition"] = lambda *_args: (None, "chooser closed")
         namespace["wait_for"] = lambda *_args: (_ for _ in ()).throw(RuntimeError("chooser closed"))
         namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"),
-                                                ("Firefox", 44), expected_origin)
+                                                ("Firefox", 44), expected_origin, object())
         self.assertEqual(consent_calls, ["Open Link"],
                          "the actual permission consent path acts once after Open Link becomes enabled")
 
@@ -931,137 +932,172 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace["driver"].diagnostics = lambda _frame: "bounded native chooser"
         with self.assertRaisesRegex(RuntimeError, "no observable dialog/control change"):
             namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"),
-                                                    ("Firefox", 44), expected_origin)
+                                                    ("Firefox", 44), expected_origin, object())
         self.assertEqual(clicks, ["Extstream"], "an unchanged chooser row must not be clicked repeatedly")
 
-    def test_firefox_permission_waits_for_same_exact_enabled_dialog_and_fails_closed(self):
+    def test_firefox_permission_uses_authoritative_browser_chrome_state_and_fails_closed(self):
+        browser = (ROOT / "scripts/test-gnome-browser-link.py").read_text()
+        self.assertIn("class BrowserChromeObserver", browser)
+        self.assertIn("127.0.0.1", browser)
+        self.assertIn("security.dialog_enable_delay", browser)
+        self.assertIn("activeIsBrowser", browser)
+        self.assertIn("documentHasFocus", browser)
+        self.assertIn("normal_enable_delay_ms", browser)
+        self.assertIn("activate_compositor_control(button, frame, browser_identity)", browser)
+        self.assertIn("did not expose the measured browser blur", browser)
+        self.assertIn("did not observe the single verified compositor refocus", browser)
+        self.assertIn("def close(self):", browser)
+        self.assertIn("observer.close()", browser)
+        self.assertNotIn('user_pref("security.dialog_enable_delay"', browser)
+
+    def test_permission_controller_compares_gecko_with_fresh_atspi_and_returns_stale_state(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"wait_firefox_permission", "actionable", "state_names",
-                                       "permission_focus_chain", "focus_permission_dialog",
-                                       "canonical_fixture_origin"}]
-        class StateSet:
-            def __init__(self, values): self.values = set(values)
-            def contains(self, value): return value in self.values
+        names = {"wait_firefox_permission", "actionable", "state_names", "permission_focus_chain"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         constants = types.SimpleNamespace(ROLE_DIALOG=1, ROLE_LABEL=2, ROLE_TEXT=3,
-                                          ROLE_PUSH_BUTTON=4, ROLE_CHECK_BOX=5, ROLE_LINK=6,
+                                          ROLE_PUSH_BUTTON=4, ROLE_CHECK_BOX=5,
                                           STATE_ENABLED=10, STATE_SENSITIVE=11, STATE_CHECKED=12,
                                           STATE_SHOWING=13, STATE_VISIBLE=14, STATE_FOCUSED=15)
-        fixture_url = "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes"
-        url_parts = __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(fixture_url)
-        origin = f"{url_parts.scheme}://{url_parts.netloc}"
-        permission_title = "chrome://mozapps/content/handling/permissionDialog.xhtml"
+        origin = "https://127.0.0.1:45678"
+        title = "chrome://mozapps/content/handling/permissionDialog.xhtml"
+        prompt = "Allow this site to open the extstream link with Extstream?"
+        checkbox_name = f"Always allow {origin} to open extstream links"
+
+        class StateSet:
+            def __init__(self, values): self.values = set(values)
+            def contains(self, flag): return flag in self.values
+
+        class Node:
+            def __init__(self, role, name, states): self.role, self.name, self.states = role, name, states
+
+        button = Node(constants.ROLE_PUSH_BUTTON, "Open Link",
+                      {constants.STATE_SHOWING, constants.STATE_VISIBLE})
+        cancel = Node(constants.ROLE_PUSH_BUTTON, "Cancel",
+                      {constants.STATE_SHOWING, constants.STATE_VISIBLE})
+        remember = Node(constants.ROLE_CHECK_BOX, checkbox_name,
+                        {constants.STATE_SHOWING, constants.STATE_VISIBLE})
+        nodes = [Node(constants.ROLE_LABEL, prompt, {constants.STATE_SHOWING}), remember, cancel, button]
+        frame = Node(constants.ROLE_DIALOG, title, {constants.STATE_SHOWING})
+        fake_driver = types.SimpleNamespace(
+            safe_read=lambda _node, method: 44 if method == "get_process_id" else None,
+            safe_name=lambda node: node.name,
+            walk=lambda _frame: nodes,
+            showing=lambda _node: True,
+            safe_role=lambda node: node.role,
+            safe_state=lambda node: StateSet(node.states),
+            diagnostics=lambda _frame: "fake permission tree",
+            require_window_focus=lambda _identity: {"focused": True},
+            compositor_window_call=lambda _method, *_identity: {"focused": True},
+        )
+
+        class Observer:
+            def __init__(self, **overrides): self.overrides = overrides
+            def observe(self):
+                value = {"uri": title, "prompt": prompt, "rememberLabel": checkbox_name,
+                         "rememberChecked": False, "buttonLabel": "Open Link", "buttonDisabled": False,
+                         "delayMs": 1000, "activeWindowTitle": "Firefox", "activeIsBrowser": True,
+                         "documentHasFocus": True, "focusedId": "open", "focusedLabel": "Open Link"}
+                value.update(self.overrides)
+                return value
+
+        namespace = {"driver": fake_driver, "pyatspi": constants,
+                     "chooser_candidates": lambda _desktop: [frame],
+                     "firefox_process_tree": lambda *_args: {44},
+                     "wait_for": lambda predicate, _description, _seconds: predicate(),
+                     "browser_inventory": lambda _desktop: "permission fixture",
+                     "time": __import__("time"), "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
         process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
+        result = namespace["wait_firefox_permission"](
+            object(), ("Firefox", 44), process, pathlib.Path("/profile"), origin,
+            (title, 44), Observer(), seconds=2)
+        self.assertIs(result[1], button)
+        self.assertFalse(result[2], "AT-SPI stale sensitivity must be reported separately from Gecko state")
+        self.assertEqual(result[1].name, "Open Link")
+        with self.assertRaisesRegex(RuntimeError, "identity/focus observation mismatch"):
+            namespace["wait_firefox_permission"](
+                object(), ("Firefox", 44), process, pathlib.Path("/profile"), origin,
+                (title, 44), Observer(buttonLabel="Other"), seconds=1)
+        for overrides in ({"prompt": "Other prompt"},
+                          {"rememberLabel": "Always allow https://attacker.invalid to open extstream links"},
+                          {"rememberChecked": True}, {"delayMs": 6000}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(
+                    RuntimeError, "identity/focus observation mismatch"):
+                namespace["wait_firefox_permission"](
+                    object(), ("Firefox", 44), process, pathlib.Path("/profile"), origin,
+                    (title, 44), Observer(**overrides), seconds=1)
+        with self.assertRaisesRegex(RuntimeError, "dialog disappeared before focus setup"):
+            namespace["wait_firefox_permission"](
+                object(), ("Firefox", 44), process, pathlib.Path("/profile"), origin,
+                (title, 45), Observer(), seconds=1)
+        nodes.append(Node(constants.ROLE_PUSH_BUTTON, "Open Link",
+                          {constants.STATE_SHOWING, constants.STATE_VISIBLE}))
+        with self.assertRaisesRegex(RuntimeError, "permission dialog was not available for focus setup") as duplicate:
+            namespace["wait_firefox_permission"](
+                object(), ("Firefox", 44), process, pathlib.Path("/profile"), origin,
+                (title, 44), Observer(), seconds=1)
+        self.assertIn("control counts mismatch", str(duplicate.exception.__cause__))
+        nodes.pop()
 
-        def execute(*, enabled_after=0, origin_text=origin, app_text="Extstream", extra_buttons=0,
-                    extra_checkboxes=0, identity=None, grab_focus_fails=False):
-            state = {"poll": 0, "enabled_after": enabled_after, "focus": [], "proxies": [],
-                     "parent_focused": False, "dialog_focused": False,
-                     "grab_focus_fails": grab_focus_fails, "tab_calls": 0}
-            class Node:
-                def __init__(self, role, name): self.role, self.name = role, name
-                def queryComponent(self):
-                    def focus():
-                        if state["grab_focus_fails"]:
-                            raise RuntimeError("fixture grabFocus unsupported")
-                        state["dialog_focused"] = True
-                        return True
-                    return types.SimpleNamespace(grabFocus=focus)
-            frame = Node(constants.ROLE_DIALOG, permission_title)
-            def walk(_frame):
-                state["poll"] += 1
-                enabled = (state["parent_focused"] and state["dialog_focused"]
-                           and state["poll"] > state["enabled_after"])
-                button_states = {constants.STATE_SHOWING, constants.STATE_VISIBLE} | (
-                    {constants.STATE_ENABLED, constants.STATE_SENSITIVE} if enabled else set())
-                button = Node(constants.ROLE_PUSH_BUTTON, "Open Link")
-                checkbox = Node(constants.ROLE_CHECK_BOX,
-                                f"Always allow {origin_text} to open extstream links")
-                button._states = button_states
-                checkbox._states = {constants.STATE_SHOWING, constants.STATE_VISIBLE}
-                state["proxies"].append(button)
-                prompt = Node(constants.ROLE_LABEL,
-                              f"Allow this site to open the extstream link with {app_text}?")
-                return [prompt,
-                        Node(constants.ROLE_LINK, "Choose a different application."),
-                        Node(constants.ROLE_LABEL,
-                             f"Always allow {origin_text} to open extstream links"),
-                        checkbox, Node(constants.ROLE_PUSH_BUTTON, "Cancel"),
-                        Node(constants.ROLE_LABEL, "Cancel"), button,
-                        Node(constants.ROLE_LABEL, "Open Link")] + [
-                            Node(constants.ROLE_PUSH_BUTTON, "Open Link") for _ in range(extra_buttons)
-                        ] + [Node(constants.ROLE_CHECK_BOX,
-                                  f"Always allow {origin_text} to open extstream links")
-                             for _ in range(extra_checkboxes)]
-            fake_driver = types.SimpleNamespace(
-                safe_read=lambda node, method: 44 if method == "get_process_id" else "dialog",
-                safe_name=lambda node: node.name,
-                accessible_text=lambda _frame: (
-                    f"Allow this site to open the extstream link with {app_text}? " + origin_text),
-                walk=walk, showing=lambda _node: True,
-                safe_role=lambda node: node.role,
-                safe_state=lambda node: StateSet(
-                    getattr(node, "_states", {constants.STATE_SHOWING, constants.STATE_VISIBLE}) |
-                    ({constants.STATE_FOCUSED} if getattr(node, "name", "") == "Cancel"
-                     and state["dialog_focused"] else set())),
-                diagnostics=lambda _frame: "fixture diagnostic",
-                require_window_focus=lambda target: state["focus"].append(target) or
-                    state.update(parent_focused=True) or {"focused": True},
-                compositor_window_call=lambda method, *target: {
-                    "focused": state["parent_focused"], "title": target[0], "pid": target[1]},
-                create_virtual_keyboard=lambda: object(),
-                tap_virtual_key=lambda _keyboard, key: (
-                    state.update(dialog_focused=True, tab_calls=state["tab_calls"] + 1)
-                    if key == 15 else None),
-                close_virtual_keyboard=lambda _keyboard: None,
-            )
-            def wait(predicate, _description, _seconds):
-                for _ in range(5):
-                    found = predicate()
-                    if found:
-                        return found
-                raise RuntimeError("bounded fixture timeout")
-            namespace = {"driver": fake_driver, "pyatspi": constants, "wait_for": wait,
-                         "time": __import__("time"),
-                         "urllib": types.SimpleNamespace(parse=__import__("urllib.parse", fromlist=["urlparse"])),
-                         "chooser_candidates": lambda _desktop: [frame],
-                         "firefox_process_tree": lambda *_args: {44},
-                         "browser_inventory": lambda _desktop: "permission frame fixture",
-                         "RuntimeError": RuntimeError}
-            exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
-            origin = namespace["canonical_fixture_origin"](fixture_url)
-            target_identity = identity or (permission_title, 44)
-            result = namespace["wait_firefox_permission"](object(), ("Firefox Test", 44), process,
-                                                            pathlib.Path("/profile"), origin,
-                                                            target_identity, seconds=1)
-            return result, state
+        class DisabledObserver(Observer):
+            def __init__(self):
+                super().__init__(buttonDisabled=True)
+                self.blur_count = 0
+                self.blur_observation = False
+            def blur_active_window(self):
+                self.blur_count += 1
+                self.blur_observation = True
+            def observe(self):
+                value = super().observe()
+                if self.blur_observation:
+                    self.blur_observation = False
+                    value["activeIsBrowser"] = False
+                return value
 
-        result, state = execute(enabled_after=2)
-        self.assertGreater(state["poll"], 2)
-        self.assertTrue(state["parent_focused"] and state["dialog_focused"],
-                        "button must not become actionable until parent and permission dialog are focused")
-        self.assertIn(result[1], state["proxies"], "returned button must be a fresh observed proxy")
-        self.assertTrue({constants.STATE_ENABLED, constants.STATE_SENSITIVE}.issubset(result[1]._states))
-        self.assertEqual(state["focus"], [("Firefox Test", 44)])
-        _fallback_result, fallback_state = execute(grab_focus_fails=True)
-        self.assertEqual(fallback_state["tab_calls"], 1,
-                         "unsupported grabFocus uses one real Tab and observes the exact dialog focus")
-        for kwargs, message in (({"enabled_after": 99}, "bounded"),
-                                ({"origin_text": "https://attacker.invalid"}, "control counts mismatch"),
-                                ({"origin_text": origin.replace(":45678", ":45679")}, "control counts mismatch"),
-                                ({"origin_text": origin.replace("https://", "http://")}, "control counts mismatch"),
-                                ({"app_text": "Other Handler"}, "control counts mismatch"),
-                                ({"extra_buttons": 1}, "control counts mismatch"),
-                                ({"extra_checkboxes": 1}, "control counts mismatch"),
-                                ({"identity": (permission_title, 45)}, "bounded")):
-            with self.assertRaisesRegex(RuntimeError, message) as raised:
-                execute(**kwargs)
-            if kwargs.get("origin_text"):
-                self.assertIn(f"expected checkbox label='always allow {origin} to open extstream links'",
-                              str(raised.exception))
-                self.assertIn(f"actual checkbox labels=['Always allow {kwargs['origin_text']} to open extstream links']",
-                              str(raised.exception))
+        disabled = DisabledObserver()
+        with self.assertRaisesRegex(RuntimeError, "stayed disabled after one verified focus recovery"):
+            namespace["wait_firefox_permission"](
+                object(), ("Firefox", 44), process, pathlib.Path("/profile"), origin,
+                (title, 44), disabled, seconds=0.2)
+        self.assertEqual(disabled.blur_count, 1, "disabled Gecko control must cause at most one blur/refocus")
+
+    def test_loopback_marionette_client_uses_bounded_sequential_protocol_frames(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        observer_class = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                              and node.name == "BrowserChromeObserver")
+        namespace = {"socket": __import__("socket"), "struct": struct, "json": json,
+                     "time": time, "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=[observer_class], type_ignores=[]), str(path), "exec"), namespace)
+
+        class Connection:
+            def __init__(self, response):
+                payload = json.dumps(response).encode()
+                self.input = struct.pack(">I", len(payload)) + payload
+                self.sent = bytearray()
+            def recv(self, size):
+                data, self.input = self.input[:size], self.input[size:]
+                return data
+            def sendall(self, value): self.sent.extend(value)
+            def close(self): pass
+
+        observer = namespace["BrowserChromeObserver"].__new__(namespace["BrowserChromeObserver"])
+        observer.sequence = 0
+        observer.connection = Connection([1, 1, None, {"value": {"disabled": False}}])
+        self.assertEqual(observer._request("WebDriver:ExecuteScript", {"script": "return 1;"}),
+                         {"value": {"disabled": False}})
+        frame_size = struct.unpack(">I", observer.connection.sent[:4])[0]
+        command = json.loads(observer.connection.sent[4:4 + frame_size])
+        self.assertEqual(command, [0, 1, "WebDriver:ExecuteScript", {"script": "return 1;"}])
+
+        observer.connection = Connection([1, 2, {"error": "unknown command"}, None])
+        with self.assertRaisesRegex(RuntimeError, "Marionette command.*failed"):
+            observer._request("not-a-command", {})
+        observer.connection = Connection([])
+        observer.connection.input = struct.pack(">I", 65537)
+        with self.assertRaisesRegex(RuntimeError, "packet size is outside bounds"):
+            observer._read_packet()
 
     def test_missing_handler_accepts_browser_error_page_and_cancelable_chooser(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
@@ -1149,7 +1185,6 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             'settings_after', 'process remained after cancelling the review',
             'mapped Gtk accessibility probe control was not exposed',
             'GetAddress status=', 'AT-SPI registry owner status=', 'owners_before', 'owners_after',
-            'malformed_stderr = malformed.stderr.read() or ""',
             'def trusted_gjs_path():', 'launch_env.pop("EXTSTREAM_GITHUB_TOKEN", None)',
             'os.stat(owner_dir / "exe").st_ino',
         ):
@@ -1166,6 +1201,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                         packaged.index('timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py"'))
         self.assertIn('timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid', registered)
         self.assertIn('test "$link_invalid_status" = 1', registered)
+        self.assertIn("Do not make the independent production journey wait", driver)
+        self.assertNotIn('Popen(\n        [str(executable), "open-install-link", "extstream://install/github/owner/repo?extra"]', driver)
 
     def test_mutter_virtual_keyboard_is_guest_session_bus_only_and_probe_proves_real_effect(self):
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
@@ -1654,12 +1691,13 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace = {"pathlib": pathlib, "os": os, "re": re}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
         error_check = namespace["exact_cli_error"]
-        expected_line = "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
+        expected_line = ("This install link is invalid or incomplete. Reopen a canonical GitHub repository link "
+                         "from the Extstream install page; no source was changed.\n")
         self.assertTrue(error_check(expected_line))
         self.assertTrue(error_check("Gdk-Message: portal activation warning\n" + expected_line
                                     + "Another unrelated native warning\n"))
         self.assertFalse(error_check("Gdk-Message: portal activation warning\n"))
-        self.assertFalse(error_check("Open a canonical extstream://install/github/OWNER/OTHER; no source was changed\n"))
+        self.assertFalse(error_check("This install link is invalid or incomplete. Reopen another repository link; no source was changed.\n"))
         self.assertFalse(error_check(expected_line + expected_line))
         self.assertFalse(error_check("Could not display the Extstream link error window: unavailable\n" + expected_line))
         self.assertFalse(error_check("Error: " + expected_line))

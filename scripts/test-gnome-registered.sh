@@ -1317,7 +1317,7 @@ PYMIMESEED
         head -c 8192 "$HOME/extstream-link-invalid.stderr" >&2 || true
         exit 1
     }
-    if ! grep -Fq 'Open a canonical extstream://install/github/OWNER/REPOSITORY link' "$HOME/extstream-link-invalid.stderr" || \
+    if ! grep -Fq 'This install link is invalid or incomplete. Reopen a canonical GitHub repository link from the Extstream install page; no source was changed.' "$HOME/extstream-link-invalid.stderr" || \
         grep -Fq 'Could not display the Extstream link error window' "$HOME/extstream-link-invalid.stderr"; then
         echo 'Malformed link did not report the expected parser error cleanly' >&2
         echo 'stdout (first 8192 bytes):' >&2
