@@ -530,6 +530,82 @@ def actionable(node):
         return False
 
 
+def state_names(node):
+    """Return bounded fresh AT-SPI state names for permission diagnostics."""
+    states = driver.safe_state(node)
+    if states is None:
+        return ("<unavailable>",)
+    names = ("showing", "visible", "enabled", "sensitive", "checked", "focused")
+    result = []
+    for name in names:
+        flag = getattr(pyatspi, f"STATE_{name.upper()}", None)
+        if flag is None:
+            continue
+        try:
+            if states.contains(flag):
+                result.append(name)
+        except Exception:
+            return ("<unavailable>",)
+    return tuple(result)
+
+
+def permission_focus_chain(frame):
+    chain = []
+    for node in driver.walk(frame):
+        if not driver.showing(node):
+            continue
+        states = state_names(node)
+        if "focused" in states:
+            chain.append((driver.safe_role(node), driver.safe_name(node).strip()[:160]))
+    return chain[:20]
+
+
+def focus_permission_dialog(frame, identity, reacquire):
+    """Focus a safe actual dialog control without activating or changing consent."""
+    cancels = [node for node in driver.walk(frame) if driver.showing(node)
+               and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
+               and driver.safe_name(node).strip().casefold() == "cancel"]
+    if len(cancels) != 1:
+        raise RuntimeError(f"permission dialog has {len(cancels)} exact Cancel focus controls")
+    foreground = driver.compositor_window_call("InspectWindow", *identity)
+    if not foreground["focused"]:
+        raise RuntimeError(f"verified Firefox parent lost compositor foreground before dialog focus: {foreground!r}")
+    focus_attempt = ""
+    try:
+        result = cancels[0].queryComponent().grabFocus()
+        focus_attempt = f"grabFocus={result!r}"
+    except Exception as error:
+        focus_attempt = f"grabFocus_error={str(error)[:180]!r}"
+
+    def cancel_is_focused():
+        fresh_frame = reacquire()
+        if fresh_frame is None:
+            return None, []
+        chain = permission_focus_chain(fresh_frame)
+        return (fresh_frame if any(name.casefold() == "cancel" for _role, name in chain) else None), chain
+
+    focused_frame, chain = cancel_is_focused()
+    if focused_frame is None:
+        keyboard = driver.create_virtual_keyboard()
+        traversal = []
+        try:
+            for index in range(8):
+                foreground = driver.compositor_window_call("InspectWindow", *identity)
+                if not foreground["focused"]:
+                    raise RuntimeError(f"Firefox parent lost foreground during safe dialog focus traversal: {foreground!r}")
+                driver.tap_virtual_key(keyboard, 15)  # one real user-equivalent Tab
+                focused_frame, chain = cancel_is_focused()
+                traversal.append((index + 1, tuple(chain)))
+                if focused_frame is not None:
+                    break
+        finally:
+            driver.close_virtual_keyboard(keyboard)
+        if focused_frame is None:
+            raise RuntimeError(f"safe permission Cancel focus not observed; {focus_attempt}; "
+                               f"bounded Tab observations={traversal!r}")
+    return chain
+
+
 def portal_status():
     output = []
     for unit in ("xdg-desktop-portal.service", "xdg-desktop-portal-gnome.service",
@@ -735,21 +811,23 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
             buttons = [node for node in visible_nodes
                        if driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
                        and driver.safe_name(node).strip().casefold() == "open link"]
+            cancels = [node for node in visible_nodes
+                       if driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
+                       and driver.safe_name(node).strip().casefold() == "cancel"]
             remembers = [node for node in visible_nodes
                          if driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX
                          and driver.safe_name(node).strip().casefold() == expected_remember]
-            if len(labels) != 1 or len(buttons) != 1 or len(remembers) != 1:
+            if len(labels) != 1 or len(buttons) != 1 or len(remembers) != 1 or len(cancels) != 1:
                 actual_labels = [driver.safe_name(node).strip()[:240] for node in visible_nodes
                                  if driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX][:5]
                 raise RuntimeError(
                     "Firefox permission dialog control counts mismatch "
                     f"(exact prompt labels={len(labels)}, Open Link push buttons={len(buttons)}, "
-                    f"exact-origin remember checkboxes={len(remembers)}; expected 1 each; "
+                    f"exact-origin remember checkboxes={len(remembers)}, Cancel push buttons={len(cancels)}; "
+                    "expected 1 each; "
                     f"expected checkbox label={expected_remember[:240]!r}; "
                     f"actual checkbox labels={actual_labels!r}): "
                     + driver.diagnostics(frame))
-            if not actionable(buttons[0]):
-                continue
             try:
                 if driver.safe_state(remembers[0]).contains(pyatspi.STATE_CHECKED):
                     raise RuntimeError("Firefox permission dialog unexpectedly has permanent permission checked")
@@ -757,23 +835,85 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
                 raise
             except Exception as error:
                 raise RuntimeError(f"cannot verify Firefox remember checkbox state: {error}") from error
-            return frame, buttons[0], pid
+            return frame, buttons[0], remembers[0], cancels[0], pid
         return None
+
+    # Firefox's normal security.dialog_enable_delay only advances while the
+    # top browser window is foreground. Focus it before observing sensitivity,
+    # then move focus to a real safe dialog control without activating it.
+    foreground = driver.require_window_focus(browser_identity)
     try:
-        frame, button, pid = wait_for(find, "same Firefox permission dialog with enabled Open Link", seconds)
+        initial = wait_for(find, "same exact Firefox permission dialog before focus setup", seconds)
     except Exception as error:
-        raise RuntimeError("Firefox permission did not become actionable within the bounded wait; "
-                           f"browser_identity={browser_identity!r}; cause={str(error)[:700]}; "
-                           f"AT-SPI={browser_inventory(desktop)}") from error
+        raise RuntimeError("exact Firefox permission dialog was not available for focus setup; "
+                           f"cause={str(error)[:400]}; AT-SPI={browser_inventory(desktop)}") from error
+    if initial is None:
+        raise RuntimeError("exact Firefox permission dialog disappeared before focus setup")
+    frame, _button, _remember, _cancel, pid = initial
+    focus_chain = focus_permission_dialog(frame, browser_identity,
+                                          lambda: (find() or (None,))[0])
+    started = time.monotonic()
+    deadline = started + seconds
+    recovered = False
+    last_observation = "<no dialog observation>"
+    while True:
+        fresh = find()
+        if fresh is None:
+            raise RuntimeError("exact Firefox permission dialog disappeared during enable delay")
+        frame, button, remember, _cancel, pid = fresh
+        foreground = driver.compositor_window_call("InspectWindow", *browser_identity)
+        focus_chain = permission_focus_chain(frame)
+        button_states = state_names(button)
+        remember_states = state_names(remember)
+        last_observation = (f"elapsed={time.monotonic() - started:.2f}s "
+                            f"button_states={button_states!r} remember_states={remember_states!r} "
+                            f"compositor_foreground={foreground!r} dialog_focus_chain={focus_chain!r}")
+        if not foreground["focused"]:
+            if recovered:
+                raise RuntimeError("Firefox foreground was lost again after the single permitted recovery; "
+                                   + last_observation)
+            recovered = True
+            foreground = driver.require_window_focus(browser_identity)
+            fresh = find()
+            if fresh is None:
+                raise RuntimeError("permission dialog disappeared during the single foreground recovery")
+            frame, _button, _remember, _cancel, pid = fresh
+            focus_chain = focus_permission_dialog(frame, browser_identity,
+                                                  lambda: (find() or (None,))[0])
+            # Start a full fresh normal delay after refocus; no key events are
+            # emitted while waiting for Firefox to make Open Link sensitive.
+            started = time.monotonic()
+            deadline = started + seconds
+            time.sleep(0.2)
+            continue
+        if not focus_chain:
+            raise RuntimeError("Firefox is foreground but the exact permission dialog has no focused AT-SPI node; "
+                               + last_observation)
+        if actionable(button):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Firefox permission did not become actionable within the bounded quiescent wait; "
+                               f"browser_identity={browser_identity!r}; {last_observation}; "
+                               f"AT-SPI={browser_inventory(desktop)}")
+        time.sleep(0.2)
     browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
     if pid not in browser_pids:
         raise RuntimeError("Firefox permission dialog PID left the verified profile process tree")
-    driver.require_window_focus(browser_identity)
     # Reacquire the frame and button immediately before input. The original
     # proxies may have become stale during Firefox's security delay.
     fresh = find()
-    if fresh is None or fresh[2] != pid or not actionable(fresh[1]):
+    if fresh is None or fresh[4] != pid or not actionable(fresh[1]):
         raise RuntimeError("Firefox permission identity or enabled Open Link state changed before consent")
+    foreground = driver.compositor_window_call("InspectWindow", *browser_identity)
+    final_focus_chain = permission_focus_chain(fresh[0])
+    if not foreground["focused"] or not final_focus_chain:
+        raise RuntimeError("Firefox foreground/dialog focus changed before the single consent; "
+                           f"compositor_foreground={foreground!r} dialog_focus_chain={final_focus_chain!r}")
+    elapsed = time.monotonic() - started
+    print(f"Firefox permission enabled observation elapsed={elapsed:.2f}s recovered_focus={recovered} "
+          f"button_states={state_names(fresh[1])!r} remember_states={state_names(fresh[2])!r} "
+          f"compositor_foreground={foreground!r} dialog_focus_chain={final_focus_chain!r} "
+          f"consent_ready=True")
     return fresh[0], fresh[1]
 
 
