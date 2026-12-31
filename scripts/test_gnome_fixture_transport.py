@@ -543,9 +543,9 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             'chooser_candidates(desktop)', 'portal_service_pids()',
             'role != pyatspi.ROLE_DIALOG', '"choose application"',
             'click_button(frame, {"Open Link", "Launch Application", "Open"}',
-            'verify_native_review(desktop, uri,', 'driver.close_frame(frame)',
+            'verify_native_review(desktop, uri,', 'wait_firefox_permission(desktop, browser_identity',
             'handler.unlink()', 'Browser fallback terminal prompt dismissed with handler absent',
-            'wait_missing_handler_terminal(desktop, fallback, fallback_profile)',
+            'wait_missing_handler_terminal(desktop, fallback, fallback_profile, fallback_identity)',
         ):
             self.assertIn(expected, host + tty + guest + packaged + browser)
         self.assertIn("firefox nss-tools openssl", guest)
@@ -884,7 +884,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertEqual(namespace["wait_final_chooser_transition"](object(), first, ("before", ())),
                          (None, "chooser closed"))
         process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
-        namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"))
+        namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"),
+                                                ("Firefox", 44), "https://127.0.0.1:45678")
         self.assertEqual([name for name, _identity in activated], ["Choose Application", "Extstream", "Open"])
         unchanged = Frame([Node("Extstream", 1)])
         clicks = []
@@ -894,8 +895,129 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace["driver"].activate_compositor_control = lambda node, _frame, _identity: clicks.append(node.name)
         namespace["driver"].diagnostics = lambda _frame: "bounded native chooser"
         with self.assertRaisesRegex(RuntimeError, "no observable dialog/control change"):
-            namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"))
+            namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"),
+                                                    ("Firefox", 44), "https://127.0.0.1:45678")
         self.assertEqual(clicks, ["Extstream"], "an unchanged chooser row must not be clicked repeatedly")
+
+    def test_firefox_permission_waits_for_same_exact_enabled_dialog_and_fails_closed(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"wait_firefox_permission", "actionable"}]
+        class StateSet:
+            def __init__(self, values): self.values = set(values)
+            def contains(self, value): return value in self.values
+        constants = types.SimpleNamespace(ROLE_DIALOG=1, ROLE_LABEL=2, ROLE_TEXT=3,
+                                          ROLE_PUSH_BUTTON=4, ROLE_CHECK_BOX=5,
+                                          STATE_ENABLED=10, STATE_SENSITIVE=11, STATE_CHECKED=12)
+        origin = "https://127.0.0.1:45678"
+        permission_title = "chrome://mozapps/content/handling/permissionDialog.xhtml"
+        process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
+
+        def execute(*, enabled_after=0, origin_text=origin, app_text="Extstream", extra_buttons=0, identity=None):
+            state = {"poll": 0, "enabled_after": enabled_after, "focus": [], "proxies": []}
+            class Node:
+                def __init__(self, role, name): self.role, self.name = role, name
+            frame = Node(constants.ROLE_DIALOG, permission_title)
+            def walk(_frame):
+                enabled = state["poll"] > state["enabled_after"]
+                button_states = {20, 21} | ({constants.STATE_ENABLED, constants.STATE_SENSITIVE} if enabled else set())
+                button = Node(constants.ROLE_PUSH_BUTTON, "Open Link")
+                checkbox = Node(constants.ROLE_CHECK_BOX, "Always allow")
+                button._states = button_states
+                checkbox._states = {20, 21}
+                state["proxies"].append(button)
+                return [Node(constants.ROLE_LABEL, "Extstream"),
+                        Node(constants.ROLE_TEXT, f"Allow this site to open the extstream link with {app_text}? {origin_text}"),
+                        button, checkbox] + [Node(constants.ROLE_PUSH_BUTTON, "Open Link")
+                                             for _ in range(extra_buttons)]
+            fake_driver = types.SimpleNamespace(
+                safe_read=lambda node, method: 44 if method == "get_process_id" else "dialog",
+                safe_name=lambda node: node.name,
+                accessible_text=lambda _frame: state.update(poll=state["poll"] + 1) or (
+                    f"Allow this site to open the extstream link with {app_text}? " + origin_text),
+                walk=walk, showing=lambda _node: True,
+                safe_role=lambda node: node.role,
+                safe_state=lambda node: StateSet(getattr(node, "_states", {20, 21})),
+                diagnostics=lambda _frame: "fixture diagnostic",
+                require_window_focus=lambda target: state["focus"].append(target),
+            )
+            def wait(predicate, _description, _seconds):
+                for _ in range(5):
+                    found = predicate()
+                    if found:
+                        return found
+                raise RuntimeError("bounded fixture timeout")
+            namespace = {"driver": fake_driver, "pyatspi": constants, "wait_for": wait,
+                         "chooser_candidates": lambda _desktop: [frame],
+                         "firefox_process_tree": lambda *_args: {44},
+                         "browser_inventory": lambda _desktop: "permission frame fixture",
+                         "RuntimeError": RuntimeError}
+            exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+            target_identity = identity or (permission_title, 44)
+            result = namespace["wait_firefox_permission"](object(), ("Firefox Test", 44), process,
+                                                            pathlib.Path("/profile"), origin,
+                                                            target_identity, seconds=1)
+            return result, state
+
+        result, state = execute(enabled_after=2)
+        self.assertEqual(state["poll"], 4, "disabled button was not acted on; fresh validation followed readiness")
+        self.assertIs(result[1], state["proxies"][-2], "returned button must be the freshly reacquired proxy")
+        self.assertEqual(state["focus"], [("Firefox Test", 44)])
+        for kwargs, message in (({"enabled_after": 99}, "bounded"),
+                                ({"origin_text": "https://attacker.invalid"}, "bounded"),
+                                ({"app_text": "Other Handler"}, "bounded"),
+                                ({"extra_buttons": 1}, "ambiguous"),
+                                ({"identity": (permission_title, 45)}, "bounded")):
+            with self.assertRaisesRegex(RuntimeError, message):
+                execute(**kwargs)
+
+    def test_missing_handler_accepts_browser_error_page_and_cancelable_chooser(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"wait_missing_handler_terminal", "actionable"}]
+        class StateSet:
+            def contains(self, _state): return True
+        class Node:
+            def __init__(self, role, name): self.role, self.name = role, name
+        process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
+        constants = types.SimpleNamespace(ROLE_DIALOG=1, ROLE_FRAME=2, ROLE_PUSH_BUTTON=3,
+                                          STATE_ENABLED=10, STATE_SENSITIVE=11)
+        parent = ("Firefox Test", 44)
+
+        def run_case(role, content, controls):
+            frame = Node(role, "Firefox Test")
+            activated, closed = [], []
+            driver = types.SimpleNamespace(
+                safe_read=lambda _node, _method: 44, safe_name=lambda node: node.name,
+                accessible_text=lambda _node: content, safe_role=lambda node: node.role,
+                showing=lambda _node: True, safe_state=lambda _node: StateSet(),
+                windows=lambda _desktop: [],
+                walk=lambda _node: controls, diagnostics=lambda _node: "fixture",
+                close_frame=lambda _node: closed.append(True) or True)
+            namespace = {"driver": driver, "pyatspi": constants,
+                         "firefox_process_tree": lambda *_args: {44}, "portal_service_pids": lambda: set(),
+                         "chooser_candidates": lambda _desktop: [frame],
+                         "wait_for": lambda predicate, *_args: predicate(),
+                         "activate_chooser_control": lambda node, _frame, identity: activated.append((node.name, identity)),
+                         "browser_inventory": lambda _desktop: "fixture", "compositor_inventory": lambda: "fixture",
+                         "RuntimeError": RuntimeError}
+            exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+            result = namespace["wait_missing_handler_terminal"](object(), process, pathlib.Path("/profile"), parent)
+            return result, activated, closed
+
+        content = "Firefox doesn't know how to open extstream://install; no application is registered"
+        result, activated, closed = run_case(constants.ROLE_FRAME, content, [])
+        self.assertIn("doesn't know how", result)
+        self.assertEqual((activated, closed), ([], []), "leave the usable Firefox error page open")
+        cancel = Node(constants.ROLE_PUSH_BUTTON, "Cancel")
+        result, activated, closed = run_case(constants.ROLE_DIALOG,
+                                             "No application found; choose an application for extstream",
+                                             [cancel])
+        self.assertIn("choose an application", result)
+        self.assertEqual(activated, [("Cancel", parent)], "cancel through the verified browser parent identity")
+        self.assertEqual(closed, [], "never close the entire browser to dismiss a chooser")
 
     def test_migration_gio_assertions_use_authentic_predecessor_and_candidate_fixture_outputs(self):
         source = (ROOT / "scripts/test-gnome-packaged.sh").read_text()

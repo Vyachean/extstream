@@ -695,6 +695,66 @@ def wait_final_chooser_transition(desktop, frame, previous):
                            f"AT-SPI:\n{driver.diagnostics(frame)}") from error
 
 
+def wait_firefox_permission(desktop, browser_identity, process, profile, expected_origin,
+                            permission_identity, seconds=10):
+    """Wait for Firefox's exact transient site permission and an enabled Open Link control."""
+    expected_prompt = "allow this site to open the extstream link with extstream?"
+    def find():
+        browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
+        matches = []
+        for frame in chooser_candidates(desktop):
+            pid = driver.safe_read(frame, "get_process_id")
+            if pid not in browser_pids:
+                continue
+            content = driver.accessible_text(frame).casefold()
+            title = driver.safe_name(frame).strip()
+            # Firefox exposes the nested XUL dialog URI as its AT-SPI name. Do
+            # not confuse that URI with the Mutter browser window identity.
+            if ("chrome://mozapps/content/handling/permissiondialog.xhtml" not in title.casefold()
+                    or (title, pid) != permission_identity
+                    or expected_prompt not in content or expected_origin.casefold() not in content):
+                continue
+            labels = [node for node in driver.walk(frame) if driver.showing(node)
+                      and driver.safe_role(node) in (pyatspi.ROLE_LABEL, pyatspi.ROLE_TEXT)
+                      and driver.safe_name(node).strip().casefold() == "extstream"]
+            buttons = [node for node in driver.walk(frame) if driver.showing(node)
+                       and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
+                       and driver.safe_name(node).strip().casefold() == "open link"]
+            remembers = [node for node in driver.walk(frame) if driver.showing(node)
+                         and driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX
+                         and any(word in driver.safe_name(node).casefold() for word in ("always", "remember"))]
+            if len(labels) != 1 or len(buttons) != 1 or len(remembers) != 1:
+                raise RuntimeError("Firefox permission dialog has ambiguous handler, Open Link, or remember controls: "
+                                   + driver.diagnostics(frame))
+            if not actionable(buttons[0]):
+                continue
+            try:
+                if driver.safe_state(remembers[0]).contains(pyatspi.STATE_CHECKED):
+                    raise RuntimeError("Firefox permission dialog unexpectedly has permanent permission checked")
+            except RuntimeError:
+                raise
+            except Exception as error:
+                raise RuntimeError(f"cannot verify Firefox remember checkbox state: {error}") from error
+            return frame, buttons[0], pid
+        return None
+    try:
+        frame, button, pid = wait_for(find, "same Firefox permission dialog with enabled Open Link", seconds)
+    except Exception as error:
+        raise RuntimeError("Firefox permission did not become actionable within the bounded wait; "
+                           f"browser_identity={browser_identity!r}; cause={str(error)[:700]}; "
+                           f"AT-SPI={browser_inventory(desktop)}") from error
+    browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
+    if pid not in browser_pids:
+        raise RuntimeError("Firefox permission dialog PID left the verified profile process tree")
+    driver.require_window_focus(browser_identity)
+    # Reacquire the frame and button immediately before input. The original
+    # proxies may have become stale during Firefox's security delay.
+    fresh = find()
+    if fresh is None or fresh[2] != pid or not actionable(fresh[1]):
+        raise RuntimeError("Firefox permission identity or enabled Open Link state changed before consent")
+    return fresh[0], fresh[1]
+
+
 def portal_service_pids():
     pids = set()
     owner = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
@@ -720,7 +780,7 @@ def portal_service_pids():
     return pids
 
 
-def complete_external_chooser(desktop, process, profile):
+def complete_external_chooser(desktop, process, profile, browser_identity, expected_origin):
     """Use the real chooser's application list and confirmation, bounded to three screens."""
     last_activated_choice = None
     for _step in range(3):
@@ -742,6 +802,33 @@ def complete_external_chooser(desktop, process, profile):
                                f"nor an actual portal service PID {sorted(portal_pids)!r}")
         print(f"Firefox native chooser owner: role={driver.safe_read(frame, 'getRoleName')!r} "
               f"title={identity[0]!r} pid={pid} owner_kind={'firefox' if pid in browser_pids else 'portal'}")
+        if "chrome://mozapps/content/handling/permissiondialog.xhtml" in identity[0].casefold():
+            frame, button = wait_firefox_permission(desktop, browser_identity, process, profile, expected_origin,
+                                                     identity)
+            fresh_identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
+            if fresh_identity[1] != pid or not actionable(button):
+                raise RuntimeError("Firefox permission changed before the single Open Link consent")
+            previous = chooser_control_state(frame)
+            activate_chooser_control(button, frame, browser_identity)
+            next_frame, _transition = wait_final_chooser_transition(desktop, frame, previous)
+            if next_frame is None:
+                def distinct_chooser():
+                    for candidate in chooser_candidates(desktop):
+                        candidate_pid = driver.safe_read(candidate, "get_process_id")
+                        candidate_identity = (driver.safe_name(candidate).strip(), candidate_pid)
+                        if candidate_identity == identity:
+                            continue
+                        if candidate_pid in firefox_process_tree(process.pid,
+                                process.extstream_firefox_executable, profile) or candidate_pid in portal_service_pids():
+                            return candidate
+                    return None
+                try:
+                    next_frame = wait_for(distinct_chooser, "next distinct verified chooser or native review", 2)
+                except RuntimeError:
+                    return
+                if next_frame is None:
+                    return
+            continue
         keep_handler_nondefault(frame, identity)
         choices = [node for node in driver.walk(frame) if driver.showing(node)
                    and actionable(node)
@@ -778,19 +865,29 @@ def complete_external_chooser(desktop, process, profile):
     raise RuntimeError("standard external-protocol chooser exceeded three bounded steps")
 
 
-def wait_missing_handler_terminal(desktop, process, profile, seconds=12):
+def wait_missing_handler_terminal(desktop, process, profile, browser_identity, seconds=12):
     """Wait for a real Firefox/portal no-handler prompt before asserting fallback."""
     browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
     portal_pids = portal_service_pids()
     expected_words = ("no application", "could not", "cannot", "choose an application",
                       "open link", "launch application")
     def find():
-        for frame in chooser_candidates(desktop):
+        candidates = chooser_candidates(desktop)
+        candidates.extend(frame for frame in driver.windows(desktop)
+                          if driver.showing(frame) and driver.safe_read(frame, "get_process_id") in browser_pids)
+        seen = set()
+        for frame in candidates:
             pid = driver.safe_read(frame, "get_process_id")
             if pid not in browser_pids and pid not in portal_pids:
                 continue
+            key = (pid, driver.safe_name(frame).strip())
+            if key in seen:
+                continue
+            seen.add(key)
             content = driver.accessible_text(frame).casefold()
-            if "extstream" in content and any(word in content for word in expected_words):
+            no_handler = any(word in content for word in ("no application", "could not", "cannot", "doesn't know how"))
+            chooser = any(word in content for word in ("choose an application", "open link", "launch application"))
+            if "extstream" in content and (no_handler or chooser) and any(word in content for word in expected_words):
                 return frame, content
         return None
     try:
@@ -799,10 +896,18 @@ def wait_missing_handler_terminal(desktop, process, profile, seconds=12):
         raise RuntimeError("missing-handler click reached no observable ordinary browser error/chooser; "
                            "fallback outcome is inconclusive and no second activation was attempted; "
                            f"AT-SPI:\n{browser_inventory(desktop)}\n{compositor_inventory()}") from error
-    if not driver.close_frame(frame):
-        raise RuntimeError(f"could not dismiss the exact ordinary missing-handler browser prompt: {content[:2500]!r}; "
-                           f"AT-SPI:\n{driver.diagnostics(frame)}")
-    return content[:2500]
+    role = driver.safe_role(frame)
+    if role == pyatspi.ROLE_DIALOG:
+        cancels = [node for node in driver.walk(frame) if driver.showing(node) and actionable(node)
+                   and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
+                   and driver.safe_name(node).strip().casefold() in {"cancel", "close"}]
+        if len(cancels) == 1:
+            activate_chooser_control(cancels[0], frame, browser_identity)
+        elif len(cancels) > 1:
+            raise RuntimeError("missing-handler chooser has ambiguous Cancel controls")
+    # A Firefox error page is left intact so its fallback instructions remain
+    # visible; the common bounded Firefox shutdown handles the disposable app.
+    return ("role=" + str(role) + " text=" + content[:2400])
 
 
 def keep_handler_nondefault(frame, identity):
@@ -943,6 +1048,7 @@ def main():
         pathlib.Path(os.environ["XDG_DATA_HOME"]) / "gnome-shell/extensions",
         pathlib.Path(os.environ["XDG_DATA_HOME"]) / "gnome-shell/extension-updates",
         pathlib.Path(os.environ["XDG_DATA_HOME"]) / "extstream-companion-install",
+        pathlib.Path(os.environ["XDG_DATA_HOME"]) / "applications/mimeapps.list",
     ]
     before = [driver.snapshot(path) for path in before_paths]
     settings_before = run(["gsettings", "list-recursively", "org.gnome.shell"]).stdout
@@ -995,7 +1101,8 @@ def main():
             print(f"Firefox fixture HTTP requests: {QuietHandler.requests[-30:]!r}")
             identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
             activate_firefox_link(desktop, frame, open_link, firefox, profile)
-            complete_external_chooser(desktop, firefox, profile)
+            complete_external_chooser(desktop, firefox, profile, identity,
+                                      urllib.parse.urlsplit(url).netloc)
             uri = "extstream://install/github/vyachean/gnome-extension-market-quotes"
             verify_native_review(desktop, uri, "https://github.com/vyachean/gnome-extension-market-quotes")
         finally:
@@ -1022,6 +1129,10 @@ def main():
             if update_cache.returncode != 0:
                 raise RuntimeError(f"fresh missing-handler MIME cache regeneration failed: {update_cache.stderr[-1000:]!r}")
             fallback_profile = firefox_profile(temp / "fallback-profile", ca)
+            fallback_state_before = [driver.snapshot(path) for path in before_paths]
+            fallback_settings_before = run(["gsettings", "list-recursively", "org.gnome.shell"]).stdout
+            fallback_timer_before = tuple(run(["systemctl", "--user", action, "extstream-check.timer"],
+                                              check=False).stdout for action in ("is-active", "is-enabled"))
             fallback = launch_firefox(fallback_profile, url)
             try:
                 fallback_frame = wait_for(lambda: accessible_browser_frame(desktop, fallback, fallback_profile),
@@ -1034,13 +1145,22 @@ def main():
                 fallback_link = wait_for(lambda: link_if_live(desktop, fallback, fallback_profile, "Open in Extstream"),
                                          "fallback Open in Extstream link")
                 live_frame = accessible_browser_frame(desktop, fallback, fallback_profile)
+                fallback_identity = (driver.safe_name(live_frame).strip(),
+                                     driver.safe_read(live_frame, "get_process_id"))
                 activate_firefox_link(desktop, live_frame, fallback_link, fallback, fallback_profile)
-                outcome = wait_missing_handler_terminal(desktop, fallback, fallback_profile)
+                outcome = wait_missing_handler_terminal(desktop, fallback, fallback_profile, fallback_identity)
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline and driver.process_matches(home / "extstream"):
                     time.sleep(0.1)
                 if driver.process_matches(home / "extstream"):
                     raise RuntimeError("fallback page launched the native handler with its owned desktop entry absent")
+                fallback_state_after = [driver.snapshot(path) for path in before_paths]
+                fallback_settings_after = run(["gsettings", "list-recursively", "org.gnome.shell"]).stdout
+                fallback_timer_after = tuple(run(["systemctl", "--user", action, "extstream-check.timer"],
+                                                 check=False).stdout for action in ("is-active", "is-enabled"))
+                if (fallback_state_after, fallback_settings_after, fallback_timer_after) != (
+                        fallback_state_before, fallback_settings_before, fallback_timer_before):
+                    raise RuntimeError("missing-handler path changed registry/trees/settings/timer")
                 if "extstream install https://github.com/vyachean/gnome-extension-market-quotes" not in driver.accessible_text(live_frame):
                     raise RuntimeError("fallback click did not leave a usable exact copy command visible")
                 print(f"Browser fallback terminal prompt dismissed with handler absent; no native launch; "
