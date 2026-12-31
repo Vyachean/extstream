@@ -454,6 +454,7 @@ def launch_firefox(profile, url):
                                stdin=subprocess.DEVNULL, stdout=stdout_file,
                                stderr=stderr_file, env=env, close_fds=True)
     process.extstream_firefox_executable = str(executable)
+    process.extstream_firefox_profile = str(profile)
     process.extstream_marionette_port = marionette_port
     process.extstream_stdout_path, process.extstream_stderr_path = stdout_path, stderr_path
     process.extstream_stdout_file, process.extstream_stderr_file = stdout_file, stderr_file
@@ -475,11 +476,14 @@ class BrowserChromeObserver:
       }
       const matches = [];
       for (const browserWindow of browserWindows) {
-        const box = browserWindow.gBrowser.getTabDialogBox(browserWindow.gBrowser.selectedTab);
-        // Firefox's tab prompt API exposes active SubDialog instances in _dialogs.
+        const selectedBrowser = browserWindow.gBrowser.selectedBrowser;
+        // Observe existing state only; getTabDialogBox can create UI state.
+        const box = selectedBrowser.tabDialogBox;
+        const manager = box?.getTabDialogManager?.();
+        // SubDialogManager owns active SubDialog instances in _dialogs.
         // Check the known frame/document shape instead of assuming a top-level window.
-        if (!Array.isArray(box?._dialogs)) continue;
-        for (const subDialog of box._dialogs) {
+        if (!Array.isArray(manager?._dialogs)) continue;
+        for (const subDialog of manager._dialogs) {
           const frame = subDialog?._frame;
           const document = frame?.contentDocument;
           if (document?.documentURI === dialogURI) {
@@ -547,9 +551,7 @@ class BrowserChromeObserver:
                 hello = self._read_packet()
                 if hello.get("applicationType") != "gecko" or hello.get("marionetteProtocol") != 3:
                     raise RuntimeError(f"unexpected Marionette greeting: {hello!r}")
-                self._request("WebDriver:NewSession", {
-                    "capabilities": {"alwaysMatch": {}, "firstMatch": [{}]},
-                })
+                self._start_session(process)
                 self._request("Marionette:SetContext", {"value": "chrome"})
                 return
             except (OSError, TimeoutError):
@@ -563,6 +565,30 @@ class BrowserChromeObserver:
                     self.connection = None
                 raise
         raise RuntimeError("Firefox Marionette did not become ready on loopback")
+
+    def _start_session(self, process):
+        capabilities = {"unhandledPromptBehavior": "ignore"}
+        result = self._request("WebDriver:NewSession", capabilities)
+        if not isinstance(result, dict) or not isinstance(result.get("sessionId"), str) or not result["sessionId"]:
+            raise RuntimeError(f"Marionette returned an invalid session: {result!r}")
+        returned = result.get("capabilities")
+        if not isinstance(returned, dict):
+            raise RuntimeError("Marionette session omitted returned capabilities")
+        process_id = returned.get("moz:processID")
+        if process_id is not None:
+            if isinstance(process_id, bool) or not isinstance(process_id, int):
+                raise RuntimeError("Marionette returned an invalid moz:processID")
+            profile = process.extstream_firefox_profile
+            allowed = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
+            if process_id not in allowed:
+                raise RuntimeError("Marionette moz:processID is outside the disposable Firefox process tree")
+        returned_profile = returned.get("moz:profile")
+        if returned_profile is not None:
+            expected_profile = os.path.realpath(process.extstream_firefox_profile)
+            if not isinstance(returned_profile, str) or os.path.realpath(returned_profile) != expected_profile:
+                raise RuntimeError("Marionette moz:profile does not match the disposable Firefox profile")
+        self.session_id = result["sessionId"]
+        self.capabilities = returned
 
     def _read_exact(self, count):
         data = bytearray()

@@ -945,7 +945,14 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("normal_enable_delay_ms", browser)
         self.assertIn("activate_compositor_control(button, frame, browser_identity)", browser)
         self.assertIn("--remote-allow-system-access", browser)
-        self.assertIn("getTabDialogBox(browserWindow.gBrowser.selectedTab)", browser)
+        self.assertIn("const selectedBrowser = browserWindow.gBrowser.selectedBrowser", browser)
+        self.assertIn("const box = selectedBrowser.tabDialogBox", browser)
+        self.assertIn("const manager = box?.getTabDialogManager?.()", browser)
+        self.assertIn("Array.isArray(manager?._dialogs)", browser)
+        self.assertIn("for (const subDialog of manager._dialogs)", browser)
+        self.assertNotIn("getTabDialogBox(", browser)
+        self.assertNotIn("box?._dialogs", browser)
+        self.assertIn('"unhandledPromptBehavior": "ignore"', browser)
         self.assertIn('document.querySelector("#description")', browser)
         self.assertIn('document.querySelector("input#remember[type=checkbox]")', browser)
         self.assertIn('dialog?.getButton("accept")', browser)
@@ -1119,6 +1126,41 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         observer.connection = OversizedPacket()
         with self.assertRaisesRegex(RuntimeError, "packet size is outside bounds"):
             observer._read_packet()
+
+    def test_marionette_new_session_uses_raw_capabilities_and_binds_returned_identity(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        observer_class = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                              and node.name == "BrowserChromeObserver")
+        namespace = {"os": os, "RuntimeError": RuntimeError,
+                     "firefox_process_tree": lambda _pid, _exe, _profile: {42, 43}}
+        exec(compile(ast.Module(body=[observer_class], type_ignores=[]), str(path), "exec"), namespace)
+        observer = namespace["BrowserChromeObserver"].__new__(namespace["BrowserChromeObserver"])
+        process = types.SimpleNamespace(pid=42, extstream_firefox_executable="/usr/bin/firefox",
+                                        extstream_firefox_profile="/tmp/firefox-disposable")
+        requests = []
+        observer._request = lambda name, params: (
+            requests.append((name, params)) or
+            {"sessionId": "session-1", "capabilities": {
+                "moz:processID": 43, "moz:profile": "/tmp/firefox-disposable",
+                "unhandledPromptBehavior": "ignore"}})
+        observer._start_session(process)
+        self.assertEqual(requests, [("WebDriver:NewSession", {
+            "unhandledPromptBehavior": "ignore"})])
+        self.assertEqual(observer.session_id, "session-1")
+        self.assertEqual(observer.capabilities["moz:processID"], 43)
+        self.assertEqual(observer.capabilities["moz:profile"], "/tmp/firefox-disposable")
+
+        for bad_result, message in (
+                ({"sessionId": "", "capabilities": {}}, "invalid session"),
+                ({"sessionId": "session-1"}, "omitted returned capabilities"),
+                ({"sessionId": "session-1", "capabilities": {"moz:processID": 99}},
+                 "outside the disposable Firefox process tree"),
+                ({"sessionId": "session-1", "capabilities": {"moz:profile": "/tmp/other"}},
+                 "does not match the disposable Firefox profile")):
+            observer._request = lambda _name, _params, value=bad_result: value
+            with self.subTest(result=bad_result), self.assertRaisesRegex(RuntimeError, message):
+                observer._start_session(process)
 
     def test_missing_handler_accepts_browser_error_page_and_cancelable_chooser(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
