@@ -8,10 +8,13 @@ import pathlib
 import re
 import shutil
 import struct
+import sys
+import types
 import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 import zlib
 
@@ -76,62 +79,132 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid', registered)
         self.assertIn('test "$link_invalid_status" = 1', registered)
 
-    def test_ydotool_transport_is_private_guest_only_and_probe_proves_real_key_effect(self):
+    def test_mutter_virtual_keyboard_is_guest_session_bus_only_and_probe_proves_real_effect(self):
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
         tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
         packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
         driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()
-        self.assertIn("python3-pillow ydotool gh", guest)
-        self.assertIn('command -v ydotoold', guest)
-        self.assertIn("--socket-path", guest)
-        self.assertIn("--socket-perm", guest)
-        self.assertIn("test -c /dev/uinput", guest)
-        self.assertIn("uinput_uid=$(stat -c '%u' /dev/uinput)", guest)
-        self.assertIn('[[ "$uinput_uid" != 0 ]]', guest)
-        self.assertIn("(8#$uinput_mode & 0007)", guest)
-        self.assertNotIn("input:0660", guest)
-        self.assertNotIn("usermod -aG input", tty)
-        self.assertIn('if getent group extstream-ci >/dev/null 2>&1;', tty)
-        self.assertIn("Refusing to reuse an existing extstream-ci group", tty)
-        self.assertIn('getfacl -p /dev/uinput > "$uinput_acl_backup"', tty)
-        self.assertIn('setfacl --restore="$uinput_acl_backup"', tty)
-        self.assertIn('setfacl -b /dev/uinput', tty)
-        self.assertIn('chown "0:$uinput_group_gid" /dev/uinput', tty)
-        self.assertIn('chmod 0660 /dev/uinput', tty)
-        self.assertIn('runuser -u extstream-ci -- test -w /dev/uinput', tty)
-        self.assertIn('runuser -u nobody -- test -w /dev/uinput', tty)
-        self.assertIn('primary_members=$(getent passwd', tty)
-        self.assertLess(tty.index('trap cleanup EXIT'), tty.index('chown "0:$uinput_group_gid" /dev/uinput'))
-        cleanup = tty[tty.index('cleanup() {'):tty.index('\ntrap cleanup EXIT')]
-        self.assertLess(cleanup.index('loginctl terminate-user extstream-ci || true'), cleanup.index('restore_uinput'))
-        self.assertLess(tty.index('graphical packaged packaged-test'), tty.index('restore_uinput\n# After the packaged UI phase'))
-        self.assertLess(tty.index('chmod 0660 /dev/uinput'), tty.index('graphical packaged packaged-test'))
-        # Fedora 45's observed root:root 0600 device must pass initial safety
-        # checks. The old 0022 mask contradicted the later requirement for
-        # group write because it rejected 0020.
-        observed_mode = 0o600
-        observed_uid = 0
-        self.assertTrue(observed_uid == 0 and observed_mode & 0o0007 == 0)
-        old_mask = 0o0022
-        self.assertNotEqual(observed_mode | 0o0020, observed_mode)
-        self.assertNotEqual((0o660 & old_mask), 0)
-        self.assertIn('"$ydotoold_bin" --socket-path="$ydotool_socket" --socket-perm=0600', packaged)
-        self.assertIn('"0:$(id -g):660"', packaged)
-        self.assertIn('export YDOTOOL_SOCKET="$ydotool_socket"', packaged)
-        self.assertIn('stop_ydotoold', packaged)
-        self.assertIn('timeout --kill-after=1s 2s "$ydotool_bin" key 57:0', packaged)
-        self.assertNotIn("ydotool", (ROOT / "Cargo.toml").read_text())
-        product_paths = list((ROOT / "src").rglob("*.rs")) + list((ROOT / "companion").rglob("*.js"))
-        self.assertFalse(any("ydotool" in path.read_text() for path in product_paths))
-        probe = driver[driver.index("def probe_accessibility("):driver.index("def close_frame(")]
-        self.assertIn('keyboard_activate(button, frame, "Return")', probe)
-        self.assertIn('if showing(frame):', probe)
-        self.assertIn('did not close through its exposed control', probe)
-        apply_start = driver.index('    if phase == "apply":')
-        apply_end = driver.index('\n    state = pathlib.Path(os.environ["XDG_STATE_HOME"])', apply_start)
-        apply_phase = driver[apply_start:apply_end]
-        self.assertLess(apply_phase.index("probe_accessibility(desktop)"),
-                        apply_phase.index("apply_reviewed_release("))
+        for content in (guest, tty, packaged):
+            self.assertNotIn("ydotool", content)
+            self.assertNotIn("/dev/uinput", content)
+        self.assertIn('Gio.DBusAddress.get_for_bus_sync(Gio.BusType.SESSION, None)', driver)
+        self.assertIn('connection.close_sync(None)', driver)
+        self.assertIn('"CreateSession"', driver)
+        self.assertIn('"NotifyKeyboardKeycode", "ub"', driver)
+        self.assertIn('"Start", "")', driver)
+        self.assertIn('"Stop", "")', driver)
+        self.assertIn('def close_virtual_keyboard(keyboard):', driver)
+        self.assertIn('finally:\n        if owned_keyboard:', driver)
+        self.assertIn('def _require_mutter_method(', driver)
+        self.assertIn('"NotifyKeyboardKeycode", "ub"', driver)
+        self.assertNotIn("grabFocus", driver)
+        self.assertIn('keyboard_activate(button, frame, "Return", keyboard)', driver)
+        self.assertIn('mapped Gtk accessibility probe did not close through its real focused control', driver)
+        self.assertIn('wait_state(expander, pyatspi.STATE_EXPANDED, True', driver)
+        self.assertIn('node_extents(digest_node)', driver)
+        self.assertIn('require_pinned_preview(details)', driver)
+        self.assertIn('keyboard_activate(notify_radio, review, "Space")', driver)
+        self.assertIn('if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):', driver)
+        self.assertIn('actions.doAction(index)', driver)  # cancel keeps the native AT-SPI click path
+
+    def test_mutter_remote_desktop_signature_is_checked_before_real_input(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        methods = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                   and node.name == "_require_mutter_method"]
+        namespace = {"ET": __import__("xml.etree.ElementTree", fromlist=["ElementTree"]),
+                     "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(driver_path), "exec"), namespace)
+        interface = "org.gnome.Mutter.RemoteDesktop.Session"
+        good = (f'<node><interface name="{interface}"><method name="NotifyKeyboardKeycode">'
+                '<arg type="u" direction="in"/><arg type="b" direction="in"/>'
+                '</method></interface></node>')
+        namespace["_require_mutter_method"](good, interface, "NotifyKeyboardKeycode", "ub")
+        with self.assertRaisesRegex(RuntimeError, "signature mismatch"):
+            namespace["_require_mutter_method"](good.replace('type="b"', 'type="i"'),
+                                                   interface, "NotifyKeyboardKeycode", "ub")
+        driver_tree = ast.parse(driver_path.read_text())
+        transport = [node for node in driver_tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"send_virtual_key", "tap_virtual_key"}]
+        calls = []
+        class Variant:
+            def __init__(self, signature, value): self.signature, self.value = signature, value
+        fake = {"_mutter_call": lambda *args: calls.append(args)}
+        exec(compile(ast.Module(body=transport, type_ignores=[]), str(driver_path), "exec"), fake)
+        repository = types.ModuleType("gi.repository")
+        repository.GLib = types.SimpleNamespace(Variant=Variant)
+        gi_module = types.ModuleType("gi")
+        gi_module.repository = repository
+        with patch.dict(sys.modules, {"gi": gi_module, "gi.repository": repository}):
+            fake["tap_virtual_key"]({"connection": "bus", "path": "/session"}, 15)
+        self.assertEqual([call[3] for call in calls], ["NotifyKeyboardKeycode", "NotifyKeyboardKeycode"])
+        self.assertEqual([call[4].value for call in calls], [(15, True), (15, False)])
+        self.assertTrue(all(call[4].signature == "(ub)" for call in calls))
+
+    def test_tab_traversal_avoids_broken_atspi_grab_focus_and_activates_only_unique_target(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        wanted = {"safe_read", "safe_role", "safe_name", "safe_state", "walk", "showing",
+                  "focused", "diagnostics", "keyboard_activate"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
+
+        class States:
+            def __init__(self, values=()): self.values = set(values)
+            def contains(self, value): return value in self.values
+
+        class Atspi:
+            ROLE_PUSH_BUTTON = 2
+            STATE_SHOWING = "showing"
+            STATE_VISIBLE = "visible"
+            STATE_ENABLED = "enabled"
+            STATE_SENSITIVE = "sensitive"
+            STATE_FOCUSED = "focused"
+
+        class Node:
+            def __init__(self, name, focused=False):
+                self.name, self.role = name, Atspi.ROLE_PUSH_BUTTON
+                self.states = States(("showing", "visible", "sensitive", "enabled") +
+                                     (("focused",) if focused else ()))
+                self.childCount = 0
+            def getRole(self): return self.role
+            def getRoleName(self): return "push button"
+            def getState(self): return self.states
+            def queryAction(self): raise AssertionError("key traversal must not invoke AT-SPI actions")
+            def queryComponent(self): raise AssertionError("grabFocus must not be called")
+
+        first, target = Node("First"), Node("Target")
+        frame = Node("Frame")
+        frame.role = 1
+        frame.children = [first, target]
+        frame.childCount = 2
+        frame.getChildAtIndex = lambda index: frame.children[index]
+        first.parent, target.parent = frame, frame
+        frame.states = States(("showing", "visible"))
+        focus = [first]
+        emitted = []
+        def fake_tap(_keyboard, code):
+            emitted.append(code)
+            if code == 15:
+                focus[0].states = States(("showing", "visible", "sensitive", "enabled"))
+                target.states = States(("showing", "visible", "sensitive", "enabled", "focused"))
+        namespace = {"pyatspi": Atspi, "RuntimeError": RuntimeError, "time": time,
+                     "safe_read": None, "safe_role": None, "safe_name": None, "safe_state": None,
+                     "walk": None, "showing": None, "focused": None, "diagnostics": lambda _f: "fixture tree",
+                     "tap_virtual_key": fake_tap, "create_virtual_keyboard": lambda: object(),
+                     "close_virtual_keyboard": lambda _k: None}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+        namespace["keyboard_activate"](target, frame, "Return", object())
+        self.assertEqual(emitted, [15, 28])
+        self.assertEqual([node.name for node in (first, target) if namespace["focused"](node)], ["Target"])
+
+        stuck = Node("Stuck", focused=True)
+        stuck_frame = Node("Frame")
+        stuck_frame.role = 1
+        stuck_frame.children = [stuck, Node("Other")]
+        stuck_frame.childCount = 2
+        stuck_frame.getChildAtIndex = lambda index: stuck_frame.children[index]
+        with self.assertRaisesRegex(RuntimeError, "did not uniquely focus intended control"):
+            namespace["keyboard_activate"](stuck_frame.children[1], stuck_frame, "Space", object())
 
     def test_production_apply_is_a_separate_real_pinned_review_and_local_identity_logic_fails_closed(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
@@ -145,8 +218,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             'mode_radio(review, "Notify me (recommended)")',
             'mode_radio(review, "Apply automatically")',
             'if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):',
-            'Wayland input transport unsupported',
-            'ydotool, "key"',
+            'Mutter virtual keyboard activation failed',
+            'NotifyKeyboardKeycode',
             'snapshot(pending_trees) != pending_before',
             'enabled_after != enabled_before',
             'apply_reviewed_release(desktop, desktop_file',

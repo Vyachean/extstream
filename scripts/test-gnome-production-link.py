@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 
 import pyatspi
 
@@ -249,6 +250,7 @@ app.run([System.programInvocationName]);
 """
     probe = subprocess.Popen(["gjs", "-c", source], stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True)
+    keyboard = None
     try:
         deadline = time.monotonic() + 8
         found = None
@@ -277,14 +279,18 @@ app.run([System.programInvocationName]);
         if not safe_state(button).contains(pyatspi.STATE_SENSITIVE):
             raise RuntimeError("benign mapped Gtk probe button was not sensitive")
         node_extents(button)
-        keyboard_activate(button, frame, "Return")
+        keyboard = create_virtual_keyboard()
+        keyboard_activate(button, frame, "Return", keyboard)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and showing(frame):
             time.sleep(0.1)
         if showing(frame):
-            raise RuntimeError("mapped Gtk accessibility probe did not close through its exposed control")
+            raise RuntimeError("mapped Gtk accessibility probe did not close through its real focused control; "
+                               f"AT-SPI:\n{diagnostics(frame)}")
         return accessibility_info(desktop)
     finally:
+        if keyboard is not None:
+            close_virtual_keyboard(keyboard)
         if probe.poll() is None:
             probe.terminate()
             try:
@@ -537,33 +543,157 @@ def node_extents(node):
     return values
 
 
-def keyboard_activate(node, frame, key):
-    """Focus through AT-SPI, then send actual keys through Wayland uinput."""
-    node_extents(node)
+def _mutter_call(connection, path, interface, method, parameters=None, reply_type=None):
+    from gi.repository import Gio
+    return connection.call_sync(
+        "org.gnome.Mutter.RemoteDesktop", path, interface, method, parameters,
+        reply_type, Gio.DBusCallFlags.NONE, 1000, None,
+    )
+
+
+def _require_mutter_method(xml, interface_name, method_name, input_signature, output_signature=""):
+    root = ET.fromstring(xml)
+    for interface in root.findall("interface"):
+        if interface.get("name") != interface_name:
+            continue
+        for method in interface.findall("method"):
+            if method.get("name") != method_name:
+                continue
+            incoming = "".join(arg.get("type", "") for arg in method.findall("arg")
+                               if arg.get("direction", "in") == "in")
+            outgoing = "".join(arg.get("type", "") for arg in method.findall("arg")
+                               if arg.get("direction", "in") == "out")
+            if incoming == input_signature and outgoing == output_signature:
+                return
+            raise RuntimeError(f"Mutter method signature mismatch for {method_name}: "
+                               f"input={incoming!r} output={outgoing!r}")
+    raise RuntimeError(f"Mutter session bus lacks {interface_name}.{method_name}")
+
+
+def create_virtual_keyboard():
+    """Create a bounded keyboard session through Mutter's real session bus API."""
+    from gi.repository import Gio
+    address = Gio.DBusAddress.get_for_bus_sync(Gio.BusType.SESSION, None)
+    flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+             Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
+    connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+    root_path = "/org/gnome/Mutter/RemoteDesktop"
+    session_path = None
+    keyboard = None
+    session_iface = "org.gnome.Mutter.RemoteDesktop.Session"
     try:
-        if not node.queryComponent().grabFocus():
-            raise RuntimeError("accessible component refused keyboard focus")
-    except Exception as error:
-        raise RuntimeError(f"could not focus accessible control: {str(error)[:300]}; AT-SPI:\n{diagnostics(frame)}") from error
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline and not focused(node):
-        time.sleep(0.05)
-    if not focused(node):
-        raise RuntimeError(f"accessible control did not become focused; AT-SPI:\n{diagnostics(frame)}")
-    import shutil
-    ydotool = shutil.which("ydotool")
-    if not ydotool:
-        raise RuntimeError("Wayland input transport unsupported: ydotool is unavailable in the disposable VM")
-    keycode = {"Space": "57", "Return": "28"}.get(key)
+        root_xml = _mutter_call(connection, root_path, "org.freedesktop.DBus.Introspectable", "Introspect")
+        _require_mutter_method(root_xml.unpack()[0], "org.gnome.Mutter.RemoteDesktop", "CreateSession", "", "o")
+        created = _mutter_call(connection, root_path, "org.gnome.Mutter.RemoteDesktop", "CreateSession")
+        session_path = created.unpack()[0]
+        if not isinstance(session_path, str) or not session_path.startswith(root_path + "/"):
+            raise RuntimeError(f"Mutter returned an unexpected virtual keyboard session path: {session_path!r}")
+        keyboard = {"connection": connection, "path": session_path, "active": False}
+        session_xml = _mutter_call(connection, session_path, "org.freedesktop.DBus.Introspectable", "Introspect")
+        session_xml = session_xml.unpack()[0]
+        _require_mutter_method(session_xml, session_iface, "Start", "")
+        _require_mutter_method(session_xml, session_iface, "Stop", "")
+        _require_mutter_method(session_xml, session_iface, "NotifyKeyboardKeycode", "ub")
+        _mutter_call(connection, session_path, session_iface, "Start")
+        keyboard["active"] = True
+        return keyboard
+    except Exception:
+        if session_path is not None:
+            try:
+                _mutter_call(connection, session_path, session_iface, "Stop")
+            except Exception:
+                pass
+        try:
+            connection.close_sync(None)
+        except Exception:
+            pass
+        raise
+
+
+def send_virtual_key(keyboard, keycode, pressed):
+    from gi.repository import GLib
+    if keycode not in (15, 28, 42, 57, 109) or not isinstance(pressed, bool):
+        raise RuntimeError(f"unsupported Mutter virtual key event: {keycode!r}/{pressed!r}")
+    _mutter_call(keyboard["connection"], keyboard["path"],
+                 "org.gnome.Mutter.RemoteDesktop.Session", "NotifyKeyboardKeycode",
+                 GLib.Variant("(ub)", (keycode, pressed)))
+
+
+def tap_virtual_key(keyboard, keycode):
+    send_virtual_key(keyboard, keycode, True)
+    send_virtual_key(keyboard, keycode, False)
+
+
+def close_virtual_keyboard(keyboard):
+    try:
+        if keyboard.get("active"):
+            keyboard["active"] = False
+            _mutter_call(keyboard["connection"], keyboard["path"],
+                         "org.gnome.Mutter.RemoteDesktop.Session", "Stop")
+    finally:
+        # The Mutter remote session is bound to this D-Bus connection. Closing
+        # it also guarantees teardown if Stop returned an error.
+        keyboard["connection"].close_sync(None)
+
+
+def keyboard_activate(node, frame, key, keyboard=None):
+    """Use bounded real Tab traversal, verify unique focus, then activate with a key."""
+    keycode = {"Space": 57, "Return": 28}.get(key)
     if keycode is None:
         raise RuntimeError(f"unsupported requested keyboard key: {key!r}")
+    target_role, target_name = safe_role(node), safe_name(node)
+    if not target_name or len([candidate for candidate in walk(frame)
+                               if showing(candidate) and safe_role(candidate) == target_role
+                               and safe_name(candidate) == target_name]) != 1:
+        raise RuntimeError(f"keyboard target is not a unique visible node: role={target_role!r} "
+                           f"name={target_name!r}; AT-SPI:\n{diagnostics(frame)}")
+    owned_keyboard = keyboard is None
+    keyboard = keyboard or create_virtual_keyboard()
     try:
-        result = subprocess.run([ydotool, "key", f"{keycode}:1", f"{keycode}:0"], timeout=3,
-                                check=False, capture_output=True, text=True)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError(f"Wayland ydotool input failed: {str(error)[:300]}") from error
-    if result.returncode:
-        raise RuntimeError(f"Wayland ydotool input failed ({result.returncode}): {result.stderr[-500:]!r}")
+        for step in range(33):
+            focused_nodes = [candidate for candidate in walk(frame) if focused(candidate)]
+            if len(focused_nodes) > 1:
+                raise RuntimeError(f"multiple controls report focus during keyboard traversal: "
+                                   f"{[(safe_role(n), safe_name(n)) for n in focused_nodes]!r}; "
+                                   f"AT-SPI:\n{diagnostics(frame)}")
+            if len(focused_nodes) == 1:
+                focused_node = focused_nodes[0]
+                if safe_role(focused_node) == target_role and safe_name(focused_node) == target_name:
+                    if key == "Space":
+                        tap_virtual_key(keyboard, 57)
+                    else:
+                        tap_virtual_key(keyboard, 28)
+                    return
+            if step == 32:
+                break
+            tap_virtual_key(keyboard, 15)
+            time.sleep(0.05)
+        raise RuntimeError(f"bounded Tab traversal did not uniquely focus intended control "
+                           f"role={target_role!r} name={target_name!r}; AT-SPI:\n{diagnostics(frame)}")
+    except Exception as error:
+        if isinstance(error, RuntimeError) and "AT-SPI:" in str(error):
+            raise
+        raise RuntimeError(f"Mutter virtual keyboard activation failed for "
+                           f"role={target_role!r} name={target_name!r}: {str(error)[:300]}; "
+                           f"AT-SPI:\n{diagnostics(frame)}") from error
+    finally:
+        if owned_keyboard:
+            close_virtual_keyboard(keyboard)
+
+
+def scroll_to_visible_identity(frame, fragment, keyboard, max_pages=8):
+    for page in range(max_pages + 1):
+        matches = [node for node in walk(frame) if showing(node) and fragment.casefold() in text(node).casefold()]
+        if len(matches) == 1:
+            node_extents(matches[0])
+            return matches[0]
+        if len(matches) > 1:
+            raise RuntimeError(f"visible detail identity was ambiguous for {fragment!r}; "
+                               f"AT-SPI:\n{diagnostics(frame)}")
+        if page < max_pages:
+            tap_virtual_key(keyboard, 109)  # Linux evdev KEY_PAGEDOWN
+            time.sleep(0.05)
+    raise RuntimeError(f"bounded detail scrolling did not reveal {fragment!r}; AT-SPI:\n{diagnostics(frame)}")
 
 
 def focused(node):
@@ -687,7 +817,15 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     # Select while mode rows are still in their original position; expanding
     # technical details may scroll them out of view in GTK.
     expander = visible_named_control(review, pyatspi.ROLE_LIST_ITEM, "Technical details")
-    keyboard_activate(expander, review, "Return")
+    details_keyboard = create_virtual_keyboard()
+    try:
+        keyboard_activate(expander, review, "Return", details_keyboard)
+        if not wait_state(expander, pyatspi.STATE_EXPANDED, True, timeout=5):
+            raise RuntimeError(f"Technical details did not report expanded state after the real Return event; "
+                               f"AT-SPI:\n{diagnostics(review)}")
+        digest_node = scroll_to_visible_identity(review, "published digest:", details_keyboard)
+    finally:
+        close_virtual_keyboard(details_keyboard)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         details = accessible_dump(review)
@@ -695,6 +833,10 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
             break
         time.sleep(0.1)
     require_pinned_preview(details)
+    if not showing(digest_node) or "published digest:" not in text(digest_node).casefold():
+        raise RuntimeError(f"published digest identity stopped being visible after detail expansion; "
+                           f"AT-SPI:\n{diagnostics(review)}")
+    node_extents(digest_node)
 
     apply_button = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")
     if not safe_state(apply_button).contains(pyatspi.STATE_SENSITIVE):
@@ -897,8 +1039,8 @@ def main(phase="cancel"):
         state = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "extstream"
         verify_apply_fixture(data, state, PINNED_RELEASE["uuid"])
         require_catalog_absence(executable, PINNED_RELEASE["uuid"])
-        # Prove real focus + uinput keyboard delivery against a benign mapped
-        # GTK control before opening the production review where consent occurs.
+        # Prove real Mutter virtual-keyboard focus and activation on a benign
+        # mapped GTK control before opening the production review.
         desktop = pyatspi.Registry.getDesktop(0)
         FAILURE_CONTEXT["desktop"] = desktop
         probe_accessibility(desktop)

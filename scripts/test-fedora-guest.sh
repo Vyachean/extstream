@@ -40,7 +40,7 @@ test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
 # Fedora splits util-linux into subpackages. Ask DNF for the actual
 # required executables rather than assuming a package name provides them.
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon at-spi2-core mesa-dri-drivers libadwaita glib2 util-linux acl python3 python3-pyatspi python3-pillow ydotool gh curl iproute \
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon at-spi2-core mesa-dri-drivers libadwaita glib2 util-linux python3 python3-pyatspi python3-pillow gh curl iproute \
     /usr/bin/prlimit /usr/bin/glib-compile-schemas /usr/bin/dbus-update-activation-environment \
     /usr/share/applications/org.gnome.Extensions.desktop
 # Native pending updates require a recognized extensions application.
@@ -51,21 +51,6 @@ for executable in /usr/bin/prlimit /usr/bin/glib-compile-schemas; do
     rpm -qf "$executable"
 done
 gnome-shell --version | grep -E '^GNOME Shell 51([.]|$)'
-# ydotool is test-guest input transport only; never install it from project setup.
-ydotool_bin=$(command -v ydotool) || { echo 'Input transport preflight failed: Fedora ydotool package did not provide ydotool' >&2; exit 1; }
-ydotoold_bin=$(command -v ydotoold) || { echo 'Input transport preflight failed: Fedora ydotool package did not provide ydotoold' >&2; exit 1; }
-ydotoold_help="$($ydotoold_bin --help 2>&1)" || { echo "Input transport preflight failed: ydotoold --help failed: $ydotoold_help" >&2; exit 1; }
-for option in '--socket-path' '--socket-perm'; do
-    grep -Fq -- "$option" <<<"$ydotoold_help" || { echo "Input transport preflight failed: ydotoold lacks required option $option" >&2; exit 1; }
-done
-test -c /dev/uinput || { echo 'Input transport preflight failed: Fedora VM has no character device at /dev/uinput (virtual input unavailable)' >&2; exit 1; }
-uinput_mode=$(stat -c '%a' /dev/uinput)
-uinput_uid=$(stat -c '%u' /dev/uinput)
-uinput_gid=$(stat -c '%g' /dev/uinput)
-if [[ ! "$uinput_mode" =~ ^[0-7]{3,4}$ ]] || [[ "$uinput_uid" != 0 ]] || (( (8#$uinput_mode & 0007) != 0 )); then
-    echo "Input transport preflight failed: /dev/uinput must be root-owned with no world rights (mode=$uinput_mode uid=$uinput_uid gid=$uinput_gid)" >&2
-    exit 1
-fi
 export GITHUB_ACTIONS=true RUNNER_TEMP=/var/tmp/extstream-ci
 mkdir -p "$RUNNER_TEMP"
 chmod 0755 "$RUNNER_TEMP"
