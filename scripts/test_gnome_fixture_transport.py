@@ -1038,7 +1038,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         fixture = "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes"
         instance.navigate_fixture(fixture)
         self.assertEqual([name for name, _ in requests], [
-            "Marionette:SetContext", "WebDriver:NavigateTo", "WebDriver:ExecuteScript", "Marionette:SetContext"])
+            "Marionette:SetContext", "WebDriver:Navigate", "WebDriver:ExecuteScript", "Marionette:SetContext"])
         self.assertEqual(requests[1][1], {"url": fixture})
         self.assertEqual(requests[0][1], {"value": "content"})
         self.assertEqual(requests[-1][1], {"value": "chrome"})

@@ -648,7 +648,7 @@ class BrowserChromeObserver:
         except RuntimeError as error:
             raise RuntimeError("refusing non-fixture Marionette navigation") from error
         self._request("Marionette:SetContext", {"value": "content"})
-        self._request("WebDriver:NavigateTo", {"url": url})
+        self._request("WebDriver:Navigate", {"url": url})
         result = self._request("WebDriver:ExecuteScript", {
             "script": "return window.location.href;", "args": [], "sandbox": "default",
             "newSandbox": True, "scriptTimeout": 1000,
