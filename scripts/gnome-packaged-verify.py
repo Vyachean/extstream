@@ -4,6 +4,7 @@
 Run as `python3 -I`. Every subcommand either prints an observation or raises,
 so the calling shell fails closed. Nothing here mutates installed state.
 """
+import ast
 import hashlib
 import io
 import json
@@ -26,6 +27,22 @@ CURRENT_MEMBERS = [
 ]
 # GNOME Shell extension state values: ENABLED is 1. DISABLED and INITIALIZED are not enabled.
 NOT_ENABLED_STATES = (2, 6)
+
+
+def fixture_membership_change_allowed(before_text, current_text, uuid):
+    """Allow only an unchanged list or the fixture UUID being added/removed."""
+    before = ast.literal_eval(before_text)
+    current = ast.literal_eval(current_text)
+    assert isinstance(before, list) and isinstance(current, list), "extension setting is not a list"
+    assert all(isinstance(item, str) for item in before + current), "extension setting has a non-string item"
+    assert len(before) == len(set(before)) and len(current) == len(set(current)), "extension setting has duplicate UUIDs"
+    assert uuid not in before, "fixture UUID was present in the original extension list"
+    assert set(current) in (set(before), set(before) | {uuid}), (
+        f"unrelated extension-list mutation: before={before!r} current={current!r}"
+    )
+    assert [item for item in current if item != uuid] == before, (
+        f"extension-list order or unrelated membership changed: before={before!r} current={current!r}"
+    )
 
 
 def sha(path):
@@ -529,6 +546,8 @@ def main(argv):
         tree(*args)
     elif command == "snapshot":
         print(snapshot(args[0]))
+    elif command == "fixture-list-change":
+        fixture_membership_change_allowed(args[0], args[1], args[2])
     elif command == "info":
         info(args[0], args[1], args[2], args[3])
     elif command == "sources":

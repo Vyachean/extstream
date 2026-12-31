@@ -29,6 +29,58 @@ stop_shell() {
         shell_pid=""
     fi
 }
+cleanup_input_fixture() {
+    ((input_fixture_active)) || return 0
+    local current_enabled current_disabled status=0 attempt
+    current_enabled="$(gsettings get org.gnome.shell enabled-extensions)" || return 1
+    current_disabled="$(gsettings get org.gnome.shell disabled-extensions)" || return 1
+    if ! python3 -I "$verify" fixture-list-change "$enabled_before_input_fixture" "$current_enabled" "$input_fixture_uuid" ||
+       ! python3 -I "$verify" fixture-list-change "$disabled_before_input_fixture" "$current_disabled" "$input_fixture_uuid"; then
+        echo 'Test-only input fixture cleanup refused to hide an unrelated GNOME extension-list mutation' >&2
+        return 1
+    fi
+    gnome-extensions disable "$input_fixture_uuid" >/dev/null 2>&1 || true
+    current_enabled="$(gsettings get org.gnome.shell enabled-extensions)" || return 1
+    current_disabled="$(gsettings get org.gnome.shell disabled-extensions)" || return 1
+    if ! python3 -I "$verify" fixture-list-change "$enabled_before_input_fixture" "$current_enabled" "$input_fixture_uuid" ||
+       ! python3 -I "$verify" fixture-list-change "$disabled_before_input_fixture" "$current_disabled" "$input_fixture_uuid"; then
+        echo 'Test-only input fixture cleanup found an unrelated GNOME extension-list mutation after disable' >&2
+        return 1
+    fi
+    rm -rf -- "$input_fixture_dir"
+    gsettings set org.gnome.shell enabled-extensions "$enabled_before_input_fixture" || status=1
+    gsettings set org.gnome.shell disabled-extensions "$disabled_before_input_fixture" || status=1
+    for attempt in {1..50}; do
+        if ! gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.GetNameOwner org.vyachean.Extstream.CiInputFixture >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.GetNameOwner org.vyachean.Extstream.CiInputFixture >/dev/null 2>&1; then
+        echo 'Test-only input fixture D-Bus name remained owned after bounded cleanup settle' >&2
+        status=1
+    fi
+    current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+    current_disabled="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
+    if [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
+        echo 'Test-only input fixture cleanup did not restore the exact GNOME enabled-extension set' >&2
+        status=1
+    fi
+    if [[ "$current_disabled" != "$disabled_before_input_fixture" ]]; then
+        echo 'Test-only input fixture cleanup did not restore the exact GNOME disabled-extension set' >&2
+        status=1
+    fi
+    if [[ -e "$input_fixture_dir" || -L "$input_fixture_dir" ]]; then
+        echo 'Test-only input fixture cleanup left a shipped or installed artifact' >&2
+        status=1
+    fi
+    if ((status == 0)); then
+        input_fixture_active=0
+    fi
+    return "$status"
+}
 run_companion_lifecycle() {
     local label="$1" expected="$2" log="$HOME/packaged-$1.log" status=0
     shift 2
@@ -95,34 +147,7 @@ on_exit() {
     if [[ -n "$toolkit_accessibility_before" ]]; then
         gsettings set org.gnome.desktop.interface toolkit-accessibility "$toolkit_accessibility_before" || true
     fi
-    if ((input_fixture_active)); then
-        gnome-extensions disable "$input_fixture_uuid" >/dev/null 2>&1 || true
-        rm -rf -- "$input_fixture_dir"
-        if [[ -n "$enabled_before_input_fixture" ]]; then
-            current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
-            if [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
-                gsettings set org.gnome.shell enabled-extensions "$enabled_before_input_fixture" || status=1
-                current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
-            fi
-            current_disabled="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
-            if [[ "$current_disabled" != "$disabled_before_input_fixture" ]]; then
-                gsettings set org.gnome.shell disabled-extensions "$disabled_before_input_fixture" || status=1
-                current_disabled="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
-            fi
-            if [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
-                echo 'Test-only input fixture cleanup did not restore the exact GNOME enabled-extension set' >&2
-                status=1
-            fi
-            if [[ "$current_disabled" != "$disabled_before_input_fixture" ]]; then
-                echo 'Test-only input fixture cleanup did not restore the exact GNOME disabled-extension set' >&2
-                status=1
-            fi
-            if [[ -e "$input_fixture_dir" || -L "$input_fixture_dir" ]]; then
-                echo 'Test-only input fixture cleanup left a shipped or installed artifact' >&2
-                status=1
-            fi
-        fi
-    fi
+    cleanup_input_fixture || status=1
     stop_shell
     exit "$status"
 }
@@ -1152,12 +1177,7 @@ gdbus introspect --session --dest org.vyachean.Extstream.CiInputFixture \
     --object-path /org/vyachean/Extstream/CiInputFixture >/dev/null
 EXTSTREAM_APPLY_EXPECTED="$apply_expected" \
     timeout --kill-after=2s 165s python3 "$HOME/test-gnome-production-link.py" apply
-gnome-extensions disable "$input_fixture_uuid"
-rm -rf -- "$input_fixture_dir"
-input_fixture_active=0
-test "$(gsettings get org.gnome.shell enabled-extensions)" = "$enabled_before_input_fixture"
-test "$(gsettings get org.gnome.shell disabled-extensions)" = "$disabled_before_input_fixture"
-test ! -e "$input_fixture_dir" && test ! -L "$input_fixture_dir"
+cleanup_input_fixture
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/market-quotes@vyachean.github.io"
 stop_shell
 touch "$HOME/registered-$phase-passed"

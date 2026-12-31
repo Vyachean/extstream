@@ -33,6 +33,26 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_input_fixture_cleanup_accepts_fixture_list_changes_and_rejects_unrelated_changes(self):
+        verify_path = ROOT / "scripts/gnome-packaged-verify.py"
+        spec = importlib.util.spec_from_file_location("packaged_verify_fixture_cleanup", verify_path)
+        verify = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verify)
+        uuid = "extstream-ci-input-fixture@example.org"
+        enabled_before = "['org.example.enabled']"
+        disabled_before = "['org.example.disabled']"
+        verify.fixture_membership_change_allowed(enabled_before, "['org.example.enabled', "
+                                                 f"'{uuid}']", uuid)
+        verify.fixture_membership_change_allowed(disabled_before, "['org.example.disabled', "
+                                                 f"'{uuid}']", uuid)
+        verify.fixture_membership_change_allowed(disabled_before, disabled_before, uuid)
+        with self.assertRaisesRegex(AssertionError, "unrelated extension-list mutation"):
+            verify.fixture_membership_change_allowed(disabled_before,
+                                                     f"['org.example.disabled', '{uuid}', 'org.example.other']", uuid)
+        with self.assertRaisesRegex(AssertionError, "order or unrelated membership changed"):
+            verify.fixture_membership_change_allowed("['org.example.first', 'org.example.second']",
+                                                     "['org.example.second', 'org.example.first']", uuid)
+
     def test_atspi_zeroed_screen_extents_are_never_reinterpreted(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         tree = ast.parse(driver_path.read_text())
@@ -214,6 +234,10 @@ process.stdout.write('ok');
         self.assertIn('shell-info-input-fixture.json', packaged)
         self.assertIn('gnome-extensions disable "$input_fixture_uuid"', packaged)
         self.assertIn('rm -rf -- "$input_fixture_dir"', packaged)
+        self.assertIn('cleanup_input_fixture || status=1', packaged)
+        self.assertGreaterEqual(packaged.count('cleanup_input_fixture'), 3)
+        self.assertIn('fixture-list-change', packaged)
+        self.assertIn('Test-only input fixture D-Bus name remained owned', packaged)
 
     def test_driver_entrypoint_executes_gi_preflight_and_rejects_unknown_phase(self):
         calls = []
