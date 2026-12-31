@@ -142,6 +142,64 @@ def exact_link(frame, label):
     return matches[0] if matches else None
 
 
+def activate_firefox_link(frame, link, process, profile):
+    """Activate the exact Firefox link through its advertised accessibility action."""
+    if exact_link(frame, "Open in Extstream") is not link:
+        raise RuntimeError("Firefox Open in Extstream link is no longer the unique showing accessible link")
+    states = driver.safe_state(link)
+    required = (pyatspi.STATE_SHOWING, pyatspi.STATE_VISIBLE,
+                pyatspi.STATE_ENABLED, pyatspi.STATE_SENSITIVE)
+    if states is None or any(not states.contains(flag) for flag in required):
+        raise RuntimeError("Firefox Open in Extstream link is not showing, enabled, and sensitive")
+    pid = driver.safe_read(frame, "get_process_id")
+    descendants = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
+    if pid not in descendants:
+        raise RuntimeError(f"accessible Firefox frame PID {pid!r} is outside the verified profile process tree")
+    identity = (driver.safe_name(frame).strip(), pid)
+    driver.require_window_focus(identity)
+    actions = link.queryAction()
+    names = [actions.getName(index).strip().casefold() for index in range(actions.nActions)]
+    if names.count("jump") != 1:
+        raise RuntimeError(f"Firefox link must expose exactly one supported 'jump' action; actions={names!r}")
+    index = names.index("jump")
+    activated = actions.doAction(index)
+    print(f"Firefox user action path=AT-SPI Action.jump title={driver.safe_name(frame).strip()!r} "
+          f"pid={pid} action_result={activated!r}")
+    if activated is not True:
+        try:
+            focused = link.queryComponent().grabFocus()
+        except Exception as error:
+            raise RuntimeError(f"Firefox AT-SPI Action.jump failed and exact link grabFocus failed: {error}") from error
+        focused_states = driver.safe_state(link)
+        if (focused is not True or focused_states is None or
+                not focused_states.contains(pyatspi.STATE_FOCUSED)):
+            raise RuntimeError("Firefox AT-SPI Action.jump failed and exact accessible link did not become focused")
+        driver.require_window_focus(identity)
+        keyboard = driver.create_virtual_keyboard()
+        try:
+            # Mutter's verified RemoteDesktop API uses Linux evdev KEY_ENTER=28.
+            driver.tap_virtual_key(keyboard, 28)
+        finally:
+            driver.close_virtual_keyboard(keyboard)
+        print(f"Firefox user action path=AT-SPI Component.grabFocus + Mutter virtual KEY_ENTER "
+              f"title={identity[0]!r} pid={pid} focused_link=True")
+
+
+def chooser_candidates(desktop):
+    """Find ordinary browser/portal dialog descendants as well as top-level frames."""
+    found = []
+    seen = set()
+    for node in driver.walk(desktop):
+        if (driver.safe_role(node) not in (pyatspi.ROLE_FRAME, pyatspi.ROLE_DIALOG)
+                or not driver.showing(node)):
+            continue
+        key = (driver.safe_read(node, "get_process_id"), driver.safe_name(node).strip(), id(node))
+        if key not in seen:
+            seen.add(key)
+            found.append(node)
+    return found
+
+
 def firefox_process_tree(root_pid, executable, profile):
     """Resolve wrapper/forked Firefox windows through bounded /proc ancestry."""
     parents = {}
@@ -333,12 +391,11 @@ def browser_failure(stage, desktop, process, profile):
 
 def wait_dialog(desktop, expected, seconds=15):
     def find():
-        for frame in driver.windows(desktop):
-            if driver.showing(frame):
-                contents = driver.accessible_text(frame)
-                if expected.casefold() in contents.casefold() and any(
-                        label in contents.casefold() for label in ("open link", "launch application", "choose application")):
-                    return frame
+        for frame in chooser_candidates(desktop):
+            contents = driver.accessible_text(frame)
+            if expected.casefold() in contents.casefold() and any(
+                    label in contents.casefold() for label in ("open link", "launch application", "choose application")):
+                return frame
         return None
     return wait_for(find, f"standard external-protocol chooser containing {expected!r}", seconds)
 
@@ -381,7 +438,25 @@ def click_button(frame, names, identity):
     if len(matches) != 1:
         raise RuntimeError(f"expected one Firefox confirmation button from {names!r}; "
                            f"AT-SPI:\n{driver.diagnostics(frame)}")
-    driver.activate_compositor_control(matches[0], frame, identity)
+    activate_chooser_control(matches[0], frame, identity)
+
+
+def activate_chooser_control(node, frame, identity):
+    """Use the real AT-SPI native action when available, otherwise verified input."""
+    try:
+        actions = node.queryAction()
+        supported = [index for index in range(actions.nActions)
+                     if actions.getName(index).strip().casefold() in ("click", "activate", "press")]
+    except Exception:
+        supported = []
+    if len(supported) > 1:
+        raise RuntimeError(f"chooser control exposes ambiguous activation actions: {supported!r}")
+    if supported:
+        result = actions.doAction(supported[0])
+        if result is not True:
+            raise RuntimeError(f"chooser AT-SPI activation action returned failure: {result!r}")
+        return
+    driver.activate_compositor_control(node, frame, identity)
 
 
 def chooser_control_state(frame):
@@ -425,18 +500,69 @@ def wait_chooser_change(desktop, previous):
                            f"bounded native controls:\n{native}\nbounded portal status:\n{portal_status()[:4000]}") from error
 
 
-def complete_external_chooser(desktop):
+def wait_final_chooser_transition(desktop, frame, previous):
+    """Require the explicit Open consent to change controls or close the chooser."""
+    def changed():
+        for candidate in chooser_candidates(desktop):
+            if (driver.safe_read(candidate, "get_process_id") == driver.safe_read(frame, "get_process_id")
+                    and driver.safe_name(candidate).strip() == driver.safe_name(frame).strip()):
+                current = chooser_control_state(candidate)
+                return (candidate, current) if current != previous else None
+        return (None, "chooser closed")
+    try:
+        return wait_for(changed, "observable chooser transition after explicit Open consent", 8)
+    except Exception as error:
+        raise RuntimeError("explicit chooser Open action produced no observable state change or dismissal; "
+                           f"AT-SPI:\n{driver.diagnostics(frame)}") from error
+
+
+def portal_service_pids():
+    pids = set()
+    owner = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                            "--object-path", "/org/freedesktop/DBus", "--method",
+                            "org.freedesktop.DBus.GetNameOwner", "org.freedesktop.portal.Desktop"],
+                           timeout=3, check=False, capture_output=True, text=True)
+    match = re.search(r"'(:[0-9]+\.[0-9]+)'", owner.stdout)
+    if owner.returncode == 0 and match:
+        pid = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                              "--object-path", "/org/freedesktop/DBus", "--method",
+                              "org.freedesktop.DBus.GetConnectionUnixProcessID", match.group(1)],
+                             timeout=3, check=False, capture_output=True, text=True)
+        found = re.search(r"\(uint32\s+(\d+),?\)", pid.stdout)
+        if pid.returncode == 0 and found and int(found.group(1)) > 1:
+            pids.add(int(found.group(1)))
+    for unit in ("xdg-desktop-portal.service", "xdg-desktop-portal-gnome.service",
+                 "xdg-desktop-portal-gtk.service"):
+        result = subprocess.run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
+                                timeout=3, check=False, capture_output=True, text=True)
+        value = result.stdout.strip()
+        if result.returncode == 0 and value.isdecimal() and int(value) > 1:
+            pids.add(int(value))
+    return pids
+
+
+def complete_external_chooser(desktop, process, profile):
     """Use the real chooser's application list and confirmation, bounded to three screens."""
     last_activated_choice = None
     for _step in range(3):
         try:
             frame = wait_dialog(desktop, "extstream")
         except Exception as error:
-            raise RuntimeError(f"standard external-protocol chooser did not appear; bounded portal status follows:\n{portal_status()}") from error
+            raise RuntimeError("standard external-protocol chooser did not appear after the recorded Firefox user action; "
+                               f"AT-SPI candidate inventory:\n{browser_inventory(desktop)}\n"
+                               f"compositor inventory:\n{compositor_inventory()}\n"
+                               f"bounded portal status:\n{portal_status()}") from error
         pid = driver.safe_read(frame, "get_process_id")
         identity = (driver.safe_name(frame).strip(), pid)
         if not isinstance(pid, int) or pid <= 1:
             raise RuntimeError("external-protocol chooser has no verified live PID")
+        browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
+        portal_pids = portal_service_pids()
+        if pid not in browser_pids and pid not in portal_pids:
+            raise RuntimeError(f"external-protocol chooser owner PID {pid} is neither verified Firefox "
+                               f"nor an actual portal service PID {sorted(portal_pids)!r}")
+        print(f"Firefox native chooser owner: role={driver.safe_read(frame, 'getRoleName')!r} "
+              f"title={identity[0]!r} pid={pid} owner_kind={'firefox' if pid in browser_pids else 'portal'}")
         keep_handler_nondefault(frame, identity)
         choices = [node for node in driver.walk(frame) if driver.showing(node)
                    and driver.safe_role(node) in (pyatspi.ROLE_LIST_ITEM, pyatspi.ROLE_RADIO_BUTTON,
@@ -450,7 +576,7 @@ def complete_external_chooser(desktop):
             if len(choices) != 1:
                 raise RuntimeError("external-protocol chooser has ambiguous Extstream entries")
             previous = chooser_control_state(frame)
-            driver.activate_compositor_control(choices[0], frame, identity)
+            activate_chooser_control(choices[0], frame, identity)
             last_activated_choice = (driver.safe_role(choices[0]), driver.safe_name(choices[0]).strip())
             wait_chooser_change(desktop, previous)
             continue
@@ -458,7 +584,9 @@ def complete_external_chooser(desktop):
                    and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON]
         labels = {driver.safe_name(node).strip().casefold(): node for node in buttons}
         if any(label in labels for label in ("open link", "launch application", "open")):
+            previous = chooser_control_state(frame)
             click_button(frame, {"Open Link", "Launch Application", "Open"}, identity)
+            wait_final_chooser_transition(desktop, frame, previous)
             return
         if "choose application" in labels:
             previous = chooser_control_state(frame)
@@ -467,6 +595,33 @@ def complete_external_chooser(desktop):
             continue
         raise RuntimeError(f"unsupported standard external-protocol chooser step: {driver.diagnostics(frame)}")
     raise RuntimeError("standard external-protocol chooser exceeded three bounded steps")
+
+
+def wait_missing_handler_terminal(desktop, process, profile, seconds=12):
+    """Wait for a real Firefox/portal no-handler prompt before asserting fallback."""
+    browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
+    portal_pids = portal_service_pids()
+    expected_words = ("no application", "could not", "cannot", "choose an application",
+                      "open link", "launch application")
+    def find():
+        for frame in chooser_candidates(desktop):
+            pid = driver.safe_read(frame, "get_process_id")
+            if pid not in browser_pids and pid not in portal_pids:
+                continue
+            content = driver.accessible_text(frame).casefold()
+            if "extstream" in content and any(word in content for word in expected_words):
+                return frame, content
+        return None
+    try:
+        frame, content = wait_for(find, "actual missing-handler browser error or external-protocol chooser", seconds)
+    except Exception as error:
+        raise RuntimeError("missing-handler click reached no observable ordinary browser error/chooser; "
+                           "fallback outcome is inconclusive and no second activation was attempted; "
+                           f"AT-SPI:\n{browser_inventory(desktop)}\n{compositor_inventory()}") from error
+    if not driver.close_frame(frame):
+        raise RuntimeError(f"could not dismiss the exact ordinary missing-handler browser prompt: {content[:2500]!r}; "
+                           f"AT-SPI:\n{driver.diagnostics(frame)}")
+    return content[:2500]
 
 
 def keep_handler_nondefault(frame, identity):
@@ -484,7 +639,7 @@ def keep_handler_nondefault(frame, identity):
     except Exception as error:
         raise RuntimeError(f"could not inspect external-protocol default checkbox: {error}") from error
     if checked:
-        driver.activate_compositor_control(checkbox, frame, identity)
+        activate_chooser_control(checkbox, frame, identity)
         if driver.safe_state(checkbox).contains(pyatspi.STATE_CHECKED):
             raise RuntimeError("could not clear the external-protocol permanent-default checkbox")
 
@@ -657,8 +812,8 @@ def main():
             print("Firefox bridge JS ready: exact accessible Open in Extstream link is visible.")
             print(f"Firefox fixture HTTP requests: {QuietHandler.requests[-30:]!r}")
             identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
-            driver.activate_compositor_control(open_link, frame, identity)
-            complete_external_chooser(desktop)
+            activate_firefox_link(frame, open_link, firefox, profile)
+            complete_external_chooser(desktop, firefox, profile)
             uri = "extstream://install/github/vyachean/gnome-extension-market-quotes"
             verify_native_review(desktop, uri, "https://github.com/vyachean/gnome-extension-market-quotes")
         finally:
@@ -697,15 +852,17 @@ def main():
                 fallback_link = wait_for(lambda: link_if_live(desktop, fallback, fallback_profile, "Open in Extstream"),
                                          "fallback Open in Extstream link")
                 live_frame = accessible_browser_frame(desktop, fallback, fallback_profile)
-                driver.activate_compositor_control(fallback_link, live_frame,
-                                                   (driver.safe_name(live_frame).strip(),
-                                                    driver.safe_read(live_frame, "get_process_id")))
-                time.sleep(1)
+                activate_firefox_link(live_frame, fallback_link, fallback, fallback_profile)
+                outcome = wait_missing_handler_terminal(desktop, fallback, fallback_profile)
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and driver.process_matches(home / "extstream"):
+                    time.sleep(0.1)
                 if driver.process_matches(home / "extstream"):
                     raise RuntimeError("fallback page launched the native handler with its owned desktop entry absent")
                 if "extstream install https://github.com/vyachean/gnome-extension-market-quotes" not in driver.accessible_text(live_frame):
                     raise RuntimeError("fallback click did not leave a usable exact copy command visible")
-                print("Browser fallback clicked Open with the handler absent; no native launch and exact copy command remains usable.")
+                print(f"Browser fallback terminal prompt dismissed with handler absent; no native launch; "
+                      f"exact copy command remains usable; prompt={outcome!r}")
             finally:
                 stop_firefox(fallback)
         finally:

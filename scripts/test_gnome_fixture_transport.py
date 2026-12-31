@@ -537,10 +537,15 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             'timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"',
             '"openssl", "x509", "-req"', 'subjectAltName = IP:127.0.0.1',
             'certutil", "-A"', 'Extstream disposable HTTPS test CA',
-            'activate_compositor_control(open_link, frame, identity)',
+            'activate_firefox_link(frame, open_link, firefox, profile)',
+            'actions.doAction(index)', 'names.count("jump") != 1',
+            'Component.grabFocus + Mutter virtual KEY_ENTER',
+            'chooser_candidates(desktop)', 'portal_service_pids()',
+            'ROLE_FRAME, pyatspi.ROLE_DIALOG',
             'click_button(frame, {"Open Link", "Launch Application", "Open"}',
             'verify_native_review(desktop, uri,', 'driver.close_frame(frame)',
-            'handler.unlink()', 'Browser fallback clicked Open with the handler absent',
+            'handler.unlink()', 'Browser fallback terminal prompt dismissed with handler absent',
+            'wait_missing_handler_terminal(desktop, fallback, fallback_profile)',
         ):
             self.assertIn(expected, host + tty + guest + packaged + browser)
         self.assertIn("firefox nss-tools openssl", guest)
@@ -552,7 +557,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertNotIn("security.enterprise_roots.enabled", browser)
         self.assertNotIn('"gio", "open"', browser)
         self.assertIn("def keep_handler_nondefault", browser)
-        self.assertIn("driver.activate_compositor_control(checkbox, frame, identity)", browser)
+        self.assertIn("activate_chooser_control(checkbox, frame, identity)", browser)
 
     def test_published_latest_predecessor_fixture_is_v143_and_refresh_registers_owned_handler(self):
         packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
@@ -652,6 +657,67 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace["driver"].walk = lambda _frame: [Node(), Node()]
         with self.assertRaisesRegex(RuntimeError, "ambiguous"):
             namespace["exact_link"](object(), "Open")
+
+    def test_firefox_link_activation_validates_exact_action_and_uses_real_fallback_only_on_failure(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"exact_link", "activate_firefox_link"}]
+
+        class StateSet:
+            def __init__(self, values): self.values = set(values)
+            def contains(self, value): return value in self.values
+        class Actions:
+            def __init__(self, names, result): self.names, self.result = names, result
+            @property
+            def nActions(self): return len(self.names)
+            def getName(self, index): return self.names[index]
+            def doAction(self, index):
+                self.index = index
+                return self.result
+        class Node:
+            def __init__(self, actions): self.actions = actions
+            def queryAction(self): return self.actions
+        class Frame: pass
+        class Process:
+            pid = 10
+            extstream_firefox_executable = "/usr/bin/firefox"
+        showing = StateSet((1, 2, 3, 4))
+        constants = types.SimpleNamespace(ROLE_LINK=7, STATE_SHOWING=1, STATE_VISIBLE=2,
+                                          STATE_ENABLED=3, STATE_SENSITIVE=4, STATE_FOCUSED=5)
+        calls = []
+        node = Node(Actions(["jump"], True))
+        frame = Frame()
+        fake_driver = types.SimpleNamespace(
+            walk=lambda _frame: [node], showing=lambda _node: True,
+            safe_role=lambda _node: 7, safe_name=lambda _node: "Open in Extstream",
+            safe_state=lambda _node: showing, safe_read=lambda *_args: 12)
+        namespace = {"pyatspi": constants, "driver": fake_driver,
+                     "firefox_process_tree": lambda *_args: {12}, "RuntimeError": RuntimeError}
+        fake_driver.require_window_focus = lambda identity: calls.append(("foreground", identity))
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+        namespace["activate_firefox_link"](frame, node, Process(), pathlib.Path("/profile"))
+        self.assertEqual(node.actions.index, 0)
+
+        for action_names, message in ((["click"], "supported 'jump' action"),
+                                      (["jump", "jump"], "exactly one")):
+            node.actions = Actions(action_names, True)
+            with self.assertRaisesRegex(RuntimeError, message):
+                namespace["activate_firefox_link"](frame, node, Process(), pathlib.Path("/profile"))
+
+        # A reported Action failure permits the specified accessible-focus + real
+        # Mutter Enter path; the exact link must report FOCUSED before key input.
+        node.actions = Actions(["jump"], False)
+        node.queryComponent = lambda: types.SimpleNamespace(grabFocus=lambda: True)
+        showing.values.add(constants.STATE_FOCUSED)
+        keyboard = object()
+        fake_driver.require_window_focus = lambda identity: calls.append(("focus-window", identity))
+        fake_driver.create_virtual_keyboard = lambda: keyboard
+        fake_driver.tap_virtual_key = lambda device, keycode: calls.append(("key", device, keycode))
+        fake_driver.close_virtual_keyboard = lambda device: calls.append(("close-keyboard", device))
+        namespace["activate_firefox_link"](frame, node, Process(), pathlib.Path("/profile"))
+        self.assertIn(("key", keyboard, 28), calls)
+        self.assertIn(("close-keyboard", keyboard), calls)
 
     def test_browser_launch_and_link_readiness_have_distinct_executable_failure_stages(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
@@ -755,7 +821,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
     def test_external_chooser_executes_two_step_application_selection_and_confirmation(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
-        names = {"complete_external_chooser", "click_button", "chooser_control_state", "wait_chooser_change"}
+        names = {"complete_external_chooser", "click_button", "activate_chooser_control",
+                 "chooser_control_state", "wait_chooser_change", "wait_final_chooser_transition"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         class Node:
             def __init__(self, name, role=2):
@@ -782,12 +849,25 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             diagnostics=lambda _frame: "fake tree",
         )
         namespace = {"wait_dialog": lambda _desktop, _expected, _seconds=15: next(frames), "wait_for": lambda predicate, _description, _seconds=15: predicate(), "portal_status": lambda: "bounded portal fixture", "driver": fake_driver,
+                     "firefox_process_tree": lambda *_args: {44}, "portal_service_pids": lambda: {55},
+                     "chooser_candidates": lambda _desktop: [],
+                     "re": re,
                      "pyatspi": types.SimpleNamespace(ROLE_PUSH_BUTTON=2, ROLE_LIST_ITEM=1,
                                                      ROLE_RADIO_BUTTON=3, STATE_SELECTED=8),
                      "keep_handler_nondefault": lambda *_args: None,
                      "RuntimeError": RuntimeError}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
-        namespace["complete_external_chooser"](object())
+        action_node = Node("Open")
+        action_calls = []
+        action_node.queryAction = lambda: types.SimpleNamespace(
+            nActions=1, getName=lambda _index: "click",
+            doAction=lambda index: action_calls.append(index) or True)
+        namespace["activate_chooser_control"](action_node, first, ("Chooser", 44))
+        self.assertEqual(action_calls, [0])
+        self.assertEqual(namespace["wait_final_chooser_transition"](object(), first, ("before", ())),
+                         (None, "chooser closed"))
+        process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
+        namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"))
         self.assertEqual([name for name, _identity in activated], ["Choose Application", "Extstream", "Open"])
         unchanged = Frame([Node("Extstream", 1)])
         clicks = []
@@ -797,7 +877,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace["driver"].activate_compositor_control = lambda node, _frame, _identity: clicks.append(node.name)
         namespace["driver"].diagnostics = lambda _frame: "bounded native chooser"
         with self.assertRaisesRegex(RuntimeError, "no observable dialog/control change"):
-            namespace["complete_external_chooser"](object())
+            namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"))
         self.assertEqual(clicks, ["Extstream"], "an unchanged chooser row must not be clicked repeatedly")
 
     def test_migration_gio_assertions_use_authentic_predecessor_and_candidate_fixture_outputs(self):
