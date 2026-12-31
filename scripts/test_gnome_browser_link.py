@@ -6,6 +6,7 @@ import re
 import socket
 import time
 import types
+import urllib.parse
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -13,6 +14,8 @@ SOURCE = ROOT / "scripts/test-gnome-browser-link.py"
 TREE = ast.parse(SOURCE.read_text())
 OBSERVER_NODES = [node for node in TREE.body if isinstance(node, ast.ClassDef)
                  and node.name in {"MarionetteCommandTimeout", "BrowserChromeObserver"}]
+OBSERVER_NODES.extend(node for node in TREE.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "canonical_fixture_origin")
 
 
 class BrowserLinkObserverTests(unittest.TestCase):
@@ -27,7 +30,8 @@ class BrowserLinkObserverTests(unittest.TestCase):
         if command == "WebDriver:ExecuteScript":
             script = payload.get("script", "")
             if "privileged Services global unavailable" in script:
-                return {"value": {"ok": True, "matches": 1, "rows": []}}
+                matches = payload.get("args") == [FIXTURE_ORIGIN, EXPECTED_BROWSER_TITLE, FIXTURE_URL]
+                return {"value": {"ok": matches, "matches": int(matches), "rows": []}}
             return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
         if command == "WebDriver:FindElement":
             return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
@@ -58,6 +62,8 @@ class BrowserLinkObserverTests(unittest.TestCase):
             "WebDriver:ElementClick", "Marionette:SetContext",
         ])
         self.assertEqual(self.requests[4][1], {"using": "css selector", "value": "#open"})
+        self.assertEqual(self.requests[1][1]["args"],
+                         [FIXTURE_ORIGIN, EXPECTED_BROWSER_TITLE, FIXTURE_URL])
         self.assertEqual(self.requests[5][1], {"id": self.element_id, "name": "href"})
         self.assertEqual(self.requests[6][1], {"id": self.element_id})
         self.assertEqual(self.requests[7][1], {"id": self.element_id})
@@ -83,7 +89,15 @@ class BrowserLinkObserverTests(unittest.TestCase):
                     self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
                 self.assertEqual([name for name, _ in self.requests],
                                  ["Marionette:SetContext", "WebDriver:ExecuteScript"])
-                self.assertEqual(self.requests[1][1]["args"], ["https://127.0.0.1:4443", "Firefox", FIXTURE_URL])
+                self.assertEqual(self.requests[1][1]["args"],
+                                 [FIXTURE_ORIGIN, EXPECTED_BROWSER_TITLE, FIXTURE_URL])
+
+    def test_preflight_rejects_wrong_origin(self):
+        self.observer._request = self.request
+        with self.assertRaisesRegex(RuntimeError, "preflight failed before click"):
+            self.observer.preflight("https://wrong.test:4443", EXPECTED_BROWSER_TITLE, FIXTURE_URL)
+        self.assertEqual(self.requests[0][1]["args"],
+                         ["https://wrong.test:4443", EXPECTED_BROWSER_TITLE, FIXTURE_URL])
 
     def test_privileged_observers_use_services_global_without_import(self):
         source = SOURCE.read_text()
@@ -266,9 +280,11 @@ class BrowserLinkObserverTests(unittest.TestCase):
         self.assertIn("sent_at=", "\n".join(output))
 
 
-FIXTURE_URL = "https://127.0.0.1:4443/index.html?repo=fixture"
+FIXTURE_URL = "https://127.0.0.1:4443/index.html?repo=Vyachean/gnome-extension-market-quotes"
+FIXTURE_ORIGIN = "https://127.0.0.1:4443"
 EXPECTED_HREF = "extstream://install/github/vyachean/gnome-extension-market-quotes"
 EXPECTED_TEXT = "Open in Extstream"
+EXPECTED_BROWSER_TITLE = "Firefox"
 
 
 class FakeDriver:
@@ -292,7 +308,7 @@ class FakeDriver:
 namespace = {
     "driver": FakeDriver,
     "pyatspi": types.SimpleNamespace(ROLE_LINK=1, STATE_ENABLED=2, STATE_SENSITIVE=3),
-    "canonical_fixture_origin": lambda _url: ("https", "127.0.0.1:4443"),
+    "urllib": urllib,
     "re": re,
     "json": json,
     "socket": socket,

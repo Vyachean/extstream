@@ -745,7 +745,7 @@ class BrowserChromeObserver:
         except RuntimeError as error:
             raise RuntimeError("refusing WebDriver click for a non-fixture HTTPS URL") from error
         self._request("Marionette:SetContext", {"value": "chrome"})
-        self.preflight(f"{origin[0]}://{origin[1]}", expected_browser_title, url)
+        self.preflight(origin, expected_browser_title, url)
         self._request("Marionette:SetContext", {"value": "content"})
         try:
             observed = self._request("WebDriver:ExecuteScript", {
