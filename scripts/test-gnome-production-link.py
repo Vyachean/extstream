@@ -776,17 +776,30 @@ def click_compositor_target(identity, frame, node):
         raise RuntimeError(f"AT-SPI extents {bounds!r} are outside exact foreground window "
                            f"{initial_info['bounds']!r}")
     initial = initial_info["pointer"]
-    moved = compositor_window_call("MovePointer", *identity, x, y, width, height)
-    if not moved["focused"]:
-        raise RuntimeError("exact review window lost foreground during absolute pointer movement")
-    deadline = time.monotonic() + 1.0
-    observed = moved["pointer"]
-    while observed != target and time.monotonic() < deadline:
-        time.sleep(0.02)
-        observed = compositor_window_call("InspectWindow", *identity)["pointer"]
+    observations = [initial]
+    observed = initial
+    for move_number in range(3):
+        if observed == target:
+            break
+        moved = compositor_window_call("MovePointer", *identity, x, y, width, height)
+        if not moved["focused"]:
+            raise RuntimeError("exact review window lost foreground during absolute pointer movement")
+        # Let the compositor process this event before observing it. A subsequent
+        # MovePointer call is a distinct event, allowing constrained axes to progress.
+        time.sleep(0.05)
+        inspected = compositor_window_call("InspectWindow", *identity)
+        if not inspected["focused"]:
+            raise RuntimeError("exact review window lost foreground while verifying pointer movement")
+        observed = inspected["pointer"]
+        observations.append(observed)
+        if observed == target:
+            break
+        if observed == observations[-2]:
+            raise RuntimeError(f"absolute pointer made no progress after move {move_number + 1}: "
+                               f"target={target!r} observations={observations!r} extents={bounds!r}")
     if observed != target:
-        raise RuntimeError(f"absolute pointer did not reach control center: initial={initial!r} "
-                           f"target={target!r} observed={observed!r} extents={bounds!r}")
+        raise RuntimeError(f"absolute pointer did not reach control center in 3 moves: "
+                           f"target={target!r} observations={observations!r} extents={bounds!r}")
     clicked = compositor_window_call("ClickPrimary", *identity, x, y, width, height)
     if not clicked["focused"] or clicked["pointer"] != target:
         raise RuntimeError(f"primary click did not retain verified foreground/coordinates: "

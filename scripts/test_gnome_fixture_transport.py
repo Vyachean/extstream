@@ -458,9 +458,10 @@ process.stdout.write('ok');
                      "diagnostics": lambda _frame: "fixture"}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
         namespace["activate_compositor_control"](target, frame, ("Review", 42))
-        self.assertEqual([entry[0] for entry in calls], ["InspectWindow", "MovePointer", "ClickPrimary"])
+        self.assertEqual([entry[0] for entry in calls],
+                         ["InspectWindow", "MovePointer", "InspectWindow", "ClickPrimary"])
         self.assertEqual(calls[1][1], ("Review", 42, 300, 300, 40, 40))
-        self.assertEqual(calls[2][1], ("Review", 42, 300, 300, 40, 40))
+        self.assertEqual(calls[3][1], ("Review", 42, 300, 300, 40, 40))
         self.assertNotIn("Tab", driver_path.read_text())
 
         namespace["node_extents"] = lambda node: (0, 0, 500, 400) if node is frame else (480, 200, 40, 40)
@@ -473,8 +474,54 @@ process.stdout.write('ok');
             {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400),
              "pointer": (319, 240)} if method == "MovePointer" else
             {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (300, 240)})
-        with self.assertRaisesRegex(RuntimeError, "did not reach control center"):
+        with self.assertRaisesRegex(RuntimeError, "made no progress"):
             namespace["click_compositor_target"](("Review", 42), frame, target)
+
+    def test_compositor_pointer_converges_across_axes_and_refuses_stalls_or_off_target_clicks(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"click_compositor_target", "global_control_extents",
+                                       "compositor_origin"}]
+        frame, target_node = object(), object()
+        extents = {frame: (0, 0, 417, 73), target_node: (0, 39, 417, 34)}
+
+        def run(pointer_sequence):
+            calls = []
+            values = iter(pointer_sequence)
+
+            def compositor_call(method, *_args):
+                calls.append(method)
+                pointer = next(values)
+                return {"focused": True, "bounds": (304, 364, 417, 73),
+                        "buffer": (290, 352, 445, 102), "pointer": pointer}
+
+            namespace = {"RuntimeError": RuntimeError, "time": time, "walk": lambda _frame: [target_node],
+                         "showing": lambda _node: True, "safe_role": lambda _node: "push button",
+                         "safe_name": lambda _node: "Close", "node_extents": lambda node: extents[node],
+                         "safe_read": lambda _node, method, default=None: "push button" if method == "getRole" else "Close",
+                         "compositor_window_call": compositor_call, "require_window_focus": lambda _identity: None,
+                         "diagnostics": lambda _frame: "fixture", "print": lambda *_args: None}
+            exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+            return namespace, calls
+
+        # The hot-corner barrier first allows horizontal motion, then vertical motion.
+        namespace, calls = run([(0, 0), (0, 0), (512, 0), (512, 0), (512, 420),
+                                (512, 420), (512, 420)])
+        namespace["click_compositor_target"](("Review", 77), frame, target_node)
+        self.assertEqual(calls.count("MovePointer"), 2)
+        self.assertEqual(calls[-1], "ClickPrimary")
+
+        namespace, calls = run([(0, 0), (0, 0), (0, 0)])
+        with self.assertRaisesRegex(RuntimeError, "made no progress"):
+            namespace["click_compositor_target"](("Review", 77), frame, target_node)
+        self.assertNotIn("ClickPrimary", calls)
+
+        namespace, calls = run([(0, 0), (0, 0), (512, 0), (512, 0),
+                                (512, 100), (512, 100), (512, 200), (512, 200)])
+        with self.assertRaisesRegex(RuntimeError, "did not reach control center in 3 moves"):
+            namespace["click_compositor_target"](("Review", 77), frame, target_node)
+        self.assertNotIn("ClickPrimary", calls)
 
     def test_compositor_target_uniqueness_and_focus_refusal(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
