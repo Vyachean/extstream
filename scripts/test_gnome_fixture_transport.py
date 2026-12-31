@@ -97,12 +97,60 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                                        if argument.attrib["direction"] == "in")
             self.assertEqual(input_signature, "suii")
         self.assertIn("notify_absolute_motion(GLib.get_monotonic_time(), x, y)", fixture)
-        self.assertIn("Clutter.get_default_backend().get_default_seat()", fixture)
+        self.assertIn("global.stage?.context", fixture)
+        self.assertIn("context.get_backend()", fixture)
+        self.assertIn("backend.get_default_seat()", fixture)
         self.assertIn("create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE)", fixture)
         self.assertIn("notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED)", fixture)
         self.assertIn("Clutter.ButtonState.PRESSED", fixture)
         self.assertIn("Clutter.ButtonState.RELEASED", fixture)
         self.assertIn("GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80", fixture)
+
+    def test_input_fixture_disposes_pointer_on_disable_and_partial_enable_failure(self):
+        fixture = (ROOT / "scripts/gnome-input-fixture/extension.js").read_text()
+        js = re.sub(r"^import .*?;\n", "", fixture, flags=re.MULTILINE)
+        js = """class Extension {}
+const events = [];
+const pointer = {
+    notify_absolute_motion() {}, notify_button() {},
+    run_dispose() { events.push('dispose'); },
+};
+const Clutter = {InputDeviceType: {POINTER_DEVICE: 0}, ButtonState: {PRESSED: 1, RELEASED: 0}};
+const GLib = {get_monotonic_time: () => 1, source_remove() {}, timeout_add() { return 1; },
+    PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false};
+const Gio = {
+    BusType: {SESSION: 0}, BusNameOwnerFlags: {DO_NOT_QUEUE: 0},
+    bus_get_sync() { if (global.failBus) throw new Error('bus failure'); return {}; },
+    DBusExportedObject: {wrapJSObject() { return {export() {}, unexport() {}}; }},
+    bus_own_name_on_connection() { return 1; }, bus_unown_name() {},
+};
+const Main = {layoutManager: {monitors: []}};
+global.stage = {context: {get_backend() { return {get_default_seat() {
+    return {create_virtual_device(type) {
+        if (type !== Clutter.InputDeviceType.POINTER_DEVICE) throw new Error('wrong type');
+        return pointer;
+    }};
+}}}}};
+""" + js
+        js += """
+const normal = new CiInputFixture();
+normal.enable();
+normal.disable();
+if (normal._pointer !== null || events.join(',') !== 'dispose')
+    throw new Error('disable did not dispose and clear the pointer');
+events.length = 0;
+global.failBus = true;
+const partial = new CiInputFixture();
+let failed = false;
+try { partial.enable(); } catch (error) { failed = error.message === 'bus failure'; }
+if (!failed || partial._pointer !== null || events.join(',') !== 'dispose')
+    throw new Error('partial enable failure did not dispose and clear the pointer');
+process.stdout.write('ok');
+"""
+        executed = subprocess.run(["node", "--input-type=module"], input=js,
+                                  capture_output=True, text=True, check=False)
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        self.assertEqual(executed.stdout, "ok")
 
     def test_shell_input_fixture_is_test_only_and_excluded_from_companion_archive(self):
         fixture = ROOT / "scripts/gnome-input-fixture"

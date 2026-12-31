@@ -90,53 +90,91 @@ function requireFocused(title, pid, x, y) {
 
 export default class CiInputFixture extends Extension {
     enable() {
-        const extension = this;
-        this._pointer = Clutter.get_default_backend().get_default_seat()
-            .create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+        this._pointer = null;
         this._releaseSource = 0;
-        this._connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
-        this._exported = Gio.DBusExportedObject.wrapJSObject(XML, {
-            FocusWindow(title, pid) {
-                const window = matchWindow(title, pid);
-                window.activate(global.get_current_time());
-                return describe(window, global.display.focus_window === window);
-            },
-            InspectWindow(title, pid) {
-                const window = matchWindow(title, pid);
-                return describe(window, global.display.focus_window === window);
-            },
-            MovePointer(title, pid, x, y) {
-                const window = requireFocused(title, pid, x, y);
-                extension._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
-                return describe(window, global.display.focus_window === window);
-            },
-            ClickPrimary(title, pid, x, y) {
-                const window = requireFocused(title, pid, x, y);
-                const [pointerX, pointerY] = global.get_pointer();
-                if (Math.trunc(pointerX) !== x || Math.trunc(pointerY) !== y)
-                    throw new Error(`pointer is not at requested verified target: ${pointerX},${pointerY}`);
-                if (extension._releaseSource)
-                    throw new Error('primary button release is already pending');
-                extension._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED);
-                extension._releaseSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
-                    extension._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.RELEASED);
-                    extension._releaseSource = 0;
-                    return GLib.SOURCE_REMOVE;
-                });
-                return describe(window, global.display.focus_window === window);
-            },
-        });
-        this._exported.export(this._connection, OBJECT_PATH);
-        this._ownerId = Gio.bus_own_name_on_connection(this._connection, BUS_NAME,
-            Gio.BusNameOwnerFlags.DO_NOT_QUEUE, null, null);
+        this._connection = null;
+        this._exported = null;
+        this._ownerId = 0;
+        try {
+            const context = global.stage?.context;
+            if (!context || typeof context.get_backend !== 'function')
+                throw new Error('Clutter stage context has no get_backend method');
+            const backend = context.get_backend();
+            if (!backend || typeof backend.get_default_seat !== 'function')
+                throw new Error('Clutter backend has no get_default_seat method');
+            const seat = backend.get_default_seat();
+            if (!seat || typeof seat.create_virtual_device !== 'function')
+                throw new Error('Clutter seat has no create_virtual_device method');
+            if (!Clutter.InputDeviceType || Clutter.InputDeviceType.POINTER_DEVICE === undefined)
+                throw new Error('Clutter POINTER_DEVICE enum is unavailable');
+            if (!Clutter.ButtonState || Clutter.ButtonState.PRESSED === undefined ||
+                Clutter.ButtonState.RELEASED === undefined)
+                throw new Error('Clutter button state enum is unavailable');
+            this._pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+            if (!this._pointer || typeof this._pointer.notify_absolute_motion !== 'function' ||
+                typeof this._pointer.notify_button !== 'function' ||
+                typeof this._pointer.run_dispose !== 'function')
+                throw new Error('Clutter virtual pointer methods are unavailable');
+
+            const extension = this;
+            this._connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
+            this._exported = Gio.DBusExportedObject.wrapJSObject(XML, {
+                FocusWindow(title, pid) {
+                    const window = matchWindow(title, pid);
+                    window.activate(global.get_current_time());
+                    return describe(window, global.display.focus_window === window);
+                },
+                InspectWindow(title, pid) {
+                    const window = matchWindow(title, pid);
+                    return describe(window, global.display.focus_window === window);
+                },
+                MovePointer(title, pid, x, y) {
+                    const window = requireFocused(title, pid, x, y);
+                    extension._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+                    return describe(window, global.display.focus_window === window);
+                },
+                ClickPrimary(title, pid, x, y) {
+                    const window = requireFocused(title, pid, x, y);
+                    const [pointerX, pointerY] = global.get_pointer();
+                    if (Math.trunc(pointerX) !== x || Math.trunc(pointerY) !== y)
+                        throw new Error(`pointer is not at requested verified target: ${pointerX},${pointerY}`);
+                    if (extension._releaseSource)
+                        throw new Error('primary button release is already pending');
+                    extension._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED);
+                    extension._releaseSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
+                        extension._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.RELEASED);
+                        extension._releaseSource = 0;
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    return describe(window, global.display.focus_window === window);
+                },
+            });
+            this._exported.export(this._connection, OBJECT_PATH);
+            this._ownerId = Gio.bus_own_name_on_connection(this._connection, BUS_NAME,
+                Gio.BusNameOwnerFlags.DO_NOT_QUEUE, null, null);
+        } catch (error) {
+            this._cleanupPointer();
+            this._connection = null;
+            this._exported = null;
+            throw error;
+        }
     }
 
-    disable() {
+    _cleanupPointer() {
         if (this._releaseSource) {
             GLib.source_remove(this._releaseSource);
             this._releaseSource = 0;
-            this._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.RELEASED);
+            if (this._pointer && typeof this._pointer.notify_button === 'function')
+                this._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.RELEASED);
         }
+        const pointer = this._pointer;
+        this._pointer = null;
+        if (pointer && typeof pointer.run_dispose === 'function')
+            pointer.run_dispose();
+    }
+
+    disable() {
+        this._cleanupPointer();
         if (this._ownerId) {
             Gio.bus_unown_name(this._ownerId);
             this._ownerId = 0;
