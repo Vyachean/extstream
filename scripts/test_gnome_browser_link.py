@@ -25,6 +25,9 @@ class BrowserLinkObserverTests(unittest.TestCase):
     def request(self, command, payload):
         self.requests.append((command, payload))
         if command == "WebDriver:ExecuteScript":
+            script = payload.get("script", "")
+            if "privileged Services global unavailable" in script:
+                return {"value": {"ok": True, "matches": 1, "rows": []}}
             return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
         if command == "WebDriver:FindElement":
             return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
@@ -46,19 +49,47 @@ class BrowserLinkObserverTests(unittest.TestCase):
         self.observer._request = request
         link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
                                      states=types.SimpleNamespace(contains=lambda _flag: True))
-        self.observer.click_fixture_link(FIXTURE_URL, link)
+        self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
         commands = [command for command, _payload in self.requests]
         self.assertEqual(commands, [
-            "Marionette:SetContext", "WebDriver:ExecuteScript", "WebDriver:FindElement",
+            "Marionette:SetContext", "WebDriver:ExecuteScript", "Marionette:SetContext",
+            "WebDriver:ExecuteScript", "WebDriver:FindElement",
             "WebDriver:GetElementAttribute", "WebDriver:GetElementText",
             "WebDriver:ElementClick", "Marionette:SetContext",
         ])
-        self.assertEqual(self.requests[2][1], {"using": "css selector", "value": "#open"})
-        self.assertEqual(self.requests[3][1], {"id": self.element_id, "name": "href"})
-        self.assertEqual(self.requests[4][1], {"id": self.element_id})
-        self.assertEqual(self.requests[5][1], {"id": self.element_id})
+        self.assertEqual(self.requests[4][1], {"using": "css selector", "value": "#open"})
+        self.assertEqual(self.requests[5][1], {"id": self.element_id, "name": "href"})
+        self.assertEqual(self.requests[6][1], {"id": self.element_id})
+        self.assertEqual(self.requests[7][1], {"id": self.element_id})
         self.assertEqual(commands.count("WebDriver:ElementClick"), 1)
         self.assertNotIn("WebDriver:ExecuteScript", commands[commands.index("WebDriver:ElementClick"):])
+
+    def test_preflight_rejects_wrong_window_or_missing_services_before_click(self):
+        link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
+                                     states=types.SimpleNamespace(contains=lambda _flag: True))
+        for failure in ({"ok": False, "matches": 0, "rows": [{"title": "Other", "active": True}]},
+                        {"ok": False, "reason": "privileged Services global unavailable"}):
+            with self.subTest(failure=failure):
+                self.requests.clear()
+
+                def request(command, payload):
+                    self.requests.append((command, payload))
+                    if command == "WebDriver:ExecuteScript":
+                        return {"value": failure}
+                    return None
+
+                self.observer._request = request
+                with self.assertRaisesRegex(RuntimeError, "preflight failed before click"):
+                    self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
+                self.assertEqual([name for name, _ in self.requests],
+                                 ["Marionette:SetContext", "WebDriver:ExecuteScript"])
+                self.assertEqual(self.requests[1][1]["args"], ["https://127.0.0.1:4443", "Firefox", FIXTURE_URL])
+
+    def test_privileged_observers_use_services_global_without_import(self):
+        source = SOURCE.read_text()
+        self.assertNotIn("Services.sys.mjs", source)
+        self.assertIn("typeof Services === \"undefined\"", source)
+        self.assertIn("Services.wm.getEnumerator(\"navigator:browser\")", source)
 
     def test_invalid_live_accessible_link_fails_before_any_webdriver_input(self):
         states = types.SimpleNamespace(contains=lambda _flag: True)
@@ -68,17 +99,21 @@ class BrowserLinkObserverTests(unittest.TestCase):
             with self.subTest(link=link):
                 self.requests.clear()
                 with self.assertRaisesRegex(RuntimeError, "live exact AT-SPI link"):
-                    self.observer.click_fixture_link(FIXTURE_URL, link)
+                    self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
                 self.assertEqual(self.requests, [])
 
     def test_dom_identity_mismatch_never_clicks(self):
-        self.observer._request = lambda command, payload: (
-            self.requests.append((command, payload)) or {"value": {"url": "https://wrong.test/", "count": 1,
-                                                                  "visible": True}})
+        def request(command, payload):
+            self.requests.append((command, payload))
+            is_preflight = "privileged Services global unavailable" in payload.get("script", "")
+            if command == "WebDriver:ExecuteScript" and is_preflight:
+                return {"value": {"ok": True, "matches": 1}}
+            return {"value": {"url": "https://wrong.test/", "count": 1, "visible": True}}
+        self.observer._request = request
         link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
                                      states=types.SimpleNamespace(contains=lambda _flag: True))
         with self.assertRaisesRegex(RuntimeError, "fixture URL or unique visible"):
-            self.observer.click_fixture_link(FIXTURE_URL, link)
+            self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
         self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
         self.assertEqual(self.requests[-1], ("Marionette:SetContext", {"value": "chrome"}))
 
@@ -95,6 +130,8 @@ class BrowserLinkObserverTests(unittest.TestCase):
                 def request(command, payload):
                     self.requests.append((command, payload))
                     if command == "WebDriver:ExecuteScript":
+                        if "privileged Services global unavailable" in payload.get("script", ""):
+                            return {"value": {"ok": True, "matches": 1}}
                         return {"value": observed}
                     if command == "WebDriver:FindElement":
                         return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
@@ -106,7 +143,7 @@ class BrowserLinkObserverTests(unittest.TestCase):
 
                 self.observer._request = request
                 with self.assertRaises(RuntimeError):
-                    self.observer.click_fixture_link(FIXTURE_URL, link)
+                    self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
                 self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
 
     def test_malformed_wrappers_element_keys_and_values_never_click(self):
@@ -131,6 +168,8 @@ class BrowserLinkObserverTests(unittest.TestCase):
                 def request(command, payload):
                     self.requests.append((command, payload))
                     if command == "WebDriver:ExecuteScript":
+                        if "privileged Services global unavailable" in payload.get("script", ""):
+                            return {"value": {"ok": True, "matches": 1}}
                         return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
                     if command == bad_command:
                         return bad_response
@@ -144,7 +183,7 @@ class BrowserLinkObserverTests(unittest.TestCase):
 
                 self.observer._request = request
                 with self.assertRaises(RuntimeError):
-                    self.observer.click_fixture_link(FIXTURE_URL, link)
+                    self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
                 self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
                 self.assertEqual(self.requests[-1], ("Marionette:SetContext", {"value": "chrome"}))
 
@@ -197,6 +236,8 @@ class BrowserLinkObserverTests(unittest.TestCase):
             if command == "WebDriver:ElementClick":
                 raise namespace["MarionetteCommandTimeout"](command, 100.0, 112.0)
             if command == "WebDriver:ExecuteScript":
+                if "privileged Services global unavailable" in payload.get("script", ""):
+                    return {"value": {"ok": True, "matches": 1}}
                 return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
             if command == "WebDriver:FindElement":
                 return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
@@ -214,7 +255,7 @@ class BrowserLinkObserverTests(unittest.TestCase):
         link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
                                      states=types.SimpleNamespace(contains=lambda _flag: True))
         with self.assertRaises(TimeoutError):
-            self.observer.click_fixture_link(FIXTURE_URL, link, desktop=object())
+            self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox", desktop=object())
         commands = [command for command, _payload in self.requests]
         self.assertEqual(commands.count("WebDriver:ElementClick"), 1)
         self.assertNotIn("Marionette:SetContext", commands[commands.index("WebDriver:ElementClick"):])

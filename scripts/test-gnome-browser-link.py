@@ -504,7 +504,7 @@ class MarionetteCommandTimeout(TimeoutError):
 class BrowserChromeObserver:
     """Small test-only Marionette client, restricted to this guest's loopback."""
     OBSERVE = r'''((expectedOrigin, expectedBrowserTitle) => {
-      const {Services} = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs");
+      if (typeof Services === "undefined") return {observerError: "privileged Services global unavailable"};
       const dialogURI = "chrome://mozapps/content/handling/permissionDialog.xhtml";
       const browserWindows = [];
       const windows = Services.wm.getEnumerator("navigator:browser");
@@ -536,6 +536,7 @@ class BrowserChromeObserver:
       const standalone = Services.wm.getEnumerator(null);
       while (standalone.hasMoreElements()) {
         const candidate = standalone.getNext();
+        // Validate the exact trusted chrome document before reading its window args.
         if (candidate.document?.documentURI === dialogURI && !browserWindows.includes(candidate)) {
           const args = candidate.arguments?.[0]?.wrappedJSObject || candidate.arguments?.[0];
           const owner = args?.browsingContext?.topChromeWindow;
@@ -727,7 +728,7 @@ class BrowserChromeObserver:
             raise RuntimeError("WebDriver did not remain on the exact controlled HTTPS fixture URL")
         self._request("Marionette:SetContext", {"value": "chrome"})
 
-    def click_fixture_link(self, url, live_accessible_link, desktop=None):
+    def click_fixture_link(self, url, live_accessible_link, expected_browser_title, desktop=None):
         """Verify the fixture's real link and perform one WebDriver pointer click."""
         expected_href = "extstream://install/github/vyachean/gnome-extension-market-quotes"
         expected_text = "Open in Extstream"
@@ -740,9 +741,11 @@ class BrowserChromeObserver:
             raise RuntimeError("refusing WebDriver click without the live exact AT-SPI link")
         click_timed_out = False
         try:
-            canonical_fixture_origin(url)
+            origin = canonical_fixture_origin(url)
         except RuntimeError as error:
             raise RuntimeError("refusing WebDriver click for a non-fixture HTTPS URL") from error
+        self._request("Marionette:SetContext", {"value": "chrome"})
+        self.preflight(f"{origin[0]}://{origin[1]}", expected_browser_title, url)
         self._request("Marionette:SetContext", {"value": "content"})
         try:
             observed = self._request("WebDriver:ExecuteScript", {
@@ -813,10 +816,35 @@ class BrowserChromeObserver:
             if not click_timed_out:
                 self._request("Marionette:SetContext", {"value": "chrome"})
 
+    def preflight(self, expected_origin, expected_browser_title, expected_url):
+        """Require exact active chrome window and selected fixture page before input."""
+        result = self._request("WebDriver:ExecuteScript", {
+            "script": """return (() => {
+              if (typeof Services === "undefined") return {ok:false, reason:"privileged Services global unavailable"};
+              const active = Services.focus.activeWindow;
+              const rows = [], e = Services.wm.getEnumerator("navigator:browser");
+              while (e.hasMoreElements() && rows.length < 20) {
+                const w = e.getNext(), b = w.gBrowser?.selectedBrowser;
+                if (!b) continue;
+                rows.push({title:w.document?.title || "", selectedURI:b.currentURI?.spec || "",
+                  selectedOrigin:b.currentURI?.prePath || "", active:w === active});
+              }
+              const matches = rows.filter(r => r.title === arguments[1] && r.selectedURI === arguments[2]
+                && r.selectedOrigin === arguments[0] && r.active);
+              return {ok:matches.length === 1, matches:matches.length, rows};
+            })();""",
+            "args": [expected_origin, expected_browser_title, expected_url],
+            "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
+        })
+        value = self._wrapped_value(result, "WebDriver:ExecuteScript")
+        if not isinstance(value, dict) or value.get("ok") is not True or value.get("matches") != 1:
+            raise RuntimeError(f"Firefox chrome preflight failed before click: {value!r}")
+        return value
+
     def chrome_inventory(self):
         """Return a bounded, read-only inventory after the click if no chooser appeared."""
         result = self._request("WebDriver:ExecuteScript", {
-            "script": """const {Services} = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs");
+            "script": """if (typeof Services === "undefined") throw new Error("privileged Services global unavailable");
               return (() => { const rows = [], e = Services.wm.getEnumerator(null);
               while (e.hasMoreElements() && rows.length < 40) { const w = e.getNext();
                 const d = w.document, b = w.gBrowser?.selectedBrowser;
@@ -1690,7 +1718,7 @@ def main():
             live_link = exact_link(live_frame, "Open in Extstream")
             if live_link is None:
                 raise RuntimeError("exact accessible Firefox link is not unique and visible before WebDriver activation")
-            observer.click_fixture_link(url, live_link, desktop=desktop)
+            observer.click_fixture_link(url, live_link, identity[0], desktop=desktop)
             observe_prompt_after_click(desktop, observer, identity, canonical_fixture_origin(url))
             complete_external_chooser(desktop, firefox, profile, identity,
                                       canonical_fixture_origin(url), observer)
