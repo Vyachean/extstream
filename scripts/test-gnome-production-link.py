@@ -1051,12 +1051,28 @@ def gi_api_preflight():
     if not callable(address_getter) or not callable(connection_factory):
         raise RuntimeError("PyGObject Gio session-bus address/connection API is unavailable")
     address = address_getter(Gio.BusType.SESSION, None)
+    expected_address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if not expected_address or address != expected_address:
+        raise RuntimeError("Gio session bus does not match the explicitly exported PAM bus address")
+    if not address.startswith("unix:path="):
+        raise RuntimeError("PAM session bus address is not the expected local Unix socket")
+    socket_path = address.removeprefix("unix:path=").split(",", 1)[0]
+    if not os.path.isabs(socket_path) or not os.path.exists(socket_path) or not __import__("stat").S_ISSOCK(os.stat(socket_path).st_mode):
+        raise RuntimeError("PAM session bus address does not name an existing Unix socket")
     flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
              Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
     connection = connection_factory(address, flags, None, None)
     try:
         if not callable(getattr(connection, "close_sync", None)):
             raise RuntimeError("PyGObject Gio connection lacks close_sync cleanup")
+        if not connection.get_unique_name():
+            raise RuntimeError("Gio connected to the PAM socket without acquiring a bus unique name")
+        from gi.repository import GLib
+        reply = connection.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                     "org.freedesktop.DBus", "GetId", None,
+                                     GLib.VariantType.new("(s)"), Gio.DBusCallFlags.NONE, 3000, None)
+        if not reply.get_child_value(0).get_string():
+            raise RuntimeError("PAM session bus returned an empty daemon ID")
     finally:
         connection.close_sync(None)
 

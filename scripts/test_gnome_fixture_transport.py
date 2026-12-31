@@ -112,6 +112,53 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                 self.assertEqual((staged / name).read_bytes(),
                                  (ROOT / "scripts/gnome-input-fixture" / name).read_bytes())
 
+    def test_bridge_staging_follows_isolated_host_guest_seed_layout(self):
+        host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        self.assertIn('install -d -m 0755 "$root/seed/install"', host)
+        self.assertIn('install -m 0644 install/index.html install/bridge.js install/repository-corpus.json "$root/seed/install/"', host)
+        self.assertIn('install -m 0644 "$seed/install/index.html" "$seed/install/bridge.js"', guest)
+        self.assertIn('"$(dirname "$0")/install/index.html"', tty)
+        self.assertIn('"$(dirname "$0")/install/bridge.js"', tty)
+        self.assertNotIn('"$(dirname "$0")/../install/', tty)
+        with tempfile.TemporaryDirectory(prefix="extstream-bridge-seed-") as temporary:
+            root = pathlib.Path(temporary)
+            seed = root / "seed"
+            host_lines = host.splitlines()
+            host_start = next(i for i, line in enumerate(host_lines)
+                              if line == 'install -d -m 0755 "$root/seed/install"')
+            host_stage = "\n".join(host_lines[host_start:host_start + 2])
+            result = subprocess.run(["bash", "-c", f'root="$1"\n{host_stage}', "host-stage", str(root)],
+                                    cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            guest_lines = guest.splitlines()
+            guest_start = next(i for i, line in enumerate(guest_lines)
+                               if line == 'install -d -m 0755 "$RUNNER_TEMP/install"')
+            guest_stage = "\n".join(guest_lines[guest_start:guest_start + 3])
+            result = subprocess.run(["bash", "-c", f'seed="$1" RUNNER_TEMP="$2"\n{guest_stage}',
+                                     "guest-stage", str(seed), str(root / "guest")],
+                                    cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("index.html", "bridge.js"):
+                self.assertEqual((root / "guest/install" / name).read_bytes(),
+                                 (seed / "install" / name).read_bytes())
+            # Execute the exact TTY install commands with its real mounted-seed
+            # $0, substituting only the disposable destination and owner flags.
+            lines = tty.splitlines()
+            start = next(i for i, line in enumerate(lines) if line.startswith('install -d -o extstream-ci -g extstream-ci -m 0755 /home/extstream-ci/install'))
+            end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("install -d "))
+            block = "\n".join(lines[start:end]) + "\n"
+            block = block.replace("/home/extstream-ci", str(root / "home"))
+            block = block.replace("-o extstream-ci -g extstream-ci ", "")
+            dest = root / "home" / "install"
+            result = subprocess.run(["bash", "-c", block, str(seed / "test-gnome-tty.sh")],
+                                    cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("index.html", "bridge.js"):
+                self.assertEqual((dest / name).read_bytes(), (ROOT / "install" / name).read_bytes())
+            self.assertFalse((root / "install").exists(), "test must not create a sibling install directory")
+
     def test_input_fixture_is_gnome_51_esm_and_xml_matches_executed_result(self):
         fixture = (ROOT / "scripts/gnome-input-fixture/extension.js").read_text()
         self.assertIn("import Gio from 'gi://Gio';", fixture)
@@ -299,34 +346,50 @@ test "$disabled" = "['extstream@vyachean.github.io']"
 
     def test_driver_entrypoint_executes_gi_preflight_and_rejects_unknown_phase(self):
         calls = []
+        with tempfile.TemporaryDirectory(prefix="extstream-gio-preflight-") as temporary:
+            socket_path = pathlib.Path(temporary) / "bus"
+            bus_socket = __import__("socket").socket(__import__("socket").AF_UNIX)
+            bus_socket.bind(str(socket_path))
+            address = f"unix:path={socket_path}"
 
-        class Connection:
-            def close_sync(self, cancellable):
-                calls.append(("close", cancellable))
+            class Variant:
+                def get_child_value(self, _index): return self
+                def get_string(self): return "fixture-bus-id"
+            class Connection:
+                def close_sync(self, cancellable): calls.append(("close", cancellable))
+                def get_unique_name(self): return ":1.42"
+                def call_sync(self, *args): calls.append(("call", args)); return Variant()
 
-        gio = types.SimpleNamespace(
-            BusType=types.SimpleNamespace(SESSION="session"),
-            DBusConnectionFlags=types.SimpleNamespace(AUTHENTICATION_CLIENT=1, MESSAGE_BUS_CONNECTION=2),
-            DBusConnection=types.SimpleNamespace(new_for_address_sync=lambda *args: (
-                calls.append(("connect", args)) or Connection()
-            )),
-            dbus_address_get_for_bus_sync=lambda *args: calls.append(("address", args)) or "fixture-address",
-        )
-        gi_repository = types.ModuleType("gi.repository")
-        gi_repository.Gio = gio
-        gi = types.ModuleType("gi")
-        gi.repository = gi_repository
-        pyatspi = types.ModuleType("pyatspi")
-        driver = ROOT / "scripts/test-gnome-production-link.py"
-        with patch.dict(sys.modules, {"gi": gi, "gi.repository": gi_repository, "pyatspi": pyatspi}):
-            with patch.object(sys, "argv", [str(driver), "gi-preflight"]):
-                runpy.run_path(str(driver), run_name="__main__")
-            self.assertEqual([entry[0] for entry in calls], ["address", "connect", "close"])
-            self.assertEqual(calls[0][1], ("session", None))
-            self.assertEqual(calls[1][1], ("fixture-address", 3, None, None))
-            self.assertEqual(calls[2], ("close", None))
+            gio = types.SimpleNamespace(
+                BusType=types.SimpleNamespace(SESSION="session"),
+                DBusConnectionFlags=types.SimpleNamespace(AUTHENTICATION_CLIENT=1, MESSAGE_BUS_CONNECTION=2),
+                DBusCallFlags=types.SimpleNamespace(NONE=0),
+                DBusConnection=types.SimpleNamespace(new_for_address_sync=lambda *args: (
+                    calls.append(("connect", args)) or Connection()
+                )),
+                dbus_address_get_for_bus_sync=lambda *args: calls.append(("address", args)) or address,
+            )
+            glib = types.SimpleNamespace(VariantType=types.SimpleNamespace(new=lambda value: value))
+            gi_repository = types.ModuleType("gi.repository")
+            gi_repository.Gio = gio
+            gi_repository.GLib = glib
+            gi = types.ModuleType("gi")
+            gi.repository = gi_repository
+            pyatspi = types.ModuleType("pyatspi")
+            driver = ROOT / "scripts/test-gnome-production-link.py"
+            with patch.dict(sys.modules, {"gi": gi, "gi.repository": gi_repository, "pyatspi": pyatspi}), \
+                    patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": address}):
+                with patch.object(sys, "argv", [str(driver), "gi-preflight"]):
+                    runpy.run_path(str(driver), run_name="__main__")
+                self.assertEqual([entry[0] for entry in calls], ["address", "connect", "call", "close"])
+                self.assertEqual(calls[0][1], ("session", None))
+                self.assertEqual(calls[1][1], (address, 3, None, None))
+                self.assertEqual(calls[3], ("close", None))
+            bus_socket.close()
 
-            with patch.object(sys, "argv", [str(driver), "unknown-phase"]):
+            with patch.dict(sys.modules, {"gi": gi, "gi.repository": gi_repository, "pyatspi": pyatspi}), \
+                    patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": address}), \
+                    patch.object(sys, "argv", [str(driver), "unknown-phase"]):
                 with self.assertRaises(SystemExit) as raised:
                     with patch("sys.stderr", new_callable=io.StringIO) as stderr:
                         runpy.run_path(str(driver), run_name="__main__")
@@ -335,7 +398,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
 
             with tempfile.TemporaryDirectory() as home:
                 for args in ([], ["cancel"], ["apply"]):
-                    with self.subTest(args=args), patch.dict(os.environ, {"HOME": home}), \
+                    with self.subTest(args=args), patch.dict(sys.modules, {"gi": gi, "gi.repository": gi_repository, "pyatspi": pyatspi}), \
+                            patch.dict(os.environ, {"HOME": home, "DBUS_SESSION_BUS_ADDRESS": address}), \
                             patch.object(sys, "argv", [str(driver), *args]):
                         with self.assertRaises(SystemExit) as raised:
                             with patch("sys.stderr", new_callable=io.StringIO) as stderr:
@@ -424,8 +488,9 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("Recognized GNOME companion refreshed from verified local package.", block)
         self.assertIn('Exec=$stable_launcher open-install-link %u', block)
         self.assertIn('gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime.txt"', block)
-        self.assertIn("grep -F 'Default application for' \"$HOME/v143-gio-mime.txt\" | grep -F 'user-owned-link-target.desktop'", block)
-        self.assertIn("grep -F 'extstream-install-link.desktop' \"$HOME/v143-gio-mime.txt\"", block)
+        self.assertIn('assert_v143_gio_baseline "$HOME/v143-gio-mime-before-refresh.txt"', block)
+        self.assertIn('assert_migrated_gio_discovery "$HOME/v143-gio-mime.txt"', block)
+        self.assertIn('test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"', block)
         self.assertIn("Automatic v1.4.3 migration replaced the existing user URI-handler choice", block)
         self.assertIn('cp -p -- "$mimeapps" "$work/pre-background-mimeapps.list"', block)
         self.assertIn('upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"', block)
@@ -516,11 +581,15 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         staging = re.search(r"^install -d -o extstream-ci -g extstream-ci -m 0755 /home/extstream-ci/install\ninstall -o extstream-ci -g extstream-ci -m 0644 .*? /home/extstream-ci/install/", tty, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(staging)
         with tempfile.TemporaryDirectory() as temporary:
+            seed = pathlib.Path(temporary) / "seed"
+            (seed / "install").mkdir(parents=True)
+            for name in ("index.html", "bridge.js"):
+                shutil.copyfile(ROOT / "install" / name, seed / "install" / name)
             target = pathlib.Path(temporary) / "home/install"
             rewritten = staging.group(0).replace("/home/extstream-ci/install", str(target))
             rewritten = rewritten.replace("-o extstream-ci -g extstream-ci ", "")
             script = "set -eu\n" + rewritten
-            result = subprocess.run(["bash", "-c", script, "scripts/test-gnome-tty.sh"], cwd=ROOT, capture_output=True, text=True)
+            result = subprocess.run(["bash", "-c", script, str(seed / "test-gnome-tty.sh")], cwd=temporary, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(sorted(item.name for item in target.iterdir()), ["bridge.js", "index.html"])
             for name in ("bridge.js", "index.html"):
@@ -529,33 +598,77 @@ test "$disabled" = "['extstream@vyachean.github.io']"
     def test_external_chooser_executes_two_step_application_selection_and_confirmation(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
-        names = {"complete_external_chooser", "click_button"}
+        names = {"complete_external_chooser", "click_button", "chooser_control_state", "wait_chooser_change"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         class Node:
             def __init__(self, name, role=2):
                 self.name, self.role = name, role
+                self.selected = False
         class Frame:
             def __init__(self, nodes): self.nodes = nodes
         first = Frame([Node("Choose Application")])
-        second = Frame([Node("Extstream", 1)])
-        third = Frame([Node("Open", 2)])
-        frames = iter([first, second, third])
+        second = Frame([Node("Extstream", 1), Node("Open", 2)])
+        frames = iter([first, first, second, second, second])
         activated = []
+        def activate(node, _frame, identity):
+            node.selected = True
+            activated.append((node.name, identity))
+        class StateSet:
+            def __init__(self, selected): self.selected = selected
+            def contains(self, state): return state == 8 and self.selected
         fake_driver = types.SimpleNamespace(
             walk=lambda frame: frame.nodes, showing=lambda _node: True,
             safe_name=lambda node: getattr(node, "name", "Chooser"), safe_role=lambda node: getattr(node, "role", 0),
             safe_read=lambda _node, _method: 44,
-            activate_compositor_control=lambda node, _frame, identity: activated.append((node.name, identity)),
+            safe_state=lambda node: StateSet(node.selected),
+            activate_compositor_control=activate,
             diagnostics=lambda _frame: "fake tree",
         )
-        namespace = {"wait_dialog": lambda _desktop, _expected: next(frames), "driver": fake_driver,
+        namespace = {"wait_dialog": lambda _desktop, _expected, _seconds=15: next(frames), "wait_for": lambda predicate, _description, _seconds=15: predicate(), "portal_status": lambda: "bounded portal fixture", "driver": fake_driver,
                      "pyatspi": types.SimpleNamespace(ROLE_PUSH_BUTTON=2, ROLE_LIST_ITEM=1,
-                                                     ROLE_RADIO_BUTTON=3),
+                                                     ROLE_RADIO_BUTTON=3, STATE_SELECTED=8),
                      "keep_handler_nondefault": lambda *_args: None,
                      "RuntimeError": RuntimeError}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
         namespace["complete_external_chooser"](object())
         self.assertEqual([name for name, _identity in activated], ["Choose Application", "Extstream", "Open"])
+        unchanged = Frame([Node("Extstream", 1)])
+        clicks = []
+        namespace["wait_dialog"] = lambda _desktop, _expected, _seconds=15: unchanged
+        namespace["wait_for"] = lambda predicate, _description, _seconds=15: (
+            predicate() or (_ for _ in ()).throw(RuntimeError("state unchanged")))
+        namespace["driver"].activate_compositor_control = lambda node, _frame, _identity: clicks.append(node.name)
+        namespace["driver"].diagnostics = lambda _frame: "bounded native chooser"
+        with self.assertRaisesRegex(RuntimeError, "no observable dialog/control change"):
+            namespace["complete_external_chooser"](object())
+        self.assertEqual(clicks, ["Extstream"], "an unchanged chooser row must not be clicked repeatedly")
+
+    def test_migration_gio_assertions_use_authentic_predecessor_and_candidate_fixture_outputs(self):
+        source = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        start = source.index("assert_v143_gio_baseline() {")
+        end = source.index("\n}\n", start) + 3
+        start_candidate = source.index("assert_migrated_gio_discovery() {", end)
+        end_candidate = source.index("\n}\n", start_candidate) + 3
+        block = source[start:end] + source[start_candidate:end_candidate]
+        with tempfile.TemporaryDirectory(prefix="extstream-v143-gio-") as temporary:
+            root = pathlib.Path(temporary)
+            data = root / "data"
+            (data / "applications").mkdir(parents=True)
+            env = os.environ.copy()
+            env["XDG_DATA_HOME"] = str(data)
+            old_output = root / "v143-gio.txt"
+            new_output = root / "candidate-gio.txt"
+            old_output.write_text("Default application for ‘x-scheme-handler/extstream’: user-owned-link-target.desktop\nRecommended applications: user-owned-link-target.desktop\n")
+            new_output.write_text(old_output.read_text() + "Registered applications: extstream-install-link.desktop\n")
+            invoke = (block + "\nassert_v143_gio_baseline \"$1\"\nassert_migrated_gio_discovery \"$2\"\n")
+            result = subprocess.run(["bash", "-c", invoke, "migration-check", str(old_output), str(new_output)],
+                                    env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (data / "applications/extstream-install-link.desktop").write_text("owned")
+            result = subprocess.run(["bash", "-ec", block + "\nassert_v143_gio_baseline \"$1\"\n",
+                                    "migration-negative", str(old_output)], env=env,
+                                   capture_output=True, text=True, check=False)
+            self.assertNotEqual(result.returncode, 0, "predecessor must reject candidate-owned entry")
 
     def test_production_link_acceptance_checks_visible_controls_process_exit_and_timer_pause(self):
         driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()
@@ -601,6 +714,11 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn('def gi_api_preflight():', driver)
         self.assertIn('gi-preflight', driver)
         self.assertIn('python3 "$HOME/test-gnome-production-link.py" gi-preflight', packaged)
+        self.assertLess(packaged.index('dbus-update-activation-environment --systemd'),
+                        packaged.index('python3 "$HOME/test-gnome-production-link.py" gi-preflight'))
+        self.assertIn('test -S "$XDG_RUNTIME_DIR/bus"', packaged)
+        self.assertIn('connection.get_unique_name()', driver)
+        self.assertIn('"GetId"', driver)
         self.assertIn('"CreateSession"', driver)
         self.assertIn('"NotifyKeyboardKeycode", "ub"', driver)
         self.assertIn('"Start", "")', driver)

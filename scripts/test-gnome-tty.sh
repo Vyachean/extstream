@@ -94,8 +94,8 @@ install -m 0644 "$(dirname "$0")/gnome-notification-verify.py" /home/extstream-c
 install -m 0644 "$(dirname "$0")/test-gnome-production-link.py" /home/extstream-ci/
 install -m 0644 "$(dirname "$0")/test-gnome-browser-link.py" /home/extstream-ci/
 install -d -o extstream-ci -g extstream-ci -m 0755 /home/extstream-ci/install
-install -o extstream-ci -g extstream-ci -m 0644 "$(dirname "$0")/../install/index.html" \
-    "$(dirname "$0")/../install/bridge.js" /home/extstream-ci/install/
+install -o extstream-ci -g extstream-ci -m 0644 "$(dirname "$0")/install/index.html" \
+    "$(dirname "$0")/install/bridge.js" /home/extstream-ci/install/
 install -d -m 0755 /home/extstream-ci/gnome-input-fixture
 install -m 0644 "$(dirname "$0")/gnome-input-fixture/metadata.json" \
     "$(dirname "$0")/gnome-input-fixture/extension.js" /home/extstream-ci/gnome-input-fixture/

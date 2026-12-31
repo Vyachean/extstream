@@ -158,7 +158,7 @@ def launch_firefox(profile, url):
     return process
 
 
-def wait_dialog(desktop, expected):
+def wait_dialog(desktop, expected, seconds=15):
     def find():
         for frame in driver.windows(desktop):
             if driver.showing(frame):
@@ -167,7 +167,7 @@ def wait_dialog(desktop, expected):
                         label in contents.casefold() for label in ("open link", "launch application", "choose application")):
                     return frame
         return None
-    return wait_for(find, f"standard external-protocol chooser containing {expected!r}")
+    return wait_for(find, f"standard external-protocol chooser containing {expected!r}", seconds)
 
 
 def portal_status():
@@ -196,8 +196,50 @@ def click_button(frame, names, identity):
     driver.activate_compositor_control(matches[0], frame, identity)
 
 
+def chooser_control_state(frame):
+    """Return bounded observable dialog/control state for post-click progress."""
+    state = []
+    for node in driver.walk(frame):
+        if not driver.showing(node):
+            continue
+        role = driver.safe_role(node)
+        name = driver.safe_name(node).strip()
+        if name:
+            try:
+                state_set = driver.safe_state(node)
+                state_names = ("showing", "visible", "enabled", "sensitive", "selected",
+                               "checked", "focused", "expanded")
+                states = tuple(name for name in state_names
+                               if hasattr(pyatspi, f"STATE_{name.upper()}")
+                               and state_set is not None
+                               and state_set.contains(getattr(pyatspi, f"STATE_{name.upper()}")))
+            except Exception:
+                states = ("<unavailable>",)
+            state.append((role, name[:200], states))
+        if len(state) >= 100:
+            break
+    return (driver.safe_name(frame).strip()[:200], tuple(state))
+
+
+def wait_chooser_change(desktop, previous):
+    last_frame = [None]
+    def changed():
+        frame = wait_dialog(desktop, "extstream", 5)
+        last_frame[0] = frame
+        current = chooser_control_state(frame)
+        return (frame, current) if current != previous else None
+    try:
+        return wait_for(changed, "observable external-protocol chooser state change", 5)
+    except Exception as error:
+        native = (driver.diagnostics(last_frame[0])[:6000] if last_frame[0] is not None
+                  else "chooser frame unavailable")
+        raise RuntimeError("chooser click produced no observable dialog/control change; "
+                           f"bounded native controls:\n{native}\nbounded portal status:\n{portal_status()[:4000]}") from error
+
+
 def complete_external_chooser(desktop):
     """Use the real chooser's application list and confirmation, bounded to three screens."""
+    last_activated_choice = None
     for _step in range(3):
         try:
             frame = wait_dialog(desktop, "extstream")
@@ -211,11 +253,18 @@ def complete_external_chooser(desktop):
         choices = [node for node in driver.walk(frame) if driver.showing(node)
                    and driver.safe_role(node) in (pyatspi.ROLE_LIST_ITEM, pyatspi.ROLE_RADIO_BUTTON,
                                                   pyatspi.ROLE_PUSH_BUTTON)
-                   and "extstream" in driver.safe_name(node).casefold()]
+                  and "extstream" in driver.safe_name(node).casefold()
+                  and (driver.safe_role(node), driver.safe_name(node).strip()) != last_activated_choice
+                  and not (driver.safe_state(node) is not None
+                           and hasattr(pyatspi, "STATE_SELECTED")
+                           and driver.safe_state(node).contains(pyatspi.STATE_SELECTED))]
         if choices:
             if len(choices) != 1:
                 raise RuntimeError("external-protocol chooser has ambiguous Extstream entries")
+            previous = chooser_control_state(frame)
             driver.activate_compositor_control(choices[0], frame, identity)
+            last_activated_choice = (driver.safe_role(choices[0]), driver.safe_name(choices[0]).strip())
+            wait_chooser_change(desktop, previous)
             continue
         buttons = [node for node in driver.walk(frame) if driver.showing(node)
                    and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON]
@@ -224,7 +273,9 @@ def complete_external_chooser(desktop):
             click_button(frame, {"Open Link", "Launch Application", "Open"}, identity)
             return
         if "choose application" in labels:
+            previous = chooser_control_state(frame)
             click_button(frame, {"Choose Application"}, identity)
+            wait_chooser_change(desktop, previous)
             continue
         raise RuntimeError(f"unsupported standard external-protocol chooser step: {driver.diagnostics(frame)}")
     raise RuntimeError("standard external-protocol chooser exceeded three bounded steps")

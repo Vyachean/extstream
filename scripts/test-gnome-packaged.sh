@@ -108,6 +108,20 @@ run_companion_lifecycle() {
         return "$status"
     fi
 }
+assert_v143_gio_baseline() {
+    local output_file="$1"
+    grep -F 'Default application for' "$output_file" | grep -F 'user-owned-link-target.desktop' >/dev/null
+    test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+    if grep -Eq '(^|[^[:alnum:]_.-])extstream-install-link\.desktop([^[:alnum:]_.-]|$)' "$output_file"; then
+        echo 'Pre-migration GIO discovery unexpectedly contains the new Extstream URI handler' >&2
+        return 1
+    fi
+}
+assert_migrated_gio_discovery() {
+    local output_file="$1"
+    grep -F 'Default application for' "$output_file" | grep -F 'user-owned-link-target.desktop' >/dev/null
+    grep -Eq '(^|[^[:alnum:]_.-])extstream-install-link\.desktop([^[:alnum:]_.-]|$)' "$output_file"
+}
 on_exit() {
     status=$?
     trap - EXIT
@@ -176,13 +190,14 @@ unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
 export GNOME_SHELL_SESSION_MODE=user XDG_CURRENT_DESKTOP=GNOME LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 export WAYLAND_DISPLAY=extstream-packaged
 export GTK_A11Y=atspi
-# Catch PyGObject binding/name/signature failures before the lengthy lifecycle setup.
-timeout --kill-after=1s 5s python3 "$HOME/test-gnome-production-link.py" gi-preflight
 toolkit_accessibility_before="$(gsettings get org.gnome.desktop.interface toolkit-accessibility)"
 gsettings set org.gnome.desktop.interface toolkit-accessibility true
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 # The CI token is never exported here: it reaches only the driver and its CLI children.
 dbus-update-activation-environment --systemd HOME XDG_DATA_HOME XDG_STATE_HOME XDG_DATA_DIRS XDG_CONFIG_HOME XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND GTK_A11Y
+test -S "$XDG_RUNTIME_DIR/bus"
+test "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$XDG_RUNTIME_DIR/bus"
+timeout --kill-after=1s 5s python3 "$HOME/test-gnome-production-link.py" gi-preflight
 
 verify="$HOME/gnome-packaged-verify.py"
 driver_template="$HOME/gnome-packaged-driver.js"
@@ -575,8 +590,7 @@ test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
 test "$("$stable_launcher" --version)" = 'extstream 1.4.3'
 run_companion_lifecycle v143-setup 'Companion installed at' "$stable_launcher" setup
 gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime-after-setup.txt"
-grep -F 'Default application for' "$HOME/v143-gio-mime-after-setup.txt" | grep -F 'user-owned-link-target.desktop'
-grep -F 'extstream-install-link.desktop' "$HOME/v143-gio-mime-after-setup.txt"
+assert_v143_gio_baseline "$HOME/v143-gio-mime-after-setup.txt"
 python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
 stop_shell
 start_shell
@@ -597,8 +611,7 @@ test ! -e "$old_keg"
 # Its local companion refresh must succeed before the normal due-source work.
 service_log="$HOME/packaged-background-migration.log"
 gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime-before-refresh.txt"
-grep -F 'Default application for' "$HOME/v143-gio-mime-before-refresh.txt" | grep -F 'user-owned-link-target.desktop'
-grep -F 'extstream-install-link.desktop' "$HOME/v143-gio-mime-before-refresh.txt"
+assert_v143_gio_baseline "$HOME/v143-gio-mime-before-refresh.txt"
 # Observe this invocation itself. A prior successful Result is not evidence
 # that systemd accepted and ran this service start.
 systemctl --user reset-failed extstream-check.service 2>/dev/null || true
@@ -622,9 +635,7 @@ test ! -L "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx "Exec=$stable_launcher open-install-link %u" "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx 'MimeType=x-scheme-handler/extstream;' "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime.txt"
-grep -F 'Default application for' "$HOME/v143-gio-mime.txt" | grep -F 'user-owned-link-target.desktop'
-grep -F 'extstream-install-link.desktop' "$HOME/v143-gio-mime.txt"
-cmp "$HOME/v143-gio-mime-before-refresh.txt" "$HOME/v143-gio-mime.txt"
+assert_migrated_gio_discovery "$HOME/v143-gio-mime.txt"
 cmp "$mimeapps" "$work/pre-background-mimeapps.list"
 if grep -Fq 'extstream-install-link.desktop' "$mimeapps"; then
     echo 'Automatic v1.4.3 migration replaced the existing user URI-handler choice' >&2

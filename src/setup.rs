@@ -714,11 +714,7 @@ fn update_user_mime_cache(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cache = applications.join("mimeinfo.cache");
     inspect_user_mime_cache(&cache)?;
-    let fresh = match (fs::metadata(handler), fs::metadata(&cache)) {
-        (Ok(desktop), Ok(cache)) => cache.is_file() && cache.modified()? >= desktop.modified()?,
-        _ => false,
-    };
-    if !changed && fresh {
+    if !changed && !handler.exists() && !cache.exists() {
         return Ok(());
     }
     update_user_mime_cache_with(
@@ -757,11 +753,10 @@ fn update_user_mime_cache_with(
     updater: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cache = applications.join("mimeinfo.cache");
-    let fresh = match (fs::metadata(handler), fs::metadata(&cache)) {
-        (Ok(desktop), Ok(cache)) => cache.is_file() && cache.modified()? >= desktop.modified()?,
-        _ => false,
-    };
-    if !changed && fresh {
+    let expected_entry = handler.file_name().ok_or("handler has no filename")?;
+    let expected_entry = expected_entry.to_string_lossy();
+    let present = mime_cache_contains_handler(&cache, &expected_entry)?;
+    if !changed && present == handler.exists() {
         return Ok(());
     }
     let mut child = Command::new(updater)
@@ -774,6 +769,10 @@ fn update_user_mime_cache_with(
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
+                let present_after = mime_cache_contains_handler(&cache, &expected_entry)?;
+                if present_after != handler.exists() {
+                    return Err("update-desktop-database completed without the expected Extstream MIME mapping".into());
+                }
                 return Ok(());
             }
             return Err(format!("update-desktop-database exited with {status}").into());
@@ -785,6 +784,38 @@ fn update_user_mime_cache_with(
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+}
+
+fn mime_cache_contains_handler(
+    cache: &Path,
+    expected_entry: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let bytes = match fs::read(cache) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if bytes.len() > 1024 * 1024 {
+        return Err("MIME cache exceeds the 1 MiB inspection limit".into());
+    }
+    let contents = std::str::from_utf8(&bytes).map_err(|_| "MIME cache is not UTF-8")?;
+    let mut in_cache = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_cache = line == "[MIME Cache]";
+            continue;
+        }
+        if !in_cache {
+            continue;
+        }
+        if let Some((mime, entries)) = line.split_once('=')
+            && mime == "x-scheme-handler/extstream"
+        {
+            return Ok(entries.split(';').any(|entry| entry == expected_entry));
+        }
+    }
+    Ok(false)
 }
 
 fn trusted_desktop_database_updater() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1140,13 +1171,19 @@ mod tests {
         fs::write(
             &command,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nprintf fresh > \"$1/mimeinfo.cache\"\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nif [ -e \"$1/extstream-install-link.desktop\" ]; then printf '[MIME Cache]\\nx-scheme-handler/extstream=extstream-install-link.desktop;\\napplication/x-other=other.desktop;\\n' > \"$1/mimeinfo.cache\"; else printf '[MIME Cache]\\napplication/x-other=other.desktop;\\n' > \"$1/mimeinfo.cache\"; fi\n",
                 log.display()
             ),
         )
         .unwrap();
         fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
         update_user_mime_cache_with(&applications, &handler, true, command.clone()).unwrap();
+        assert!(
+            fs::read_to_string(applications.join("mimeinfo.cache"))
+                .unwrap()
+                .contains("application/x-other=other.desktop;"),
+            "unrelated GIO cache associations must be retained by the updater"
+        );
         assert_eq!(
             fs::read_to_string(&log).unwrap().trim(),
             applications.to_string_lossy()
@@ -1167,9 +1204,27 @@ mod tests {
             fs::read(&log).unwrap().len() > before.len(),
             "stale cache must rebuild even for identical desktop bytes"
         );
+        let after_stale = fs::read(&log).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(
+            applications.join("mimeinfo.cache"),
+            b"[MIME Cache]\nx-scheme-handler/extstream=other.desktop;\n",
+        )
+        .unwrap();
+        update_user_mime_cache_with(&applications, &handler, false, command.clone()).unwrap();
+        assert!(
+            fs::read(&log).unwrap().len() > after_stale.len(),
+            "newer cache without the owned mapping must rebuild"
+        );
         fs::remove_file(&handler).unwrap();
         fs::remove_file(applications.join("mimeinfo.cache")).unwrap();
+        let before_absent_unsetup = fs::read(&log).unwrap();
         update_user_mime_cache_with(&applications, &handler, false, command.clone()).unwrap();
+        assert_eq!(
+            fs::read(&log).unwrap(),
+            before_absent_unsetup,
+            "unsetup with no handler or cache must not invoke updater"
+        );
         assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
         assert!(!applications.join("extstream-install-link.desktop").exists());
         let failed = root.join("failed-updater");
@@ -1188,6 +1243,7 @@ mod tests {
         let shared = root.join("shared-cache");
         fs::write(&shared, b"preserve shared").unwrap();
         let cache = applications.join("mimeinfo.cache");
+        fs::write(&cache, b"private cache").unwrap();
         fs::remove_file(&cache).unwrap();
         std::os::unix::fs::symlink(&shared, &cache).unwrap();
         assert!(inspect_user_mime_cache(&cache).is_err());
