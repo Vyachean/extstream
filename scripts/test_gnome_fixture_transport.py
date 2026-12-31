@@ -228,7 +228,8 @@ process.stdout.write('ok');
                         packaged.index('gnome-extensions enable "$input_fixture_uuid"'))
         self.assertLess(packaged.index('install -d -m 0755 "$input_fixture_dir"'),
                         packaged.index('start_shell\n'))
-        self.assertIn('input_fixture_active=1', packaged)
+        self.assertIn('input_fixture_files_active=1', packaged)
+        self.assertIn('input_fixture_activation_active=1', packaged)
         self.assertIn('gsettings set org.gnome.shell enabled-extensions "$enabled_before_input_fixture"', packaged)
         self.assertIn('gsettings set org.gnome.shell disabled-extensions "$disabled_before_input_fixture"', packaged)
         self.assertIn('shell-info-input-fixture.json', packaged)
@@ -238,6 +239,63 @@ process.stdout.write('ok');
         self.assertGreaterEqual(packaged.count('cleanup_input_fixture'), 3)
         self.assertIn('fixture-list-change', packaged)
         self.assertIn('Test-only input fixture D-Bus name remained owned', packaged)
+
+    def test_input_fixture_cleanup_lifecycle_preserves_prior_canonical_membership(self):
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        match = re.search(r"^cleanup_input_fixture\(\) \{\n(.*?)^\}", packaged, re.M | re.S)
+        self.assertIsNotNone(match)
+        cleanup = "cleanup_input_fixture() {\n" + match.group(1) + "}\n"
+        verify = ROOT / "scripts/gnome-packaged-verify.py"
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture_dir = pathlib.Path(temporary) / "fixture"
+            prefix = f'''set -u
+verify={str(verify)!r}
+input_fixture_uuid=extstream-ci-input-fixture@example.org
+input_fixture_dir={str(fixture_dir)!r}
+input_fixture_files_active=1
+input_fixture_activation_active=0
+enabled_before_input_fixture=""
+disabled_before_input_fixture=""
+enabled="[]"
+disabled="['extstream@vyachean.github.io']"
+gsettings() {{
+  if [[ "$1 $2 $3" == "get org.gnome.shell enabled-extensions" ]]; then printf '%s\\n' "$enabled"
+  elif [[ "$1 $2 $3" == "get org.gnome.shell disabled-extensions" ]]; then printf '%s\\n' "$disabled"
+  elif [[ "$1 $2 $3" == "set org.gnome.shell enabled-extensions" ]]; then enabled="$4"
+  elif [[ "$1 $2 $3" == "set org.gnome.shell disabled-extensions" ]]; then disabled="$4"
+  else return 2; fi
+}}
+gnome-extensions() {{
+  if [[ "$1" == enable ]]; then enabled="['extstream-ci-input-fixture@example.org']"; return "${{ACTIVATE_STATUS:-0}}"; fi
+  enabled='[]'; disabled="['extstream@vyachean.github.io', 'extstream-ci-input-fixture@example.org']"
+}}
+gdbus() {{ return 1; }}
+'''
+
+            def run_case(case):
+                script = prefix + cleanup + f'''case={case!r}
+if [[ "$case" == early ]]; then
+  cleanup_input_fixture
+else
+  enabled_before_input_fixture="[]"
+  disabled_before_input_fixture="['extstream@vyachean.github.io']"
+  input_fixture_activation_active=1
+  if [[ "$case" == activation-failure ]]; then ACTIVATE_STATUS=1; fi
+  gnome-extensions enable "$input_fixture_uuid" || [[ "$case" == activation-failure ]]
+  cleanup_input_fixture
+fi
+test ! -e "$input_fixture_dir"
+test "$enabled" = '[]'
+test "$disabled" = "['extstream@vyachean.github.io']"
+'''
+                result = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
+                                        check=False, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            for case in ("early", "success", "activation-failure"):
+                fixture_dir.mkdir(exist_ok=True)
+                (fixture_dir / "extension.js").write_text("fixture")
+                run_case(case)
 
     def test_driver_entrypoint_executes_gi_preflight_and_rejects_unknown_phase(self):
         calls = []

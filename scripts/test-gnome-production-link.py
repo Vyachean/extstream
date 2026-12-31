@@ -407,6 +407,52 @@ def apply_completion(text_value, uuid, release_tag):
     return re.search(rf"(?:^|\s){re.escape(expected)}(?:$|\s)", text_value, re.IGNORECASE) is not None
 
 
+def apply_overview_row(frame, uuid, display_name, release_tag):
+    """Require the exact visible installed row, with title and summary on one row."""
+    if not showing(frame):
+        return False
+    expected_summary = f"{release_tag} · Notify me".casefold()
+    if not any(showing(node) and text(node).strip() == "Extensions" for node in walk(frame)):
+        return False
+    for node in walk(frame):
+        if not showing(node) or safe_role(node) != pyatspi.ROLE_LIST_ITEM:
+            continue
+        # GTK exposes the title and subtitle as children of one ActionRow. Keep
+        # them together so labels elsewhere in the page cannot form a false match.
+        joined = "\n".join(text(child) for child in walk(node) if showing(child))
+        lines = {line.strip().casefold() for line in joined.splitlines()}
+        if display_name.casefold() in lines and expected_summary in lines:
+            return True
+    return False
+
+
+def apply_outcome_state(review, desktop, identity, uuid, display_name, release_tag):
+    """Return success only for the exact label or a transitioned overview row."""
+    review_text = accessible_text(review)
+    if apply_completion(review_text, uuid, release_tag):
+        return "label"
+    visible_frames = [frame for frame in windows(desktop) if showing(frame)]
+    for frame in visible_frames:
+        current_identity = (safe_name(frame).strip(), safe_read(frame, "get_process_id"))
+        if current_identity != identity:
+            continue
+        details = accessible_text(frame)
+        refusal = apply_refusal(details)
+        if refusal:
+            raise RuntimeError(f"production review exposed refusal/uncertain state ({refusal}): {details[:6000]!r}")
+        # Navigation can reuse the same AT-SPI frame object. Require the review's
+        # real button to be gone, then match the exact overview row and heading.
+        review_controls_visible = any(
+            showing(node) and safe_role(node) == pyatspi.ROLE_PUSH_BUTTON and
+            safe_name(node).strip() == "Review release" for node in walk(frame))
+        if not review_controls_visible and apply_overview_row(frame, uuid, display_name, release_tag):
+            return "overview"
+    refusal = apply_refusal(review_text)
+    if refusal:
+        raise RuntimeError(f"production review exposed refusal/uncertain state ({refusal}): {review_text[:6000]!r}")
+    return None
+
+
 def apply_refusal(text_value):
     lowered = text_value.casefold()
     markers = (
@@ -1182,13 +1228,17 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     activate_compositor_control(apply_button, review, review_identity)
     deadline = time.monotonic() + 60
     result_message = ""
+    apply_outcome = None
     while time.monotonic() < deadline:
         result_message = accessible_text(review)
-        if apply_completion(result_message, uuid, PINNED_RELEASE["release_tag"]):
+        apply_outcome = apply_outcome_state(
+            review, desktop, review_identity, uuid, "Market Quotes", PINNED_RELEASE["release_tag"])
+        if apply_outcome:
             break
         time.sleep(0.2)
-    if not apply_completion(result_message, uuid, PINNED_RELEASE["release_tag"]):
-        raise RuntimeError(f"production apply did not show its explicit completion message: {result_message!r}")
+    if not apply_outcome:
+        raise RuntimeError(f"production apply did not show its exact completion label or transitioned overview row: "
+                           f"{result_message!r}; AT-SPI:\n{diagnostics(review)}")
     if not registry.exists() or registry.read_bytes() == registry_before:
         raise RuntimeError("production apply showed completion without writing the registry")
     registry_after = registry.read_bytes()
@@ -1246,7 +1296,7 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
         raise RuntimeError("production add changed settings, companion, URI handler, or timer state")
     print("Production reviewed apply passed: exact independently resolved public release preview, explicit Notify mode, "
           "one added source/tree, preserved prior source fingerprints and mode, unchanged pending/companion/settings/timer, "
-          "and unchanged GNOME enabled set. "
+          f"and unchanged GNOME enabled set (completion={apply_outcome}). "
           f"uuid={uuid!r} release={PINNED_RELEASE['release_tag']!r} digest={PINNED_RELEASE['digest']!r}")
 
 

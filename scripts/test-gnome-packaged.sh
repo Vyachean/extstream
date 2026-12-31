@@ -19,7 +19,8 @@ handoff="$HOME/.config/extstream-packaged"
 shell_log="$HOME/packaged-shell.log"
 visual_dir="$HOME/gnome-visual-artifacts"
 toolkit_accessibility_before=""
-input_fixture_active=0
+input_fixture_files_active=0
+input_fixture_activation_active=0
 enabled_before_input_fixture=""
 disabled_before_input_fixture=""
 stop_shell() {
@@ -30,55 +31,61 @@ stop_shell() {
     fi
 }
 cleanup_input_fixture() {
-    ((input_fixture_active)) || return 0
-    local current_enabled current_disabled status=0 attempt
-    current_enabled="$(gsettings get org.gnome.shell enabled-extensions)" || return 1
-    current_disabled="$(gsettings get org.gnome.shell disabled-extensions)" || return 1
-    if ! python3 -I "$verify" fixture-list-change "$enabled_before_input_fixture" "$current_enabled" "$input_fixture_uuid" ||
-       ! python3 -I "$verify" fixture-list-change "$disabled_before_input_fixture" "$current_disabled" "$input_fixture_uuid"; then
-        echo 'Test-only input fixture cleanup refused to hide an unrelated GNOME extension-list mutation' >&2
-        return 1
-    fi
-    gnome-extensions disable "$input_fixture_uuid" >/dev/null 2>&1 || true
-    current_enabled="$(gsettings get org.gnome.shell enabled-extensions)" || return 1
-    current_disabled="$(gsettings get org.gnome.shell disabled-extensions)" || return 1
-    if ! python3 -I "$verify" fixture-list-change "$enabled_before_input_fixture" "$current_enabled" "$input_fixture_uuid" ||
-       ! python3 -I "$verify" fixture-list-change "$disabled_before_input_fixture" "$current_disabled" "$input_fixture_uuid"; then
-        echo 'Test-only input fixture cleanup found an unrelated GNOME extension-list mutation after disable' >&2
-        return 1
-    fi
-    rm -rf -- "$input_fixture_dir"
-    gsettings set org.gnome.shell enabled-extensions "$enabled_before_input_fixture" || status=1
-    gsettings set org.gnome.shell disabled-extensions "$disabled_before_input_fixture" || status=1
-    for attempt in {1..50}; do
-        if ! gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-            --method org.freedesktop.DBus.GetNameOwner org.vyachean.Extstream.CiInputFixture >/dev/null 2>&1; then
-            break
+    local current_enabled current_disabled status=0 attempt settings_safe=1
+    if ((input_fixture_activation_active)); then
+        current_enabled="$(gsettings get org.gnome.shell enabled-extensions)" || status=1
+        current_disabled="$(gsettings get org.gnome.shell disabled-extensions)" || status=1
+        if ((status != 0)); then settings_safe=0; fi
+        if ((status == 0)) && { ! python3 -I "$verify" fixture-list-change "$enabled_before_input_fixture" "$current_enabled" "$input_fixture_uuid" ||
+           ! python3 -I "$verify" fixture-list-change "$disabled_before_input_fixture" "$current_disabled" "$input_fixture_uuid"; }; then
+            echo 'Test-only input fixture cleanup refused to hide an unrelated GNOME extension-list mutation' >&2
+            status=1
+            settings_safe=0
         fi
-        sleep 0.1
-    done
-    if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-        --method org.freedesktop.DBus.GetNameOwner org.vyachean.Extstream.CiInputFixture >/dev/null 2>&1; then
-        echo 'Test-only input fixture D-Bus name remained owned after bounded cleanup settle' >&2
-        status=1
+        gnome-extensions disable "$input_fixture_uuid" >/dev/null 2>&1 || true
+        current_enabled="$(gsettings get org.gnome.shell enabled-extensions)" || status=1
+        current_disabled="$(gsettings get org.gnome.shell disabled-extensions)" || status=1
+        if ((status != 0)); then settings_safe=0; fi
+        if ((status == 0)) && { ! python3 -I "$verify" fixture-list-change "$enabled_before_input_fixture" "$current_enabled" "$input_fixture_uuid" ||
+           ! python3 -I "$verify" fixture-list-change "$disabled_before_input_fixture" "$current_disabled" "$input_fixture_uuid"; }; then
+            echo 'Test-only input fixture cleanup found an unrelated GNOME extension-list mutation after disable' >&2
+            status=1
+            settings_safe=0
+        fi
+        if ((settings_safe)); then
+            gsettings set org.gnome.shell enabled-extensions "$enabled_before_input_fixture" || status=1
+            gsettings set org.gnome.shell disabled-extensions "$disabled_before_input_fixture" || status=1
+        fi
+        for attempt in {1..50}; do
+            if ! gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+                --method org.freedesktop.DBus.GetNameOwner org.vyachean.Extstream.CiInputFixture >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.1
+        done
+        if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.GetNameOwner org.vyachean.Extstream.CiInputFixture >/dev/null 2>&1; then
+            echo 'Test-only input fixture D-Bus name remained owned after bounded cleanup settle' >&2
+            status=1
+        fi
+        current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+        current_disabled="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
+        if ((settings_safe)) && [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
+            echo 'Test-only input fixture cleanup did not restore the exact GNOME enabled-extension set' >&2
+            status=1
+        fi
+        if ((settings_safe)) && [[ "$current_disabled" != "$disabled_before_input_fixture" ]]; then
+            echo 'Test-only input fixture cleanup did not restore the exact GNOME disabled-extension set' >&2
+            status=1
+        fi
+        input_fixture_activation_active=0
     fi
-    current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
-    current_disabled="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
-    if [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
-        echo 'Test-only input fixture cleanup did not restore the exact GNOME enabled-extension set' >&2
-        status=1
-    fi
-    if [[ "$current_disabled" != "$disabled_before_input_fixture" ]]; then
-        echo 'Test-only input fixture cleanup did not restore the exact GNOME disabled-extension set' >&2
-        status=1
-    fi
+    if ((input_fixture_files_active)); then rm -rf -- "$input_fixture_dir" || status=1; fi
     if [[ -e "$input_fixture_dir" || -L "$input_fixture_dir" ]]; then
         echo 'Test-only input fixture cleanup left a shipped or installed artifact' >&2
         status=1
     fi
-    if ((status == 0)); then
-        input_fixture_active=0
-    fi
+    if ((status == 0)); then input_fixture_files_active=0; fi
     return "$status"
 }
 run_companion_lifecycle() {
@@ -422,13 +429,7 @@ restriction_background_snapshot() {
 # First Shell: no packaged companion is present yet. Start it so the real CLI
 # can run its Shell-aware lifecycle checks, then install through explicit setup.
 test ! -e "$input_fixture_dir" || { echo 'CI input fixture UUID already exists' >&2; exit 1; }
-enabled_before_input_fixture="$(gsettings get org.gnome.shell enabled-extensions)"
-disabled_before_input_fixture="$(gsettings get org.gnome.shell disabled-extensions)"
-if grep -Fq "$input_fixture_uuid" <<<"$enabled_before_input_fixture"; then
-    echo 'CI input fixture must be disabled before the normal Shell startup' >&2
-    exit 1
-fi
-input_fixture_active=1
+input_fixture_files_active=1
 install -d -m 0755 "$input_fixture_dir"
 install -m 0644 "$HOME/gnome-input-fixture/metadata.json" "$HOME/gnome-input-fixture/extension.js" \
     "$input_fixture_dir/"
@@ -436,8 +437,11 @@ test -s "$input_fixture_dir/metadata.json" && test -s "$input_fixture_dir/extens
 start_shell
 shell_info "$input_fixture_uuid" > "$work/shell-info-input-fixture.json"
 python3 -I "$verify" driver-info "$work/shell-info-input-fixture.json" "$input_fixture_uuid" "$input_fixture_dir"
-if grep -Fq "$input_fixture_uuid" < <(gsettings get org.gnome.shell enabled-extensions); then
-    echo 'CI input fixture was unexpectedly enabled during discovery' >&2
+startup_enabled="$(gsettings get org.gnome.shell enabled-extensions)"
+startup_disabled="$(gsettings get org.gnome.shell disabled-extensions)"
+if grep -Fq "$input_fixture_uuid" <<<"$startup_enabled" ||
+   grep -Fq "$input_fixture_uuid" <<<"$startup_disabled"; then
+    echo 'CI input fixture was unexpectedly added to GNOME settings during discovery' >&2
     exit 1
 fi
 if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
@@ -1165,6 +1169,14 @@ python3 -I "$verify" expect "$HOME/.extstream-ci-token" Vyachean/gnome-extension
 test -d "$input_fixture_dir"
 shell_info "$input_fixture_uuid" > "$work/shell-info-input-fixture-before-enable.json"
 python3 -I "$verify" driver-info "$work/shell-info-input-fixture-before-enable.json" "$input_fixture_uuid" "$input_fixture_dir"
+enabled_before_input_fixture="$(gsettings get org.gnome.shell enabled-extensions)"
+disabled_before_input_fixture="$(gsettings get org.gnome.shell disabled-extensions)"
+if grep -Fq "$input_fixture_uuid" <<<"$enabled_before_input_fixture" ||
+   grep -Fq "$input_fixture_uuid" <<<"$disabled_before_input_fixture"; then
+    echo 'CI input fixture appeared in GNOME extension settings before intentional activation' >&2
+    exit 1
+fi
+input_fixture_activation_active=1
 gnome-extensions enable "$input_fixture_uuid"
 for attempt in {1..50}; do
     if gdbus introspect --session --dest org.vyachean.Extstream.CiInputFixture \

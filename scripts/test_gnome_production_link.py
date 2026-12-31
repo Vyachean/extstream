@@ -15,6 +15,7 @@ pyatspi.ROLE_PUSH_BUTTON = 8
 pyatspi.ROLE_LIST_ITEM = 9
 pyatspi.ROLE_RADIO_BUTTON = 10
 pyatspi.ROLE_LABEL = 11
+pyatspi.ROLE_FRAME = 1
 pyatspi.STATE_CHECKED = 1
 pyatspi.STATE_SHOWING = 2
 pyatspi.STATE_VISIBLE = 3
@@ -148,6 +149,67 @@ class ProductionLinkDriverTest(unittest.TestCase):
         )
         self.assertEqual(driver.apply_refusal("Could not verify the release"), "could not ")
         self.assertIsNone(driver.apply_refusal("Technical details Notify me (recommended)"))
+
+    def test_apply_outcome_accepts_transient_label_or_exact_transitioned_overview(self):
+        uuid, tag = "market-quotes@vyachean.github.io", "v1.2.6"
+        identity = ("Extstream", 4242)
+        review = Node(0, "Extstream", [Node(pyatspi.ROLE_LABEL,
+                                             f"Added {uuid} at {tag} with notify mode.")])
+        review.role = 1
+        review.get_process_id = lambda: 4242
+        desktop = Node(0, children=[review])
+        self.assertEqual(driver.apply_outcome_state(review, desktop, identity, uuid,
+                                                    "Market Quotes", tag), "label")
+
+        # The review label is gone before the first poll; only the real overview remains.
+        old_review = Node(1, "Extstream", visible=False)
+        old_review.get_process_id = lambda: 4242
+        row = Node(pyatspi.ROLE_LIST_ITEM, children=[Node(pyatspi.ROLE_LABEL, "Market Quotes"),
+                                Node(pyatspi.ROLE_LABEL, f"{tag} · Notify me")])
+        overview = Node(1, "Extstream", children=[Node(pyatspi.ROLE_LABEL, "Extensions"), row])
+        overview.get_process_id = lambda: 4242
+        desktop = Node(0, children=[old_review, overview])
+        self.assertEqual(driver.apply_outcome_state(old_review, desktop, identity, uuid,
+                                                    "Market Quotes", tag), "overview")
+
+        # GTK may reuse the exact frame object while replacing its subpage.
+        old_review.visible = True
+        old_review.children = [Node(pyatspi.ROLE_LABEL, "Extensions"), row]
+        self.assertEqual(driver.apply_outcome_state(old_review, Node(0, children=[old_review]), identity,
+                                                    uuid, "Market Quotes", tag), "overview")
+
+    def test_apply_outcome_rejects_wrong_overview_title_tag_mode_and_no_transition(self):
+        uuid, tag = "market-quotes@vyachean.github.io", "v1.2.6"
+        identity = ("Extstream", 4242)
+        for title, summary in (("Other Extension", f"{tag} · Notify me"),
+                               ("Market Quotes", "v1.2.5 · Notify me"),
+                               ("Market Quotes", f"{tag} · Automatic updates")):
+            review = Node(1, "Extstream", visible=False)
+            review.get_process_id = lambda: 4242
+            row = Node(pyatspi.ROLE_LIST_ITEM, children=[Node(pyatspi.ROLE_LABEL, title),
+                                    Node(pyatspi.ROLE_LABEL, summary)])
+            overview = Node(1, "Extstream", children=[Node(pyatspi.ROLE_LABEL, "Extensions"), row])
+            overview.get_process_id = lambda: 4242
+            self.assertIsNone(driver.apply_outcome_state(
+                review, Node(0, children=[review, overview]), identity, uuid, "Market Quotes", tag))
+
+        review = Node(1, "Extstream", children=[Node(pyatspi.ROLE_PUSH_BUTTON, "Review release"),
+                            Node(pyatspi.ROLE_LABEL, "Technical details"),
+                            Node(pyatspi.ROLE_LABEL, "Extensions"),
+                            Node(pyatspi.ROLE_LIST_ITEM, children=[Node(pyatspi.ROLE_LABEL, "Market Quotes"),
+                                              Node(pyatspi.ROLE_LABEL, f"{tag} · Notify me")])])
+        review.get_process_id = lambda: 4242
+        self.assertIsNone(driver.apply_outcome_state(
+            review, Node(0, children=[review]), identity, uuid, "Market Quotes", tag))
+
+    def test_apply_outcome_fails_immediately_on_visible_refusal(self):
+        review = Node(1, "Extstream", children=[Node(pyatspi.ROLE_LABEL,
+                              "Could not confirm installation. Do not retry automatically.")])
+        review.get_process_id = lambda: 4242
+        with self.assertRaisesRegex(RuntimeError, "refusal/uncertain"):
+            driver.apply_outcome_state(review, Node(0, children=[review]),
+                                       ("Extstream", 4242), "market-quotes@vyachean.github.io",
+                                       "Market Quotes", "v1.2.6")
 
     def test_catalog_preflight_requires_exact_absence_result(self):
         uuid = "market-quotes@vyachean.github.io"
