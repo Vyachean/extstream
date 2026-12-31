@@ -33,6 +33,38 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_timed_background_boundary_allows_only_ordinary_journal_updates(self):
+        verify_path = ROOT / "scripts/gnome-packaged-verify.py"
+        spec = importlib.util.spec_from_file_location("packaged_verify_journal_boundary", verify_path)
+        verify = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verify)
+        with tempfile.TemporaryDirectory(prefix="extstream-background-journal-") as temporary:
+            before = pathlib.Path(temporary) / "before.json"
+            after = pathlib.Path(temporary) / "after.json"
+            before.write_text(json.dumps({"version": 1, "cursor": None, "checked": [],
+                                          "actions": [], "notified": []}))
+            after.write_text(json.dumps({"version": 1, "cursor": None, "checked": [{"uuid": "x"}],
+                                         "actions": [], "notified": []}))
+            output = io.StringIO()
+            with patch("sys.stdout", output):
+                verify.background_check_journal(before, after)
+            self.assertIn("checked", output.getvalue())
+            self.assertIn("before=list(count=0) after=list(count=1)", output.getvalue())
+            self.assertNotIn('"uuid"', output.getvalue())
+            stable_before = pathlib.Path(temporary) / "stable-before"
+            stable_after = pathlib.Path(temporary) / "stable-after"
+            stable_before.write_bytes(b"registry and pending snapshots")
+            stable_after.write_bytes(stable_before.read_bytes())
+            verify.background_check_boundary(stable_before, stable_after, before, after)
+            stable_after.write_bytes(b"registry and mutated pending snapshots")
+            with self.assertRaisesRegex(AssertionError, "source, pending"):
+                verify.background_check_boundary(stable_before, stable_after, before, after)
+            stable_after.write_bytes(stable_before.read_bytes())
+            after.write_text(json.dumps({"version": 1, "cursor": None, "checked": [],
+                                         "actions": [{"pending": "changed"}], "notified": []}))
+            with self.assertRaisesRegex(AssertionError, "identity/pending field changed"):
+                verify.background_check_boundary(stable_before, stable_after, before, after)
+
     def test_input_fixture_cleanup_accepts_fixture_list_changes_and_rejects_unrelated_changes(self):
         verify_path = ROOT / "scripts/gnome-packaged-verify.py"
         spec = importlib.util.spec_from_file_location("packaged_verify_fixture_cleanup", verify_path)
@@ -494,7 +526,9 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("Automatic v1.4.3 migration replaced the existing user URI-handler choice", block)
         self.assertIn('cp -p -- "$mimeapps" "$work/pre-background-mimeapps.list"', block)
         self.assertIn('upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"', block)
+        self.assertIn('background-check-boundary "$work/pre-background-user-data.txt"', block)
         self.assertIn('timer_state | cmp - "$work/pre-background-timer.txt"', block)
+        self.assertIn('legacy_reseed_user_data_snapshot | cmp - "$work/$label-user-data-before.txt"', packaged)
         self.assertIn('Name=User owned URI target', packaged)
         self.assertLess(packaged.index('Name=User owned URI target'),
                         packaged.index('run_companion_lifecycle v143-setup'))

@@ -769,6 +769,7 @@ fn update_user_mime_cache_with(
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
+                inspect_user_mime_cache(&cache)?;
                 let present_after = mime_cache_contains_handler(&cache, &expected_entry)?;
                 if present_after != handler.exists() {
                     return Err("update-desktop-database completed without the expected Extstream MIME mapping".into());
@@ -790,11 +791,13 @@ fn mime_cache_contains_handler(
     cache: &Path,
     expected_entry: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let bytes = match fs::read(cache) {
-        Ok(bytes) => bytes,
+    let file = match File::open(cache) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
+    let mut bytes = Vec::with_capacity(16 * 1024);
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 1024 * 1024 {
         return Err("MIME cache exceeds the 1 MiB inspection limit".into());
     }
@@ -1243,6 +1246,28 @@ mod tests {
         let shared = root.join("shared-cache");
         fs::write(&shared, b"preserve shared").unwrap();
         let cache = applications.join("mimeinfo.cache");
+        let replacing_updater = root.join("replacing-updater");
+        fs::write(
+            &replacing_updater,
+            format!(
+                "#!/bin/sh\nrm -f -- \"$1/mimeinfo.cache\"\nln -s '{}' \"$1/mimeinfo.cache\"\n",
+                shared.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&replacing_updater, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            &cache,
+            b"[MIME Cache]\nx-scheme-handler/extstream=old.desktop;\n",
+        )
+        .unwrap();
+        assert!(
+            update_user_mime_cache_with(&applications, &handler, true, replacing_updater).is_err()
+        );
+        assert_eq!(fs::read(&shared).unwrap(), b"preserve shared");
+        fs::remove_file(&cache).unwrap();
+        fs::write(&cache, vec![b'x'; 1024 * 1024 + 8]).unwrap();
+        assert!(mime_cache_contains_handler(&cache, "extstream-install-link.desktop").is_err());
         fs::write(&cache, b"private cache").unwrap();
         fs::remove_file(&cache).unwrap();
         std::os::unix::fs::symlink(&shared, &cache).unwrap();

@@ -358,8 +358,12 @@ timer_state() {
 # recognized companion and its own receipt are intentionally excluded because
 # current `unsetup` removes those through the supported lifecycle command.
 legacy_reseed_user_data_snapshot() {
-    python3 -I "$verify" snapshot "$registry"
     python3 -I "$verify" snapshot "$registry_dir/background.json"
+    legacy_reseed_stable_user_data_snapshot
+}
+
+legacy_reseed_stable_user_data_snapshot() {
+    python3 -I "$verify" snapshot "$registry"
     python3 -I "$verify" snapshot "$XDG_DATA_HOME/gnome-shell/extension-updates"
     python3 -I "$verify" snapshot "$XDG_DATA_HOME/extstream"
     while IFS= read -r tree; do
@@ -596,7 +600,12 @@ stop_shell
 start_shell
 systemctl --user stop extstream-check.service
 upgrade_source_settings_snapshot > "$work/pre-background-sources-settings.txt"
-legacy_reseed_user_data_snapshot > "$work/pre-background-user-data.txt"
+legacy_reseed_stable_user_data_snapshot > "$work/pre-background-user-data.txt"
+if [[ -f "$registry_dir/background.json" ]]; then
+    cp -p -- "$registry_dir/background.json" "$work/pre-background-journal.json"
+else
+    printf '{}\n' > "$work/pre-background-journal.json"
+fi
 cp -p -- "$mimeapps" "$work/pre-background-mimeapps.list"
 timer_state > "$work/pre-background-timer.txt"
 ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
@@ -651,7 +660,16 @@ test "$refresh_line" -lt "$source_phase_line"
 python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_identity_snapshot > "$work/post-background-identity.txt"
 upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"
-legacy_reseed_user_data_snapshot | cmp - "$work/pre-background-user-data.txt"
+legacy_reseed_stable_user_data_snapshot > "$work/post-background-user-data.txt"
+if [[ -f "$registry_dir/background.json" ]]; then
+    cp -p -- "$registry_dir/background.json" "$work/post-background-journal.json"
+else
+    printf '{}\n' > "$work/post-background-journal.json"
+fi
+python3 -I "$verify" background-check-boundary "$work/pre-background-user-data.txt" \
+    "$work/post-background-user-data.txt" "$work/pre-background-journal.json" \
+    "$work/post-background-journal.json" > "$work/background-journal-diff.txt"
+cat "$work/background-journal-diff.txt"
 timer_state | cmp - "$work/pre-background-timer.txt"
 # A current package is a no-op and cannot move receipt/config, settings,
 # registry, or timer state. This is a separate local fast-path assertion; the

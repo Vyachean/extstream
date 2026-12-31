@@ -79,6 +79,50 @@ def snapshot(path):
     return "\n".join(lines) if lines else "empty-dir"
 
 
+def background_check_journal(before_path, after_path):
+    """Allow only normal source-check journal fields to change at this boundary."""
+    before = json.loads(pathlib.Path(before_path).read_text())
+    after = json.loads(pathlib.Path(after_path).read_text())
+    assert isinstance(before, dict) and isinstance(after, dict), "background journal must be an object"
+    ordinary_fields = {"cursor", "checked", "retry_at", "retry_from", "failures", "shared_health"}
+    assert set(before) <= ordinary_fields | {"version", "delivery_cursor", "notified", "delivery_warnings", "actions"}, \
+        "unexpected field in prior background journal"
+    assert set(after) <= ordinary_fields | {"version", "delivery_cursor", "notified", "delivery_warnings", "actions"}, \
+        "unexpected field in updated background journal"
+    for field in set(before) | set(after):
+        if field not in ordinary_fields:
+            assert before.get(field) == after.get(field), f"background journal identity/pending field changed: {field}"
+    changed = sorted(field for field in ordinary_fields if before.get(field) != after.get(field))
+    def shape(value):
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, (int, float)):
+            return "number"
+        if isinstance(value, str):
+            return f"string(len={len(value)})"
+        if isinstance(value, list):
+            return f"list(count={len(value)})"
+        if isinstance(value, dict):
+            return f"object(fields={len(value)})"
+        return type(value).__name__
+
+    print("background journal ordinary-check field diff (values redacted):")
+    for field in changed[:8]:
+        print(f"{field}: before={shape(before.get(field, '<absent>'))} after={shape(after.get(field, '<absent>'))}")
+    if len(changed) > 8:
+        print(f"additional changed fields omitted: {len(changed) - 8}")
+    if not changed:
+        print("none")
+
+
+def background_check_boundary(before_user, after_user, before_journal, after_journal):
+    assert pathlib.Path(before_user).read_bytes() == pathlib.Path(after_user).read_bytes(), \
+        "source, pending, installed-tree, workspace or settings snapshot changed during background check"
+    background_check_journal(before_journal, after_journal)
+
+
 def expected_version(manifest):
     text = pathlib.Path(manifest).read_text()
     match = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', text, re.M)
@@ -558,6 +602,8 @@ def main(argv):
         print(snapshot(args[0]))
     elif command == "fixture-list-change":
         fixture_membership_change_allowed(args[0], args[1], args[2])
+    elif command == "background-check-boundary":
+        background_check_boundary(*args)
     elif command == "info":
         info(args[0], args[1], args[2], args[3])
     elif command == "sources":
