@@ -875,9 +875,11 @@ class BrowserChromeObserver:
             print(f"Firefox WebDriver:ElementClick timing: sent_at={sent!r} reply_at={received!r}")
             print(f"Firefox user action path=WebDriver:ElementClick element_id={element_id!r} "
                   "pointer_click_count=1 javascript_click=False")
+            click_result = {"element_id": element_id, "returned": True}
         finally:
             if not click_timed_out:
                 self._request("Marionette:SetContext", {"value": "chrome"})
+        return click_result
 
     def preflight(self, expected_origin, expected_browser_title, expected_url):
         """Require exact active chrome window and selected fixture page before input."""
@@ -919,6 +921,36 @@ class BrowserChromeObserver:
                 rows.push({title: d?.title || '', uri: d?.documentURI || '',
                   selectedURI: b?.currentURI?.spec || '', dialogs}); }
               return rows; })();""",
+            "args": [], "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
+        })
+        return self._wrapped_value(result, "WebDriver:ExecuteScript")
+
+    def external_protocol_handler_exists(self, scheme="extstream"):
+        """Read Firefox's authoritative protocol-handler state in browser chrome."""
+        if scheme != "extstream":
+            raise RuntimeError("refusing protocol-handler inspection for an unexpected scheme")
+        result = self._request("WebDriver:ExecuteScript", {
+            "script": """if (typeof Cc === "undefined" || typeof Ci === "undefined")
+                throw new Error("Firefox chrome component registry unavailable");
+              const service = Cc["@mozilla.org/uriloader/external-protocol-service;1"]
+                .getService(Ci.nsIExternalProtocolService);
+              return service.externalProtocolHandlerExists(arguments[0]);""",
+            "args": [scheme], "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
+        })
+        value = self._wrapped_value(result, "WebDriver:ExecuteScript")
+        if type(value) is not bool:
+            raise RuntimeError(f"Firefox externalProtocolHandlerExists returned unknown state: {value!r}")
+        return value
+
+    def protocol_warning_inventory(self):
+        """Read only bounded Firefox console warnings mentioning this protocol, when exposed."""
+        result = self._request("WebDriver:ExecuteScript", {
+            "script": """try {
+              const service = Cc["@mozilla.org/consoleservice;1"].getService(Ci.nsIConsoleService);
+              const messages = service.getMessageArray();
+              return messages.slice(-100).map(m => String(m.message || ""))
+                .filter(s => /extstream|unknown protocol/i.test(s)).slice(-10).map(s => s.slice(0, 500));
+            } catch (e) { return {unavailable: String(e).slice(0, 240)}; }""",
             "args": [], "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
         })
         return self._wrapped_value(result, "WebDriver:ExecuteScript")
@@ -1534,8 +1566,8 @@ def complete_external_chooser(desktop, process, profile, browser_identity, expec
     raise RuntimeError("standard external-protocol chooser exceeded three bounded steps")
 
 
-def wait_missing_handler_terminal(desktop, process, profile, browser_identity, seconds=12):
-    """Wait for a real Firefox/portal no-handler prompt before asserting fallback."""
+def wait_missing_handler_terminal(desktop, process, profile, browser_identity, observer, seconds=8):
+    """Classify a real prompt/error or Firefox's verified silent no-handler refusal."""
     browser_pids = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
     portal_pids = portal_service_pids()
     expected_words = ("no application", "could not", "cannot", "choose an application",
@@ -1561,10 +1593,12 @@ def wait_missing_handler_terminal(desktop, process, profile, browser_identity, s
         return None
     try:
         frame, content = wait_for(find, "actual missing-handler browser error or external-protocol chooser", seconds)
-    except Exception as error:
-        raise RuntimeError("missing-handler click reached no observable ordinary browser error/chooser; "
-                           "fallback outcome is inconclusive and no second activation was attempted; "
-                           f"AT-SPI:\n{browser_inventory(desktop)}\n{compositor_inventory()}") from error
+    except RuntimeError as error:
+        if not str(error).startswith("timed out waiting for actual missing-handler browser error or external-protocol chooser"):
+            raise
+        if observer.external_protocol_handler_exists("extstream") is not False:
+            raise RuntimeError("silent fallback refusal lacks Firefox's affirmative no-handler state")
+        return ("silent-no-handler", "Firefox returned no chooser/error; extstream handler absent")
     role = driver.safe_role(frame)
     if role == pyatspi.ROLE_DIALOG:
         cancels = [node for node in driver.walk(frame) if driver.showing(node) and actionable(node)
@@ -1574,9 +1608,40 @@ def wait_missing_handler_terminal(desktop, process, profile, browser_identity, s
             activate_chooser_control(cancels[0], frame, browser_identity)
         elif len(cancels) > 1:
             raise RuntimeError("missing-handler chooser has ambiguous Cancel controls")
+        else:
+            raise RuntimeError("visible fallback dialog has no unique strict Cancel control")
+    elif observer.current_url().startswith("about:neterror?"):
+        # back_to_fixture independently verifies that this is an extstream-specific Firefox error page.
+        pass
+    else:
+        raise RuntimeError(f"unexpected visible fallback terminal classification: role={role!r}")
     # A Firefox error page is left intact so its fallback instructions remain
     # visible; the common bounded Firefox shutdown handles the disposable app.
-    return ("role=" + str(role) + " text=" + content[:2400])
+    return ("visible-terminal", "role=" + str(role) + " text=" + content[:2400])
+
+
+def require_no_extstream_dbus_owner():
+    result = run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+                  "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.GetNameOwner",
+                  "org.vyachean.Extstream.InstallLink"], check=False)
+    if result.returncode == 0:
+        raise RuntimeError(f"unexpected Extstream D-Bus owner after missing-handler click: {result.stdout!r}")
+    if "NameHasNoOwner" not in result.stderr and "NameHasNoOwner" not in result.stdout:
+        raise RuntimeError(f"could not positively establish no Extstream D-Bus owner: "
+                           f"stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def classify_silent_fallback(handler_exists, current_url, expected_url, click_returned,
+                             gio_absent, active_exact, no_launch, observations_present):
+    """Accept silent protocol refusal only when every independent observation is established."""
+    if handler_exists is not False:
+        raise RuntimeError(f"silent fallback requires Firefox handler state exactly false: {handler_exists!r}")
+    if not all((isinstance(current_url, str), expected_url, click_returned, gio_absent,
+                active_exact, no_launch, observations_present)):
+        raise RuntimeError("silent fallback is missing a required positive observation")
+    if current_url != expected_url:
+        raise RuntimeError(f"silent fallback selected wrong page: {current_url!r}")
+    return "silent-no-handler"
 
 
 def keep_handler_nondefault(frame, identity):
@@ -1840,10 +1905,21 @@ def main():
                 if fallback_observer.current_url() != url:
                     raise RuntimeError("fresh fallback Firefox profile did not remain on the exact HTTPS fixture")
                 require_missing_owned_handler()
-                fallback_observer.click_fixture_link(url, fallback_link, fallback_identity[0], desktop=desktop)
-                outcome = wait_missing_handler_terminal(desktop, fallback, fallback_profile, fallback_identity)
+                if fallback_observer.external_protocol_handler_exists("extstream") is not False:
+                    raise RuntimeError("Firefox reports an extstream handler before fallback click")
+                click_result = fallback_observer.click_fixture_link(
+                    url, fallback_link, fallback_identity[0], desktop=desktop)
+                click_returned = (isinstance(click_result, dict) and click_result.get("returned") is True
+                                  and isinstance(click_result.get("element_id"), str))
+                outcome_kind, outcome = wait_missing_handler_terminal(
+                    desktop, fallback, fallback_profile, fallback_identity, fallback_observer)
                 current_url = fallback_observer.current_url()
                 chrome_after_fallback = fallback_observer.chrome_inventory()
+                firefox_handler_after = fallback_observer.external_protocol_handler_exists("extstream")
+                if firefox_handler_after is not False:
+                    raise RuntimeError(f"Firefox handler state after fallback is not exact false: {firefox_handler_after!r}")
+                warnings = fallback_observer.protocol_warning_inventory()
+                print(f"Fallback Firefox protocol warning inventory: {warnings!r}")
                 if current_url != url:
                     # Only a visible Firefox protocol error page with extstream-specific text
                     # permits ordinary browser Back to restore the fixture instructions.
@@ -1854,7 +1930,7 @@ def main():
                                            driver.safe_read(live_frame, "get_process_id"))
                 if fallback_identity_after != fallback_identity or fallback_observer.current_url() != url:
                     raise RuntimeError("fallback did not return to the exact active HTTPS fixture page")
-                fallback_observer.preflight(canonical_fixture_origin(url), fallback_identity[0], url)
+                active_preflight = fallback_observer.preflight(canonical_fixture_origin(url), fallback_identity[0], url)
                 fallback_observer.verify_fallback_instructions(url)
                 wait_for(lambda: exact_link(live_frame, "installation instructions"),
                          "visible fallback installation instructions after chooser dismissal")
@@ -1865,6 +1941,19 @@ def main():
                     time.sleep(0.1)
                 if driver.process_matches(home / "extstream"):
                     raise RuntimeError("fallback page launched the native handler with its owned desktop entry absent")
+                require_no_extstream_dbus_owner()
+                gio_after_fallback = require_missing_owned_handler()
+                if outcome_kind == "silent-no-handler":
+                    outcome_kind = classify_silent_fallback(
+                        firefox_handler_after, fallback_observer.current_url(), url, click_returned,
+                        gio_absent="extstream-install-link.desktop" not in gio_after_fallback,
+                        active_exact=(active_preflight.get("ok") is True and active_preflight.get("matches") == 1),
+                        no_launch=True,
+                        observations_present=(isinstance(chrome_after_fallback, list)
+                                              and any(isinstance(row, dict) and row.get("selectedURI") == url
+                                                      for row in chrome_after_fallback)
+                                              and warnings is not None
+                                              and fallback_identity_after == fallback_identity))
                 fallback_state_after = [driver.snapshot(path) for path in before_paths]
                 fallback_settings_after = run(["gsettings", "list-recursively", "org.gnome.shell"]).stdout
                 fallback_timer_after = tuple(run(["systemctl", "--user", action, "extstream-check.timer"],
@@ -1874,9 +1963,10 @@ def main():
                     raise RuntimeError("missing-handler path changed registry/trees/settings/timer")
                 if "extstream install https://github.com/vyachean/gnome-extension-market-quotes" not in driver.accessible_text(live_frame):
                     raise RuntimeError("fallback click did not leave a usable exact copy command visible")
-                print(f"Browser fallback terminal prompt dismissed with handler absent; no native launch; "
+                print(f"Browser fallback classified={outcome_kind!r} with Firefox and GIO handler absence; "
+                      "no native launch; "
                       f"exact copy command remains usable; selected_uri={current_url!r}; "
-                      f"prompt={outcome!r}; chrome_inventory={chrome_after_fallback!r}")
+                      f"outcome={outcome!r}; chrome_inventory={chrome_after_fallback!r}")
             finally:
                 try:
                     if fallback_observer is not None:

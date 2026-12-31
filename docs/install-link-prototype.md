@@ -86,3 +86,16 @@ and compact/narrow/dark screenshots. The current unit and script tests do not
 establish those runtime behaviors. Clean-profile Firefox and Flatpak portal
 behavior also need a trusted local HTTPS fixture. Stale/tampered launcher paths,
 collision/retry behavior and exact-owned unsetup need native lifecycle evidence.
+
+The Firefox 162.0.2 / GNOME 51 browser fallback fixture treats a silent refusal
+as valid only for the Firefox behavior where the chrome
+`nsIExternalProtocolService.externalProtocolHandlerExists("extstream")` reports
+exactly `false`: Firefox can block the unknown protocol before showing any
+chooser. The fixture independently requires GIO absence, one returned real
+WebDriver pointer click from the foreground exact HTTPS page, no Extstream
+process or D-Bus owner, and the same visible page with its copy command and
+instructions after bounded observation. A visible chooser must be canceled;
+a verified Firefox protocol error may return with ordinary Back. True, null,
+unknown, missing or mismatched observations fail. This describes the tested
+Firefox/GNOME fallback contract and does not claim that other browser versions
+or portals produce the same UI.

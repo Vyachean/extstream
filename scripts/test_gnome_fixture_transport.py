@@ -550,8 +550,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             'role != pyatspi.ROLE_DIALOG', '"choose application"',
             'click_button(frame, {"Open Link", "Launch Application", "Open"}',
             'verify_native_review(desktop, uri,', 'wait_firefox_permission(desktop, browser_identity',
-            'handler.unlink()', 'Browser fallback terminal prompt dismissed with handler absent',
-            'wait_missing_handler_terminal(desktop, fallback, fallback_profile, fallback_identity)',
+            'handler.unlink()', 'Browser fallback classified=',
+            'wait_missing_handler_terminal(\n                    desktop, fallback, fallback_profile, fallback_identity, fallback_observer)',
         ):
             self.assertIn(expected, host + tty + guest + packaged + browser)
         self.assertIn("firefox nss-tools openssl", guest)
@@ -1295,21 +1295,24 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                          "chooser_candidates": lambda _desktop: [frame],
                          "wait_for": lambda predicate, *_args: predicate(),
                          "activate_chooser_control": lambda node, _frame, identity: activated.append((node.name, identity)),
+                         "observer": types.SimpleNamespace(current_url=lambda: "about:neterror?e=unknownProtocolFound",
+                                                           external_protocol_handler_exists=lambda _scheme: False),
                          "browser_inventory": lambda _desktop: "fixture", "compositor_inventory": lambda: "fixture",
                          "RuntimeError": RuntimeError}
             exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
-            result = namespace["wait_missing_handler_terminal"](object(), process, pathlib.Path("/profile"), parent)
+            result = namespace["wait_missing_handler_terminal"](
+                object(), process, pathlib.Path("/profile"), parent, namespace["observer"])
             return result, activated, closed
 
         content = "Firefox doesn't know how to open extstream://install; no application is registered"
         result, activated, closed = run_case(constants.ROLE_FRAME, content, [])
-        self.assertIn("doesn't know how", result)
+        self.assertIn("doesn't know how", result[1])
         self.assertEqual((activated, closed), ([], []), "leave the usable Firefox error page open")
         cancel = Node(constants.ROLE_PUSH_BUTTON, "Cancel")
         result, activated, closed = run_case(constants.ROLE_DIALOG,
                                              "No application found; choose an application for extstream",
                                              [cancel])
-        self.assertIn("choose an application", result)
+        self.assertIn("choose an application", result[1])
         self.assertEqual(activated, [("Cancel", parent)], "cancel through the verified browser parent identity")
         self.assertEqual(closed, [], "never close the entire browser to dismiss a chooser")
 

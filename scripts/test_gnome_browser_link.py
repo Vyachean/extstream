@@ -17,7 +17,8 @@ OBSERVER_NODES = [node for node in TREE.body if isinstance(node, ast.ClassDef)
 OBSERVER_NODES.extend(node for node in TREE.body if isinstance(node, ast.FunctionDef)
                       and node.name == "canonical_fixture_origin")
 OBSERVER_NODES.extend(node for node in TREE.body if isinstance(node, ast.FunctionDef)
-                      and node.name == "require_missing_owned_handler")
+                      and node.name in {"require_missing_owned_handler", "require_no_extstream_dbus_owner",
+                                        "classify_silent_fallback"})
 
 
 class BrowserLinkObserverTests(unittest.TestCase):
@@ -55,7 +56,8 @@ class BrowserLinkObserverTests(unittest.TestCase):
         self.observer._request = request
         link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
                                      states=types.SimpleNamespace(contains=lambda _flag: True))
-        self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
+        click_result = self.observer.click_fixture_link(FIXTURE_URL, link, "Firefox")
+        self.assertEqual(click_result, {"element_id": self.element_id, "returned": True})
         commands = [command for command, _payload in self.requests]
         self.assertEqual(commands, [
             "Marionette:SetContext", "WebDriver:ExecuteScript", "Marionette:SetContext",
@@ -99,6 +101,8 @@ class BrowserLinkObserverTests(unittest.TestCase):
         self.assertIn("fallback_observer.close()", source)
         self.assertIn("stop_firefox(fallback)", source)
         self.assertIn("require_missing_owned_handler()", source)
+        self.assertIn('external_protocol_handler_exists("extstream") is not False', source)
+        self.assertIn("require_no_extstream_dbus_owner()", source)
 
     def test_fallback_handler_absence_requires_gio_database_not_to_list_owned_entry(self):
         namespace["run"] = lambda *_args, **_kwargs: types.SimpleNamespace(
@@ -108,6 +112,55 @@ class BrowserLinkObserverTests(unittest.TestCase):
             returncode=0, stdout="extstream-install-link.desktop\n", stderr="")
         with self.assertRaisesRegex(RuntimeError, "GIO still discovers"):
             namespace["require_missing_owned_handler"]()
+
+    def test_firefox_protocol_handler_observer_requires_exact_boolean(self):
+        for observed in (False, True, None, "false"):
+            with self.subTest(observed=observed):
+                self.observer._request = lambda *_args, **_kwargs: {"value": observed}
+                if type(observed) is bool:
+                    self.assertIs(self.observer.external_protocol_handler_exists(), observed)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "unknown state"):
+                        self.observer.external_protocol_handler_exists()
+        self.observer._request = lambda command, payload: (
+            self.requests.append((command, payload)) or {"value": False})
+        with self.assertRaisesRegex(RuntimeError, "unexpected scheme"):
+            self.observer.external_protocol_handler_exists("https")
+        self.observer.external_protocol_handler_exists()
+        script = self.requests[-1][1]["script"]
+        self.assertIn('Cc["@mozilla.org/uriloader/external-protocol-service;1"]', script)
+        self.assertIn("externalProtocolHandlerExists(arguments[0])", script)
+
+    def test_silent_fallback_requires_false_and_every_exact_observation(self):
+        classify = namespace["classify_silent_fallback"]
+        args = (False, FIXTURE_URL, FIXTURE_URL, True, True, True, True, True)
+        self.assertEqual(classify(*args), "silent-no-handler")
+        failures = (
+            (True, *args[1:]), (None, *args[1:]),
+            (False, "https://wrong.test/", *args[2:]),
+            (False, FIXTURE_URL, FIXTURE_URL, False, *args[4:]),
+            (False, FIXTURE_URL, FIXTURE_URL, True, False, *args[5:]),
+            (False, FIXTURE_URL, FIXTURE_URL, True, True, False, *args[6:]),
+            (False, FIXTURE_URL, FIXTURE_URL, True, True, True, False, True),
+            (False, FIXTURE_URL, FIXTURE_URL, True, True, True, True, False),
+        )
+        for failure in failures:
+            with self.subTest(failure=failure):
+                with self.assertRaises(RuntimeError):
+                    classify(*failure)
+
+    def test_extstream_dbus_owner_must_be_positively_absent(self):
+        namespace["run"] = lambda *_args, **_kwargs: types.SimpleNamespace(
+            returncode=0, stdout="':1.44'", stderr="")
+        with self.assertRaisesRegex(RuntimeError, "unexpected Extstream D-Bus owner"):
+            namespace["require_no_extstream_dbus_owner"]()
+        namespace["run"] = lambda *_args, **_kwargs: types.SimpleNamespace(
+            returncode=1, stdout="", stderr="org.freedesktop.DBus.Error.NameHasNoOwner")
+        self.assertIsNone(namespace["require_no_extstream_dbus_owner"]())
+        namespace["run"] = lambda *_args, **_kwargs: types.SimpleNamespace(
+            returncode=1, stdout="", stderr="transport unavailable")
+        with self.assertRaisesRegex(RuntimeError, "could not positively establish"):
+            namespace["require_no_extstream_dbus_owner"]()
 
     def test_fallback_instruction_check_requires_exact_visible_command_and_link(self):
         observed = {"url": FIXTURE_URL,
