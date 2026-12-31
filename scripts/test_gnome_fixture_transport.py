@@ -69,8 +69,15 @@ class GnomeFixtureTransportTests(unittest.TestCase):
 
         xml_text = re.search(r"const XML = `(.+?)`;", fixture, re.DOTALL).group(1)
         root = ET.fromstring(xml_text)
-        js = "class Extension {}\n" + re.sub(r"^import .*?;\n", "", fixture, count=2, flags=re.MULTILINE)
+        js = re.sub(r"^import .*?;\n", "", fixture, flags=re.MULTILINE)
+        js = "class Extension {}\nconst Main = {layoutManager: {monitors: " \
+             "[{x: 0, y: 0, width: 100, height: 100}]}};\n" + js
         js += "\nglobal.get_pointer = () => [19, 23];\n"
+        js += "const target = {get_frame_rect: () => ({x: 2, y: 3, width: 640, height: 480})};\n"
+        js += "validateTarget(target, 20, 20);\n"
+        js += "for (const point of [[642, 20], [150, 150]]) { let rejected = false; " \
+              "try { validateTarget(target, ...point); } catch { rejected = true; } " \
+              "if (!rejected) throw new Error('invalid pointer target was accepted'); }\n"
         js += "process.stdout.write(JSON.stringify(describe({get_frame_rect: () => " \
               "({x: 2, y: 3, width: 640, height: 480})}, true)));\n"
         executed = subprocess.run(["node", "--input-type=module"], input=js,
@@ -84,6 +91,18 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             output_signature = "".join(argument.attrib["type"] for argument in method.findall("arg")
                                         if argument.attrib["direction"] == "out")
             self.assertEqual(output_signature, actual_signature, method.attrib["name"])
+        for method_name in ("MovePointer", "ClickPrimary"):
+            method = root.find(f".//method[@name='{method_name}']")
+            input_signature = "".join(argument.attrib["type"] for argument in method.findall("arg")
+                                       if argument.attrib["direction"] == "in")
+            self.assertEqual(input_signature, "suii")
+        self.assertIn("notify_absolute_motion(GLib.get_monotonic_time(), x, y)", fixture)
+        self.assertIn("Clutter.get_default_backend().get_default_seat()", fixture)
+        self.assertIn("create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE)", fixture)
+        self.assertIn("notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED)", fixture)
+        self.assertIn("Clutter.ButtonState.PRESSED", fixture)
+        self.assertIn("Clutter.ButtonState.RELEASED", fixture)
+        self.assertIn("GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80", fixture)
 
     def test_shell_input_fixture_is_test_only_and_excluded_from_companion_archive(self):
         fixture = ROOT / "scripts/gnome-input-fixture"
@@ -242,18 +261,17 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('"Start", "")', driver)
         self.assertIn('"Stop", "")', driver)
         self.assertIn('def close_virtual_keyboard(keyboard):', driver)
-        self.assertIn('finally:\n        if owned_keyboard and keyboard is not None:', driver)
         self.assertIn('def _require_mutter_method(', driver)
         self.assertIn('"NotifyKeyboardKeycode", "ub"', driver)
         self.assertNotIn("grabFocus", driver)
-        self.assertIn('keyboard_activate(button, frame, identity, "Return", keyboard)', driver)
+        self.assertIn('click_compositor_target(identity, frame, button)', driver)
         self.assertIn('elif not activate(button):', driver)
         self.assertIn('probe_accessibility(desktop, prove_virtual_input=False)', driver)
-        self.assertIn('mapped Gtk accessibility probe did not close through its real focused control', driver)
+        self.assertIn('benign GTK probe disappeared without its own clicked-signal marker', driver)
         self.assertIn('wait_state(expander, pyatspi.STATE_EXPANDED, True', driver)
         self.assertIn('node_extents(digest_node)', driver)
         self.assertIn('require_pinned_preview(details)', driver)
-        self.assertIn('keyboard_activate(notify_radio, review, review_identity, "Space")', driver)
+        self.assertIn('activate_compositor_control(notify_radio, review, review_identity)', driver)
         self.assertIn('if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):', driver)
         self.assertIn('actions.doAction(index)', driver)  # cancel keeps the native AT-SPI click path
 
@@ -263,14 +281,10 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         probe = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                      and node.name == "probe_accessibility")
         calls = [node for node in ast.walk(probe) if isinstance(node, ast.Call)]
-        keyboard_calls = [node for node in calls if isinstance(node.func, ast.Name)
-                          and node.func.id == "create_virtual_keyboard"]
-        self.assertEqual(len(keyboard_calls), 1)
-        guarded = any(isinstance(parent, ast.If) and parent.test is not None
-                      and isinstance(parent.test, ast.Name) and parent.test.id == "prove_virtual_input"
-                      and keyboard_calls[0] in list(ast.walk(parent))
-                      for parent in ast.walk(probe))
-        self.assertTrue(guarded, "virtual keyboard creation must be conditional on apply-only proof")
+        self.assertTrue(any(isinstance(node.func, ast.Name) and node.func.id == "click_compositor_target"
+                            for node in calls))
+        self.assertFalse(any(isinstance(node.func, ast.Name) and node.func.id == "create_virtual_keyboard"
+                             for node in calls), "apply probe must use the Shell seat pointer")
         source = driver_path.read_text()
         self.assertIn('Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)', source)
         self.assertIn('Gio.DBusConnection.new_for_address_sync(address, flags, None, None)', source)
@@ -295,7 +309,7 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ambiguous"):
             namespace["scroll_to_visible_identity"](object(), "published digest:", object())
 
-    def test_mutter_remote_desktop_signature_is_checked_before_real_input(self):
+    def test_mutter_remote_desktop_signature_is_checked_before_real_keyboard_input(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         tree = ast.parse(driver_path.read_text())
         methods = [node for node in tree.body if isinstance(node, ast.FunctionDef)
@@ -329,87 +343,54 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertEqual([call[4].value for call in calls], [(15, True), (15, False)])
         self.assertTrue(all(call[4].signature == "(ub)" for call in calls))
 
-    def test_focus_checked_single_tab_then_real_pointer_fallback(self):
+    def test_apply_activation_uses_absolute_clutter_pointer_and_checks_coordinates(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         tree = ast.parse(driver_path.read_text())
-        wanted = {"safe_read", "safe_role", "safe_name", "safe_state", "walk", "showing",
-                  "focused", "diagnostics", "keyboard_activate"}
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
-
-        class States:
-            def __init__(self, values=()): self.values = set(values)
-            def contains(self, value): return value in self.values
-
-        class Atspi:
-            ROLE_PUSH_BUTTON = 2
-            STATE_SHOWING = "showing"
-            STATE_VISIBLE = "visible"
-            STATE_ENABLED = "enabled"
-            STATE_SENSITIVE = "sensitive"
-            STATE_FOCUSED = "focused"
-
-        class Node:
-            def __init__(self, name, focused=False):
-                self.name, self.role = name, Atspi.ROLE_PUSH_BUTTON
-                self.states = States(("showing", "visible", "sensitive", "enabled") +
-                                     (("focused",) if focused else ()))
-                self.childCount = 0
-            def getRole(self): return self.role
-            def getRoleName(self): return "push button"
-            def getState(self): return self.states
-            def queryAction(self): raise AssertionError("key traversal must not invoke AT-SPI actions")
-            def queryComponent(self): raise AssertionError("grabFocus must not be called")
-
-        first, target = Node("First"), Node("Target")
-        frame = Node("Frame")
-        frame.role = 1
-        frame.children = [first, target]
-        frame.childCount = 2
-        frame.getChildAtIndex = lambda index: frame.children[index]
-        first.parent, target.parent = frame, frame
-        frame.states = States(("showing", "visible"))
-        focus = [first]
-        emitted = []
-        def fake_tap(_keyboard, code):
-            emitted.append(code)
-            if code == 15:
-                focus[0].states = States(("showing", "visible", "sensitive", "enabled"))
-                target.states = States(("showing", "visible", "sensitive", "enabled", "focused"))
-        clicks = []
-        namespace = {"pyatspi": Atspi, "RuntimeError": RuntimeError, "time": time,
-                     "safe_read": None, "safe_role": None, "safe_name": None, "safe_state": None,
-                     "walk": None, "showing": None, "focused": None, "diagnostics": lambda _f: "fixture tree",
-                     "tap_virtual_key": fake_tap, "create_virtual_keyboard": lambda: object(),
-                     "close_virtual_keyboard": lambda _k: None,
-                     "require_window_focus": lambda _identity: {"bounds": (10, 20, 400, 300), "pointer": (20, 30)},
-                     "create_virtual_pointer": lambda: object(), "close_virtual_pointer": lambda _p: None,
-                     "compositor_window_call": lambda *_args: {"focused": True, "pointer": (20, 30)},
-                     "click_virtual_target": lambda *_args: clicks.append("click")}
+        names = {"click_compositor_target", "activate_compositor_control"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        frame, target = object(), object()
+        calls = []
+        rows = iter([
+            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (140, 150)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (320, 240)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (320, 240)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (320, 240)},
+        ])
+        def call(method, *args):
+            calls.append((method, args))
+            return next(rows)
+        namespace = {"RuntimeError": RuntimeError, "time": time, "walk": lambda _frame: [target],
+                     "showing": lambda _node: True, "safe_role": lambda _node: "push button",
+                     "safe_name": lambda _node: "Apply", "node_extents": lambda _node: (300, 220, 40, 40),
+                     "safe_read": lambda _node, method, default=None: "push button" if method == "getRole" else "Apply",
+                     "compositor_window_call": call, "require_window_focus": lambda _identity: None,
+                     "diagnostics": lambda _frame: "fixture"}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
-        namespace["keyboard_activate"](target, frame, ("review", 42), "Return", object())
-        self.assertEqual(emitted, [15, 28])
-        self.assertEqual([node.name for node in (first, target) if namespace["focused"](node)], ["Target"])
+        namespace["activate_compositor_control"](target, frame, ("Review", 42))
+        self.assertEqual([entry[0] for entry in calls], ["InspectWindow", "MovePointer", "ClickPrimary",
+                                                         "InspectWindow"])
+        self.assertEqual(calls[1][1], ("Review", 42, 320, 240))
+        self.assertEqual(calls[2][1], ("Review", 42, 320, 240))
+        self.assertNotIn("Tab", driver_path.read_text())
 
-        stuck = Node("Stuck", focused=True)
-        stuck_frame = Node("Frame")
-        stuck_frame.role = 1
-        stuck_frame.children = [stuck, Node("Other")]
-        stuck_frame.childCount = 2
-        stuck_frame.getChildAtIndex = lambda index: stuck_frame.children[index]
-        namespace["keyboard_activate"](stuck_frame.children[1], stuck_frame, ("review", 42), "Space", object())
-        self.assertEqual(clicks, ["click"])
-        emitted.clear()
-        namespace["require_window_focus"] = lambda _identity: (_ for _ in ()).throw(
-            RuntimeError("focus refused"))
-        with self.assertRaisesRegex(RuntimeError, "focus refused"):
-            namespace["keyboard_activate"](target, frame, ("review", 42), "Return", object())
-        self.assertEqual(emitted, [], "keyboard events must not be sent after compositor focus refusal")
+        namespace["node_extents"] = lambda _node: (580, 220, 40, 40)
+        namespace["compositor_window_call"] = lambda *_args: {
+            "focused": True, "bounds": (100, 100, 500, 400), "pointer": (140, 150)}
+        with self.assertRaisesRegex(RuntimeError, "outside exact foreground window"):
+            namespace["click_compositor_target"](("Review", 42), frame, target)
+        namespace["node_extents"] = lambda _node: (300, 220, 40, 40)
+        namespace["compositor_window_call"] = lambda method, *_args: (
+            {"focused": True, "bounds": (100, 100, 500, 400),
+             "pointer": (319, 240)} if method == "MovePointer" else
+            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (300, 240)})
+        with self.assertRaisesRegex(RuntimeError, "did not reach control center"):
+            namespace["click_compositor_target"](("Review", 42), frame, target)
 
-    def test_compositor_target_uniqueness_pointer_translation_and_focus_refusal(self):
+    def test_compositor_target_uniqueness_and_focus_refusal(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         tree = ast.parse(driver_path.read_text())
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"unique_window_target", "pointer_delta", "require_window_focus"}]
+                     and node.name in {"unique_window_target", "require_window_focus"}]
         namespace = {"RuntimeError": RuntimeError}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
         self.assertEqual(namespace["unique_window_target"](
@@ -420,14 +401,47 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         ):
             with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "expected one compositor target"):
                 namespace["unique_window_target"](rows, "Review", 77)
-        self.assertEqual(namespace["pointer_delta"]((100, 50, 400, 300), (150, 100, 40, 20), (120, 90)), (50, 20))
-        self.assertEqual(namespace["pointer_delta"]((100, 50, 400, 300), (150, 100, 40, 20), (20, 30)), (150, 80))
-        with self.assertRaisesRegex(RuntimeError, "outside the verified compositor window"):
-            namespace["pointer_delta"]((100, 50, 400, 300), (490, 100, 40, 20), (120, 90))
         namespace["compositor_window_call"] = lambda *_args: {
             "focused": False, "bounds": (100, 50, 400, 300)}
         with self.assertRaisesRegex(RuntimeError, "did not focus the exact review window"):
             namespace["require_window_focus"](("Review", 77))
+
+    def test_compositor_dbus_pointer_calls_use_bounded_suii_protocol(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "compositor_window_call")
+        calls = []
+        class Variant:
+            def __init__(self, signature, values): self.signature, self.values = signature, values
+        class Reply:
+            def get_type_string(self): return "(biiiiii)"
+            def unpack(self): return (True, 10, 20, 400, 300, 120, 130)
+        class Connection:
+            def call_sync(self, *args): calls.append(args); return Reply()
+            def close_sync(self, _cancellable): calls.append(("closed",))
+        gio = types.SimpleNamespace(
+            dbus_address_get_for_bus_sync=lambda *_args: "session-address",
+            BusType=types.SimpleNamespace(SESSION=1),
+            DBusConnectionFlags=types.SimpleNamespace(AUTHENTICATION_CLIENT=1, MESSAGE_BUS_CONNECTION=2),
+            DBusConnection=types.SimpleNamespace(new_for_address_sync=lambda *_args: Connection()),
+            DBusCallFlags=types.SimpleNamespace(NONE=0),
+        )
+        glib = types.SimpleNamespace(Variant=Variant)
+        repository = types.ModuleType("gi.repository")
+        repository.Gio, repository.GLib = gio, glib
+        gi_module = types.ModuleType("gi")
+        gi_module.repository = repository
+        namespace = {"RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(driver_path), "exec"), namespace)
+        with patch.dict(sys.modules, {"gi": gi_module, "gi.repository": repository}):
+            result = namespace["compositor_window_call"]("MovePointer", "Review", 77, 120, 130)
+            self.assertEqual(result["pointer"], (120, 130))
+            parameters = calls[0][4]
+            self.assertEqual((parameters.signature, parameters.values), ("(suii)", ("Review", 77, 120, 130)))
+            with self.assertRaisesRegex(RuntimeError, "bounded coordinate range"):
+                namespace["compositor_window_call"]("ClickPrimary", "Review", 77, -1, 130)
+        self.assertEqual(calls[-1], ("closed",))
 
     def test_production_apply_is_a_separate_real_pinned_review_and_local_identity_logic_fails_closed(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
@@ -441,7 +455,9 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             'mode_radio(review, "Notify me (recommended)")',
             'mode_radio(review, "Apply automatically")',
             'if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):',
-            'Mutter virtual keyboard activation failed',
+            'Clutter virtual pointer activation failed',
+            'MovePointer',
+            'ClickPrimary',
             'NotifyKeyboardKeycode',
             'snapshot(pending_trees) != pending_before',
             'enabled_after != enabled_before',

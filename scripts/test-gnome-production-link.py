@@ -234,23 +234,37 @@ def capture_atspi_failure():
 
 
 def probe_accessibility(desktop, prove_virtual_input=True):
+    marker_dir = pathlib.Path(tempfile.mkdtemp(prefix="extstream-probe-marker-")) if prove_virtual_input else None
+    marker = marker_dir / "clicked" if marker_dir else None
     source = r"""
 imports.gi.versions.Gtk = '4.0';
 const Gtk = imports.gi.Gtk;
+const GLib = imports.gi.GLib;
 const System = imports.system;
 const app = new Gtk.Application({application_id: 'org.vyachean.Extstream.ATSPIProbe'});
 app.connect('activate', application => {
     const window = new Gtk.ApplicationWindow({application, title: 'Extstream AT-SPI probe'});
     const button = new Gtk.Button({label: 'Probe Close'});
-    button.connect('clicked', () => window.close());
+    button.connect('clicked', () => {
+        const marker = GLib.getenv('EXTSTREAM_PROBE_MARKER');
+        if (marker) GLib.file_set_contents(marker, 'clicked');
+        window.close();
+    });
     window.set_child(button);
     window.present();
 });
 app.run([System.programInvocationName]);
 """
-    probe = subprocess.Popen(["gjs", "-c", source], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.PIPE, text=True)
-    keyboard = None
+    probe_env = dict(os.environ)
+    if marker is not None:
+        probe_env["EXTSTREAM_PROBE_MARKER"] = str(marker)
+    try:
+        probe = subprocess.Popen(["gjs", "-c", source], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, text=True, env=probe_env)
+    except Exception:
+        if marker is not None:
+            marker.parent.rmdir()
+        raise
     try:
         deadline = time.monotonic() + 8
         found = None
@@ -289,8 +303,7 @@ app.run([System.programInvocationName]);
                   f"role={safe_role(button)!r} widget_state="
                   f"visible={showing(button)} focused={focused(button)} "
                   f"sensitive={safe_state(button).contains(pyatspi.STATE_SENSITIVE)}")
-            keyboard = create_virtual_keyboard()
-            keyboard_activate(button, frame, identity, "Return", keyboard)
+            click_compositor_target(identity, frame, button)
         elif not activate(button):
             raise RuntimeError("mapped Gtk accessibility probe button did not expose a working click/activate action")
         deadline = time.monotonic() + 3
@@ -299,10 +312,13 @@ app.run([System.programInvocationName]);
         if showing(frame):
             raise RuntimeError("mapped Gtk accessibility probe did not close through its real focused control; "
                                f"AT-SPI:\n{diagnostics(frame)}")
+        if marker is not None and (not marker.is_file() or marker.read_text() != "clicked"):
+            raise RuntimeError("benign GTK probe disappeared without its own clicked-signal marker")
         return accessibility_info(desktop)
     finally:
-        if keyboard is not None:
-            close_virtual_keyboard(keyboard)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+            marker.parent.rmdir()
         if probe.poll() is None:
             probe.terminate()
             try:
@@ -622,19 +638,26 @@ def create_virtual_keyboard():
         raise
 
 
-def compositor_window_call(method, title, pid):
+def compositor_window_call(method, title, pid, x=None, y=None):
     from gi.repository import Gio, GLib
-    if method not in ("FocusWindow", "InspectWindow"):
+    if method not in ("FocusWindow", "InspectWindow", "MovePointer", "ClickPrimary"):
         raise RuntimeError(f"unsupported CI compositor request: {method!r}")
     address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
     flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
              Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
     connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
     try:
+        if method in ("MovePointer", "ClickPrimary"):
+            if (type(x) is not int or type(y) is not int or
+                    x < 0 or y < 0 or x > 16384 or y > 16384):
+                raise RuntimeError("CI compositor pointer target is outside the bounded coordinate range")
+            parameters = GLib.Variant("(suii)", (title, pid, x, y))
+        else:
+            parameters = GLib.Variant("(su)", (title, pid))
         reply = connection.call_sync(
             "org.vyachean.Extstream.CiInputFixture", "/org/vyachean/Extstream/CiInputFixture",
             "org.vyachean.Extstream.CiInputFixture", method,
-            GLib.Variant("(su)", (title, pid)), None, Gio.DBusCallFlags.NONE, 1000, None,
+            parameters, None, Gio.DBusCallFlags.NONE, 1000, None,
         )
         if reply.get_type_string() != "(biiiiii)":
             raise RuntimeError("CI compositor fixture returned an unexpected D-Bus tuple signature")
@@ -665,22 +688,6 @@ def unique_window_target(records, title, pid):
     return matches[0]
 
 
-def pointer_delta(window_bounds, target_extents, pointer):
-    """Translate verified screen extents to a relative real-seat motion inside the window."""
-    wx, wy, ww, wh = window_bounds
-    x, y, width, height = target_extents
-    if min(wx, wy, x, y) < 0 or min(ww, wh, width, height) <= 0:
-        raise RuntimeError("cannot click an invalid or offscreen window/control rectangle")
-    if x < wx or y < wy or x + width > wx + ww or y + height > wy + wh:
-        raise RuntimeError("AT-SPI control extents fall outside the verified compositor window")
-    px, py = pointer
-    target_x, target_y = x + width // 2, y + height // 2
-    if not (0 <= px <= 16384 and 0 <= py <= 16384 and
-            wx <= target_x < wx + ww and wy <= target_y < wy + wh):
-        raise RuntimeError("pointer is invalid or target center is outside the verified compositor window")
-    return target_x - px, target_y - py
-
-
 def verify_review_process(frame, executable, expected_uri):
     title = safe_name(frame).strip()
     pid = safe_read(frame, "get_process_id")
@@ -704,64 +711,51 @@ def require_window_focus(identity):
     return info
 
 
-def create_virtual_pointer():
-    """Create a real Mutter pointer on the existing dedicated guest session bus."""
-    from gi.repository import Gio
-    address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
-    flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
-             Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
-    connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
-    root_path = "/org/gnome/Mutter/RemoteDesktop"
-    session_iface = "org.gnome.Mutter.RemoteDesktop.Session"
-    session_path = None
-    pointer = None
-    try:
-        root_xml = _mutter_call(connection, root_path, "org.freedesktop.DBus.Introspectable", "Introspect")
-        _require_mutter_method(root_xml.unpack()[0], "org.gnome.Mutter.RemoteDesktop", "CreateSession", "", "o")
-        session_path = _mutter_call(connection, root_path, "org.gnome.Mutter.RemoteDesktop", "CreateSession").unpack()[0]
-        if not isinstance(session_path, str) or not session_path.startswith(root_path + "/"):
-            raise RuntimeError("Mutter returned an unexpected virtual pointer session path")
-        pointer = {"connection": connection, "path": session_path, "active": False}
-        session_xml = _mutter_call(connection, session_path, "org.freedesktop.DBus.Introspectable", "Introspect").unpack()[0]
-        _require_mutter_method(session_xml, session_iface, "Start", "")
-        _require_mutter_method(session_xml, session_iface, "Stop", "")
-        _require_mutter_method(session_xml, session_iface, "NotifyPointerMotionRelative", "dd")
-        _require_mutter_method(session_xml, session_iface, "NotifyPointerButton", "ib")
-        _mutter_call(connection, session_path, session_iface, "Start")
-        pointer["active"] = True
-        return pointer
-    except Exception:
-        if session_path is not None:
-            try:
-                _mutter_call(connection, session_path, session_iface, "Stop")
-            except Exception:
-                pass
-        connection.close_sync(None)
-        raise
-
-
-def click_virtual_target(pointer, window_info, node):
-    from gi.repository import GLib
-    dx, dy = pointer_delta(window_info["bounds"], node_extents(node), window_info["pointer"])
-    connection, path = pointer["connection"], pointer["path"]
-    interface = "org.gnome.Mutter.RemoteDesktop.Session"
-    _mutter_call(connection, path, interface, "NotifyPointerMotionRelative", GLib.Variant("(dd)", (float(dx), float(dy))))
-    time.sleep(0.05)
-    _mutter_call(connection, path, interface, "NotifyPointerButton", GLib.Variant("(ib)", (272, True)))
-    try:
-        time.sleep(0.05)
-    finally:
-        _mutter_call(connection, path, interface, "NotifyPointerButton", GLib.Variant("(ib)", (272, False)))
-
-
-def close_virtual_pointer(pointer):
-    try:
-        if pointer.get("active"):
-            pointer["active"] = False
-            _mutter_call(pointer["connection"], pointer["path"],
-                         "org.gnome.Mutter.RemoteDesktop.Session", "Stop")
-    finally:
-        pointer["connection"].close_sync(None)
+def click_compositor_target(identity, frame, node):
+    """Move and click through the CI Shell fixture's absolute Clutter seat pointer."""
+    if len([candidate for candidate in walk(frame) if showing(candidate) is True
+            and safe_role(candidate) == safe_role(node) and safe_name(candidate) == safe_name(node)]) != 1:
+        raise RuntimeError("compositor pointer target is not a unique visible AT-SPI node")
+    bounds = node_extents(node)
+    initial_info = compositor_window_call("InspectWindow", *identity)
+    if not initial_info["focused"]:
+        raise RuntimeError("Mutter focus changed before absolute pointer input")
+    wx, wy, ww, wh = initial_info["bounds"]
+    x, y, width, height = bounds
+    target = (x + width // 2, y + height // 2)
+    if (x < wx or y < wy or x + width > wx + ww or y + height > wy + wh or
+            target[0] >= wx + ww or target[1] >= wy + wh):
+        raise RuntimeError(f"AT-SPI extents {bounds!r} are outside exact foreground window "
+                           f"{initial_info['bounds']!r}")
+    initial = initial_info["pointer"]
+    moved = compositor_window_call("MovePointer", *identity, *target)
+    if not moved["focused"]:
+        raise RuntimeError("exact review window lost foreground during absolute pointer movement")
+    deadline = time.monotonic() + 1.0
+    observed = moved["pointer"]
+    while observed != target and time.monotonic() < deadline:
+        time.sleep(0.02)
+        observed = compositor_window_call("InspectWindow", *identity)["pointer"]
+    if observed != target:
+        raise RuntimeError(f"absolute pointer did not reach control center: initial={initial!r} "
+                           f"target={target!r} observed={observed!r} extents={bounds!r}")
+    clicked = compositor_window_call("ClickPrimary", *identity, *target)
+    if not clicked["focused"] or clicked["pointer"] != target:
+        raise RuntimeError(f"primary click did not retain verified foreground/coordinates: "
+                           f"target={target!r} actual={clicked!r}")
+    deadline = time.monotonic() + 1.0
+    final = clicked["pointer"]
+    while time.monotonic() < deadline:
+        time.sleep(0.02)
+        final = compositor_window_call("InspectWindow", *identity)["pointer"]
+        if final == target:
+            break
+    if final != target:
+        raise RuntimeError(f"pointer moved after primary click: initial={initial!r} "
+                           f"target={target!r} final={final!r} extents={bounds!r}")
+    time.sleep(0.10)  # allow the Shell fixture's scheduled release to run in its main loop
+    print(f"Clutter pointer click title={identity[0]!r} pid={identity[1]} initial={initial!r} "
+          f"target={target!r} final={final!r} atspi_extents={bounds!r} window={initial_info['bounds']!r}")
 
 
 def send_virtual_key(keyboard, keycode, pressed):
@@ -790,57 +784,23 @@ def close_virtual_keyboard(keyboard):
         keyboard["connection"].close_sync(None)
 
 
-def keyboard_activate(node, frame, identity, key, keyboard=None):
-    """Focus the exact compositor window, try one verified Tab, then use a real pointer click."""
-    keycode = {"Space": 57, "Return": 28}.get(key)
-    if keycode is None:
-        raise RuntimeError(f"unsupported requested keyboard key: {key!r}")
+def activate_compositor_control(node, frame, identity):
+    """Activate an exact visible control with the CI Shell's verified absolute pointer."""
     target_role, target_name = safe_role(node), safe_name(node)
     if not target_name or len([candidate for candidate in walk(frame)
                                if showing(candidate) and safe_role(candidate) == target_role
                                and safe_name(candidate) == target_name]) != 1:
         raise RuntimeError(f"keyboard target is not a unique visible node: role={target_role!r} "
                            f"name={target_name!r}; AT-SPI:\n{diagnostics(frame)}")
-    owned_keyboard = keyboard is None
-    keyboard = keyboard or create_virtual_keyboard()
     try:
-        window_info = require_window_focus(identity)
-        focused_nodes = [candidate for candidate in walk(frame) if focused(candidate)]
-        if len(focused_nodes) > 1:
-            raise RuntimeError(f"multiple controls report focus in the focused review window: "
-                               f"{[(safe_role(n), safe_name(n)) for n in focused_nodes]!r}; "
-                               f"AT-SPI:\n{diagnostics(frame)}")
-        if len(focused_nodes) == 1 and safe_role(focused_nodes[0]) == target_role and safe_name(focused_nodes[0]) == target_name:
-            tap_virtual_key(keyboard, keycode)
-            return
-
-        # Check one real traversal event immediately; never send a blind key loop.
-        tap_virtual_key(keyboard, 15)
-        time.sleep(0.1)
-        focused_nodes = [candidate for candidate in walk(frame) if focused(candidate)]
-        if len(focused_nodes) == 1 and safe_role(focused_nodes[0]) == target_role and safe_name(focused_nodes[0]) == target_name:
-            tap_virtual_key(keyboard, keycode)
-            return
-
-        pointer = create_virtual_pointer()
-        try:
-            window_info = require_window_focus(identity)
-            pointer_info = compositor_window_call("InspectWindow", *identity)
-            if not pointer_info["focused"]:
-                raise RuntimeError("Mutter focus changed before real pointer input")
-            window_info["pointer"] = pointer_info["pointer"]
-            click_virtual_target(pointer, window_info, node)
-        finally:
-            close_virtual_pointer(pointer)
+        require_window_focus(identity)
+        click_compositor_target(identity, frame, node)
     except Exception as error:
         if isinstance(error, RuntimeError) and "AT-SPI:" in str(error):
             raise
-        raise RuntimeError(f"Mutter virtual keyboard activation failed for "
+        raise RuntimeError(f"Clutter virtual pointer activation failed for "
                            f"role={target_role!r} name={target_name!r}: {str(error)[:300]}; "
                            f"AT-SPI:\n{diagnostics(frame)}") from error
-    finally:
-        if owned_keyboard and keyboard is not None:
-            close_virtual_keyboard(keyboard)
 
 
 def scroll_to_visible_identity(frame, fragment, keyboard, max_pages=8):
@@ -985,8 +945,7 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
           f"{safe_role(focused_control)!r} widget_state={widget_state!r} visible_widgets={len(review_controls)}")
 
     preview = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Review release")
-    if not activate(preview):
-        raise RuntimeError("accessible Review release control did not activate")
+    activate_compositor_control(preview, review, review_identity)
     deadline = time.monotonic() + 45
     details = ""
     while time.monotonic() < deadline:
@@ -1006,7 +965,7 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     except RuntimeError as error:
         raise RuntimeError(f"could not identify mode choices by their actual ActionRow titles: {error}; AT-SPI:\n"
                            + diagnostics(review)) from error
-    keyboard_activate(notify_radio, review, review_identity, "Space")
+    activate_compositor_control(notify_radio, review, review_identity)
     if not wait_state(notify_radio, pyatspi.STATE_CHECKED, True):
         raise RuntimeError("Notify radio did not respond to the bounded real Space key event")
     try:
@@ -1022,7 +981,7 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     expander = visible_named_control(review, pyatspi.ROLE_LIST_ITEM, "Technical details")
     details_keyboard = create_virtual_keyboard()
     try:
-        keyboard_activate(expander, review, review_identity, "Return", details_keyboard)
+        activate_compositor_control(expander, review, review_identity)
         if not wait_state(expander, pyatspi.STATE_EXPANDED, True, timeout=5):
             raise RuntimeError(f"Technical details did not report expanded state after the real Return event; "
                                f"AT-SPI:\n{diagnostics(review)}")
@@ -1044,7 +1003,7 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     apply_button = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")
     if not safe_state(apply_button).contains(pyatspi.STATE_SENSITIVE):
         raise RuntimeError("Add extension remained insensitive after exact release review and explicit Notify selection")
-    keyboard_activate(apply_button, review, review_identity, "Return")
+    activate_compositor_control(apply_button, review, review_identity)
     deadline = time.monotonic() + 60
     result_message = ""
     while time.monotonic() < deadline:

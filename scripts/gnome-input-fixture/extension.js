@@ -1,5 +1,8 @@
 /* Test-only GNOME Shell fixture. This directory is never part of companion.zip. */
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Clutter from 'gi://Clutter';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const BUS_NAME = 'org.vyachean.Extstream.CiInputFixture';
@@ -15,6 +18,22 @@ const XML = `<node>
     </method>
     <method name="InspectWindow">
       <arg type="s" direction="in"/><arg type="u" direction="in"/>
+      <arg type="b" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+    </method>
+    <method name="MovePointer">
+      <arg type="s" direction="in"/><arg type="u" direction="in"/>
+      <arg type="i" direction="in"/><arg type="i" direction="in"/>
+      <arg type="b" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+    </method>
+    <method name="ClickPrimary">
+      <arg type="s" direction="in"/><arg type="u" direction="in"/>
+      <arg type="i" direction="in"/><arg type="i" direction="in"/>
       <arg type="b" direction="out"/>
       <arg type="i" direction="out"/><arg type="i" direction="out"/>
       <arg type="i" direction="out"/><arg type="i" direction="out"/>
@@ -49,8 +68,32 @@ function describe(window, focused) {
         Math.trunc(pointerX), Math.trunc(pointerY)];
 }
 
+function validateTarget(window, x, y) {
+    const geometry = rect(window);
+    if (!Number.isInteger(x) || !Number.isInteger(y) || x < geometry.x || y < geometry.y ||
+        x >= geometry.x + geometry.width || y >= geometry.y + geometry.height)
+        throw new Error('pointer target is outside the exact foreground window');
+    const onMonitor = Main.layoutManager.monitors.some(monitor =>
+        x >= monitor.x && y >= monitor.y && x < monitor.x + monitor.width &&
+        y < monitor.y + monitor.height);
+    if (!onMonitor)
+        throw new Error('pointer target is outside every active monitor');
+}
+
+function requireFocused(title, pid, x, y) {
+    const window = matchWindow(title, pid);
+    if (global.display.focus_window !== window)
+        throw new Error('exact title/PID window is not foreground');
+    validateTarget(window, x, y);
+    return window;
+}
+
 export default class CiInputFixture extends Extension {
     enable() {
+        const extension = this;
+        this._pointer = Clutter.get_default_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+        this._releaseSource = 0;
         this._connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
         this._exported = Gio.DBusExportedObject.wrapJSObject(XML, {
             FocusWindow(title, pid) {
@@ -62,6 +105,26 @@ export default class CiInputFixture extends Extension {
                 const window = matchWindow(title, pid);
                 return describe(window, global.display.focus_window === window);
             },
+            MovePointer(title, pid, x, y) {
+                const window = requireFocused(title, pid, x, y);
+                extension._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+                return describe(window, global.display.focus_window === window);
+            },
+            ClickPrimary(title, pid, x, y) {
+                const window = requireFocused(title, pid, x, y);
+                const [pointerX, pointerY] = global.get_pointer();
+                if (Math.trunc(pointerX) !== x || Math.trunc(pointerY) !== y)
+                    throw new Error(`pointer is not at requested verified target: ${pointerX},${pointerY}`);
+                if (extension._releaseSource)
+                    throw new Error('primary button release is already pending');
+                extension._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.PRESSED);
+                extension._releaseSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
+                    extension._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.RELEASED);
+                    extension._releaseSource = 0;
+                    return GLib.SOURCE_REMOVE;
+                });
+                return describe(window, global.display.focus_window === window);
+            },
         });
         this._exported.export(this._connection, OBJECT_PATH);
         this._ownerId = Gio.bus_own_name_on_connection(this._connection, BUS_NAME,
@@ -69,6 +132,11 @@ export default class CiInputFixture extends Extension {
     }
 
     disable() {
+        if (this._releaseSource) {
+            GLib.source_remove(this._releaseSource);
+            this._releaseSource = 0;
+            this._pointer.notify_button(GLib.get_monotonic_time(), 1, Clutter.ButtonState.RELEASED);
+        }
         if (this._ownerId) {
             Gio.bus_unown_name(this._ownerId);
             this._ownerId = 0;
