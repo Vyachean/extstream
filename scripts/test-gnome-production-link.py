@@ -1279,8 +1279,8 @@ def main(phase="cancel"):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] not in ("cancel", "apply")):
-            raise RuntimeError("usage: test-gnome-production-link.py [cancel|apply]")
+        if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] not in ("gi-preflight", "cancel", "apply")):
+            raise RuntimeError("usage: test-gnome-production-link.py [gi-preflight|cancel|apply]")
         main(sys.argv[1] if len(sys.argv) == 2 else "cancel")
     except Exception as error:
         if ACTIVE_REVIEW is not None:

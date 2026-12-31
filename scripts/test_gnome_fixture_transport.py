@@ -1,10 +1,12 @@
 import ast
 import base64
 import hashlib
+import io
 import importlib.util
 import json
 import os
 import pathlib
+import runpy
 import re
 import shutil
 import struct
@@ -30,6 +32,72 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_driver_entrypoint_executes_gi_preflight_and_rejects_unknown_phase(self):
+        calls = []
+
+        class Connection:
+            def close_sync(self, cancellable):
+                calls.append(("close", cancellable))
+
+        gio = types.SimpleNamespace(
+            BusType=types.SimpleNamespace(SESSION="session"),
+            DBusConnectionFlags=types.SimpleNamespace(AUTHENTICATION_CLIENT=1, MESSAGE_BUS_CONNECTION=2),
+            DBusConnection=types.SimpleNamespace(new_for_address_sync=lambda *args: (
+                calls.append(("connect", args)) or Connection()
+            )),
+            dbus_address_get_for_bus_sync=lambda *args: calls.append(("address", args)) or "fixture-address",
+        )
+        gi_repository = types.ModuleType("gi.repository")
+        gi_repository.Gio = gio
+        gi = types.ModuleType("gi")
+        gi.repository = gi_repository
+        pyatspi = types.ModuleType("pyatspi")
+        driver = ROOT / "scripts/test-gnome-production-link.py"
+        with patch.dict(sys.modules, {"gi": gi, "gi.repository": gi_repository, "pyatspi": pyatspi}):
+            with patch.object(sys, "argv", [str(driver), "gi-preflight"]):
+                runpy.run_path(str(driver), run_name="__main__")
+            self.assertEqual([entry[0] for entry in calls], ["address", "connect", "close"])
+            self.assertEqual(calls[0][1], ("session", None))
+            self.assertEqual(calls[1][1], ("fixture-address", 3, None, None))
+            self.assertEqual(calls[2], ("close", None))
+
+            with patch.object(sys, "argv", [str(driver), "unknown-phase"]):
+                with self.assertRaises(SystemExit) as raised:
+                    with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        runpy.run_path(str(driver), run_name="__main__")
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("usage: test-gnome-production-link.py [gi-preflight|cancel|apply]", stderr.getvalue())
+
+            with tempfile.TemporaryDirectory() as home:
+                for args in ([], ["cancel"], ["apply"]):
+                    with self.subTest(args=args), patch.dict(os.environ, {"HOME": home}), \
+                            patch.object(sys, "argv", [str(driver), *args]):
+                        with self.assertRaises(SystemExit) as raised:
+                            with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                                runpy.run_path(str(driver), run_name="__main__")
+                        self.assertEqual(raised.exception.code, 1)
+                        self.assertIn("setup-created production desktop handler is missing", stderr.getvalue())
+
+    def test_driver_shell_invocations_match_entrypoint_arguments(self):
+        accepted = {"gi-preflight", "cancel", "apply"}
+        shell_files = [ROOT / "scripts" / name for name in (
+            "test-gnome-packaged.sh", "test-gnome-tty.sh", "test-fedora-guest.sh", "test-fedora-gnome.sh",
+        )]
+        invocations = []
+        for path in shell_files:
+            for line in path.read_text().splitlines():
+                if "test-gnome-production-link.py" not in line or "python3 " not in line:
+                    continue
+                match = re.search(r"test-gnome-production-link\.py[\"']?\s+([^\s\"']+)", line)
+                if match:
+                    self.assertIn(match.group(1), accepted, f"unsupported driver argument in {path.name}: {line}")
+                    invocations.append((path.name, match.group(1)))
+        self.assertEqual(sorted(invocations), sorted([
+            ("test-gnome-packaged.sh", "gi-preflight"),
+            ("test-gnome-packaged.sh", "cancel"),
+            ("test-gnome-packaged.sh", "apply"),
+        ]))
+
     def test_fedora_seed_transports_current_install_page_and_bridge_without_prototype_tree(self):
         host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
