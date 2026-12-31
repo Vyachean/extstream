@@ -1384,8 +1384,7 @@ def gjs_owner_matches(owner_pid, executable, entrypoint, uri, active, proc_root=
 
 
 def exact_cli_error(stderr):
-    expected = ("This install link is invalid or incomplete. Reopen a canonical GitHub repository link "
-                "from the Extstream install page; no source was changed.")
+    expected = "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed"
     lines = stderr.splitlines()
     return (lines.count(expected) == 1
             and not any("Could not display the Extstream link error window" in line for line in lines))
@@ -1490,10 +1489,51 @@ def main(phase="cancel"):
     second = "extstream://install/github/vyachean/other-extension"
     launch_env = os.environ.copy()
     launch_env.pop("EXTSTREAM_GITHUB_TOKEN", None)
-    # The registered-session fixture already runs the real CLI with malformed
-    # input and an unavailable system bus, proving bounded failure without
-    # creating a window. Do not make the independent production journey wait
-    # for a human to dismiss a second error dialog before its actual review.
+    malformed = subprocess.Popen(
+        [str(executable), "open-install-link", "extstream://install/github/owner/repo?extra"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=launch_env,
+    )
+    malformed_started = time.monotonic()
+    deadline = time.monotonic() + 15
+    error_window = None
+    while time.monotonic() < deadline:
+        for frame in windows(desktop):
+            content = accessible_text(frame)
+            if showing(frame) and "extstream link" in (frame.name or "").lower() and "canonical" in content:
+                error_window = frame
+                break
+        if error_window:
+            break
+        time.sleep(0.2)
+    if error_window is None:
+        status = malformed.poll()
+        stderr = (malformed.stderr.read() or "")[-2000:] if status is not None else ""
+        if status is None:
+            malformed.kill()
+            status = malformed.wait(timeout=3)
+            stderr = (malformed.stderr.read() or "")[-2000:]
+        details = "\n".join(diagnostics(frame) for frame in windows(desktop))[:12000]
+        raise RuntimeError("malformed production link did not show the expected bounded GUI error window; "
+                           f"elapsed={time.monotonic() - malformed_started:.2f}s exit={status!r} "
+                           f"stderr={stderr!r}; {bus_info}; AT-SPI:\n{details}"
+                           + capture_atspi_failure())
+    if not close_frame(error_window):
+        details = diagnostics(error_window)
+        stop_child_if_running(malformed)
+        raise RuntimeError("AT-SPI did not expose a GUI close control for malformed-link error window; AT-SPI:\n" + details)
+    try:
+        malformed_status = malformed.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        stop_child_if_running(malformed)
+        raise RuntimeError("malformed-link error process did not close after the GUI close action")
+    if malformed_status != 1:
+        raise RuntimeError(f"malformed production link exited {malformed_status}, expected CLI error status 1")
+    malformed_stderr = malformed.stderr.read() or ""
+    if not exact_cli_error(malformed_stderr):
+        raise RuntimeError(f"malformed production link stderr mismatch: {malformed_stderr[-2000:]!r}")
 
     owners_before = subprocess.run(
         ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",

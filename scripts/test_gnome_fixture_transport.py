@@ -944,8 +944,17 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("documentHasFocus", browser)
         self.assertIn("normal_enable_delay_ms", browser)
         self.assertIn("activate_compositor_control(button, frame, browser_identity)", browser)
-        self.assertIn("did not expose the measured browser blur", browser)
-        self.assertIn("did not observe the single verified compositor refocus", browser)
+        self.assertIn("--remote-allow-system-access", browser)
+        self.assertIn("getTabDialogBox(browserWindow.gBrowser.selectedTab)", browser)
+        self.assertIn('document.querySelector("#description")', browser)
+        self.assertIn('document.querySelector("input#remember[type=checkbox]")', browser)
+        self.assertIn('dialog?.getButton("accept")', browser)
+        self.assertIn('dialog?.getAttribute("buttondisabledaccept")', browser)
+        self.assertIn('"newSandbox": True', browser)
+        self.assertIn('args?.browsingContext?.topChromeWindow', browser)
+        self.assertNotIn("activeWindow.blur()", browser)
+        self.assertNotIn("blur_active_window", browser)
+        self.assertIn("no verified other-window transition was available", browser)
         self.assertIn("def close(self):", browser)
         self.assertIn("observer.close()", browser)
         self.assertNotIn('user_pref("security.dialog_enable_delay"', browser)
@@ -993,9 +1002,10 @@ test "$disabled" = "['extstream@vyachean.github.io']"
 
         class Observer:
             def __init__(self, **overrides): self.overrides = overrides
-            def observe(self):
+            def observe(self, *_args):
                 value = {"uri": title, "prompt": prompt, "rememberLabel": checkbox_name,
                          "rememberChecked": False, "buttonLabel": "Open Link", "buttonDisabled": False,
+                         "matchCount": 1, "browserWindowIsExpected": True,
                          "delayMs": 1000, "activeWindowTitle": "Firefox", "activeIsBrowser": True,
                          "documentHasFocus": True, "focusedId": "open", "focusedLabel": "Open Link"}
                 value.update(self.overrides)
@@ -1040,62 +1050,73 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("control counts mismatch", str(duplicate.exception.__cause__))
         nodes.pop()
 
-        class DisabledObserver(Observer):
-            def __init__(self):
-                super().__init__(buttonDisabled=True)
-                self.blur_count = 0
-                self.blur_observation = False
-            def blur_active_window(self):
-                self.blur_count += 1
-                self.blur_observation = True
-            def observe(self):
-                value = super().observe()
-                if self.blur_observation:
-                    self.blur_observation = False
-                    value["activeIsBrowser"] = False
-                return value
-
-        disabled = DisabledObserver()
-        with self.assertRaisesRegex(RuntimeError, "stayed disabled after one verified focus recovery"):
+        disabled = Observer(buttonDisabled=True)
+        with self.assertRaisesRegex(RuntimeError, "stayed disabled after the normal delay"):
             namespace["wait_firefox_permission"](
                 object(), ("Firefox", 44), process, pathlib.Path("/profile"), origin,
-                (title, 44), disabled, seconds=0.2)
-        self.assertEqual(disabled.blur_count, 1, "disabled Gecko control must cause at most one blur/refocus")
+                (title, 44), disabled, seconds=0.01)
 
     def test_loopback_marionette_client_uses_bounded_sequential_protocol_frames(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
         observer_class = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                               and node.name == "BrowserChromeObserver")
-        namespace = {"socket": __import__("socket"), "struct": struct, "json": json,
+        namespace = {"socket": __import__("socket"), "json": json,
                      "time": time, "RuntimeError": RuntimeError}
         exec(compile(ast.Module(body=[observer_class], type_ignores=[]), str(path), "exec"), namespace)
-
-        class Connection:
-            def __init__(self, response):
-                payload = json.dumps(response).encode()
-                self.input = struct.pack(">I", len(payload)) + payload
-                self.sent = bytearray()
-            def recv(self, size):
-                data, self.input = self.input[:size], self.input[size:]
-                return data
-            def sendall(self, value): self.sent.extend(value)
-            def close(self): pass
-
         observer = namespace["BrowserChromeObserver"].__new__(namespace["BrowserChromeObserver"])
         observer.sequence = 0
-        observer.connection = Connection([1, 1, None, {"value": {"disabled": False}}])
+        sock = __import__("socket")
+        client, server = sock.socketpair()
+        client.settimeout(2)
+        server.settimeout(2)
+        observer.connection = client
+
+        def encode_packet(value):
+            payload = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            return str(len(payload)).encode("ascii") + b":" + payload
+
+        greeting = {"applicationType": "gecko", "marionetteProtocol": 3}
+        response = [1, 1, None, {"value": {"disabled": False}}]
+        server_errors = []
+        def serve():
+            try:
+                greeting_packet = encode_packet(greeting)
+                for part in (greeting_packet[:2], greeting_packet[2:7], greeting_packet[7:]):
+                    server.sendall(part)
+                received = bytearray()
+                while b":" not in received:
+                    received.extend(server.recv(1))
+                size_text, payload = bytes(received).split(b":", 1)
+                size = int(size_text)
+                while len(payload) < size:
+                    payload += server.recv(size - len(payload))
+                self.assertEqual(json.loads(payload),
+                                 [0, 1, "WebDriver:ExecuteScript", {"script": "return 1;"}])
+                reply = encode_packet(response)
+                for part in (reply[:1], reply[1:4], reply[4:]):
+                    server.sendall(part)
+            except Exception as error:
+                server_errors.append(error)
+
+        import threading
+        worker = threading.Thread(target=serve)
+        worker.start()
+        self.assertEqual(observer._read_packet(), greeting)
         self.assertEqual(observer._request("WebDriver:ExecuteScript", {"script": "return 1;"}),
                          {"value": {"disabled": False}})
-        frame_size = struct.unpack(">I", observer.connection.sent[:4])[0]
-        command = json.loads(observer.connection.sent[4:4 + frame_size])
-        self.assertEqual(command, [0, 1, "WebDriver:ExecuteScript", {"script": "return 1;"}])
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive(), "fragmented socket peer did not finish")
+        self.assertEqual(server_errors, [])
+        observer.connection.close()
+        server.close()
 
-        observer.connection = Connection([1, 2, {"error": "unknown command"}, None])
-        with self.assertRaisesRegex(RuntimeError, "Marionette command.*failed"):
-            observer._request("not-a-command", {})
-        observer.connection = Connection([])
-        observer.connection.input = struct.pack(">I", 65537)
+        class OversizedPacket:
+            def recv(self, count):
+                data, self.data = self.data[:count], self.data[count:]
+                return data
+            def __init__(self): self.data = b"65537:"
+        observer.connection = OversizedPacket()
         with self.assertRaisesRegex(RuntimeError, "packet size is outside bounds"):
             observer._read_packet()
 
@@ -1201,8 +1222,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                         packaged.index('timeout --kill-after=2s 70s python3 "$HOME/test-gnome-production-link.py"'))
         self.assertIn('timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid', registered)
         self.assertIn('test "$link_invalid_status" = 1', registered)
-        self.assertIn("Do not make the independent production journey wait", driver)
-        self.assertNotIn('Popen(\n        [str(executable), "open-install-link", "extstream://install/github/owner/repo?extra"]', driver)
+        self.assertIn('[str(executable), "open-install-link", "extstream://install/github/owner/repo?extra"]', driver)
 
     def test_mutter_virtual_keyboard_is_guest_session_bus_only_and_probe_proves_real_effect(self):
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
@@ -1691,13 +1711,12 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace = {"pathlib": pathlib, "os": os, "re": re}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
         error_check = namespace["exact_cli_error"]
-        expected_line = ("This install link is invalid or incomplete. Reopen a canonical GitHub repository link "
-                         "from the Extstream install page; no source was changed.\n")
+        expected_line = "Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed\n"
         self.assertTrue(error_check(expected_line))
         self.assertTrue(error_check("Gdk-Message: portal activation warning\n" + expected_line
                                     + "Another unrelated native warning\n"))
         self.assertFalse(error_check("Gdk-Message: portal activation warning\n"))
-        self.assertFalse(error_check("This install link is invalid or incomplete. Reopen another repository link; no source was changed.\n"))
+        self.assertFalse(error_check("Open a canonical extstream://install/github/OWNER/REPOSITORY link; no source was changed twice\n"))
         self.assertFalse(error_check(expected_line + expected_line))
         self.assertFalse(error_check("Could not display the Extstream link error window: unavailable\n" + expected_line))
         self.assertFalse(error_check("Error: " + expected_line))

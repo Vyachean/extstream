@@ -83,8 +83,7 @@ function validUrl(value) {
     const [, owner, repository] = match;
     return value === value.toLowerCase() && !/[\u0000-\u001f\u007f-\u009f]/.test(value) &&
         owner.length >= 1 && owner.length <= 39 && !owner.startsWith('-') && !owner.endsWith('-') && !owner.includes('--') &&
-        /^[A-Za-z0-9-]+$/.test(owner) && repository.length >= 1 && repository.length <= 100 &&
-        /^[A-Za-z0-9]/.test(repository) && repository !== '.' &&
+        /^[A-Za-z0-9-]+$/.test(owner) && repository.length >= 1 && repository.length <= 100 && repository !== '.' &&
         repository !== '..' && !repository.toLowerCase().endsWith('.git') && /^[A-Za-z0-9_.-]+$/.test(repository);
 }
 export function isValidRepositoryUrl(value) {
