@@ -535,7 +535,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             "scripts/test-gnome-browser-link.py",
             'install -m 0644 "$(dirname "$0")/test-gnome-browser-link.py" /home/extstream-ci/',
             'timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"',
-            '"openssl", "x509", "-req"', 'subjectAltName=IP:127.0.0.1',
+            '"openssl", "x509", "-req"', 'subjectAltName = IP:127.0.0.1',
             'certutil", "-A"', 'Extstream disposable HTTPS test CA',
             'activate_compositor_control(open_link, frame, identity)',
             'click_button(frame, {"Open Link", "Launch Application", "Open"}',
@@ -596,10 +596,24 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             self.assertTrue(ca_cert.is_file())
             self.assertTrue(server_key.is_file())
             for extension, expected in (("subjectAltName", "IP Address:127.0.0.1"),
-                                        ("extendedKeyUsage", "TLS Web Server Authentication")):
+                                        ("extendedKeyUsage", "TLS Web Server Authentication"),
+                                        ("basicConstraints", "CA:FALSE"),
+                                        ("keyUsage", "Digital Signature, Key Encipherment"),
+                                        ("subjectKeyIdentifier", "Subject Key Identifier"),
+                                        ("authorityKeyIdentifier", "Authority Key Identifier")):
                 decoded = subprocess.run(["openssl", "x509", "-in", str(server_cert), "-noout",
                                           "-ext", extension], check=True, capture_output=True, text=True)
                 self.assertIn(expected, decoded.stdout)
+                if extension in {"basicConstraints", "keyUsage"}:
+                    self.assertIn("critical", decoded.stdout)
+            for extension, expected in (("basicConstraints", "CA:TRUE, pathlen:0"),
+                                        ("keyUsage", "Certificate Sign, CRL Sign"),
+                                        ("subjectKeyIdentifier", "Subject Key Identifier")):
+                ca_extensions = subprocess.run(["openssl", "x509", "-in", str(ca_cert), "-noout",
+                                                "-ext", extension], check=True, capture_output=True, text=True)
+                self.assertIn(expected, ca_extensions.stdout)
+                if extension in {"basicConstraints", "keyUsage"}:
+                    self.assertIn("critical", ca_extensions.stdout)
         profile_source = source[source.index("def firefox_profile("):source.index("def launch_firefox(")]
         self.assertIn('"certutil", "-N"', profile_source)
         self.assertIn('"certutil", "-A"', profile_source)
@@ -666,13 +680,16 @@ test "$disabled" = "['extstream@vyachean.github.io']"
 
     def test_browser_https_fixture_checks_exact_served_bytes_mime_and_logs_only_fixture_paths(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
-        tree = ast.parse(path.read_text())
+        source = path.read_text()
+        tree = ast.parse(source)
         names = {"run", "make_ca", "start_server", "verify_fixture_https"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         handler = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "QuietHandler")
         namespace = {"pathlib": pathlib, "subprocess": subprocess, "ssl": __import__("ssl"),
                      "mimetypes": __import__("mimetypes"),
-                     "urllib": types.SimpleNamespace(request=__import__("urllib.request", fromlist=["urlopen"])),
+                     "urllib": types.SimpleNamespace(request=__import__("urllib.request", fromlist=["urlopen"]),
+                                                      parse=__import__("urllib.parse", fromlist=["urlparse"])),
+                     "socket": __import__("socket"),
                      "threading": __import__("threading"), "ThreadingHTTPServer": __import__("http.server").server.ThreadingHTTPServer,
                      "SimpleHTTPRequestHandler": __import__("http.server").server.SimpleHTTPRequestHandler,
                      "re": re, "run": None, "RuntimeError": RuntimeError}
@@ -691,6 +708,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                 self.assertTrue(namespace["QuietHandler"].requests)
                 self.assertTrue(all(line.split(" ", 1)[0] in ("/index.html", "/bridge.js")
                                     for line in namespace["QuietHandler"].requests))
+                self.assertIn("VERIFY_X509_STRICT", source)
                 (root / "bridge.js").write_bytes(b"changed")
                 with self.assertRaisesRegex(RuntimeError, "HTTPS fixture mismatch for bridge.js"):
                     namespace["verify_fixture_https"](url, ca, root, expected)

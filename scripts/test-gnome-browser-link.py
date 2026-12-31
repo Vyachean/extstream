@@ -6,12 +6,14 @@ import os
 import pathlib
 import ssl
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import pyatspi
@@ -94,6 +96,7 @@ def compositor_inventory():
 
 def verify_fixture_https(url, ca_cert, directory, expected_files=None):
     context = ssl.create_default_context(cafile=str(ca_cert))
+    context.verify_flags |= ssl.VERIFY_X509_STRICT
     observed = {}
     for name in ("index.html", "bridge.js"):
         path = pathlib.Path(directory) / name
@@ -108,6 +111,16 @@ def verify_fixture_https(url, ca_cert, directory, expected_files=None):
                                    f"mime={mime!r} expected_mime={expected_mime!r} "
                                    f"bytes={len(body)} expected_bytes={len(expected)}")
             observed[name] = (response.status, mime, len(body))
+    host, port = urllib.parse.urlparse(url).hostname, urllib.parse.urlparse(url).port
+    for label, negative_context, server_name in (
+            ("unknown CA", ssl.create_default_context(), host),
+            ("wrong hostname", context, "127.0.0.2")):
+        try:
+            with socket.create_connection((host, port), timeout=3) as connection:
+                with negative_context.wrap_socket(connection, server_hostname=server_name):
+                    raise RuntimeError(f"strict TLS accepted {label} for the test endpoint")
+        except ssl.SSLCertVerificationError:
+            pass
     return observed
 
 
@@ -179,14 +192,27 @@ def make_ca(directory):
     ca_key, ca_cert = directory / "test-ca.key", directory / "test-ca.pem"
     server_key, server_csr, server_cert = (directory / name for name in
                                             ("server.key", "server.csr", "server.pem"))
+    ca_config, leaf_config = directory / "ca.cnf", directory / "leaf.cnf"
     ext = directory / "server.ext"
-    ext.write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+    ca_config.write_text("\n".join(("[ req ]", "prompt = no", "distinguished_name = dn",
+        "x509_extensions = v3_ca", "[ dn ]", "CN = Extstream Disposable Test CA", "[ v3_ca ]",
+        "basicConstraints = critical,CA:TRUE,pathlen:0", "keyUsage = critical,keyCertSign,cRLSign",
+        "subjectKeyIdentifier = hash", "")))
+    leaf_config.write_text("\n".join(("[ req ]", "prompt = no", "distinguished_name = dn",
+        "[ dn ]", "CN = 127.0.0.1", "")))
+    ext.write_text("\n".join(("[ server_cert ]", "basicConstraints = critical,CA:FALSE",
+        "keyUsage = critical,digitalSignature,keyEncipherment", "extendedKeyUsage = serverAuth",
+        "subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid,issuer",
+        "subjectAltName = IP:127.0.0.1", "")))
     run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=Extstream Disposable Test CA", "-keyout", str(ca_key), "-out", str(ca_cert)])
-    run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1",
+         "-config", str(ca_config), "-extensions", "v3_ca", "-keyout", str(ca_key), "-out", str(ca_cert)])
+    run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-config", str(leaf_config),
          "-keyout", str(server_key), "-out", str(server_csr)])
     run(["openssl", "x509", "-req", "-in", str(server_csr), "-CA", str(ca_cert), "-CAkey",
-         str(ca_key), "-CAcreateserial", "-days", "1", "-extfile", str(ext), "-out", str(server_cert)])
+         str(ca_key), "-CAcreateserial", "-days", "1", "-extfile", str(ext),
+         "-extensions", "server_cert", "-out", str(server_cert)])
+    run(["openssl", "verify", "-x509_strict", "-purpose", "sslserver", "-verify_ip", "127.0.0.1",
+         "-CAfile", str(ca_cert), str(server_cert)])
     return ca_cert, server_key, server_cert
 
 
