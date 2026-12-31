@@ -4,7 +4,9 @@
 Run as `python3 -I`. Every subcommand either prints an observation or raises,
 so the calling shell fails closed. Nothing here mutates installed state.
 """
+import ast
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -21,10 +23,36 @@ LEGACY_MEMBERS = [
     "metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE",
 ]
 CURRENT_MEMBERS = [
-    "metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "LICENSE",
+    "metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "install-link.js", "install-link-app.js", "LICENSE",
 ]
 # GNOME Shell extension state values: ENABLED is 1. DISABLED and INITIALIZED are not enabled.
 NOT_ENABLED_STATES = (2, 6)
+
+
+def fixture_membership_change_allowed(before_text, current_text, uuid):
+    """Allow only an unchanged list or the fixture UUID being added/removed."""
+    def parse_string_list(text):
+        # gsettings prints an empty string array as the typed GVariant form
+        # `@as []`; nonempty arrays are printed as Python-like string lists.
+        # Accept only that exact optional type annotation, then use the
+        # restricted literal parser below (never eval or a GVariant coercion).
+        if text.startswith("@as "):
+            text = text[4:]
+        value = ast.literal_eval(text)
+        assert isinstance(value, list), "extension setting is not a list"
+        assert all(isinstance(item, str) for item in value), "extension setting has a non-string item"
+        assert len(value) == len(set(value)), "extension setting has duplicate UUIDs"
+        return value
+
+    before = parse_string_list(before_text)
+    current = parse_string_list(current_text)
+    assert uuid not in before, "fixture UUID was present in the original extension list"
+    assert set(current) in (set(before), set(before) | {uuid}), (
+        f"unrelated extension-list mutation: before={before!r} current={current!r}"
+    )
+    assert [item for item in current if item != uuid] == before, (
+        f"extension-list order or unrelated membership changed: before={before!r} current={current!r}"
+    )
 
 
 def sha(path):
@@ -49,6 +77,76 @@ def snapshot(path):
         else:
             lines.append(f"{rel} file {oct(stat.S_IMODE(st.st_mode))} sha256:{sha(item)}")
     return "\n".join(lines) if lines else "empty-dir"
+
+
+def background_check_journal(before_path, after_path):
+    """Allow only normal source-check journal fields to change at this boundary."""
+    def shape(value):
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, (int, float)):
+            return "number"
+        if isinstance(value, str):
+            return f"string(len={len(value)})"
+        if isinstance(value, list):
+            return f"list(count={len(value)})"
+        if isinstance(value, dict):
+            return f"object(fields={len(value)})"
+        return type(value).__name__
+
+    def load(path, label):
+        raw = json.loads(pathlib.Path(path).read_text())
+        if raw is None:
+            return None
+        assert isinstance(raw, dict), f"{label} background journal must be an object or null absence marker"
+        allowed = {"version", "cursor", "delivery_cursor", "notified", "delivery_warnings",
+                   "actions", "checked", "retry_at", "retry_from", "failures", "shared_health"}
+        unexpected = sorted(set(raw) - allowed)
+        print(f"background journal {label}: " + (", ".join(
+            f"{field}={shape(raw[field])}" for field in sorted(raw)) or "empty object"))
+        assert not unexpected, f"unexpected field in {label} background journal: {', '.join(unexpected)}"
+        for required in ("version", "cursor", "notified"):
+            assert required in raw, f"required field missing from {label} background journal: {required}"
+        assert type(raw["version"]) is int and raw["version"] == 1, \
+            f"unsupported {label} background journal version (expected type=int value=1, got {shape(raw['version'])})"
+        defaults = {"delivery_cursor": None, "delivery_warnings": [], "actions": [], "checked": [],
+                    "retry_at": 0, "retry_from": 0, "failures": 0, "shared_health": None}
+        return {**defaults, **raw}
+
+    before = load(before_path, "before")
+    after = load(after_path, "after")
+    default = {"version": 1, "cursor": None, "delivery_cursor": None, "notified": [],
+               "delivery_warnings": [], "actions": [], "checked": [], "retry_at": 0,
+               "retry_from": 0, "failures": 0, "shared_health": None}
+    before_state = default if before is None else before
+    after_state = default if after is None else after
+    ordinary_fields = {"cursor", "checked", "retry_at", "retry_from", "failures", "shared_health"}
+    identity_fields = ("version", "delivery_cursor", "notified", "delivery_warnings", "actions")
+    changed_identity = [field for field in identity_fields if before_state[field] != after_state[field]]
+    changed_ordinary = sorted(field for field in ordinary_fields if before_state[field] != after_state[field])
+    if before is not None and after is None:
+        print("background journal deletion: before=object after=null")
+    for field in changed_identity:
+        print(f"background journal identity/pending diff: {field}: "
+              f"before={shape(before_state[field])} after={shape(after_state[field])}")
+    print("background journal ordinary-check field diff (values redacted):")
+    for field in changed_ordinary[:8]:
+        print(f"{field}: before={shape(before_state[field])} after={shape(after_state[field])}")
+    if len(changed_ordinary) > 8:
+        print(f"additional changed fields omitted: {len(changed_ordinary) - 8}")
+    if not changed_ordinary:
+        print("none")
+
+    assert not (before is not None and after is None), "background journal was unexpectedly deleted"
+    assert not changed_identity, \
+        f"background journal identity/pending field changed: {', '.join(changed_identity)}"
+
+def background_check_boundary(before_user, after_user, before_journal, after_journal):
+    assert pathlib.Path(before_user).read_bytes() == pathlib.Path(after_user).read_bytes(), \
+        "source, pending, installed-tree, workspace or settings snapshot changed during background check"
+    background_check_journal(before_journal, after_journal)
 
 
 def expected_version(manifest):
@@ -159,7 +257,7 @@ def github_json(api_path, token):
         return json.loads(response.read())
 
 
-def expect(token_path, repository, uuid, manifest, out):
+def expect(token_path, repository, uuid, manifest, out, gnome_major="51", asset_name=None):
     """Resolve the observed latest stable release and its unique compatible asset from GitHub directly.
 
     This does not use the CLI under test. It fails on drafts, prereleases, a missing or
@@ -174,13 +272,30 @@ def expect(token_path, repository, uuid, manifest, out):
     assert repo["private"] is False, "repository is not public"
     release = github_json(base + "/releases/latest", token)
     assert release["draft"] is False and release["prerelease"] is False, "latest release is not a stable published release"
-    asset_name = f"{uuid}.shell-extension.zip"
+    asset_name = asset_name if asset_name is not None else f"{uuid}.shell-extension.zip"
+    assert isinstance(asset_name, str) and asset_name and "/" not in asset_name, \
+        "asset name must be a non-empty exact filename"
     matches = [item for item in release["assets"] if item["name"] == asset_name]
     assert len(matches) == 1, f"expected exactly one {asset_name} asset, found {len(matches)}"
     asset = matches[0]
     assert asset["state"] == "uploaded", "compatible asset is not fully uploaded"
     digest = asset.get("digest") or ""
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "compatible asset digest is missing or malformed"
+    asset_request = urllib.request.Request(asset["browser_download_url"],
+                                           headers={"Accept": "application/octet-stream",
+                                                    "User-Agent": "extstream-packaged-ci"})
+    with urllib.request.urlopen(asset_request, timeout=30) as response:
+        archive = response.read(64 * 1024 * 1024 + 1)
+    assert len(archive) <= 64 * 1024 * 1024, "compatible asset exceeds fixture size limit"
+    assert "sha256:" + hashlib.sha256(archive).hexdigest() == digest, "downloaded asset differs from release API digest"
+    with zipfile.ZipFile(io.BytesIO(archive)) as package:
+        metadata_names = [name for name in package.namelist() if name == "metadata.json" or name.endswith("/metadata.json")]
+        assert len(metadata_names) == 1, "compatible asset must contain exactly one metadata.json"
+        metadata = json.loads(package.read(metadata_names[0]))
+    assert metadata.get("uuid") == uuid, "asset metadata UUID differs from requested UUID"
+    shell_versions = metadata.get("shell-version")
+    assert isinstance(shell_versions, list) and gnome_major in shell_versions, \
+        f"latest release asset does not declare GNOME {gnome_major} compatibility"
     version_name, numeric = expected_version(manifest)
     expected = {
         "uuid": uuid,
@@ -192,6 +307,7 @@ def expect(token_path, repository, uuid, manifest, out):
         "asset_name": asset_name,
         "asset_id": str(asset["id"]),
         "digest": digest,
+        "gnome_major": gnome_major,
         "canonical_version_name": version_name,
         "canonical_version": numeric,
     }
@@ -510,6 +626,10 @@ def main(argv):
         tree(*args)
     elif command == "snapshot":
         print(snapshot(args[0]))
+    elif command == "fixture-list-change":
+        fixture_membership_change_allowed(args[0], args[1], args[2])
+    elif command == "background-check-boundary":
+        background_check_boundary(*args)
     elif command == "info":
         info(args[0], args[1], args[2], args[3])
     elif command == "sources":

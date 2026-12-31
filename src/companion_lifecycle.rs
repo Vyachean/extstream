@@ -7,7 +7,8 @@
 //! applies a changed companion at its next ordinary restart or login.
 
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use extstream::companion_bundle;
 use extstream::companion_install::{self, Context, Pending, Plan};
@@ -21,6 +22,147 @@ use super::{mutation, setup};
 type Failure = Box<dyn Error>;
 
 const APPLIED_LATER: &str = "GNOME Shell applies this change at its next ordinary restart or login; Extstream does not enable the extension or hot-reload it.";
+
+/// Dispatch exactly one raw URI to the receipt-verified standalone GTK app.
+pub(super) fn open_install_link(uri: &std::ffi::OsStr) -> Result<(), Failure> {
+    let result = open_install_link_inner(uri);
+    if let Err(error) = &result
+        && gnome::graphical_major().is_ok_and(|major| major == 51)
+        && let Err(display_error) = show_link_error(error.as_ref())
+    {
+        let diagnostic: String = display_error.to_string().chars().take(512).collect();
+        eprintln!("Could not display the Extstream link error window: {diagnostic}");
+    }
+    result
+}
+
+fn open_install_link_inner(uri: &std::ffi::OsStr) -> Result<(), Failure> {
+    let uri = uri.to_str().ok_or("Install link must be ASCII")?;
+    extstream::install_link::parse(uri)?;
+    if gnome::graphical_major()? != 51 {
+        return Err("Install links require a supported GNOME 51 graphical session".into());
+    }
+    let installation = companion_location::running()?;
+    let package = companion_location::read_package(installation.package())?;
+    let bundle = companion_bundle::verify(&package)?;
+    let entrypoint = companion_install::recognized_install_link(
+        &Context::from_environment()?,
+        &bundle,
+        installation.executable(),
+    )?;
+    let gjs = trusted_system_gjs()?;
+    let status = Command::new(gjs)
+        .arg("-m")
+        .arg(entrypoint)
+        .arg(uri)
+        .stdin(Stdio::null())
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .status()?;
+    if !status.success() {
+        return Err("The Extstream link review could not be opened; check GNOME and GJS, then run extstream setup.".into());
+    }
+    Ok(())
+}
+
+fn trusted_system_gjs() -> Result<PathBuf, Failure> {
+    trusted_system_gjs_at(Path::new("/"))
+}
+
+fn trusted_system_gjs_at(root: &Path) -> Result<PathBuf, Failure> {
+    trusted_system_gjs_at_owner(root, 0)
+}
+
+fn trusted_system_gjs_at_owner(root: &Path, expected_owner: u32) -> Result<PathBuf, Failure> {
+    use std::os::unix::fs::MetadataExt;
+    for directory in ["", "usr", "usr/bin"] {
+        let path = root.join(directory);
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|_| format!("trusted GJS directory is unavailable: {}", path.display()))?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != expected_owner
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(format!(
+                "trusted GJS directory has unsafe metadata: {}",
+                path.display()
+            )
+            .into());
+        }
+    }
+    let gjs = root.join("usr/bin/gjs");
+    let metadata = std::fs::symlink_metadata(&gjs)
+        .map_err(|_| "trusted system GJS executable is unavailable at /usr/bin/gjs")?;
+    if metadata.file_type().is_symlink() {
+        if metadata.uid() != expected_owner {
+            return Err("trusted /usr/bin/gjs symlink is not root-owned".into());
+        }
+        let target = std::fs::read_link(&gjs)?;
+        if target != Path::new("gjs-console") && target != Path::new("/usr/bin/gjs-console") {
+            return Err("trusted /usr/bin/gjs symlink has an unexpected target".into());
+        }
+        let console = root.join("usr/bin/gjs-console");
+        let target_meta = std::fs::symlink_metadata(&console)
+            .map_err(|_| "trusted /usr/bin/gjs-console target is unavailable")?;
+        if target_meta.file_type().is_symlink() || !trusted_gjs_file(&target_meta, expected_owner) {
+            return Err("trusted /usr/bin/gjs-console target has unsafe metadata".into());
+        }
+        return Ok(PathBuf::from("/usr/bin/gjs-console"));
+    }
+    if !trusted_gjs_file(&metadata, expected_owner) {
+        return Err("trusted system GJS executable has unsafe metadata at /usr/bin/gjs".into());
+    }
+    Ok(PathBuf::from("/usr/bin/gjs"))
+}
+
+fn trusted_gjs_file(metadata: &std::fs::Metadata, expected_owner: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // A packaged hardlink is safe under this boundary: every alias in the
+    // trusted, non-writable /usr/bin directory names the same root-owned inode.
+    // This exception applies only to the distro executable, never user files.
+    metadata.is_file()
+        && metadata.mode() & 0o111 != 0
+        && metadata.mode() & 0o022 == 0
+        && metadata.uid() == expected_owner
+}
+
+/// Show bounded plain text when the normal desktop handler has no terminal.
+/// The source is a fixed string in this executable; the error is passed as one
+/// argv value and assigned to a Gtk.Label, never evaluated as JavaScript.
+fn show_link_error(error: &(dyn Error + 'static)) -> Result<(), Failure> {
+    let message: String = error.to_string().chars().take(512).collect();
+    let source = r#"
+imports.gi.versions.Gtk = '4.0';
+const Gtk = imports.gi.Gtk;
+const System = imports.system;
+const app = new Gtk.Application({application_id: 'org.vyachean.Extstream.LinkError'});
+app.connect('activate', application => {
+    const window = new Gtk.ApplicationWindow({application, title: 'Extstream link'});
+    window.set_default_size(420, 180);
+    const label = new Gtk.Label({label: ARGV[0] || 'This Extstream link could not be opened safely.',
+        wrap: true, selectable: true, margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24});
+    const close = new Gtk.Button({label: 'Close', halign: Gtk.Align.END, margin_bottom: 16, margin_end: 16});
+    close.connect('clicked', () => window.close());
+    const content = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8});
+    content.append(label);
+    content.append(close);
+    window.set_child(content);
+    window.present();
+});
+app.run([System.programInvocationName]);
+"#;
+    let status = Command::new(trusted_system_gjs()?)
+        .arg("-c")
+        .arg(source)
+        .arg(message)
+        .stdin(Stdio::null())
+        .env_remove("EXTSTREAM_GITHUB_TOKEN")
+        .status()?;
+    if !status.success() {
+        return Err("Could not display the Extstream link error window".into());
+    }
+    Ok(())
+}
 
 /// Install or refresh the companion from the verified bundled package, then
 /// configure scheduling as `resume` does. A scheduling failure after a companion
@@ -73,6 +215,7 @@ fn refresh_locked(
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     let installation = companion_location::running()?;
     let package = companion_location::read_package(installation.package())?;
     let bundle = companion_bundle::verify(&package)?;
@@ -94,7 +237,16 @@ fn refresh_locked(
     }
     // The receipt establishes prior explicit setup consent. This never changes
     // the systemd timer, source registry or enabled GNOME extension state.
-    setup::companion_login_hook(true)?;
+    setup::companion_login_hook(true).map_err(|error| {
+        Failure::from(format!(
+            "The recognized companion is ready, but its login refresh hook was not confirmed: {error}. The install-link handler was not changed. Resolve it, then retry extstream refresh-companion; scheduling was not changed."
+        ))
+    })?;
+    setup::install_link_handler(true).map_err(|error| {
+        Failure::from(format!(
+            "The recognized companion and login refresh hook are ready, but the install-link handler was not confirmed: {error}. Resolve it, then retry extstream refresh-companion; scheduling was not changed."
+        ))
+    })?;
     if explicit {
         println!("{APPLIED_LATER}");
     }
@@ -120,17 +272,27 @@ fn install_then_schedule() -> Result<(), Failure> {
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     let ctx = Context::from_environment()?;
     recover_companion(&ctx)?;
     companion_install::preflight_install(&ctx, &installation)?;
     let plan = companion_install::install_or_refresh(&ctx, &bundle, &installation)?;
-    setup::companion_login_hook(true)?;
     let state = match plan {
         Plan::Install => "installed",
         Plan::Refresh => "refreshed",
         Plan::Unchanged => "already current",
         Plan::Remove | Plan::Absent => return Err("Unexpected companion plan during setup".into()),
     };
+    setup::companion_login_hook(true).map_err(|error| {
+        Failure::from(format!(
+            "Companion {state}, but its login refresh hook was not confirmed: {error}. The install-link handler was not changed. Resolve it, then retry extstream setup."
+        ))
+    })?;
+    setup::install_link_handler(true).map_err(|error| {
+        Failure::from(format!(
+            "Companion {state} and its login refresh hook is ready, but the install-link handler was not confirmed: {error}. Resolve it, then retry extstream setup."
+        ))
+    })?;
     println!(
         "Companion {state} at {} (package {}).",
         destination.display(),
@@ -164,19 +326,30 @@ pub(super) fn explicit_unsetup() -> Result<(), Failure> {
     refuse_workspace_conflicts(&paths, &uuid)?;
     refuse_shell_conflicts(&uuid, &paths, &destination)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     let ctx = Context::from_environment()?;
     refuse_unknown_companion_before_recovery(&ctx)?;
     recover_companion(&ctx)?;
     // Refuse an unknown or tampered companion before pausing any schedule.
     companion_install::preflight_remove(&ctx)?;
     setup::companion_login_hook_preflight()?;
+    setup::install_link_handler_preflight()?;
     setup::pause_locked(&session, true)?;
     let plan = companion_install::remove(&ctx).map_err(|error| {
         Failure::from(format!(
             "Scheduling integration was removed, but the companion was not: {error}. Retry extstream unsetup after resolving it; scheduling needs no retry."
         ))
     })?;
-    setup::companion_login_hook(false)?;
+    setup::companion_login_hook(false).map_err(|error| {
+        Failure::from(format!(
+            "The companion was removed, but its login refresh hook was not confirmed removed: {error}. The install-link handler removal was not attempted and it may remain. Resolve it, then retry extstream unsetup."
+        ))
+    })?;
+    setup::install_link_handler(false).map_err(|error| {
+        Failure::from(format!(
+            "The companion and login refresh hook were removed, but its install-link handler may remain: {error}. Resolve it, then retry extstream unsetup."
+        ))
+    })?;
     match plan {
         Plan::Remove => println!("Companion removed from {}.", destination.display()),
         Plan::Absent => println!("No recognized companion was installed."),
@@ -274,7 +447,7 @@ mod tests {
     use extstream::source::{AssetIdentity, RepositoryIdentity, Sha256Digest};
     use extstream::state::{Source, StateError};
     use std::fs::DirBuilder;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::PathBuf;
 
     fn report(path: &str, system: bool, pending: Option<bool>) -> RunningExtension {
@@ -296,6 +469,99 @@ mod tests {
 
     fn accepted() -> [&'static Path; 2] {
         [Path::new(LEXICAL), Path::new(CANONICAL)]
+    }
+
+    fn fake_system(root: &Path, alias: Option<&str>, file_mode: u32) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        for path in [root.to_path_buf(), root.join("usr"), root.join("usr/bin")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let exe = root.join("usr/bin/gjs-console");
+        std::fs::write(&exe, b"fixture").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(file_mode)).unwrap();
+        let gjs = root.join("usr/bin/gjs");
+        if let Some(target) = alias {
+            symlink(target, gjs).unwrap();
+        } else {
+            std::fs::write(gjs, b"fixture").unwrap();
+            std::fs::set_permissions(
+                root.join("usr/bin/gjs"),
+                std::fs::Permissions::from_mode(file_mode),
+            )
+            .unwrap();
+        }
+    }
+
+    fn current_uid(path: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().uid()
+    }
+
+    #[test]
+    fn trusted_gjs_accepts_regular_file_and_exact_distro_alias() {
+        let base = std::env::temp_dir().join(format!("extstream-gjs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let regular = base.join("regular");
+        fake_system(&regular, None, 0o755);
+        assert_eq!(
+            trusted_system_gjs_at_owner(&regular, current_uid(&regular)).unwrap(),
+            Path::new("/usr/bin/gjs")
+        );
+        let alias = base.join("alias");
+        fake_system(&alias, Some("gjs-console"), 0o755);
+        assert_eq!(
+            trusted_system_gjs_at_owner(&alias, current_uid(&alias)).unwrap(),
+            Path::new("/usr/bin/gjs-console")
+        );
+        let hardlink = base.join("hardlink");
+        fake_system(&hardlink, None, 0o755);
+        std::fs::remove_file(hardlink.join("usr/bin/gjs")).unwrap();
+        std::fs::hard_link(
+            hardlink.join("usr/bin/gjs-console"),
+            hardlink.join("usr/bin/gjs"),
+        )
+        .unwrap();
+        assert_eq!(
+            trusted_system_gjs_at_owner(&hardlink, current_uid(&hardlink)).unwrap(),
+            Path::new("/usr/bin/gjs")
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn trusted_gjs_rejects_unexpected_alias_and_unsafe_metadata() {
+        let base = std::env::temp_dir().join(format!("extstream-gjs-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let malicious = base.join("malicious");
+        fake_system(&malicious, Some("../../tmp/attacker"), 0o755);
+        assert!(
+            trusted_system_gjs_at_owner(&malicious, current_uid(&malicious))
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected target")
+        );
+        let mode = base.join("mode");
+        fake_system(&mode, None, 0o777);
+        assert!(
+            trusted_system_gjs_at_owner(&mode, current_uid(&mode))
+                .unwrap_err()
+                .to_string()
+                .contains("unsafe metadata")
+        );
+        let dirs = base.join("dirs");
+        fake_system(&dirs, None, 0o755);
+        std::fs::set_permissions(dirs.join("usr/bin"), std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        assert!(
+            trusted_system_gjs_at_owner(&dirs, current_uid(&dirs))
+                .unwrap_err()
+                .to_string()
+                .contains("directory has unsafe metadata")
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

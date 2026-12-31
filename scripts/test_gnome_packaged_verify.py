@@ -193,6 +193,53 @@ class SourceStateTest(Fixture):
             verify.source_state(str(path), "missing@example.org", "conflict")
 
 
+class FixtureListChangeTest(unittest.TestCase):
+    FIXTURE = "extstream-ci-input-fixture@example.org"
+
+    def test_gsettings_empty_array_before_and_after_fixture_addition(self):
+        # These are the literal outputs from gsettings get for the actual
+        # empty-array baseline and the fixture's disabled-extensions entry.
+        verify.fixture_membership_change_allowed("@as []", "['extstream-ci-input-fixture@example.org']", self.FIXTURE)
+        verify.fixture_membership_change_allowed("@as []", "@as []", self.FIXTURE)
+
+    def test_typed_nonempty_array_preserves_order(self):
+        verify.fixture_membership_change_allowed(
+            "['existing@example.org']",
+            "@as ['existing@example.org', 'extstream-ci-input-fixture@example.org']",
+            self.FIXTURE,
+        )
+
+    def test_malformed_nonstring_duplicate_unrelated_and_reordered_values_rejected(self):
+        invalid = (
+            ("@as", "@as []"),
+            ("@as [", "@as []"),
+            ("[1]", "[]"),
+            ("['existing@example.org', 'existing@example.org']", "[]"),
+            ("[]", "['unrelated@example.org']"),
+            ("['first@example.org', 'second@example.org']",
+             "['second@example.org', 'first@example.org', 'extstream-ci-input-fixture@example.org']"),
+        )
+        for before, current in invalid:
+            with self.subTest(before=before, current=current), self.assertRaises((AssertionError, SyntaxError, ValueError)):
+                verify.fixture_membership_change_allowed(before, current, self.FIXTURE)
+
+    def test_actual_cli_accepts_gsettings_literal_arguments(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(HERE / "gnome-packaged-verify.py"), "fixture-list-change",
+             "@as []", "['extstream-ci-input-fixture@example.org']", self.FIXTURE],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_actual_cli_rejects_unrelated_uuid(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(HERE / "gnome-packaged-verify.py"), "fixture-list-change",
+             "@as []", "['unrelated@example.org']", self.FIXTURE],
+            text=True, capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+
 class TreeCliTest(unittest.TestCase):
     """Exercise the same isolated CLI command used by test-gnome-packaged.sh."""
 
@@ -458,8 +505,14 @@ class ExpectTest(Fixture):
         path.write_text("ghs_fixture_value\n")
         return str(path)
 
-    def fake_github(self, release_overrides=None, assets=None):
-        asset = {"id": 4004, "name": UUID + ".shell-extension.zip", "state": "uploaded", "digest": DIGEST}
+    def fake_github(self, release_overrides=None, assets=None, asset_name=None):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("metadata.json", json.dumps({"uuid": UUID, "shell-version": ["51"]}))
+        self.archive = archive.getvalue()
+        asset = {"id": 4004, "name": asset_name or UUID + ".shell-extension.zip", "state": "uploaded",
+                 "digest": "sha256:" + hashlib.sha256(self.archive).hexdigest(),
+                 "browser_download_url": "https://fixture.invalid/asset.zip"}
         release = {"id": 3003, "tag_name": "v9.9.9", "draft": False, "prerelease": False,
                    "assets": assets if assets is not None else [asset]}
         release.update(release_overrides or {})
@@ -471,11 +524,18 @@ class ExpectTest(Fixture):
             return repo if api_path.endswith("gnome-extension-dash-suggestions") else release
         return get
 
-    def run_expect(self, get):
+    def run_expect(self, get, asset_name=None):
         out = self.root / "out.json"
         with mock.patch.object(verify, "github_json", side_effect=get):
-            verify.expect(self.token(), "Vyachean/gnome-extension-dash-suggestions", UUID,
-                          self.manifest(), str(out))
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = getattr(self, "archive", b"")
+            with mock.patch.object(verify.urllib.request, "urlopen", return_value=response):
+                args = (self.token(), "Vyachean/gnome-extension-dash-suggestions", UUID,
+                        self.manifest(), str(out))
+                if asset_name is None:
+                    verify.expect(*args)
+                else:
+                    verify.expect(*args, asset_name=asset_name)
         return json.loads(out.read_text())
 
     def test_resolves_exact_identities_as_strings(self):
@@ -484,9 +544,24 @@ class ExpectTest(Fixture):
         self.assertEqual(resolved["asset_id"], "4004")
         self.assertEqual(resolved["repository_id"], "1001")
         self.assertEqual(resolved["owner_id"], "2002")
-        self.assertEqual(resolved["digest"], DIGEST)
+        self.assertEqual(resolved["digest"], "sha256:" + hashlib.sha256(self.archive).hexdigest())
+        self.assertEqual(resolved["gnome_major"], "51")
         self.assertEqual(resolved["repository_url"], EXPECTED["repository_url"])
         self.assertEqual(resolved["canonical_version"], 1007)
+
+    def test_resolves_uuid_named_asset_by_default(self):
+        resolved = self.run_expect(self.fake_github())
+        self.assertEqual(resolved["asset_name"], UUID + ".shell-extension.zip")
+
+    def test_resolves_explicit_non_uuid_asset_name(self):
+        name = "publisher-named-extension.shell-extension.zip"
+        resolved = self.run_expect(self.fake_github(asset_name=name), asset_name=name)
+        self.assertEqual(resolved["asset_name"], name)
+
+    def test_explicit_wrong_asset_name_is_refused(self):
+        actual = "publisher-named-extension.shell-extension.zip"
+        with self.assertRaises(AssertionError):
+            self.run_expect(self.fake_github(asset_name=actual), asset_name="wrong.shell-extension.zip")
 
     def test_prerelease_is_refused(self):
         with self.assertRaises(AssertionError):
@@ -501,10 +576,23 @@ class ExpectTest(Fixture):
         with self.assertRaises(AssertionError):
             self.run_expect(self.fake_github(assets=[asset, dict(asset, id=4005)]))
 
+    def test_duplicate_non_uuid_named_asset_is_refused(self):
+        name = "publisher-named-extension.shell-extension.zip"
+        asset = {"id": 4004, "name": name, "state": "uploaded", "digest": DIGEST}
+        with self.assertRaises(AssertionError):
+            self.run_expect(self.fake_github(assets=[asset, dict(asset, id=4005)]), asset_name=name)
+
     def test_missing_digest_is_refused(self):
         asset = {"id": 4004, "name": UUID + ".shell-extension.zip", "state": "uploaded", "digest": None}
         with self.assertRaises(AssertionError):
             self.run_expect(self.fake_github(assets=[asset]))
+
+    def test_download_digest_mismatch_is_refused_for_explicit_asset(self):
+        name = "publisher-named-extension.shell-extension.zip"
+        asset = {"id": 4004, "name": name, "state": "uploaded", "digest": DIGEST,
+                 "browser_download_url": "https://fixture.invalid/asset.zip"}
+        with self.assertRaises(AssertionError):
+            self.run_expect(self.fake_github(assets=[asset]), asset_name=name)
 
     def test_token_with_whitespace_is_refused(self):
         path = self.root / "bad-token"

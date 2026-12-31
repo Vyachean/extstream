@@ -55,6 +55,7 @@ Check and update:
   extstream status
   extstream background-check [--interval-hours HOURS]
   extstream refresh-companion                 (refresh only; preserve scheduling state)
+  extstream open-install-link <URI>           (open a reviewed GitHub install link)
   extstream background-reset
 
 Diagnostics and recovery:
@@ -205,6 +206,9 @@ fn main() -> ExitCode {
         [arg] if arg == "pause" => run(setup::pause(false)),
         [arg] if arg == "unsetup" => run(companion_lifecycle::explicit_unsetup()),
         [arg] if arg == "refresh-companion" => run(companion_lifecycle::refresh_only()),
+        [command, uri] if command == "open-install-link" => {
+            run(companion_lifecycle::open_install_link(uri))
+        }
         [arg] if arg == "status" => run(setup::status()),
         [command, token] if command == "notification-update" => {
             run(notification::notification_update(token))

@@ -1,6 +1,12 @@
 // Test-only native source-action scenario shared by GNOME CI and the GTK harness.
 import GLib from 'gi://GLib';
-import {dispatchInstallUri} from '../companion/install-link.js';
+import {parseInstallUri} from '../companion/install-link.js';
+
+function dispatchInstallUri(uri, reviewWindow) {
+    const repositoryUrl = parseInstallUri(uri);
+    reviewWindow.openInstallReview(repositoryUrl);
+    return repositoryUrl;
+}
 
 const TIMEOUT_MS = 20_000;
 const LINK_URI = 'extstream://install/github/link-prototype/repository';

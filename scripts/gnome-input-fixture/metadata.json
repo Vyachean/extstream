@@ -1,0 +1,6 @@
+{
+  "uuid": "extstream-ci-input-fixture@example.org",
+  "name": "Extstream CI Input Fixture",
+  "description": "Disposable CI-only compositor focus and geometry fixture.",
+  "shell-version": ["51"]
+}

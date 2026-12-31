@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! eight-member canonical layout written by `scripts/companion_bundle.py`, and
+//! ten-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,7 +20,7 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 8] = [
+pub const FILES: [&str; 10] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
@@ -28,6 +28,8 @@ pub const FILES: [&str; 8] = [
     "client.js",
     "poll.js",
     "config.js",
+    "install-link.js",
+    "install-link-app.js",
     "LICENSE",
 ];
 
@@ -38,6 +40,8 @@ const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js"
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
 const POLL_JS: &[u8] = include_bytes!("../companion/poll.js");
 const CONFIG_JS: &[u8] = include_bytes!("../companion/config.js");
+const INSTALL_LINK_JS: &[u8] = include_bytes!("../companion/install-link.js");
+const INSTALL_LINK_APP_JS: &[u8] = include_bytes!("../companion/install-link-app.js");
 const LICENSE: &[u8] = include_bytes!("../LICENSE");
 const METADATA_TEMPLATE: &[u8] = include_bytes!("../companion/metadata.json");
 
@@ -238,6 +242,8 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "client.js" => CLIENT_JS,
         "poll.js" => POLL_JS,
         "config.js" => CONFIG_JS,
+        "install-link.js" => INSTALL_LINK_JS,
+        "install-link-app.js" => INSTALL_LINK_APP_JS,
         "LICENSE" => LICENSE,
         _ => return None,
     })

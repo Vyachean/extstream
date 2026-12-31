@@ -10,6 +10,15 @@ root="$(mktemp -d "${RUNNER_TEMP:?}/extstream-fedora.XXXXXX")"
 logs="$RUNNER_TEMP/extstream-fedora-logs"
 mkdir -p "$logs" "$root/seed"
 trap 'rm -rf -- "$root"' EXIT
+stage_gnome_input_fixture() {
+    local seed_dir="$1"
+    install -d -m 0755 "$seed_dir/gnome-input-fixture"
+    install -m 0644 scripts/gnome-input-fixture/metadata.json \
+        scripts/gnome-input-fixture/extension.js "$seed_dir/gnome-input-fixture/"
+    test -s "$seed_dir/gnome-input-fixture/metadata.json"
+    test -s "$seed_dir/gnome-input-fixture/extension.js"
+}
+stage_gnome_input_fixture "$root/seed"
 printf '%s' "$EXTSTREAM_GITHUB_TOKEN" > "$root/seed/github-token"
 unset EXTSTREAM_GITHUB_TOKEN
 # The cache contains only the exact original image; reverify on every use.
@@ -30,7 +39,6 @@ tar -xzf "$5" -C "$root/seed/v140"
 (cd "$root/seed/v140" && sha256sum -c SHA256SUMS)
 test "$(cat "$root/seed/v140/SOURCE_COMMIT")" = f3495c79d3bda6b24993547a0cabc20162e66ff8
 cp -R companion "$root/seed/companion"
-cp -R prototype "$root/seed/prototype"
 cp Cargo.toml "$root/seed/Cargo.toml"
 # Render the packaged companion from the checked sources and this Cargo version,
 # validate it byte-for-byte against a fresh render, then record its identity for
@@ -46,10 +54,14 @@ cp scripts/test-gnome-tty.sh scripts/test-fedora-guest.sh scripts/test-gnome-reg
     scripts/gnome-scenario-{setup,delivery}.sh scripts/test-background-host.sh \
     scripts/gnome-companion-source-fixture.py scripts/gnome-companion-source-scenario.js \
     scripts/test-gnome-packaged.sh scripts/gnome-packaged-driver.js scripts/gnome-packaged-verify.py \
+    scripts/test-gnome-production-link.py \
+    scripts/test-gnome-browser-link.py \
     scripts/test-gnome-companion-notify.sh scripts/gnome-notification-verify.py \
     scripts/gnome-companion-installed-client.js scripts/test-install-link.js \
-    scripts/export-gnome-link-captures.py \
+    scripts/install-link-test-app.js scripts/export-gnome-link-captures.py \
     contrib/systemd/extstream-check.{service,timer} "$root/seed/"
+install -d -m 0755 "$root/seed/install"
+install -m 0644 install/index.html install/bridge.js install/repository-corpus.json "$root/seed/install/"
 cat > "$root/seed/user-data" <<'CLOUD'
 #cloud-config
 ssh_pwauth: false

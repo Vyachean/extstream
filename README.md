@@ -44,6 +44,7 @@ Downloadable assets and newer versions are listed on the [Releases page](https:/
 | `extstream pause` / `resume` | Pause or resume scheduled checks |
 | `extstream setup` | Install or refresh the bundled GNOME companion from the verified package, then enable scheduled checks; `resume` changes only scheduling |
 | `extstream refresh-companion` | Refresh a recognized companion and establish its login hook without changing scheduling |
+| `extstream open-install-link URI` | Open a validated GitHub repository in the native Add review |
 | `extstream unsetup` | Remove the recognized companion and scheduling/notification integration; retain extension data and settings |
 | `extstream doctor [UUID]` | Inspect local state and GNOME conflicts |
 | `extstream remove UUID` | Stop tracking; keep extension files |
@@ -163,7 +164,7 @@ For a browser-only or offline transfer, download `extstream-$version-linux-ARCH.
 - [Background notifications](docs/background-checks.md) — optional scheduling ([service](contrib/systemd/extstream-check.service), [timer](contrib/systemd/extstream-check.timer)).
 - [CLI reference](docs/cli-contract.md) · [Exceptional source re-trust](docs/source-retrust.md) · [1.1 changes](docs/changes-1.1.md) · [1.0 changes](docs/changes-1.0.md) · [Security](SECURITY.md).
 - [For extension developers](docs/extension-publishing.md) · [Contributing](CONTRIBUTING.md) · [ProPR task setter workflow](docs/task-setter-workflow.md).
-- [Click-to-install link prototype status](docs/install-link-prototype.md) — test-only; no link handler is registered or published.
+- [Click-to-install links](docs/install-link-prototype.md) — setup registers the native `extstream:` handler; bridge source is in `install/` and is not published until Pages is enabled.
 
 Run `extstream --help` for everyday commands or `extstream --help-all` for the full command list.
 

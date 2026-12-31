@@ -10,6 +10,10 @@ if id extstream-ci >/dev/null 2>&1; then
     echo "Refusing to reuse an existing test user"
     exit 1
 fi
+if getent group extstream-ci >/dev/null 2>&1; then
+    echo 'Refusing to reuse an existing extstream-ci group'
+    exit 1
+fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
 for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
@@ -18,16 +22,18 @@ for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json 
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done
 cleanup() {
-    # The graphical fixture's home is removed below. Export only the fixed,
-    # bounded visual evidence set while it still exists; the guest finish
-    # handler reads this root-owned staging directory after this script exits.
-    local source=/home/extstream-ci/gnome-visual-artifacts
+    # Export only the bounded standalone-link captures while the disposable
+    # user's home still exists; the guest finish handler transports this set.
+    # Keep restoration reachable even if an artifact export or session cleanup
+    # command fails while this EXIT handler is running.
+    set +e
     local export_dir="${RUNNER_TEMP:?}/gnome-visual-export"
     install -d -o root -g root -m 0700 "$export_dir"
     python3 "$(dirname "$0")/export-gnome-link-captures.py" \
         /home/extstream-ci/extstream-link-captures "$export_dir" || {
         echo 'Standalone link visual export validation failed' >&2
     }
+    local source=/home/extstream-ci/gnome-visual-artifacts
     if [[ -d "$source" && ! -L "$source" ]]; then
         for name in overview.png add-review.png add-review-dark.png source-review.png source-review-light.png restricted-remove.png empty.png manifest.json partial-capture.png driver-trace.jsonl shell-trace.log driver-heartbeat.txt partial-manifest.json unsetup-before.log v140-setup.log candidate-setup.log candidate-unsetup.log restored-setup.log; do
             file="$source/$name"
@@ -85,6 +91,14 @@ install -m 0644 "$(dirname "$0")/gnome-packaged-driver.js" "$(dirname "$0")/gnom
 # Companion notification phase: real packaged companion, observer and compiled host helpers; runs after packaged.
 install -m 0755 "$(dirname "$0")/test-gnome-companion-notify.sh" /home/extstream-ci/notification-test
 install -m 0644 "$(dirname "$0")/gnome-notification-verify.py" /home/extstream-ci/
+install -m 0644 "$(dirname "$0")/test-gnome-production-link.py" /home/extstream-ci/
+install -m 0644 "$(dirname "$0")/test-gnome-browser-link.py" /home/extstream-ci/
+install -d -o extstream-ci -g extstream-ci -m 0755 /home/extstream-ci/install
+install -o extstream-ci -g extstream-ci -m 0644 "$(dirname "$0")/install/index.html" \
+    "$(dirname "$0")/install/bridge.js" /home/extstream-ci/install/
+install -d -m 0755 /home/extstream-ci/gnome-input-fixture
+install -m 0644 "$(dirname "$0")/gnome-input-fixture/metadata.json" \
+    "$(dirname "$0")/gnome-input-fixture/extension.js" /home/extstream-ci/gnome-input-fixture/
 install -m 0644 "$(dirname "$0")/extstream-check.service" "$(dirname "$0")/extstream-check.timer" /home/extstream-ci/
 stop_user() {
     loginctl terminate-user extstream-ci || true

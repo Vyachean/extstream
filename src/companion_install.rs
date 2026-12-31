@@ -58,7 +58,7 @@
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -552,6 +552,70 @@ fn current(scope: &Scope) -> Result<Current, CompanionError> {
                 )))
             }
         }
+    }
+}
+
+/// Return the installed standalone link module only when the complete live tree
+/// still matches its private receipt. The caller may then execute this fixed
+/// entrypoint with the verified system GJS binary.
+pub fn recognized_install_link(
+    ctx: &Context,
+    bundle: &VerifiedBundle,
+    executable: &Path,
+) -> Result<PathBuf, CompanionError> {
+    let scope = ctx.scope()?;
+    require_clear(&scope)?;
+    let config = companion_bundle::render_config(executable)?;
+    let expected_members = members_of(&tree_files(bundle, &config));
+    let expected_app = bundle
+        .file("install-link-app.js")
+        .ok_or_else(|| CompanionError::new("The verified package has no install-link app"))?;
+    match current(&scope)? {
+        Current::Recognized(receipt)
+            if receipt.tree.build.package_version == bundle.version()
+                && receipt.tree.build.executable == executable
+                && receipt.tree.build.members == expected_members =>
+        {
+            let entrypoint = scope.destination.join("install-link-app.js");
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(&entrypoint)
+                .map_err(|_| CompanionError::new("The installed link app is unavailable"))?;
+            let metadata = file
+                .metadata()
+                .map_err(|_| CompanionError::new("The installed link app is unavailable"))?;
+            if !metadata.is_file()
+                || metadata.nlink() != 1
+                || metadata.mode() & 0o022 != 0
+                || metadata.len() > MAX_FILE_BYTES
+            {
+                return Err(CompanionError::new(
+                    "The installed link app has unsafe file metadata",
+                ));
+            }
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| CompanionError::new("The installed link app is unreadable"))?;
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Err(CompanionError::new(
+                    "The installed link app exceeds its size limit",
+                ));
+            }
+            if bytes != expected_app {
+                return Err(CompanionError::new(
+                    "The installed link app differs from the verified running package",
+                ));
+            }
+            Ok(entrypoint)
+        }
+        Current::Recognized(_) => Err(CompanionError::new(
+            "The installed Extstream companion or its executable-bound configuration is stale; run extstream refresh-companion.",
+        )),
+        Current::Absent => Err(CompanionError::new(
+            "The Extstream companion is not installed; run extstream setup.",
+        )),
     }
 }
 
@@ -1485,6 +1549,19 @@ mod tests {
         );
         assert_installed_exactly(&ctx, &bundle, &exe);
         assert_eq!(
+            recognized_install_link(&ctx, &bundle, exe.executable()).unwrap(),
+            scope(&ctx).destination.join("install-link-app.js")
+        );
+        assert!(recognized_install_link(&ctx, &bundle, exe.executable()).is_ok());
+        let stale_exe = installation(&sandbox, "different", "1.3.1");
+        assert!(recognized_install_link(&ctx, &bundle, stale_exe.executable()).is_err());
+        let candidate = private_state(&ctx).join(CANDIDATE);
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("foreign"), b"preserve").unwrap();
+        assert!(recognized_install_link(&ctx, &bundle, exe.executable()).is_err());
+        assert_eq!(fs::read(candidate.join("foreign")).unwrap(), b"preserve");
+        fs::remove_dir_all(candidate).unwrap();
+        assert_eq!(
             names(&sandbox.path("data")),
             ["extstream-companion-install", "gnome-shell"]
         );
@@ -1512,11 +1589,81 @@ mod tests {
     }
 
     #[test]
+    fn rewritten_dependency_and_coherent_receipt_are_not_executable() {
+        let sandbox = Sandbox::new("coherent-rewrite");
+        let ctx = context(&sandbox);
+        let bundle = bundle();
+        let exe = installation(&sandbox, "a", "1.3.1");
+        install_or_refresh(&ctx, &bundle, &exe).unwrap();
+        let scope = scope(&ctx);
+        let dependency = scope.destination.join("client.js");
+        let original = fs::read(&dependency).unwrap();
+        let rewritten = vec![b'X'; original.len()];
+        fs::write(&dependency, &rewritten).unwrap();
+
+        // Model a coherent local rewrite: every changed member digest and the
+        // aggregate tree fingerprint agree with the modified installed tree.
+        // The receipt is still not a trust anchor for package bytes.
+        let receipt_path = scope.state.join(RECEIPT);
+        let bytes = fs::read(&receipt_path).unwrap();
+        let mut receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
+        let member = receipt
+            .tree
+            .build
+            .members
+            .iter_mut()
+            .find(|member| member.name == "client.js")
+            .unwrap();
+        member.len = rewritten.len() as u64;
+        member.sha256 = digest_of(&rewritten);
+        receipt.tree.tree_sha256 = observe_tree(&scope.destination).unwrap().unwrap();
+        write_receipt(&scope, &receipt.tree).unwrap();
+
+        let error = recognized_install_link(&ctx, &bundle, exe.executable()).unwrap_err();
+        assert!(error.to_string().contains("stale"), "{error}");
+        assert!(error.to_string().contains("refresh-companion"), "{error}");
+        assert_eq!(fs::read(&dependency).unwrap(), rewritten);
+    }
+
+    #[test]
+    fn link_execution_refuses_pending_intent_and_stage_records() {
+        let sandbox = Sandbox::new("link-pending");
+        let ctx = context(&sandbox);
+        let bundle = bundle();
+        let exe = installation(&sandbox, "a", "1.3.1");
+        install_or_refresh(&ctx, &bundle, &exe).unwrap();
+        let scope = scope(&ctx);
+        let receipt_bytes = fs::read(scope.state.join(RECEIPT)).unwrap();
+        let receipt: Receipt = serde_json::from_slice(&receipt_bytes).unwrap();
+
+        write_intent(
+            &scope,
+            &scope.intent(Operation::Remove, Some(receipt.tree.clone()), None),
+        )
+        .unwrap();
+        assert!(
+            recognized_install_link(&ctx, &bundle, exe.executable())
+                .unwrap_err()
+                .to_string()
+                .contains("pending")
+        );
+        remove_intent(&scope).unwrap();
+
+        write_stage(&scope, &receipt.tree.build).unwrap();
+        assert!(
+            recognized_install_link(&ctx, &bundle, exe.executable())
+                .unwrap_err()
+                .to_string()
+                .contains("pending")
+        );
+    }
+
+    #[test]
     fn refresh_migrates_a_recognized_historical_seven_member_receipt() {
         let sandbox = Sandbox::new("historical-seven-member-refresh");
         let ctx = context(&sandbox);
         let bundle = bundle();
-        let old_exe = installation(&sandbox, "old", "1.4.2");
+        let old_exe = installation(&sandbox, "old", "1.4.3");
         let new_exe = installation(&sandbox, "new", bundle.version());
         let scope = scope(&ctx);
         ensure_state_directory(&scope).unwrap();
@@ -1528,7 +1675,12 @@ mod tests {
         let config = companion_bundle::render_config(old_exe.executable()).unwrap();
         let mut old_files: Vec<_> = tree_files(&bundle, &config)
             .into_iter()
-            .filter(|(name, _)| *name != "preferences-ui.js")
+            .filter(|(name, _)| {
+                !matches!(
+                    *name,
+                    "preferences-ui.js" | "install-link.js" | "install-link-app.js"
+                )
+            })
             .collect();
         assert_eq!(old_files.len(), 7);
         let metadata = old_files
@@ -1536,8 +1688,8 @@ mod tests {
             .find(|(name, _)| *name == "metadata.json")
             .unwrap();
         let mut metadata_value: serde_json::Value = serde_json::from_slice(&metadata.1).unwrap();
-        metadata_value["version-name"] = serde_json::Value::String("1.4.2".to_owned());
-        metadata_value["version"] = serde_json::json!(1_004_002);
+        metadata_value["version-name"] = serde_json::Value::String("1.4.3".to_owned());
+        metadata_value["version"] = serde_json::json!(1_004_003);
         metadata.1 = serde_json::to_vec(&metadata_value).unwrap();
         for (name, bytes) in &old_files {
             fs::write(scope.destination.join(name), bytes).unwrap();
@@ -1548,7 +1700,7 @@ mod tests {
             .unwrap();
         }
         let old_build = Build {
-            package_version: "1.4.2".to_owned(),
+            package_version: "1.4.3".to_owned(),
             executable: old_exe.executable().to_path_buf(),
             members: members_of(&old_files),
         };

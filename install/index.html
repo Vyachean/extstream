@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Open a GitHub extension with Extstream</title>
+<style>
+body{font:1rem/1.55 system-ui,sans-serif;max-width:42rem;margin:3rem auto;padding:0 1.25rem;color:CanvasText;background:Canvas}a{color:LinkText}.card{border:1px solid color-mix(in srgb,CanvasText 25%,transparent);border-radius:1rem;padding:1.25rem}[hidden]{display:none!important}#open{display:inline-block;padding:.7rem 1rem;border-radius:.6rem;background:#3584e4;color:white;text-decoration:none;font-weight:650}#open:focus-visible,a:focus-visible{outline:3px solid #62a0ea;outline-offset:3px}code{overflow-wrap:anywhere}
+</style>
+<main class="card">
+  <h1>Open a GitHub extension with Extstream</h1>
+  <p id="status" role="status">Checking the repository link…</p>
+  <p id="repository" hidden></p>
+  <p><a id="open" hidden>Open in Extstream</a></p>
+  <p>If Extstream is not installed, use the <a href="https://github.com/Vyachean/extstream#install">installation instructions</a>.</p>
+  <p id="command-line" hidden>Or copy this command into a terminal: <code id="command"></code></p>
+</main>
+<script type="module">
+import {canonicalRepository, installUri} from './bridge.js';
+const status = document.querySelector('#status');
+const repository = document.querySelector('#repository');
+const open = document.querySelector('#open');
+const commandLine = document.querySelector('#command-line');
+const command = document.querySelector('#command');
+const params = new URLSearchParams(location.search);
+const values = params.getAll('repo');
+const canonical = params.size === 1 && values.length === 1 ? canonicalRepository(values[0]) : null;
+if (canonical === null) status.textContent = 'This page needs exactly one valid GitHub owner/repository parameter.';
+else {
+  repository.textContent = `GitHub repository: ${canonical}`;
+  repository.hidden = false;
+  open.href = installUri(canonical);
+  open.hidden = false;
+  command.textContent = `extstream install https://github.com/${canonical}`;
+  commandLine.hidden = false;
+  status.textContent = 'Choose the button to open this repository in Extstream. The native app will show a review before installation.';
+}
+</script>
+</html>

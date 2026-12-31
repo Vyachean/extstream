@@ -7,6 +7,7 @@ pub mod companion_location;
 pub mod delivery;
 pub mod github;
 pub mod gnome;
+pub mod install_link;
 pub mod package;
 pub mod prepare;
 pub mod source;

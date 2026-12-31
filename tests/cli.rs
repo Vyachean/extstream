@@ -1,6 +1,32 @@
 use std::process::Command;
 
 #[test]
+fn install_link_cli_rejects_malformed_and_extra_arguments_before_side_effects() {
+    let root = std::env::temp_dir().join(format!("extstream-link-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for args in [
+        vec!["open-install-link", "extstream://install/github/a/repo?x"],
+        vec![
+            "open-install-link",
+            "extstream://install/github/a/repo",
+            "--help",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_extstream"))
+            .args(args)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!root.exists(), "refused link must not create user state");
+    }
+}
+
+#[test]
 fn refresh_companion_dispatch_is_refresh_only_and_requires_supported_graphical_session() {
     let root =
         std::env::temp_dir().join(format!("extstream-refresh-dispatch-{}", std::process::id()));
