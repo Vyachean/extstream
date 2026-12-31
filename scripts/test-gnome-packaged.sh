@@ -604,7 +604,7 @@ legacy_reseed_stable_user_data_snapshot > "$work/pre-background-user-data.txt"
 if [[ -f "$registry_dir/background.json" ]]; then
     cp -p -- "$registry_dir/background.json" "$work/pre-background-journal.json"
 else
-    printf '{}\n' > "$work/pre-background-journal.json"
+    printf 'null\n' > "$work/pre-background-journal.json"
 fi
 cp -p -- "$mimeapps" "$work/pre-background-mimeapps.list"
 timer_state > "$work/pre-background-timer.txt"
@@ -664,7 +664,7 @@ legacy_reseed_stable_user_data_snapshot > "$work/post-background-user-data.txt"
 if [[ -f "$registry_dir/background.json" ]]; then
     cp -p -- "$registry_dir/background.json" "$work/post-background-journal.json"
 else
-    printf '{}\n' > "$work/post-background-journal.json"
+    printf 'null\n' > "$work/post-background-journal.json"
 fi
 python3 -I "$verify" background-check-boundary "$work/pre-background-user-data.txt" \
     "$work/post-background-user-data.txt" "$work/pre-background-journal.json" \

@@ -33,7 +33,7 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
-    def test_timed_background_boundary_allows_only_ordinary_journal_updates(self):
+    def test_timed_background_boundary_normalizes_absence_and_preserves_identity(self):
         verify_path = ROOT / "scripts/gnome-packaged-verify.py"
         spec = importlib.util.spec_from_file_location("packaged_verify_journal_boundary", verify_path)
         verify = importlib.util.module_from_spec(spec)
@@ -41,8 +41,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="extstream-background-journal-") as temporary:
             before = pathlib.Path(temporary) / "before.json"
             after = pathlib.Path(temporary) / "after.json"
-            before.write_text(json.dumps({"version": 1, "cursor": None, "checked": [],
-                                          "actions": [], "notified": []}))
+            # The exact Rust Default is the predecessor when no journal exists.
+            before.write_text("null\n")
             after.write_text(json.dumps({"version": 1, "cursor": None, "checked": [{"uuid": "x"}],
                                          "actions": [], "notified": []}))
             output = io.StringIO()
@@ -51,6 +51,12 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             self.assertIn("checked", output.getvalue())
             self.assertIn("before=list(count=0) after=list(count=1)", output.getvalue())
             self.assertNotIn('"uuid"', output.getvalue())
+            # Existing v1 state accepts ordinary updates with omitted optional
+            # fields normalized to their serde defaults.
+            before.write_text(json.dumps({"version": 1, "cursor": None, "notified": []}))
+            after.write_text(json.dumps({"version": 1, "cursor": "x", "notified": [],
+                                         "checked": [{"uuid": "x"}]}))
+            verify.background_check_journal(before, after)
             stable_before = pathlib.Path(temporary) / "stable-before"
             stable_after = pathlib.Path(temporary) / "stable-after"
             stable_before.write_bytes(b"registry and pending snapshots")
@@ -64,6 +70,42 @@ class GnomeFixtureTransportTests(unittest.TestCase):
                                          "actions": [{"pending": "changed"}], "notified": []}))
             with self.assertRaisesRegex(AssertionError, "identity/pending field changed"):
                 verify.background_check_boundary(stable_before, stable_after, before, after)
+            for field, value in (("notified", [{"uuid": "secret-value"}]),
+                                 ("actions", [{"uuid": "secret-value"}])):
+                after.write_text(json.dumps({"version": 1, "cursor": None, "notified": [],
+                                             "actions": [], field: value}))
+                output = io.StringIO()
+                with patch("sys.stdout", output), self.assertRaisesRegex(
+                        AssertionError, "identity/pending field changed"):
+                    verify.background_check_journal(before, after)
+                self.assertIn(f"{field}: before=", output.getvalue())
+                self.assertNotIn("secret-value", output.getvalue())
+            for invalid_version in (2, 1.0, True):
+                after.write_text(json.dumps({"version": invalid_version, "cursor": None, "notified": []}))
+                with self.assertRaisesRegex(AssertionError, "unsupported after background journal version"):
+                    verify.background_check_journal(before, after)
+            before.write_text(json.dumps({"version": 1, "cursor": None, "notified": []}))
+            after.write_text("null\n")
+            output = io.StringIO()
+            with patch("sys.stdout", output), self.assertRaisesRegex(AssertionError, "unexpectedly deleted"):
+                verify.background_check_journal(before, after)
+            self.assertIn("background journal deletion: before=object after=null", output.getvalue())
+            before.write_text("null\n")
+            after.write_text(json.dumps({"version": 1, "cursor": None, "notified": []}))
+            cli = subprocess.run(
+                [sys.executable, "-I", str(verify_path), "background-check-boundary",
+                 str(stable_before), str(stable_after), str(before), str(after)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            after.write_text(json.dumps({"version": 9, "cursor": None, "notified": []}))
+            cli = subprocess.run(
+                [sys.executable, "-I", str(verify_path), "background-check-boundary",
+                 str(stable_before), str(stable_after), str(before), str(after)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cli.returncode, 0)
+            self.assertIn("unsupported after background journal version", cli.stderr)
 
     def test_input_fixture_cleanup_accepts_fixture_list_changes_and_rejects_unrelated_changes(self):
         verify_path = ROOT / "scripts/gnome-packaged-verify.py"

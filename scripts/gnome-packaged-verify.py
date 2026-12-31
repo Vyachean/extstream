@@ -81,18 +81,6 @@ def snapshot(path):
 
 def background_check_journal(before_path, after_path):
     """Allow only normal source-check journal fields to change at this boundary."""
-    before = json.loads(pathlib.Path(before_path).read_text())
-    after = json.loads(pathlib.Path(after_path).read_text())
-    assert isinstance(before, dict) and isinstance(after, dict), "background journal must be an object"
-    ordinary_fields = {"cursor", "checked", "retry_at", "retry_from", "failures", "shared_health"}
-    assert set(before) <= ordinary_fields | {"version", "delivery_cursor", "notified", "delivery_warnings", "actions"}, \
-        "unexpected field in prior background journal"
-    assert set(after) <= ordinary_fields | {"version", "delivery_cursor", "notified", "delivery_warnings", "actions"}, \
-        "unexpected field in updated background journal"
-    for field in set(before) | set(after):
-        if field not in ordinary_fields:
-            assert before.get(field) == after.get(field), f"background journal identity/pending field changed: {field}"
-    changed = sorted(field for field in ordinary_fields if before.get(field) != after.get(field))
     def shape(value):
         if value is None:
             return "null"
@@ -108,14 +96,52 @@ def background_check_journal(before_path, after_path):
             return f"object(fields={len(value)})"
         return type(value).__name__
 
+    def load(path, label):
+        raw = json.loads(pathlib.Path(path).read_text())
+        if raw is None:
+            return None
+        assert isinstance(raw, dict), f"{label} background journal must be an object or null absence marker"
+        allowed = {"version", "cursor", "delivery_cursor", "notified", "delivery_warnings",
+                   "actions", "checked", "retry_at", "retry_from", "failures", "shared_health"}
+        unexpected = sorted(set(raw) - allowed)
+        print(f"background journal {label}: " + (", ".join(
+            f"{field}={shape(raw[field])}" for field in sorted(raw)) or "empty object"))
+        assert not unexpected, f"unexpected field in {label} background journal: {', '.join(unexpected)}"
+        for required in ("version", "cursor", "notified"):
+            assert required in raw, f"required field missing from {label} background journal: {required}"
+        assert type(raw["version"]) is int and raw["version"] == 1, \
+            f"unsupported {label} background journal version (expected type=int value=1, got {shape(raw['version'])})"
+        defaults = {"delivery_cursor": None, "delivery_warnings": [], "actions": [], "checked": [],
+                    "retry_at": 0, "retry_from": 0, "failures": 0, "shared_health": None}
+        return {**defaults, **raw}
+
+    before = load(before_path, "before")
+    after = load(after_path, "after")
+    default = {"version": 1, "cursor": None, "delivery_cursor": None, "notified": [],
+               "delivery_warnings": [], "actions": [], "checked": [], "retry_at": 0,
+               "retry_from": 0, "failures": 0, "shared_health": None}
+    before_state = default if before is None else before
+    after_state = default if after is None else after
+    ordinary_fields = {"cursor", "checked", "retry_at", "retry_from", "failures", "shared_health"}
+    identity_fields = ("version", "delivery_cursor", "notified", "delivery_warnings", "actions")
+    changed_identity = [field for field in identity_fields if before_state[field] != after_state[field]]
+    changed_ordinary = sorted(field for field in ordinary_fields if before_state[field] != after_state[field])
+    if before is not None and after is None:
+        print("background journal deletion: before=object after=null")
+    for field in changed_identity:
+        print(f"background journal identity/pending diff: {field}: "
+              f"before={shape(before_state[field])} after={shape(after_state[field])}")
     print("background journal ordinary-check field diff (values redacted):")
-    for field in changed[:8]:
-        print(f"{field}: before={shape(before.get(field, '<absent>'))} after={shape(after.get(field, '<absent>'))}")
-    if len(changed) > 8:
-        print(f"additional changed fields omitted: {len(changed) - 8}")
-    if not changed:
+    for field in changed_ordinary[:8]:
+        print(f"{field}: before={shape(before_state[field])} after={shape(after_state[field])}")
+    if len(changed_ordinary) > 8:
+        print(f"additional changed fields omitted: {len(changed_ordinary) - 8}")
+    if not changed_ordinary:
         print("none")
 
+    assert not (before is not None and after is None), "background journal was unexpectedly deleted"
+    assert not changed_identity, \
+        f"background journal identity/pending field changed: {', '.join(changed_identity)}"
 
 def background_check_boundary(before_user, after_user, before_journal, after_journal):
     assert pathlib.Path(before_user).read_bytes() == pathlib.Path(after_user).read_bytes(), \
