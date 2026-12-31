@@ -1,15 +1,18 @@
 """Local wire regressions for the disposable Firefox browser observer."""
 import ast
+import json
 import pathlib
 import re
+import socket
+import time
 import types
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scripts/test-gnome-browser-link.py"
 TREE = ast.parse(SOURCE.read_text())
-OBSERVER = next(node for node in TREE.body if isinstance(node, ast.ClassDef)
-                and node.name == "BrowserChromeObserver")
+OBSERVER_NODES = [node for node in TREE.body if isinstance(node, ast.ClassDef)
+                 and node.name in {"MarionetteCommandTimeout", "BrowserChromeObserver"}]
 
 
 class BrowserLinkObserverTests(unittest.TestCase):
@@ -32,6 +35,15 @@ class BrowserLinkObserverTests(unittest.TestCase):
         return None
 
     def test_exact_webdriver_wire_identity_and_one_element_pointer_click(self):
+        original_request = self.observer._request
+
+        def request(command, payload):
+            result = original_request(command, payload)
+            if command == "WebDriver:ElementClick":
+                self.observer.last_click_timing = (100.0, 100.1)
+            return result
+
+        self.observer._request = request
         link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
                                      states=types.SimpleNamespace(contains=lambda _flag: True))
         self.observer.click_fixture_link(FIXTURE_URL, link)
@@ -136,6 +148,82 @@ class BrowserLinkObserverTests(unittest.TestCase):
                 self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
                 self.assertEqual(self.requests[-1], ("Marionette:SetContext", {"value": "chrome"}))
 
+    def test_rpc_deadlines_are_command_specific_and_restore_after_reply(self):
+        class FakeSocket:
+            def __init__(self):
+                self.timeout = 2
+                self.deadlines = []
+
+            def gettimeout(self):
+                return self.timeout
+
+            def settimeout(self, value):
+                self.timeout = value
+                self.deadlines.append(value)
+
+            def sendall(self, _payload):
+                pass
+
+        connection = FakeSocket()
+        self.observer.connection = connection
+        self.observer.sequence = 0
+        self.observer._read_packet = lambda: [1, 1, None, None]
+        namespace["BrowserChromeObserver"]._request(
+            self.observer, "WebDriver:ElementClick", {"id": self.element_id})
+        self.assertEqual(connection.deadlines, [12, 2])
+        self.assertEqual(connection.timeout, 2)
+
+        connection.deadlines.clear()
+        self.observer.sequence = 0
+        namespace["BrowserChromeObserver"]._request(
+            self.observer, "WebDriver:ExecuteScript", {"script": "return 1;"})
+        self.assertEqual(connection.deadlines, [2, 2])
+        self.assertEqual(connection.timeout, 2)
+
+    def test_click_timeout_captures_state_then_closes_without_another_rpc(self):
+        class FakeSocket:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        connection = FakeSocket()
+        self.observer.connection = connection
+        self.requests.clear()
+
+        def request(command, payload):
+            self.requests.append((command, payload))
+            if command == "WebDriver:ElementClick":
+                raise namespace["MarionetteCommandTimeout"](command, 100.0, 112.0)
+            if command == "WebDriver:ExecuteScript":
+                return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
+            if command == "WebDriver:FindElement":
+                return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
+            if command == "WebDriver:GetElementAttribute":
+                return {"value": EXPECTED_HREF}
+            if command == "WebDriver:GetElementText":
+                return {"value": EXPECTED_TEXT}
+            return None
+
+        self.observer._request = request
+        namespace["browser_inventory"] = lambda _desktop: "actual browser and chooser"
+        namespace["compositor_inventory"] = lambda: "actual foreground=true"
+        output = []
+        namespace["print"] = lambda *items: output.append(" ".join(map(str, items)))
+        link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
+                                     states=types.SimpleNamespace(contains=lambda _flag: True))
+        with self.assertRaises(TimeoutError):
+            self.observer.click_fixture_link(FIXTURE_URL, link, desktop=object())
+        commands = [command for command, _payload in self.requests]
+        self.assertEqual(commands.count("WebDriver:ElementClick"), 1)
+        self.assertNotIn("Marionette:SetContext", commands[commands.index("WebDriver:ElementClick"):])
+        self.assertTrue(connection.closed)
+        self.assertIsNone(self.observer.connection)
+        self.assertIn("actual browser and chooser", "\n".join(output))
+        self.assertIn("actual foreground=true", "\n".join(output))
+        self.assertIn("sent_at=", "\n".join(output))
+
 
 FIXTURE_URL = "https://127.0.0.1:4443/index.html?repo=fixture"
 EXPECTED_HREF = "extstream://install/github/vyachean/gnome-extension-market-quotes"
@@ -165,10 +253,13 @@ namespace = {
     "pyatspi": types.SimpleNamespace(ROLE_LINK=1, STATE_ENABLED=2, STATE_SENSITIVE=3),
     "canonical_fixture_origin": lambda _url: ("https", "127.0.0.1:4443"),
     "re": re,
+    "json": json,
+    "socket": socket,
+    "time": time,
     "RuntimeError": RuntimeError,
     "print": lambda *_args: None,
 }
-module = ast.Module(body=[OBSERVER], type_ignores=[])
+module = ast.Module(body=OBSERVER_NODES, type_ignores=[])
 exec(compile(module, str(SOURCE), "exec"), namespace)
 BrowserLinkObserverTests.observer_type = namespace["BrowserChromeObserver"]
 

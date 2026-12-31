@@ -538,7 +538,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             'timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"',
             '"openssl", "x509", "-req"', 'subjectAltName = IP:127.0.0.1',
             'certutil", "-A"', 'Extstream disposable HTTPS test CA',
-            'observer.click_fixture_link(url, live_link)',
+            'observer.click_fixture_link(url, live_link, desktop=desktop)',
             '"WebDriver:FindElement", {', '"using": "css selector", "value": "#open"',
             '"WebDriver:GetElementAttribute", {"id": element_id, "name": "href"}',
             '"WebDriver:GetElementText", {"id": element_id}',

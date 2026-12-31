@@ -491,6 +491,16 @@ def launch_firefox(profile, url, *, marionette=False):
     return process
 
 
+class MarionetteCommandTimeout(TimeoutError):
+    """A command deadline expired after the request may have reached Firefox."""
+
+    def __init__(self, command, sent_at, timed_out_at):
+        super().__init__(f"Marionette command {command} timed out")
+        self.command = command
+        self.sent_at = sent_at
+        self.timed_out_at = timed_out_at
+
+
 class BrowserChromeObserver:
     """Small test-only Marionette client, restricted to this guest's loopback."""
     OBSERVE = r'''((expectedOrigin, expectedBrowserTitle) => {
@@ -623,6 +633,12 @@ class BrowserChromeObserver:
     def _read_exact(self, count):
         data = bytearray()
         while len(data) < count:
+            deadline = getattr(self, "_request_deadline", None)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("Marionette command deadline expired")
+                self.connection.settimeout(remaining)
             chunk = self.connection.recv(count - len(data))
             if not chunk:
                 raise RuntimeError("Marionette closed its loopback connection")
@@ -652,8 +668,27 @@ class BrowserChromeObserver:
         payload = json.dumps([0, self.sequence, name, parameters], separators=(",", ":")).encode("utf-8")
         if len(payload) > 65536:
             raise RuntimeError("Marionette request exceeded its size bound")
-        self.connection.sendall(str(len(payload)).encode("ascii") + b":" + payload)
-        response = self._read_packet()
+        previous_timeout = self.connection.gettimeout()
+        command_timeout = 12 if name == "WebDriver:ElementClick" else 2
+        sent_at = time.time()
+        self._request_deadline = time.monotonic() + command_timeout
+        timed_out = False
+        try:
+            self.connection.settimeout(command_timeout)
+            self.connection.sendall(str(len(payload)).encode("ascii") + b":" + payload)
+            response = self._read_packet()
+        except (socket.timeout, TimeoutError) as error:
+            timed_out = True
+            raise MarionetteCommandTimeout(name, sent_at, time.time()) from error
+        finally:
+            self._request_deadline = None
+            # After an in-flight timeout the caller must close this socket. Do not
+            # touch it again or put another command on the outstanding sequence.
+            if not timed_out:
+                self.connection.settimeout(previous_timeout)
+        received_at = time.time()
+        if name == "WebDriver:ElementClick":
+            self.last_click_timing = (sent_at, received_at)
         if not isinstance(response, list) or len(response) != 4 or response[0] != 1 or response[1] != self.sequence:
             raise RuntimeError(f"unexpected Marionette response for {name}: {response!r}")
         if response[2] is not None:
@@ -692,7 +727,7 @@ class BrowserChromeObserver:
             raise RuntimeError("WebDriver did not remain on the exact controlled HTTPS fixture URL")
         self._request("Marionette:SetContext", {"value": "chrome"})
 
-    def click_fixture_link(self, url, live_accessible_link):
+    def click_fixture_link(self, url, live_accessible_link, desktop=None):
         """Verify the fixture's real link and perform one WebDriver pointer click."""
         expected_href = "extstream://install/github/vyachean/gnome-extension-market-quotes"
         expected_text = "Open in Extstream"
@@ -703,6 +738,7 @@ class BrowserChromeObserver:
                 or not states.contains(pyatspi.STATE_ENABLED) \
                 or not states.contains(pyatspi.STATE_SENSITIVE):
             raise RuntimeError("refusing WebDriver click without the live exact AT-SPI link")
+        click_timed_out = False
         try:
             canonical_fixture_origin(url)
         except RuntimeError as error:
@@ -743,11 +779,39 @@ class BrowserChromeObserver:
             print(f"Firefox WebDriver link identity: fixture_url={url!r} href={href!r} "
                   f"text={text_value!r} accessible_name={driver.safe_name(live_accessible_link)!r} "
                   f"element_id={element_id!r}")
-            self._request("WebDriver:ElementClick", {"id": element_id})
+            try:
+                self._request("WebDriver:ElementClick", {"id": element_id})
+            except MarionetteCommandTimeout as error:
+                if error.command != "WebDriver:ElementClick":
+                    raise
+                click_timed_out = True
+                sent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(error.sent_at))
+                timed_out = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(error.timed_out_at))
+                try:
+                    atspi = browser_inventory(desktop) if desktop is not None else "<desktop unavailable>"
+                except Exception as diagnostic_error:
+                    atspi = f"<AT-SPI inventory failed: {str(diagnostic_error)[:400]}>"
+                try:
+                    foreground = compositor_inventory()
+                except Exception as diagnostic_error:
+                    foreground = f"<foreground/compositor inventory failed: {str(diagnostic_error)[:400]}>"
+                print(f"Firefox WebDriver:ElementClick timed out: sent_at={sent!r} timeout_at={timed_out!r}; "
+                      "actual pre-cleanup read-only state follows\n"
+                      f"AT-SPI browser/chooser inventory:\n{atspi}\n"
+                      f"Foreground/compositor inventory:\n{foreground}")
+                if self.connection is not None:
+                    self.connection.close()
+                    self.connection = None
+                raise
+            sent_at, received_at = self.last_click_timing
+            sent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sent_at))
+            received = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(received_at))
+            print(f"Firefox WebDriver:ElementClick timing: sent_at={sent!r} reply_at={received!r}")
             print(f"Firefox user action path=WebDriver:ElementClick element_id={element_id!r} "
                   "pointer_click_count=1 javascript_click=False")
         finally:
-            self._request("Marionette:SetContext", {"value": "chrome"})
+            if not click_timed_out:
+                self._request("Marionette:SetContext", {"value": "chrome"})
 
     def chrome_inventory(self):
         """Return a bounded, read-only inventory after the click if no chooser appeared."""
@@ -1626,7 +1690,7 @@ def main():
             live_link = exact_link(live_frame, "Open in Extstream")
             if live_link is None:
                 raise RuntimeError("exact accessible Firefox link is not unique and visible before WebDriver activation")
-            observer.click_fixture_link(url, live_link)
+            observer.click_fixture_link(url, live_link, desktop=desktop)
             observe_prompt_after_click(desktop, observer, identity, canonical_fixture_origin(url))
             complete_external_chooser(desktop, firefox, profile, identity,
                                       canonical_fixture_origin(url), observer)
