@@ -301,6 +301,31 @@ def chooser_candidates(desktop):
     return found
 
 
+def observe_prompt_after_click(desktop, observer, browser_identity, expected_origin, seconds=5):
+    """Boundedly inspect Firefox chrome and AT-SPI after the single WebDriver click."""
+    deadline = time.monotonic() + seconds
+    authority = None
+    accessible = []
+    while True:
+        try:
+            authority = observer.observe(expected_origin, browser_identity[0])
+        except Exception as error:
+            authority = {"observerError": str(error)[:400]}
+        accessible = chooser_candidates(desktop)
+        accessible_identity = [(driver.safe_name(node), driver.safe_read(node, "get_process_id"),
+                                driver.safe_read(node, "getRoleName")) for node in accessible[:12]]
+        print(f"Firefox post-click prompt observation: browser_title={browser_identity[0]!r} "
+              f"browser_pid={browser_identity[1]!r} chrome={authority!r} "
+              f"atspi={accessible_identity!r}")
+        if (isinstance(authority, dict) and authority.get("matchCount") == 1
+                and authority.get("prompt", "").strip().casefold() ==
+                "allow this site to open the extstream link with extstream?") or accessible:
+            return authority, accessible
+        if time.monotonic() >= deadline:
+            return authority, accessible
+        time.sleep(0.2)
+
+
 def firefox_process_tree(root_pid, executable, profile):
     """Resolve wrapper/forked Firefox windows through bounded /proc ancestry."""
     parents = {}
@@ -659,6 +684,71 @@ class BrowserChromeObserver:
         if current_url != url:
             raise RuntimeError("WebDriver did not remain on the exact controlled HTTPS fixture URL")
         self._request("Marionette:SetContext", {"value": "chrome"})
+
+    def click_fixture_link(self, url, live_accessible_link):
+        """Verify the fixture's real link and perform one WebDriver pointer click."""
+        expected_href = "extstream://install/github/vyachean/gnome-extension-market-quotes"
+        expected_text = "Open in Extstream"
+        states = driver.safe_state(live_accessible_link)
+        if live_accessible_link is None or driver.safe_role(live_accessible_link) != pyatspi.ROLE_LINK \
+                or driver.safe_name(live_accessible_link).strip() != expected_text \
+                or not driver.showing(live_accessible_link) or states is None \
+                or not states.contains(pyatspi.STATE_ENABLED) \
+                or not states.contains(pyatspi.STATE_SENSITIVE):
+            raise RuntimeError("refusing WebDriver click without the live exact AT-SPI link")
+        try:
+            canonical_fixture_origin(url)
+        except RuntimeError as error:
+            raise RuntimeError("refusing WebDriver click for a non-fixture HTTPS URL") from error
+        self._request("Marionette:SetContext", {"value": "content"})
+        try:
+            observed = self._request("WebDriver:ExecuteScript", {
+                "script": """return {url: location.href, count: document.querySelectorAll('#open').length,
+                  visible: (() => { const a = document.querySelector('#open'); if (!a) return false;
+                    const s = getComputedStyle(a), r = a.getClientRects();
+                    return s.visibility !== 'hidden' && s.display !== 'none' && r.length > 0; })()};""",
+                "args": [], "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
+            })
+            observed = observed.get("value") if isinstance(observed, dict) else observed
+            if observed != {"url": url, "count": 1, "visible": True}:
+                raise RuntimeError(f"fixture URL or unique visible #open anchor mismatch: {observed!r}")
+            found = self._request("WebDriver:FindElement", {"using": "css selector", "value": "#open"})
+            if not isinstance(found, dict) or len(found) != 1:
+                raise RuntimeError(f"WebDriver returned an invalid #open element identity: {found!r}")
+            element_id = next(iter(found.values()))
+            if not isinstance(element_id, str) or not element_id:
+                raise RuntimeError("WebDriver returned an invalid element UUID")
+            href = self._request("WebDriver:GetElementAttribute", {"id": element_id, "name": "href"})
+            text_value = self._request("WebDriver:GetElementText", {"id": element_id})
+            if href != expected_href or text_value.strip() != expected_text:
+                raise RuntimeError(f"WebDriver #open identity mismatch: href={href!r} text={text_value!r}")
+            print(f"Firefox WebDriver link identity: fixture_url={url!r} href={href!r} "
+                  f"text={text_value!r} accessible_name={driver.safe_name(live_accessible_link)!r} "
+                  f"element_id={element_id!r}")
+            self._request("WebDriver:ElementClick", {"id": element_id})
+            print(f"Firefox user action path=WebDriver:ElementClick element_id={element_id!r} "
+                  "pointer_click_count=1 javascript_click=False")
+        finally:
+            self._request("Marionette:SetContext", {"value": "chrome"})
+
+    def chrome_inventory(self):
+        """Return a bounded, read-only inventory after the click if no chooser appeared."""
+        result = self._request("WebDriver:ExecuteScript", {
+            "script": """const {Services} = ChromeUtils.importESModule("resource://gre/modules/Services.sys.mjs");
+              return (() => { const rows = [], e = Services.wm.getEnumerator(null);
+              while (e.hasMoreElements() && rows.length < 40) { const w = e.getNext();
+                const d = w.document, b = w.gBrowser?.selectedBrowser;
+                const box = b?.tabDialogBox, manager = box?.getTabDialogManager?.();
+                const dialogs = Array.isArray(manager?._dialogs) ? manager._dialogs.map(x => ({
+                  uri: x?._frame?.contentDocument?.documentURI || '',
+                  text: (x?._frame?.contentDocument?.body?.textContent || '').trim().slice(0, 300)
+                })).slice(0, 8) : [];
+                rows.push({title: d?.title || '', uri: d?.documentURI || '',
+                  selectedURI: b?.currentURI?.spec || '', dialogs}); }
+              return rows; })();""",
+            "args": [], "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
+        })
+        return result.get("value") if isinstance(result, dict) else result
 
     def close(self):
         if self.connection is None:
@@ -1182,7 +1272,12 @@ def complete_external_chooser(desktop, process, profile, browser_identity, expec
         try:
             frame = wait_dialog(desktop, "extstream")
         except Exception as error:
+            try:
+                chrome = observer.chrome_inventory()
+            except Exception as inventory_error:
+                chrome = f"<unavailable: {str(inventory_error)[:400]}>"
             raise RuntimeError("standard external-protocol chooser did not appear after the recorded Firefox user action; "
+                               f"read-only Firefox chrome inventory: {chrome!r}\n"
                                f"AT-SPI candidate inventory:\n{browser_inventory(desktop)}\n"
                                f"compositor inventory:\n{compositor_inventory()}\n"
                                f"bounded portal status:\n{portal_status()}") from error
@@ -1506,7 +1601,15 @@ def main():
             print("Firefox bridge JS ready: exact accessible Open in Extstream link is visible.")
             print(f"Firefox fixture HTTP requests: {QuietHandler.requests[-30:]!r}")
             identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
-            activate_firefox_link(desktop, frame, open_link, firefox, profile)
+            live_frame = accessible_browser_frame(desktop, firefox, profile)
+            if live_frame is None or (driver.safe_name(live_frame).strip(),
+                                      driver.safe_read(live_frame, "get_process_id")) != identity:
+                raise RuntimeError("profile-bound Firefox frame changed before WebDriver link activation")
+            live_link = exact_link(live_frame, "Open in Extstream")
+            if live_link is None:
+                raise RuntimeError("exact accessible Firefox link is not unique and visible before WebDriver activation")
+            observer.click_fixture_link(url, live_link)
+            observe_prompt_after_click(desktop, observer, identity, canonical_fixture_origin(url))
             complete_external_chooser(desktop, firefox, profile, identity,
                                       canonical_fixture_origin(url), observer)
             uri = "extstream://install/github/vyachean/gnome-extension-market-quotes"

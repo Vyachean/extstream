@@ -1,0 +1,136 @@
+"""Local wire regressions for the disposable Firefox browser observer."""
+import ast
+import pathlib
+import types
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "scripts/test-gnome-browser-link.py"
+TREE = ast.parse(SOURCE.read_text())
+OBSERVER = next(node for node in TREE.body if isinstance(node, ast.ClassDef)
+                and node.name == "BrowserChromeObserver")
+
+
+class BrowserLinkObserverTests(unittest.TestCase):
+    def setUp(self):
+        self.requests = []
+        self.element_id = "webdriver-element-uuid"
+        self.observer = self.observer_type.__new__(self.observer_type)
+        self.observer._request = self.request
+
+    def request(self, command, payload):
+        self.requests.append((command, payload))
+        if command == "WebDriver:ExecuteScript":
+            return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
+        if command == "WebDriver:FindElement":
+            return {"element-6066-11e4-a52e-4f735466cecf": self.element_id}
+        if command == "WebDriver:GetElementAttribute":
+            return EXPECTED_HREF
+        if command == "WebDriver:GetElementText":
+            return EXPECTED_TEXT
+        return None
+
+    def test_exact_webdriver_wire_identity_and_one_element_pointer_click(self):
+        link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
+                                     states=types.SimpleNamespace(contains=lambda _flag: True))
+        self.observer.click_fixture_link(FIXTURE_URL, link)
+        commands = [command for command, _payload in self.requests]
+        self.assertEqual(commands, [
+            "Marionette:SetContext", "WebDriver:ExecuteScript", "WebDriver:FindElement",
+            "WebDriver:GetElementAttribute", "WebDriver:GetElementText",
+            "WebDriver:ElementClick", "Marionette:SetContext",
+        ])
+        self.assertEqual(self.requests[2][1], {"using": "css selector", "value": "#open"})
+        self.assertEqual(self.requests[3][1], {"id": self.element_id, "name": "href"})
+        self.assertEqual(self.requests[4][1], {"id": self.element_id})
+        self.assertEqual(self.requests[5][1], {"id": self.element_id})
+        self.assertEqual(commands.count("WebDriver:ElementClick"), 1)
+        self.assertNotIn("WebDriver:ExecuteScript", commands[commands.index("WebDriver:ElementClick"):])
+
+    def test_invalid_live_accessible_link_fails_before_any_webdriver_input(self):
+        states = types.SimpleNamespace(contains=lambda _flag: True)
+        for link in (None, types.SimpleNamespace(role=0, name=EXPECTED_TEXT, visible=True, states=states),
+                     types.SimpleNamespace(role=1, name="Different link", visible=True, states=states),
+                     types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=False, states=states)):
+            with self.subTest(link=link):
+                self.requests.clear()
+                with self.assertRaisesRegex(RuntimeError, "live exact AT-SPI link"):
+                    self.observer.click_fixture_link(FIXTURE_URL, link)
+                self.assertEqual(self.requests, [])
+
+    def test_dom_identity_mismatch_never_clicks(self):
+        self.observer._request = lambda command, payload: (
+            self.requests.append((command, payload)) or {"value": {"url": "https://wrong.test/", "count": 1,
+                                                                  "visible": True}})
+        link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
+                                     states=types.SimpleNamespace(contains=lambda _flag: True))
+        with self.assertRaisesRegex(RuntimeError, "fixture URL or unique visible"):
+            self.observer.click_fixture_link(FIXTURE_URL, link)
+        self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
+        self.assertEqual(self.requests[-1], ("Marionette:SetContext", {"value": "chrome"}))
+
+    def test_duplicate_anchor_wrong_href_or_text_never_clicks(self):
+        link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
+                                     states=types.SimpleNamespace(contains=lambda _flag: True))
+        for observed, href, text_value in (
+                ({"url": FIXTURE_URL, "count": 2, "visible": True}, EXPECTED_HREF, EXPECTED_TEXT),
+                ({"url": FIXTURE_URL, "count": 1, "visible": True}, "extstream://install/github/other/repo", EXPECTED_TEXT),
+                ({"url": FIXTURE_URL, "count": 1, "visible": True}, EXPECTED_HREF, "Wrong action")):
+            with self.subTest(observed=observed, href=href, text_value=text_value):
+                self.requests.clear()
+
+                def request(command, payload):
+                    self.requests.append((command, payload))
+                    if command == "WebDriver:ExecuteScript":
+                        return {"value": observed}
+                    if command == "WebDriver:FindElement":
+                        return {"element-6066-11e4-a52e-4f735466cecf": self.element_id}
+                    if command == "WebDriver:GetElementAttribute":
+                        return href
+                    if command == "WebDriver:GetElementText":
+                        return text_value
+                    return None
+
+                self.observer._request = request
+                with self.assertRaises(RuntimeError):
+                    self.observer.click_fixture_link(FIXTURE_URL, link)
+                self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
+
+
+FIXTURE_URL = "https://127.0.0.1:4443/index.html?repo=fixture"
+EXPECTED_HREF = "extstream://install/github/vyachean/gnome-extension-market-quotes"
+EXPECTED_TEXT = "Open in Extstream"
+
+
+class FakeDriver:
+    @staticmethod
+    def safe_role(node):
+        return node.role
+
+    @staticmethod
+    def safe_name(node):
+        return node.name
+
+    @staticmethod
+    def showing(node):
+        return node.visible
+
+    @staticmethod
+    def safe_state(node):
+        return node.states if node is not None else None
+
+
+namespace = {
+    "driver": FakeDriver,
+    "pyatspi": types.SimpleNamespace(ROLE_LINK=1, STATE_ENABLED=2, STATE_SENSITIVE=3),
+    "canonical_fixture_origin": lambda _url: ("https", "127.0.0.1:4443"),
+    "RuntimeError": RuntimeError,
+    "print": lambda *_args: None,
+}
+module = ast.Module(body=[OBSERVER], type_ignores=[])
+exec(compile(module, str(SOURCE), "exec"), namespace)
+BrowserLinkObserverTests.observer_type = namespace["BrowserChromeObserver"]
+
+
+if __name__ == "__main__":
+    unittest.main()
