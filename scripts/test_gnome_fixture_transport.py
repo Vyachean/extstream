@@ -367,7 +367,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
         self.assertIn("install/index.html install/bridge.js install/repository-corpus.json", host)
-        self.assertIn('"$seed/install/bridge.js" "$seed/install/repository-corpus.json"', guest)
+        self.assertIn('"$seed/install/index.html" "$seed/install/bridge.js"', guest)
+        self.assertIn('"$seed/install/repository-corpus.json"', guest)
         self.assertNotIn('cp -R prototype ', host)
         self.assertNotIn('"$seed/prototype/', guest)
 
@@ -377,10 +378,99 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
         packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
         self.assertIn("scripts/test-gnome-production-link.py", host)
-        self.assertIn('"$seed/test-gnome-production-link.py" "$RUNNER_TEMP/scripts/"', guest)
+        self.assertIn('"$seed/test-gnome-production-link.py" "$seed/test-gnome-browser-link.py"', guest)
         self.assertIn('install -m 0644 "$(dirname "$0")/test-gnome-production-link.py" /home/extstream-ci/', tty)
         self.assertIn('python3 "$HOME/test-gnome-production-link.py"', packaged)
         self.assertNotIn('python3 "$RUNNER_TEMP/scripts/test-gnome-production-link.py"', packaged)
+
+    def test_browser_https_driver_is_transported_and_runs_after_user_choice_preservation(self):
+        host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        browser = (ROOT / "scripts/test-gnome-browser-link.py").read_text()
+        for expected in (
+            "scripts/test-gnome-browser-link.py",
+            'install -m 0644 "$(dirname "$0")/test-gnome-browser-link.py" /home/extstream-ci/',
+            'timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"',
+            '"openssl", "x509", "-req"', 'subjectAltName=IP:127.0.0.1',
+            'certutil", "-A"', 'Extstream disposable HTTPS test CA',
+            'activate_compositor_control(open_link, frame, identity)',
+            'click_button(confirmation, {"Open Link", "Launch Application", "Choose Application"}',
+            'verify_native_review(desktop, uri,', 'driver.close_frame(frame)',
+            'handler.unlink()', 'Browser fallback with owned handler absent',
+        ):
+            self.assertIn(expected, host + tty + guest + packaged + browser)
+        self.assertIn("firefox nss-tools openssl", guest)
+        self.assertIn('"$seed/install/index.html" "$seed/install/bridge.js"', guest)
+        self.assertLess(packaged.index('cmp "$mimeapps" "$work/mimeapps-before-unsetup.list"',
+                                       packaged.index('restored-setup')),
+                        packaged.index('test-gnome-browser-link.py'))
+        self.assertNotIn("--ignore-certificate-errors", browser)
+        self.assertNotIn("security.enterprise_roots.enabled", browser)
+        self.assertNotIn('"gio", "open"', browser)
+        self.assertIn("def keep_handler_nondefault", browser)
+        self.assertIn("driver.activate_compositor_control(checkbox, frame, identity)", browser)
+
+    def test_published_latest_predecessor_fixture_is_v143_and_refresh_registers_owned_handler(self):
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        block = packaged[packaged.index("# Seed the published stable package independently"):
+                         packaged.index("# Keep the dormant legacy migration proof separate")]
+        self.assertIn("releases/download/v1.4.3", block)
+        self.assertIn('release_archive="extstream-1.4.3-linux-$arch.tar.gz"', block)
+        self.assertIn('info[0] == "Version: 1.4.3"', block)
+        self.assertIn("extstream 1.4.3", block)
+        self.assertIn('test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"', block)
+        self.assertIn("Recognized GNOME companion refreshed from verified local package.", block)
+        self.assertIn('Exec=$stable_launcher open-install-link %u', block)
+        self.assertIn("gio mime x-scheme-handler/extstream | grep -F 'extstream-install-link.desktop'", block)
+        self.assertIn("Automatic v1.4.3 migration replaced the existing user URI-handler choice", block)
+        self.assertIn('cp -p -- "$mimeapps" "$work/pre-background-mimeapps.list"', block)
+        self.assertIn('upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"', block)
+        self.assertIn('timer_state | cmp - "$work/pre-background-timer.txt"', block)
+        self.assertIn('Name=User owned URI target', packaged)
+        self.assertLess(packaged.index('Name=User owned URI target'),
+                        packaged.index('run_companion_lifecycle v143-setup'))
+
+    def test_browser_fixture_certificate_has_loopback_ip_san_and_fresh_profile_imports_only_test_ca(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        source = path.read_text()
+        tree = ast.parse(source)
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"run", "make_ca"}]
+        namespace = {
+            "pathlib": pathlib,
+            "subprocess": subprocess,
+            "run": None,
+        }
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+        with tempfile.TemporaryDirectory(prefix="extstream-browser-cert-test-") as temporary:
+            ca_cert, server_key, server_cert = namespace["make_ca"](pathlib.Path(temporary))
+            self.assertTrue(ca_cert.is_file())
+            self.assertTrue(server_key.is_file())
+            for extension, expected in (("subjectAltName", "IP Address:127.0.0.1"),
+                                        ("extendedKeyUsage", "TLS Web Server Authentication")):
+                decoded = subprocess.run(["openssl", "x509", "-in", str(server_cert), "-noout",
+                                          "-ext", extension], check=True, capture_output=True, text=True)
+                self.assertIn(expected, decoded.stdout)
+        profile_source = source[source.index("def firefox_profile("):source.index("def launch_firefox(")]
+        self.assertIn('"certutil", "-N"', profile_source)
+        self.assertIn('"certutil", "-A"', profile_source)
+        self.assertIn('"-t", "C,,"', profile_source)
+        self.assertIn('"certutil", "-L"', profile_source)
+        self.assertNotIn("--ignore-certificate-errors", source)
+        self.assertNotIn("acceptInsecureCerts", source)
+
+    def test_browser_fallback_removes_and_restores_only_exact_owned_entry(self):
+        source = (ROOT / "scripts/test-gnome-browser-link.py").read_text()
+        main = source[source.index("def main():"):source.index("if __name__ == \"__main__\"")]
+        self.assertIn('handler.unlink()', main)
+        self.assertIn('handler.write_bytes(saved.read_bytes())', main)
+        self.assertIn('handler.chmod(0o644)', main)
+        self.assertIn("installation instructions</a>", (ROOT / "install/index.html").read_text())
+        self.assertIn('commandLine.hidden = false', (ROOT / "install/index.html").read_text())
+        self.assertIn("with its owned desktop entry absent", main)
+        self.assertIn('process_matches(home / "extstream")', main)
 
     def test_production_link_acceptance_checks_visible_controls_process_exit_and_timer_pause(self):
         driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()

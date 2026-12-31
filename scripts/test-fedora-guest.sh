@@ -40,7 +40,7 @@ test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
 # Fedora splits util-linux into subpackages. Ask DNF for the actual
 # required executables rather than assuming a package name provides them.
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon at-spi2-core mesa-dri-drivers libadwaita glib2 util-linux python3 python3-pyatspi python3-pillow gh curl iproute \
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon at-spi2-core mesa-dri-drivers libadwaita glib2 util-linux python3 python3-pyatspi python3-pillow firefox nss-tools openssl gh curl iproute \
     /usr/bin/prlimit /usr/bin/glib-compile-schemas /usr/bin/dbus-update-activation-environment \
     /usr/share/applications/org.gnome.Extensions.desktop
 # Native pending updates require a recognized extensions application.
@@ -79,9 +79,10 @@ install -m 0644 "$seed/companion/render-dev-fixture.sh" \
 install -d -m 0755 "$RUNNER_TEMP/scripts"
 install -m 0644 "$seed/test-install-link.js" "$seed/gnome-companion-source-scenario.js" \
     "$seed/install-link-test-app.js" "$RUNNER_TEMP/scripts/"
-install -m 0644 "$seed/test-gnome-production-link.py" "$RUNNER_TEMP/scripts/"
+install -m 0644 "$seed/test-gnome-production-link.py" "$seed/test-gnome-browser-link.py" "$RUNNER_TEMP/scripts/"
 install -d -m 0755 "$RUNNER_TEMP/install"
-install -m 0644 "$seed/install/bridge.js" "$seed/install/repository-corpus.json" "$RUNNER_TEMP/install/"
+install -m 0644 "$seed/install/index.html" "$seed/install/bridge.js" \
+    "$seed/install/repository-corpus.json" "$RUNNER_TEMP/install/"
 gjs -m "$RUNNER_TEMP/scripts/test-install-link.js"
 install -m 0644 "$seed/Cargo.toml" "$RUNNER_TEMP/Cargo.toml"
 gjs -m "$RUNNER_TEMP/companion/test-client.js"

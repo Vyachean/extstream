@@ -479,6 +479,36 @@ test "$(find "$refresh_empty_state/extstream" -mindepth 1 -maxdepth 1 -printf '%
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
 test ! -e "$companion_dir"
 test ! -e "$companion_state/receipt.json"
+# Model an existing user URI-handler choice before the v1.4.3 login migration.
+# It is fixture-owned and removed only after the preservation checks and browser
+# chooser run later in this disposable account.
+mimeapps="$XDG_CONFIG_HOME/mimeapps.list"
+owned_association="$XDG_DATA_HOME/applications/user-owned-link-target.desktop"
+test ! -e "$owned_association" && test ! -L "$owned_association"
+test ! -L "$mimeapps"
+mimeapps_existed_before_fixture=0
+mimeapps_original_mode=0600
+if [[ -f "$mimeapps" && ! -L "$mimeapps" ]]; then
+    cp -p -- "$mimeapps" "$work/mimeapps-original.list"
+    mimeapps_original_mode="$(stat -c '%a' "$mimeapps")"
+    mimeapps_existed_before_fixture=1
+fi
+install -d -m 0755 "$XDG_DATA_HOME/applications"
+cat > "$owned_association" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=User owned URI target
+Exec=/usr/bin/true %u
+MimeType=x-scheme-handler/extstream;
+DESKTOP
+cat > "$mimeapps" <<'MIMEAPPS'
+[Default Applications]
+x-scheme-handler/extstream=user-owned-link-target.desktop;
+
+[Added Associations]
+x-scheme-handler/extstream=user-owned-link-target.desktop;org.gnome.Software.desktop;
+x-scheme-handler/extstream-fixture=org.gnome.Software.desktop;
+MIMEAPPS
 # Exercise the authentic predecessor and candidate through the same stable
 # launcher while each resolves to a distinct canonical Homebrew Cellar path.
 # The predecessor's receipt/tree is checked against its own source manifest.
@@ -486,18 +516,18 @@ test ! -e "$companion_state/receipt.json"
 # relative stable-link shape. Actual Homebrew installs are exercised separately
 # by test-release-install.sh on the native release runners.
 # Seed the published stable package independently of the current source tree.
-# Its archive and CLI are the actual v1.4.1 release assets; the local receipt
+# Its archive and CLI are the actual v1.4.3 release assets; the local receipt
 # created below must bind to those exact package bytes and executable.
-mkdir -p "$HOME/v141"
+mkdir -p "$HOME/v143"
 arch="$(uname -m)"
-release_base=https://github.com/Vyachean/extstream/releases/download/v1.4.1
-release_archive="extstream-1.4.1-linux-$arch.tar.gz"
+release_base=https://github.com/Vyachean/extstream/releases/download/v1.4.3
+release_archive="extstream-1.4.3-linux-$arch.tar.gz"
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --max-time 90 --max-filesize 8388608 "$release_base/$release_archive" -o "$HOME/v141/$release_archive"
+    --max-time 90 --max-filesize 8388608 "$release_base/$release_archive" -o "$HOME/v143/$release_archive"
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --max-time 60 --max-filesize 1048576 "$release_base/SHA256SUMS" -o "$HOME/v141/SHA256SUMS"
-(cd "$HOME/v141" && awk -v archive="$release_archive" 'NF == 2 && ($2 == archive || $2 == "*" archive) {n++; line=$0} END {if (n != 1) exit 1; print line}' SHA256SUMS | sha256sum --check --strict)
-python3 -I - "$HOME/v141/$release_archive" <<'PYARCHIVE'
+    --max-time 60 --max-filesize 1048576 "$release_base/SHA256SUMS" -o "$HOME/v143/SHA256SUMS"
+(cd "$HOME/v143" && awk -v archive="$release_archive" 'NF == 2 && ($2 == archive || $2 == "*" archive) {n++; line=$0} END {if (n != 1) exit 1; print line}' SHA256SUMS | sha256sum --check --strict)
+python3 -I - "$HOME/v143/$release_archive" <<'PYARCHIVE'
 import pathlib, sys, tarfile
 path = pathlib.Path(sys.argv[1])
 with tarfile.open(path, "r:gz") as archive:
@@ -508,23 +538,25 @@ with tarfile.open(path, "r:gz") as archive:
     assert all(member.isfile() for member in members), "published archive has a non-regular member"
     archive.extractall(path.parent)
 info = (path.parent / "BUILD-INFO.txt").read_text().splitlines()
-assert info[0] == "Version: 1.4.1"
-assert info[2] == f"Architecture: {path.name.removeprefix('extstream-1.4.1-linux-').removesuffix('.tar.gz')}"
+assert info[0] == "Version: 1.4.3"
+assert info[2] == f"Architecture: {path.name.removeprefix('extstream-1.4.3-linux-').removesuffix('.tar.gz')}"
 assert (path.parent / "extstream").stat().st_mode & 0o111
 PYARCHIVE
-printf '[package]\nversion = "1.4.1"\n' > "$HOME/v141/Cargo.toml"
-test "$("$HOME/v141/extstream" --version)" = 'extstream 1.4.1'
-old_manifest="$HOME/v141/Cargo.toml"
+printf '[package]\nversion = "1.4.3"\n' > "$HOME/v143/Cargo.toml"
+test "$("$HOME/v143/extstream" --version)" = 'extstream 1.4.3'
+test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+old_manifest="$HOME/v143/Cargo.toml"
 brew_prefix="$HOME/candidate-prefix"
-old_keg="$brew_prefix/Cellar/extstream/1.4.1"
+old_keg="$brew_prefix/Cellar/extstream/1.4.3"
 stable_launcher="$brew_prefix/bin/extstream"
 ordinary_candidate="$HOME/extstream-ordinary"
 candidate_keg="$brew_prefix/Cellar/extstream/$candidate_version"
 mkdir -p "$brew_prefix/bin"
-test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.1
+test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$old_manifest" | head -n 1)" = 1.4.3
 mkdir -p "$old_keg/bin" "$old_keg/share/extstream" "$candidate_keg/bin" "$candidate_keg/share/extstream"
-install -m 0755 "$HOME/v141/extstream" "$old_keg/bin/extstream"
-install -m 0644 "$HOME/v141/companion.zip" "$old_keg/share/extstream/companion.zip"
+install -m 0755 "$HOME/v143/extstream" "$old_keg/bin/extstream"
+install -m 0644 "$HOME/v143/companion.zip" "$old_keg/share/extstream/companion.zip"
 install -m 0755 "$HOME/extstream-overlay" "$candidate_keg/bin/extstream"
 install -m 0644 "$HOME/companion-overlay.zip" "$candidate_keg/share/extstream/companion.zip"
 test "$(stat -c '%a' "$old_keg/bin/extstream")" = 755
@@ -533,18 +565,20 @@ test "$(stat -c '%a' "$candidate_keg/bin/extstream")" = 755
 test "$(stat -c '%a' "$candidate_keg/share/extstream/companion.zip")" = 644
 install -m 0755 "$HOME/extstream" "$ordinary_candidate"
 systemctl --user stop extstream-check.timer extstream-check.service 2>/dev/null || true
-ln -s ../Cellar/extstream/1.4.1/bin/extstream "$HOME/extstream-old-link"
+ln -s ../Cellar/extstream/1.4.3/bin/extstream "$HOME/extstream-old-link"
 mv -fT "$HOME/extstream-old-link" "$stable_launcher"
 export PATH="$brew_prefix/bin:$HOME:$PATH"
-test "$(readlink "$stable_launcher")" = '../Cellar/extstream/1.4.1/bin/extstream'
+test "$(readlink "$stable_launcher")" = '../Cellar/extstream/1.4.3/bin/extstream'
 test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
-test "$("$stable_launcher" --version)" = 'extstream 1.4.1'
-run_companion_lifecycle v141-setup 'Companion installed at' "$stable_launcher" setup
+test "$("$stable_launcher" --version)" = 'extstream 1.4.3'
+run_companion_lifecycle v143-setup 'Companion installed at' "$stable_launcher" setup
 python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
 stop_shell
 start_shell
 systemctl --user stop extstream-check.service
 upgrade_source_settings_snapshot > "$work/pre-background-sources-settings.txt"
+legacy_reseed_user_data_snapshot > "$work/pre-background-user-data.txt"
+cp -p -- "$mimeapps" "$work/pre-background-mimeapps.list"
 timer_state > "$work/pre-background-timer.txt"
 ln -s "../Cellar/extstream/$candidate_version/bin/extstream" "$HOME/extstream-candidate-link"
 mv -fT "$HOME/extstream-candidate-link" "$stable_launcher"
@@ -575,6 +609,16 @@ systemctl --user show extstream-check.service -p Result --value | grep -Fx succe
 journalctl --user -b -u extstream-check.service --no-pager -o cat > "$service_log"
 journalctl --user -b -u extstream-check.service "_SYSTEMD_INVOCATION_ID=$service_invocation" --no-pager -o cat > "$HOME/packaged-background-migration.journal"
 grep -F 'Recognized GNOME companion refreshed from verified local package.' "$HOME/packaged-background-migration.journal"
+test -f "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+test ! -L "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+grep -Fx "Exec=$stable_launcher open-install-link %u" "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+grep -Fx 'MimeType=x-scheme-handler/extstream;' "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
+gio mime x-scheme-handler/extstream | grep -F 'extstream-install-link.desktop'
+cmp "$mimeapps" "$work/pre-background-mimeapps.list"
+if grep -Fq 'extstream-install-link.desktop' "$mimeapps"; then
+    echo 'Automatic v1.4.3 migration replaced the existing user URI-handler choice' >&2
+    exit 1
+fi
 refresh_line="$(grep -nF 'Recognized GNOME companion refreshed from verified local package.' "$HOME/packaged-background-migration.journal" | head -n1 | cut -d: -f1)"
 # Depending on the fixture's source due timestamps, the normal source phase
 # either reports authentication before checking or reports that no source is
@@ -585,6 +629,7 @@ test "$refresh_line" -lt "$source_phase_line"
 python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$candidate_keg/bin/extstream" "$candidate_keg/share/extstream/companion.zip" "$candidate_manifest"
 upgrade_identity_snapshot > "$work/post-background-identity.txt"
 upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"
+legacy_reseed_user_data_snapshot | cmp - "$work/pre-background-user-data.txt"
 timer_state | cmp - "$work/pre-background-timer.txt"
 # A current package is a no-op and cannot move receipt/config, settings,
 # registry, or timer state. This is a separate local fast-path assertion; the
@@ -1068,8 +1113,6 @@ python3 -I "$verify" visual-manifest "$visual_dir/manifest.json" "$visual_dir"
 upgrade_state_snapshot > "$work/post-D1-state.txt"
 upgrade_data_snapshot > "$work/post-D1-data.txt"
 upgrade_source_settings_snapshot > "$work/post-D1-source-settings.txt"
-mimeapps="$XDG_CONFIG_HOME/mimeapps.list"
-owned_association="$XDG_DATA_HOME/applications/user-owned-link-target.desktop"
 cat > "$owned_association" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
@@ -1189,7 +1232,20 @@ gdbus introspect --session --dest org.vyachean.Extstream.CiInputFixture \
     --object-path /org/vyachean/Extstream/CiInputFixture >/dev/null
 EXTSTREAM_APPLY_EXPECTED="$apply_expected" \
     timeout --kill-after=2s 165s python3 "$HOME/test-gnome-production-link.py" apply
+# The earlier exact mimeapps comparisons proved unsetup/setup preserved the
+# deliberate user handler choice. Remove only that known synthetic fixture so
+# Firefox must discover the generated handler and present its standard prompt.
+test -f "$owned_association" && test ! -L "$owned_association"
+rm -- "$owned_association"
+if ((mimeapps_existed_before_fixture)); then
+    install -m "$mimeapps_original_mode" "$work/mimeapps-original.list" "$mimeapps"
+else
+    rm -- "$mimeapps"
+fi
+timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"
 cleanup_input_fixture
+test ! -e "$input_fixture_dir"
+test ! -e "$owned_association"
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/market-quotes@vyachean.github.io"
 stop_shell
 touch "$HOME/registered-$phase-passed"
