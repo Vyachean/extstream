@@ -390,6 +390,21 @@ def start_server(directory, key, cert):
     return server, f"https://127.0.0.1:{server.server_port}/index.html?repo=Vyachean/gnome-extension-market-quotes"
 
 
+def canonical_fixture_origin(url):
+    """Return the validated HTTPS origin used by the controlled browser fixture."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except (AttributeError, ValueError) as error:
+        raise RuntimeError("invalid HTTPS fixture URL for Firefox permission origin") from error
+    if (parts.scheme != "https" or parts.hostname != "127.0.0.1" or not parts.netloc
+            or parts.username is not None or parts.password is not None or parts.fragment
+            or port is None or not 1 <= port <= 65535 or parts.path != "/index.html"
+            or parts.query != "repo=Vyachean/gnome-extension-market-quotes"):
+        raise RuntimeError("invalid HTTPS fixture URL for Firefox permission origin")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
 def firefox_profile(root, ca_cert):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     profile = root / "firefox-profile"
@@ -724,10 +739,14 @@ def wait_firefox_permission(desktop, browser_identity, process, profile, expecte
                          if driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX
                          and driver.safe_name(node).strip().casefold() == expected_remember]
             if len(labels) != 1 or len(buttons) != 1 or len(remembers) != 1:
+                actual_labels = [driver.safe_name(node).strip()[:240] for node in visible_nodes
+                                 if driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX][:5]
                 raise RuntimeError(
                     "Firefox permission dialog control counts mismatch "
                     f"(exact prompt labels={len(labels)}, Open Link push buttons={len(buttons)}, "
-                    f"exact-origin remember checkboxes={len(remembers)}; expected 1 each): "
+                    f"exact-origin remember checkboxes={len(remembers)}; expected 1 each; "
+                    f"expected checkbox label={expected_remember[:240]!r}; "
+                    f"actual checkbox labels={actual_labels!r}): "
                     + driver.diagnostics(frame))
             if not actionable(buttons[0]):
                 continue
@@ -1105,7 +1124,7 @@ def main():
             identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
             activate_firefox_link(desktop, frame, open_link, firefox, profile)
             complete_external_chooser(desktop, firefox, profile, identity,
-                                      urllib.parse.urlsplit(url).netloc)
+                                      canonical_fixture_origin(url))
             uri = "extstream://install/github/vyachean/gnome-extension-market-quotes"
             verify_native_review(desktop, uri, "https://github.com/vyachean/gnome-extension-market-quotes")
         finally:

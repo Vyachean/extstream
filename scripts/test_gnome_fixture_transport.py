@@ -763,7 +763,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         path = ROOT / "scripts/test-gnome-browser-link.py"
         source = path.read_text()
         tree = ast.parse(source)
-        names = {"run", "make_ca", "start_server", "verify_fixture_https"}
+        names = {"run", "make_ca", "start_server", "canonical_fixture_origin", "verify_fixture_https"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         handler = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "QuietHandler")
         namespace = {"pathlib": pathlib, "subprocess": subprocess, "ssl": __import__("ssl"),
@@ -786,6 +786,14 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                 observed = namespace["verify_fixture_https"](url, ca, root, expected)
                 self.assertEqual(observed["index.html"], (200, "text/html", len((root / "index.html").read_bytes())))
                 self.assertEqual(observed["bridge.js"][0:2], (200, "text/javascript"))
+                origin = namespace["canonical_fixture_origin"](url)
+                parts = __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(url)
+                self.assertEqual(origin, f"{parts.scheme}://{parts.netloc}")
+                self.assertEqual(origin, f"https://127.0.0.1:{server.server_port}")
+                for bad_url in (url.replace("127.0.0.1", "127.0.0.2"),
+                                url.replace("https://", "http://", 1)):
+                    with self.assertRaisesRegex(RuntimeError, "invalid HTTPS fixture URL"):
+                        namespace["canonical_fixture_origin"](bad_url)
                 self.assertTrue(namespace["QuietHandler"].requests)
                 self.assertTrue(all(line.split(" ", 1)[0] in ("/index.html", "/bridge.js")
                                     for line in namespace["QuietHandler"].requests))
@@ -837,7 +845,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
         names = {"complete_external_chooser", "click_button", "activate_chooser_control",
-                 "chooser_control_state", "wait_chooser_change", "wait_final_chooser_transition", "actionable"}
+                 "chooser_control_state", "wait_chooser_change", "wait_final_chooser_transition", "actionable",
+                 "canonical_fixture_origin"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         class Node:
             def __init__(self, name, role=2):
@@ -868,6 +877,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace = {"wait_dialog": lambda _desktop, _expected, _seconds=15: next(frames), "wait_for": lambda predicate, _description, _seconds=15: predicate(), "portal_status": lambda: "bounded portal fixture", "driver": fake_driver,
                      "firefox_process_tree": lambda *_args: {44}, "portal_service_pids": lambda: {55},
                      "chooser_candidates": lambda _desktop: [],
+                     "urllib": types.SimpleNamespace(parse=__import__("urllib.parse", fromlist=["urlparse"])),
                      "re": re,
                      "pyatspi": types.SimpleNamespace(ROLE_PUSH_BUTTON=2, ROLE_LIST_ITEM=1,
                                                      ROLE_RADIO_BUTTON=3, STATE_SELECTED=8),
@@ -884,8 +894,10 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertEqual(namespace["wait_final_chooser_transition"](object(), first, ("before", ())),
                          (None, "chooser closed"))
         process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
+        fixture_url = "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes"
+        expected_origin = namespace["canonical_fixture_origin"](fixture_url)
         namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"),
-                                                ("Firefox", 44), "https://127.0.0.1:45678")
+                                                ("Firefox", 44), expected_origin)
         self.assertEqual([name for name, _identity in activated], ["Choose Application", "Extstream", "Open"])
         unchanged = Frame([Node("Extstream", 1)])
         clicks = []
@@ -896,21 +908,23 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace["driver"].diagnostics = lambda _frame: "bounded native chooser"
         with self.assertRaisesRegex(RuntimeError, "no observable dialog/control change"):
             namespace["complete_external_chooser"](object(), process, pathlib.Path("/profile"),
-                                                    ("Firefox", 44), "https://127.0.0.1:45678")
+                                                    ("Firefox", 44), expected_origin)
         self.assertEqual(clicks, ["Extstream"], "an unchanged chooser row must not be clicked repeatedly")
 
     def test_firefox_permission_waits_for_same_exact_enabled_dialog_and_fails_closed(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"wait_firefox_permission", "actionable"}]
+                     and node.name in {"wait_firefox_permission", "actionable", "canonical_fixture_origin"}]
         class StateSet:
             def __init__(self, values): self.values = set(values)
             def contains(self, value): return value in self.values
         constants = types.SimpleNamespace(ROLE_DIALOG=1, ROLE_LABEL=2, ROLE_TEXT=3,
                                           ROLE_PUSH_BUTTON=4, ROLE_CHECK_BOX=5, ROLE_LINK=6,
                                           STATE_ENABLED=10, STATE_SENSITIVE=11, STATE_CHECKED=12)
-        origin = "https://127.0.0.1:45678"
+        fixture_url = "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes"
+        url_parts = __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(fixture_url)
+        origin = f"{url_parts.scheme}://{url_parts.netloc}"
         permission_title = "chrome://mozapps/content/handling/permissionDialog.xhtml"
         process = types.SimpleNamespace(pid=10, extstream_firefox_executable="/usr/bin/firefox")
 
@@ -961,11 +975,13 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                         return found
                 raise RuntimeError("bounded fixture timeout")
             namespace = {"driver": fake_driver, "pyatspi": constants, "wait_for": wait,
+                         "urllib": types.SimpleNamespace(parse=__import__("urllib.parse", fromlist=["urlparse"])),
                          "chooser_candidates": lambda _desktop: [frame],
                          "firefox_process_tree": lambda *_args: {44},
                          "browser_inventory": lambda _desktop: "permission frame fixture",
                          "RuntimeError": RuntimeError}
             exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+            origin = namespace["canonical_fixture_origin"](fixture_url)
             target_identity = identity or (permission_title, 44)
             result = namespace["wait_firefox_permission"](object(), ("Firefox Test", 44), process,
                                                             pathlib.Path("/profile"), origin,
@@ -978,12 +994,19 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertEqual(state["focus"], [("Firefox Test", 44)])
         for kwargs, message in (({"enabled_after": 99}, "bounded"),
                                 ({"origin_text": "https://attacker.invalid"}, "control counts mismatch"),
+                                ({"origin_text": origin.replace(":45678", ":45679")}, "control counts mismatch"),
+                                ({"origin_text": origin.replace("https://", "http://")}, "control counts mismatch"),
                                 ({"app_text": "Other Handler"}, "control counts mismatch"),
                                 ({"extra_buttons": 1}, "control counts mismatch"),
                                 ({"extra_checkboxes": 1}, "control counts mismatch"),
                                 ({"identity": (permission_title, 45)}, "bounded")):
-            with self.assertRaisesRegex(RuntimeError, message):
+            with self.assertRaisesRegex(RuntimeError, message) as raised:
                 execute(**kwargs)
+            if kwargs.get("origin_text"):
+                self.assertIn(f"expected checkbox label='always allow {origin} to open extstream links'",
+                              str(raised.exception))
+                self.assertIn(f"actual checkbox labels=['Always allow {kwargs['origin_text']} to open extstream links']",
+                              str(raised.exception))
 
     def test_missing_handler_accepts_browser_error_page_and_cancelable_chooser(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
