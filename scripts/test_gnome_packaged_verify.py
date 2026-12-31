@@ -193,6 +193,53 @@ class SourceStateTest(Fixture):
             verify.source_state(str(path), "missing@example.org", "conflict")
 
 
+class FixtureListChangeTest(unittest.TestCase):
+    FIXTURE = "extstream-ci-input-fixture@example.org"
+
+    def test_gsettings_empty_array_before_and_after_fixture_addition(self):
+        # These are the literal outputs from gsettings get for the actual
+        # empty-array baseline and the fixture's disabled-extensions entry.
+        verify.fixture_membership_change_allowed("@as []", "['extstream-ci-input-fixture@example.org']", self.FIXTURE)
+        verify.fixture_membership_change_allowed("@as []", "@as []", self.FIXTURE)
+
+    def test_typed_nonempty_array_preserves_order(self):
+        verify.fixture_membership_change_allowed(
+            "['existing@example.org']",
+            "@as ['existing@example.org', 'extstream-ci-input-fixture@example.org']",
+            self.FIXTURE,
+        )
+
+    def test_malformed_nonstring_duplicate_unrelated_and_reordered_values_rejected(self):
+        invalid = (
+            ("@as", "@as []"),
+            ("@as [", "@as []"),
+            ("[1]", "[]"),
+            ("['existing@example.org', 'existing@example.org']", "[]"),
+            ("[]", "['unrelated@example.org']"),
+            ("['first@example.org', 'second@example.org']",
+             "['second@example.org', 'first@example.org', 'extstream-ci-input-fixture@example.org']"),
+        )
+        for before, current in invalid:
+            with self.subTest(before=before, current=current), self.assertRaises((AssertionError, SyntaxError, ValueError)):
+                verify.fixture_membership_change_allowed(before, current, self.FIXTURE)
+
+    def test_actual_cli_accepts_gsettings_literal_arguments(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(HERE / "gnome-packaged-verify.py"), "fixture-list-change",
+             "@as []", "['extstream-ci-input-fixture@example.org']", self.FIXTURE],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_actual_cli_rejects_unrelated_uuid(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(HERE / "gnome-packaged-verify.py"), "fixture-list-change",
+             "@as []", "['unrelated@example.org']", self.FIXTURE],
+            text=True, capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+
 class TreeCliTest(unittest.TestCase):
     """Exercise the same isolated CLI command used by test-gnome-packaged.sh."""
 

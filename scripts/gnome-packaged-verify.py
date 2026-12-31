@@ -31,11 +31,21 @@ NOT_ENABLED_STATES = (2, 6)
 
 def fixture_membership_change_allowed(before_text, current_text, uuid):
     """Allow only an unchanged list or the fixture UUID being added/removed."""
-    before = ast.literal_eval(before_text)
-    current = ast.literal_eval(current_text)
-    assert isinstance(before, list) and isinstance(current, list), "extension setting is not a list"
-    assert all(isinstance(item, str) for item in before + current), "extension setting has a non-string item"
-    assert len(before) == len(set(before)) and len(current) == len(set(current)), "extension setting has duplicate UUIDs"
+    def parse_string_list(text):
+        # gsettings prints an empty string array as the typed GVariant form
+        # `@as []`; nonempty arrays are printed as Python-like string lists.
+        # Accept only that exact optional type annotation, then use the
+        # restricted literal parser below (never eval or a GVariant coercion).
+        if text.startswith("@as "):
+            text = text[4:]
+        value = ast.literal_eval(text)
+        assert isinstance(value, list), "extension setting is not a list"
+        assert all(isinstance(item, str) for item in value), "extension setting has a non-string item"
+        assert len(value) == len(set(value)), "extension setting has duplicate UUIDs"
+        return value
+
+    before = parse_string_list(before_text)
+    current = parse_string_list(current_text)
     assert uuid not in before, "fixture UUID was present in the original extension list"
     assert set(current) in (set(before), set(before) | {uuid}), (
         f"unrelated extension-list mutation: before={before!r} current={current!r}"
