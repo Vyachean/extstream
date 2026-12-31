@@ -10,34 +10,72 @@ const OBJECT_PATH = '/org/vyachean/Extstream/CiInputFixture';
 const XML = `<node>
   <interface name="org.vyachean.Extstream.CiInputFixture">
     <method name="FocusWindow">
-      <arg type="s" direction="in"/><arg type="u" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="u" direction="in"/>
       <arg type="b" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
     </method>
     <method name="InspectWindow">
-      <arg type="s" direction="in"/><arg type="u" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="u" direction="in"/>
       <arg type="b" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
     </method>
     <method name="MovePointer">
-      <arg type="s" direction="in"/><arg type="u" direction="in"/>
-      <arg type="i" direction="in"/><arg type="i" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="u" direction="in"/>
+      <arg type="i" direction="in"/>
+      <arg type="i" direction="in"/>
+      <arg type="i" direction="in"/>
+      <arg type="i" direction="in"/>
       <arg type="b" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
     </method>
     <method name="ClickPrimary">
-      <arg type="s" direction="in"/><arg type="u" direction="in"/>
-      <arg type="i" direction="in"/><arg type="i" direction="in"/>
+      <arg type="s" direction="in"/>
+      <arg type="u" direction="in"/>
+      <arg type="i" direction="in"/>
+      <arg type="i" direction="in"/>
+      <arg type="i" direction="in"/>
+      <arg type="i" direction="in"/>
       <arg type="b" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
-      <arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
+      <arg type="i" direction="out"/>
     </method>
   </interface>
 </node>`;
@@ -55,36 +93,46 @@ function matchWindow(title, pid) {
 
 function rect(window) {
     const value = window.get_frame_rect();
-    if (value.x < 0 || value.y < 0 || value.width <= 0 || value.height <= 0 ||
+    if (value.x < 0 || value.y < 0 || value.x > 16384 || value.y > 16384 ||
+        value.width <= 0 || value.height <= 0 ||
         value.width > 16384 || value.height > 16384)
         throw new Error('compositor returned invalid window geometry');
     return value;
 }
 
 function describe(window, focused) {
-    const geometry = rect(window);
+    const frame = rect(window);
+    if (typeof window.get_buffer_rect !== 'function')
+        throw new Error('compositor window has no get_buffer_rect method');
+    const buffer = window.get_buffer_rect();
+    if (buffer.x < 0 || buffer.y < 0 || buffer.x > 16384 || buffer.y > 16384 ||
+        buffer.width <= 0 || buffer.height <= 0 ||
+        buffer.width > 16384 || buffer.height > 16384)
+        throw new Error('compositor returned invalid buffer geometry');
     const [pointerX, pointerY] = global.get_pointer();
-    return [focused, geometry.x, geometry.y, geometry.width, geometry.height,
+    return [focused, frame.x, frame.y, frame.width, frame.height,
+        buffer.x, buffer.y, buffer.width, buffer.height,
         Math.trunc(pointerX), Math.trunc(pointerY)];
 }
 
-function validateTarget(window, x, y) {
+function validateTarget(window, x, y, width, height) {
     const geometry = rect(window);
-    if (!Number.isInteger(x) || !Number.isInteger(y) || x < geometry.x || y < geometry.y ||
-        x >= geometry.x + geometry.width || y >= geometry.y + geometry.height)
+    if (![x, y, width, height].every(Number.isInteger) || width <= 0 || height <= 0 ||
+        x < geometry.x || y < geometry.y || x + width > geometry.x + geometry.width ||
+        y + height > geometry.y + geometry.height)
         throw new Error('pointer target is outside the exact foreground window');
     const onMonitor = Main.layoutManager.monitors.some(monitor =>
-        x >= monitor.x && y >= monitor.y && x < monitor.x + monitor.width &&
-        y < monitor.y + monitor.height);
+        x >= monitor.x && y >= monitor.y && x + width <= monitor.x + monitor.width &&
+        y + height <= monitor.y + monitor.height);
     if (!onMonitor)
         throw new Error('pointer target is outside every active monitor');
 }
 
-function requireFocused(title, pid, x, y) {
+function requireFocused(title, pid, x, y, width, height) {
     const window = matchWindow(title, pid);
     if (global.display.focus_window !== window)
         throw new Error('exact title/PID window is not foreground');
-    validateTarget(window, x, y);
+    validateTarget(window, x, y, width, height);
     return window;
 }
 
@@ -128,13 +176,15 @@ export default class CiInputFixture extends Extension {
                     const window = matchWindow(title, pid);
                     return describe(window, global.display.focus_window === window);
                 },
-                MovePointer(title, pid, x, y) {
-                    const window = requireFocused(title, pid, x, y);
-                    extension._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+                MovePointer(title, pid, x, y, width, height) {
+                    const window = requireFocused(title, pid, x, y, width, height);
+                    extension._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x + Math.trunc(width / 2), y + Math.trunc(height / 2));
                     return describe(window, global.display.focus_window === window);
                 },
-                ClickPrimary(title, pid, x, y) {
-                    const window = requireFocused(title, pid, x, y);
+                ClickPrimary(title, pid, x, y, width, height) {
+                    const window = requireFocused(title, pid, x, y, width, height);
+                    x += Math.trunc(width / 2);
+                    y += Math.trunc(height / 2);
                     const [pointerX, pointerY] = global.get_pointer();
                     if (Math.trunc(pointerX) !== x || Math.trunc(pointerY) !== y)
                         throw new Error(`pointer is not at requested verified target: ${pointerX},${pointerY}`);

@@ -562,13 +562,55 @@ def visible_named_control(frame, role, name):
 def node_extents(node):
     try:
         component = node.queryComponent()
-        extents = component.getExtents(getattr(pyatspi, "DESKTOP_COORDS", 0))
+        extents = component.getExtents(pyatspi.WINDOW_COORDS)
         values = (int(extents.x), int(extents.y), int(extents.width), int(extents.height))
     except Exception as error:
-        raise RuntimeError(f"AT-SPI did not expose verified screen extents: {str(error)[:300]}") from error
+        raise RuntimeError(f"AT-SPI did not expose verified WINDOW_COORDS extents: {str(error)[:300]}") from error
     if values[0] < 0 or values[1] < 0 or values[2] <= 0 or values[3] <= 0:
         raise RuntimeError(f"AT-SPI returned invalid or offscreen control extents: {values!r}")
     return values
+
+
+def compositor_origin(root_bounds, frame_bounds, buffer_bounds):
+    """Relate root WINDOW_COORDS extents to the exact Mutter frame or buffer."""
+    rx, ry, rw, rh = root_bounds
+    fx, fy, fw, fh = frame_bounds
+    bx, by, bw, bh = buffer_bounds
+    if min(rw, rh, fw, fh, bw, bh) <= 0:
+        raise RuntimeError(f"invalid root/frame/buffer dimensions: {root_bounds!r}/{frame_bounds!r}/{buffer_bounds!r}")
+    candidates = []
+    if (rw, rh) == (fw, fh):
+        candidates.append((fx - rx, fy - ry, "frame"))
+    if (rw, rh) == (bw, bh):
+        candidates.append((bx - rx, by - ry, "buffer"))
+    origins = {(candidate[0], candidate[1]) for candidate in candidates}
+    if not candidates:
+        raise RuntimeError(f"root WINDOW_COORDS size matches neither Mutter frame nor buffer: "
+                           f"root={root_bounds!r} frame={frame_bounds!r} buffer={buffer_bounds!r}")
+    if len(origins) != 1:
+        raise RuntimeError(f"ambiguous root WINDOW_COORDS origin for frame/buffer: "
+                           f"root={root_bounds!r} frame={frame_bounds!r} buffer={buffer_bounds!r}")
+    frame_contains_buffer = (fx <= bx and fy <= by and bx + bw <= fx + fw and by + bh <= fy + fh)
+    buffer_contains_frame = (bx <= fx and by <= fy and fx + fw <= bx + bw and fy + fh <= by + bh)
+    if not (frame_contains_buffer or buffer_contains_frame):
+        raise RuntimeError(f"Mutter frame and buffer have incompatible origins: {frame_bounds!r}/{buffer_bounds!r}")
+    ox, oy = next(iter(origins))
+    return ox, oy, "+".join(candidate[2] for candidate in candidates)
+
+
+def global_control_extents(frame, node, info):
+    root_bounds = node_extents(frame)
+    control = node_extents(node)
+    rx, ry, rw, rh = root_bounds
+    x, y, width, height = control
+    if x < rx or y < ry or x + width > rx + rw or y + height > ry + rh:
+        raise RuntimeError(f"control WINDOW_COORDS extents {control!r} exceed root extents {root_bounds!r}")
+    ox, oy, basis = compositor_origin(root_bounds, info["bounds"], info["buffer"])
+    translated = (ox + x, oy + y, width, height)
+    print(f"Verified geometry frame={info['bounds']!r} buffer={info['buffer']!r} "
+          f"root_window={root_bounds!r} control_window={control!r} "
+          f"origin_basis={basis!r} control_global={translated!r}")
+    return translated
 
 
 def _mutter_call(connection, path, interface, method, parameters=None, reply_type=None):
@@ -638,7 +680,7 @@ def create_virtual_keyboard():
         raise
 
 
-def compositor_window_call(method, title, pid, x=None, y=None):
+def compositor_window_call(method, title, pid, x=None, y=None, width=None, height=None):
     from gi.repository import Gio, GLib
     if method not in ("FocusWindow", "InspectWindow", "MovePointer", "ClickPrimary"):
         raise RuntimeError(f"unsupported CI compositor request: {method!r}")
@@ -648,10 +690,11 @@ def compositor_window_call(method, title, pid, x=None, y=None):
     connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
     try:
         if method in ("MovePointer", "ClickPrimary"):
-            if (type(x) is not int or type(y) is not int or
-                    x < 0 or y < 0 or x > 16384 or y > 16384):
+            if (type(x) is not int or type(y) is not int or type(width) is not int or
+                    type(height) is not int or x < 0 or y < 0 or x > 16384 or y > 16384 or
+                    width <= 0 or height <= 0 or width > 16384 or height > 16384):
                 raise RuntimeError("CI compositor pointer target is outside the bounded coordinate range")
-            parameters = GLib.Variant("(suii)", (title, pid, x, y))
+            parameters = GLib.Variant("(suiiii)", (title, pid, x, y, width, height))
         else:
             parameters = GLib.Variant("(su)", (title, pid))
         reply = connection.call_sync(
@@ -659,19 +702,24 @@ def compositor_window_call(method, title, pid, x=None, y=None):
             "org.vyachean.Extstream.CiInputFixture", method,
             parameters, None, Gio.DBusCallFlags.NONE, 1000, None,
         )
-        if reply.get_type_string() != "(biiiiii)":
+        if reply.get_type_string() != "(biiiiiiiiii)":
             raise RuntimeError("CI compositor fixture returned an unexpected D-Bus tuple signature")
         values = reply.unpack()
-        if len(values) != 7 or not isinstance(values[0], bool):
+        if len(values) != 11 or not isinstance(values[0], bool):
             raise RuntimeError("CI compositor fixture returned an invalid bounded window record")
-        focused_now, x, y, width, height, pointer_x, pointer_y = values
+        focused_now, x, y, width, height, bx, by, bw, bh, pointer_x, pointer_y = values
         bounds = (int(x), int(y), int(width), int(height))
+        buffer = (int(bx), int(by), int(bw), int(bh))
         pointer = (int(pointer_x), int(pointer_y))
-        if (bounds[0] < 0 or bounds[1] < 0 or bounds[2] <= 0 or bounds[3] <= 0 or
-                bounds[2] > 16384 or bounds[3] > 16384 or
+        if (bounds[0] < 0 or bounds[1] < 0 or bounds[0] > 16384 or bounds[1] > 16384 or
+                bounds[2] <= 0 or bounds[3] <= 0 or
+                buffer[0] < 0 or buffer[1] < 0 or buffer[0] > 16384 or buffer[1] > 16384 or
+                bounds[2] > 16384 or bounds[3] > 16384 or buffer[2] <= 0 or buffer[3] <= 0 or
+                buffer[2] > 16384 or buffer[3] > 16384 or
                 pointer[0] < 0 or pointer[1] < 0 or pointer[0] > 16384 or pointer[1] > 16384):
-            raise RuntimeError(f"CI compositor fixture returned invalid geometry/pointer: {bounds!r}/{pointer!r}")
-        return {"focused": focused_now, "bounds": bounds, "pointer": pointer,
+            raise RuntimeError(f"CI compositor fixture returned invalid geometry/pointer: "
+                               f"frame={bounds!r} buffer={buffer!r} pointer={pointer!r}")
+        return {"focused": focused_now, "bounds": bounds, "buffer": buffer, "pointer": pointer,
                 "title": title, "pid": pid}
     finally:
         connection.close_sync(None)
@@ -716,10 +764,10 @@ def click_compositor_target(identity, frame, node):
     if len([candidate for candidate in walk(frame) if showing(candidate) is True
             and safe_role(candidate) == safe_role(node) and safe_name(candidate) == safe_name(node)]) != 1:
         raise RuntimeError("compositor pointer target is not a unique visible AT-SPI node")
-    bounds = node_extents(node)
     initial_info = compositor_window_call("InspectWindow", *identity)
     if not initial_info["focused"]:
         raise RuntimeError("Mutter focus changed before absolute pointer input")
+    bounds = global_control_extents(frame, node, initial_info)
     wx, wy, ww, wh = initial_info["bounds"]
     x, y, width, height = bounds
     target = (x + width // 2, y + height // 2)
@@ -728,7 +776,7 @@ def click_compositor_target(identity, frame, node):
         raise RuntimeError(f"AT-SPI extents {bounds!r} are outside exact foreground window "
                            f"{initial_info['bounds']!r}")
     initial = initial_info["pointer"]
-    moved = compositor_window_call("MovePointer", *identity, *target)
+    moved = compositor_window_call("MovePointer", *identity, x, y, width, height)
     if not moved["focused"]:
         raise RuntimeError("exact review window lost foreground during absolute pointer movement")
     deadline = time.monotonic() + 1.0
@@ -739,13 +787,13 @@ def click_compositor_target(identity, frame, node):
     if observed != target:
         raise RuntimeError(f"absolute pointer did not reach control center: initial={initial!r} "
                            f"target={target!r} observed={observed!r} extents={bounds!r}")
-    clicked = compositor_window_call("ClickPrimary", *identity, *target)
+    clicked = compositor_window_call("ClickPrimary", *identity, x, y, width, height)
     if not clicked["focused"] or clicked["pointer"] != target:
         raise RuntimeError(f"primary click did not retain verified foreground/coordinates: "
                            f"target={target!r} actual={clicked!r}")
     deadline = time.monotonic() + 1.0
     final = clicked["pointer"]
-    while time.monotonic() < deadline:
+    while final != target and time.monotonic() < deadline:
         time.sleep(0.02)
         final = compositor_window_call("InspectWindow", *identity)["pointer"]
         if final == target:
@@ -755,7 +803,8 @@ def click_compositor_target(identity, frame, node):
                            f"target={target!r} final={final!r} extents={bounds!r}")
     time.sleep(0.10)  # allow the Shell fixture's scheduled release to run in its main loop
     print(f"Clutter pointer click title={identity[0]!r} pid={identity[1]} initial={initial!r} "
-          f"target={target!r} final={final!r} atspi_extents={bounds!r} window={initial_info['bounds']!r}")
+          f"target={target!r} final={final!r} global_control={bounds!r} "
+          f"frame={initial_info['bounds']!r} buffer={initial_info['buffer']!r}")
 
 
 def send_virtual_key(keyboard, keycode, pressed):

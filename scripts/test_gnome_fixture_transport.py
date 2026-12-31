@@ -33,6 +33,44 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_atspi_zeroed_screen_extents_are_never_reinterpreted(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "node_extents")
+        requests = []
+        class Component:
+            def getExtents(self, coordinate):
+                requests.append(coordinate)
+                if coordinate == 0:
+                    return types.SimpleNamespace(x=0, y=0, width=417, height=34)
+                return types.SimpleNamespace(x=17, y=23, width=417, height=34)
+        node = types.SimpleNamespace(queryComponent=lambda: Component())
+        namespace = {"pyatspi": types.SimpleNamespace(WINDOW_COORDS=1), "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(driver_path), "exec"), namespace)
+        self.assertEqual(namespace["node_extents"](node), (17, 23, 417, 34))
+        self.assertEqual(requests, [1], "must request WINDOW_COORDS, never zeroed SCREEN coordinates")
+
+    def test_window_local_geometry_maps_only_when_frame_and_buffer_origin_is_unambiguous(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"compositor_origin", "global_control_extents"}]
+        root, button = object(), object()
+        extents = {root: (0, 0, 417, 73), button: (0, 0, 417, 34)}
+        namespace = {"node_extents": lambda node: extents[node], "RuntimeError": RuntimeError,
+                     "print": lambda *_args: None}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+        info = {"bounds": (304, 364, 417, 73), "buffer": (304, 364, 417, 73)}
+        self.assertEqual(namespace["global_control_extents"](root, button, info),
+                         (304, 364, 417, 34))
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            namespace["compositor_origin"]((0, 0, 417, 73), (304, 364, 417, 73), (300, 360, 417, 73))
+        with self.assertRaisesRegex(RuntimeError, "neither"):
+            namespace["compositor_origin"]((0, 0, 417, 72), (304, 364, 417, 73), (304, 364, 415, 73))
+        with self.assertRaisesRegex(RuntimeError, "incompatible origins"):
+            namespace["compositor_origin"]((0, 0, 417, 73), (304, 364, 417, 73), (900, 900, 416, 72))
+
     def test_fedora_seed_executes_complete_input_fixture_staging(self):
         host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
         match = re.search(r"^stage_gnome_input_fixture\(\) \{\n(.*?)^\}", host,
@@ -62,7 +100,7 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertNotIn("imports.gi", fixture)
         self.assertNotIn("function init()", fixture)
         driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()
-        self.assertIn('reply.get_type_string() != "(biiiiii)"', driver)
+        self.assertIn('reply.get_type_string() != "(biiiiiiiiii)"', driver)
         syntax = subprocess.run(["node", "--input-type=module", "--check"], input=fixture,
                                 capture_output=True, text=True, check=False)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
@@ -73,20 +111,22 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         js = "class Extension {}\nconst Main = {layoutManager: {monitors: " \
              "[{x: 0, y: 0, width: 100, height: 100}]}};\n" + js
         js += "\nglobal.get_pointer = () => [19, 23];\n"
-        js += "const target = {get_frame_rect: () => ({x: 2, y: 3, width: 640, height: 480})};\n"
-        js += "validateTarget(target, 20, 20);\n"
-        js += "for (const point of [[642, 20], [150, 150]]) { let rejected = false; " \
-              "try { validateTarget(target, ...point); } catch { rejected = true; } " \
+        js += "const target = {get_frame_rect: () => ({x: 2, y: 3, width: 640, height: 480}), " \
+              "get_buffer_rect: () => ({x: 2, y: 3, width: 640, height: 480})};\n"
+        js += "validateTarget(target, 20, 20, 20, 20);\n"
+        js += "for (const point of [[642, 20], [150, 150], [90, 20]]) { let rejected = false; " \
+              "try { validateTarget(target, ...point, 20, 20); } catch { rejected = true; } " \
               "if (!rejected) throw new Error('invalid pointer target was accepted'); }\n"
         js += "process.stdout.write(JSON.stringify(describe({get_frame_rect: () => " \
+              "({x: 2, y: 3, width: 640, height: 480}), get_buffer_rect: () => " \
               "({x: 2, y: 3, width: 640, height: 480})}, true)));\n"
         executed = subprocess.run(["node", "--input-type=module"], input=js,
                                   capture_output=True, text=True, check=False)
         self.assertEqual(executed.returncode, 0, executed.stderr)
         result = json.loads(executed.stdout)
-        self.assertEqual([type(value) for value in result], [bool, int, int, int, int, int, int])
+        self.assertEqual([type(value) for value in result], [bool] + [int] * 10)
         actual_signature = "b" + "i" * (len(result) - 1)
-        self.assertEqual(actual_signature, "biiiiii")
+        self.assertEqual(actual_signature, "biiiiiiiiii")
         for method in root.findall(".//method"):
             output_signature = "".join(argument.attrib["type"] for argument in method.findall("arg")
                                         if argument.attrib["direction"] == "out")
@@ -95,8 +135,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             method = root.find(f".//method[@name='{method_name}']")
             input_signature = "".join(argument.attrib["type"] for argument in method.findall("arg")
                                        if argument.attrib["direction"] == "in")
-            self.assertEqual(input_signature, "suii")
-        self.assertIn("notify_absolute_motion(GLib.get_monotonic_time(), x, y)", fixture)
+            self.assertEqual(input_signature, "suiiii")
+        self.assertIn("notify_absolute_motion(GLib.get_monotonic_time(), x + Math.trunc(width / 2)", fixture)
         self.assertIn("global.stage?.context", fixture)
         self.assertIn("context.get_backend()", fixture)
         self.assertIn("backend.get_default_seat()", fixture)
@@ -394,43 +434,45 @@ process.stdout.write('ok');
     def test_apply_activation_uses_absolute_clutter_pointer_and_checks_coordinates(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         tree = ast.parse(driver_path.read_text())
-        names = {"click_compositor_target", "activate_compositor_control"}
+        names = {"click_compositor_target", "activate_compositor_control", "global_control_extents",
+                 "compositor_origin"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         frame, target = object(), object()
         calls = []
         rows = iter([
-            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (140, 150)},
-            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (320, 240)},
-            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (320, 240)},
-            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (320, 240)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (140, 150)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (320, 320)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (320, 320)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (320, 320)},
+            {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (320, 320)},
         ])
         def call(method, *args):
             calls.append((method, args))
             return next(rows)
         namespace = {"RuntimeError": RuntimeError, "time": time, "walk": lambda _frame: [target],
                      "showing": lambda _node: True, "safe_role": lambda _node: "push button",
-                     "safe_name": lambda _node: "Apply", "node_extents": lambda _node: (300, 220, 40, 40),
+                     "safe_name": lambda _node: "Apply",
+                     "node_extents": lambda node: (0, 0, 500, 400) if node is frame else (200, 200, 40, 40),
                      "safe_read": lambda _node, method, default=None: "push button" if method == "getRole" else "Apply",
                      "compositor_window_call": call, "require_window_focus": lambda _identity: None,
                      "diagnostics": lambda _frame: "fixture"}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
         namespace["activate_compositor_control"](target, frame, ("Review", 42))
-        self.assertEqual([entry[0] for entry in calls], ["InspectWindow", "MovePointer", "ClickPrimary",
-                                                         "InspectWindow"])
-        self.assertEqual(calls[1][1], ("Review", 42, 320, 240))
-        self.assertEqual(calls[2][1], ("Review", 42, 320, 240))
+        self.assertEqual([entry[0] for entry in calls], ["InspectWindow", "MovePointer", "ClickPrimary"])
+        self.assertEqual(calls[1][1], ("Review", 42, 300, 300, 40, 40))
+        self.assertEqual(calls[2][1], ("Review", 42, 300, 300, 40, 40))
         self.assertNotIn("Tab", driver_path.read_text())
 
-        namespace["node_extents"] = lambda _node: (580, 220, 40, 40)
+        namespace["node_extents"] = lambda node: (0, 0, 500, 400) if node is frame else (480, 200, 40, 40)
         namespace["compositor_window_call"] = lambda *_args: {
-            "focused": True, "bounds": (100, 100, 500, 400), "pointer": (140, 150)}
-        with self.assertRaisesRegex(RuntimeError, "outside exact foreground window"):
+            "focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (140, 150)}
+        with self.assertRaisesRegex(RuntimeError, "exceed root extents|outside exact foreground window"):
             namespace["click_compositor_target"](("Review", 42), frame, target)
-        namespace["node_extents"] = lambda _node: (300, 220, 40, 40)
+        namespace["node_extents"] = lambda node: (0, 0, 500, 400) if node is frame else (200, 200, 40, 40)
         namespace["compositor_window_call"] = lambda method, *_args: (
-            {"focused": True, "bounds": (100, 100, 500, 400),
+            {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400),
              "pointer": (319, 240)} if method == "MovePointer" else
-            {"focused": True, "bounds": (100, 100, 500, 400), "pointer": (300, 240)})
+            {"focused": True, "bounds": (100, 100, 500, 400), "buffer": (100, 100, 500, 400), "pointer": (300, 240)})
         with self.assertRaisesRegex(RuntimeError, "did not reach control center"):
             namespace["click_compositor_target"](("Review", 42), frame, target)
 
@@ -463,8 +505,8 @@ process.stdout.write('ok');
         class Variant:
             def __init__(self, signature, values): self.signature, self.values = signature, values
         class Reply:
-            def get_type_string(self): return "(biiiiii)"
-            def unpack(self): return (True, 10, 20, 400, 300, 120, 130)
+            def get_type_string(self): return "(biiiiiiiiii)"
+            def unpack(self): return (True, 10, 20, 400, 300, 10, 20, 400, 300, 120, 130)
         class Connection:
             def call_sync(self, *args): calls.append(args); return Reply()
             def close_sync(self, _cancellable): calls.append(("closed",))
@@ -483,12 +525,13 @@ process.stdout.write('ok');
         namespace = {"RuntimeError": RuntimeError}
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(driver_path), "exec"), namespace)
         with patch.dict(sys.modules, {"gi": gi_module, "gi.repository": repository}):
-            result = namespace["compositor_window_call"]("MovePointer", "Review", 77, 120, 130)
+            result = namespace["compositor_window_call"]("MovePointer", "Review", 77, 120, 130, 20, 20)
             self.assertEqual(result["pointer"], (120, 130))
             parameters = calls[0][4]
-            self.assertEqual((parameters.signature, parameters.values), ("(suii)", ("Review", 77, 120, 130)))
+            self.assertEqual((parameters.signature, parameters.values),
+                             ("(suiiii)", ("Review", 77, 120, 130, 20, 20)))
             with self.assertRaisesRegex(RuntimeError, "bounded coordinate range"):
-                namespace["compositor_window_call"]("ClickPrimary", "Review", 77, -1, 130)
+                namespace["compositor_window_call"]("ClickPrimary", "Review", 77, -1, 130, 20, 20)
         self.assertEqual(calls[-1], ("closed",))
 
     def test_production_apply_is_a_separate_real_pinned_review_and_local_identity_logic_fails_closed(self):
