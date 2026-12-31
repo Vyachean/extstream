@@ -506,13 +506,13 @@ class ExpectTest(Fixture):
         resolved = self.run_expect(self.fake_github())
         self.assertEqual(resolved["asset_name"], UUID + ".shell-extension.zip")
 
-    def test_resolves_explicit_appsearch_asset_name(self):
-        name = "transcode-appsearch.shell-extension.zip"
+    def test_resolves_explicit_non_uuid_asset_name(self):
+        name = "publisher-named-extension.shell-extension.zip"
         resolved = self.run_expect(self.fake_github(asset_name=name), asset_name=name)
         self.assertEqual(resolved["asset_name"], name)
 
     def test_explicit_wrong_asset_name_is_refused(self):
-        actual = "transcode-appsearch.shell-extension.zip"
+        actual = "publisher-named-extension.shell-extension.zip"
         with self.assertRaises(AssertionError):
             self.run_expect(self.fake_github(asset_name=actual), asset_name="wrong.shell-extension.zip")
 
@@ -529,8 +529,8 @@ class ExpectTest(Fixture):
         with self.assertRaises(AssertionError):
             self.run_expect(self.fake_github(assets=[asset, dict(asset, id=4005)]))
 
-    def test_duplicate_appsearch_named_asset_is_refused(self):
-        name = "transcode-appsearch.shell-extension.zip"
+    def test_duplicate_non_uuid_named_asset_is_refused(self):
+        name = "publisher-named-extension.shell-extension.zip"
         asset = {"id": 4004, "name": name, "state": "uploaded", "digest": DIGEST}
         with self.assertRaises(AssertionError):
             self.run_expect(self.fake_github(assets=[asset, dict(asset, id=4005)]), asset_name=name)
@@ -541,7 +541,7 @@ class ExpectTest(Fixture):
             self.run_expect(self.fake_github(assets=[asset]))
 
     def test_download_digest_mismatch_is_refused_for_explicit_asset(self):
-        name = "transcode-appsearch.shell-extension.zip"
+        name = "publisher-named-extension.shell-extension.zip"
         asset = {"id": 4004, "name": name, "state": "uploaded", "digest": DIGEST,
                  "browser_download_url": "https://fixture.invalid/asset.zip"}
         with self.assertRaises(AssertionError):

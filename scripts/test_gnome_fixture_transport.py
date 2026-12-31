@@ -179,7 +179,7 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             target.write_text("target")
             link = root / "foreign-link"
             link.symlink_to(target)
-            self.assertEqual(snapshot(link), [("", "symlink", str(target))])
+            self.assertEqual(snapshot(link), [("", "symlink", link.lstat().st_mode & 0o7777, str(target))])
             self.assertIsNone(snapshot(root / "missing"))
 
     def test_production_link_error_text_and_gjs_child_ownership_are_exact(self):

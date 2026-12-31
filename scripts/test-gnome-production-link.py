@@ -43,18 +43,21 @@ def snapshot(path):
     path = pathlib.Path(path)
     if not os.path.lexists(path):
         return None
+    mode = path.lstat().st_mode & 0o7777
     if path.is_symlink():
-        return [("", "symlink", os.readlink(path))]
+        return [("", "symlink", mode, os.readlink(path))]
     if path.is_file():
-        return [("", "file", hashlib.sha256(path.read_bytes()).hexdigest())]
-    records = []
+        return [("", "file", mode, hashlib.sha256(path.read_bytes()).hexdigest())]
+    records = [("", "dir", mode, "")]
     for item in sorted(path.rglob("*")):
+        item_mode = item.lstat().st_mode & 0o7777
         if item.is_symlink():
-            records.append((str(item.relative_to(path)), "symlink", os.readlink(item)))
+            records.append((str(item.relative_to(path)), "symlink", item_mode, os.readlink(item)))
         elif item.is_file():
-            records.append((str(item.relative_to(path)), "file", hashlib.sha256(item.read_bytes()).hexdigest()))
+            records.append((str(item.relative_to(path)), "file", item_mode,
+                            hashlib.sha256(item.read_bytes()).hexdigest()))
         elif item.is_dir():
-            records.append((str(item.relative_to(path)), "dir", ""))
+            records.append((str(item.relative_to(path)), "dir", item_mode, ""))
     return records
 
 
@@ -357,27 +360,37 @@ def apply_completion(text_value, uuid, release_tag):
     return re.search(rf"(?:^|\s){re.escape(expected)}(?:$|\s)", text_value, re.IGNORECASE) is not None
 
 
+def apply_repository_uri(expected):
+    """Build the launch URI from the separately verified repository identity."""
+    match = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)",
+                         str(expected.get("repository_url", "")), re.IGNORECASE)
+    if not match:
+        raise RuntimeError("resolved apply repository URL is not a canonical GitHub repository")
+    owner, repository = (part.lower() for part in match.groups())
+    return f"extstream://install/github/{owner}/{repository}"
+
+
 def verify_apply_fixture(data, state, uuid):
-    """Require the separate disposable XDG roots to start without the target."""
+    """Require the original coherent session roots to lack the reviewed target."""
     data = pathlib.Path(data)
     state = pathlib.Path(state)
     target = data / "gnome-shell/extensions" / uuid
     registry = state / "state.json"
     if os.path.lexists(target):
-        raise RuntimeError(f"isolated apply fixture already contains target tree: {target}")
+        raise RuntimeError(f"original apply fixture already contains target tree: {target}")
     if os.path.lexists(registry):
         if registry.is_symlink() or not registry.is_file():
-            raise RuntimeError(f"isolated apply fixture has a non-regular registry: {registry}")
+            raise RuntimeError(f"original apply fixture has a non-regular registry: {registry}")
         value = json.loads(registry.read_text())
         sources = value.get("sources", []) if isinstance(value, dict) else None
         if not isinstance(sources, list):
-            raise RuntimeError("isolated apply fixture has an invalid registry source list")
+            raise RuntimeError("original apply fixture has an invalid registry source list")
         if any(isinstance(row, dict) and row.get("uuid") == uuid for row in sources):
-            raise RuntimeError(f"isolated apply fixture already registers target UUID: {uuid}")
+            raise RuntimeError(f"original apply fixture already registers target UUID: {uuid}")
     companion = data / "gnome-shell/extensions/extstream@vyachean.github.io"
     receipt = data / "extstream-companion-install/receipt.json"
     if not companion.is_dir() or not receipt.is_file():
-        raise RuntimeError("isolated apply fixture lacks its copied recognized companion and receipt")
+        raise RuntimeError("original apply fixture lacks its recognized companion and receipt")
 
 
 def require_pinned_preview(details):
@@ -494,8 +507,30 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
         timeout=5, check=True, capture_output=True, text=True,
     ).stdout
     registry_before = registry.read_bytes() if registry.exists() else b""
+    settings_before = subprocess.run(
+        ["gsettings", "list-recursively", "org.gnome.shell"],
+        timeout=5, check=True, capture_output=True, text=True,
+    ).stdout
     pending_before = snapshot(pending_trees)
     installed_trees_before = snapshot(extension_trees)
+    companion_trees = extension_trees / "extstream@vyachean.github.io"
+    companion_receipt = extension_trees.parent.parent / "extstream-companion-install/receipt.json"
+    companion_before = snapshot(companion_trees)
+    receipt_before = snapshot(companion_receipt)
+    mimeapps = [
+        pathlib.Path(os.environ["XDG_CONFIG_HOME"]) / "mimeapps.list",
+        pathlib.Path(os.environ["XDG_DATA_HOME"]) / "applications/mimeapps.list",
+    ]
+    mimeapps_before = tuple(snapshot(path) for path in mimeapps)
+    mime_defaults_before = subprocess.run(
+        ["gio", "mime", "x-scheme-handler/extstream"],
+        timeout=5, check=True, capture_output=True, text=True,
+    ).stdout
+    timer_before = subprocess.run(
+        ["systemctl", "--user", "show", "extstream-check.timer", "-p", "LoadState", "-p",
+         "UnitFileState", "-p", "ActiveState"],
+        timeout=5, check=True, capture_output=True, text=True,
+    ).stdout
     extension = extension_trees / uuid
     extension_before = snapshot(extension)
     if extension_before is not None:
@@ -506,7 +541,8 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     if any(source.get("uuid") == uuid for source in existing.get("sources", [])):
         raise RuntimeError(f"pinned production apply fixture UUID already existed before review: {uuid}")
 
-    uri = "extstream://install/github/vyachean/gnome-extension-transcode-searchapp"
+    uri = apply_repository_uri(PINNED_RELEASE)
+    repository_route = uri.removeprefix("extstream://install/github/")
     status, _stdout, stderr = launch_gio(desktop_file, uri, launch_env, diagnostics_dir, "apply")
     if status:
         raise RuntimeError(f"production apply GIO launch failed: {stderr!r}")
@@ -514,7 +550,7 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     review = None
     while time.monotonic() < deadline:
         for frame in windows(desktop):
-            if showing(frame) and "gnome-extension-transcode-searchapp" in accessible_text(frame):
+            if showing(frame) and repository_route in accessible_text(frame):
                 review = frame
                 break
         if review:
@@ -614,9 +650,28 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     if process_matches(executable):
         raise RuntimeError(f"production apply review process remained after GUI close: {process_matches(executable)!r}")
     ACTIVE_REVIEW = None
-    print("Production reviewed apply passed: exact current public release preview, explicit Notify mode, one added source, "
-          f"installed fingerprint, unchanged pending tree, and unchanged GNOME enabled set. uuid={uuid!r} "
-          f"release={PINNED_RELEASE['release_tag']!r} digest={PINNED_RELEASE['digest']!r}")
+    settings_after = subprocess.run(
+        ["gsettings", "list-recursively", "org.gnome.shell"],
+        timeout=5, check=True, capture_output=True, text=True,
+    ).stdout
+    mime_defaults_after = subprocess.run(
+        ["gio", "mime", "x-scheme-handler/extstream"],
+        timeout=5, check=True, capture_output=True, text=True,
+    ).stdout
+    timer_after = subprocess.run(
+        ["systemctl", "--user", "show", "extstream-check.timer", "-p", "LoadState", "-p",
+         "UnitFileState", "-p", "ActiveState"],
+        timeout=5, check=True, capture_output=True, text=True,
+    ).stdout
+    if (settings_after != settings_before or snapshot(companion_trees) != companion_before or
+            snapshot(companion_receipt) != receipt_before or
+            tuple(snapshot(path) for path in mimeapps) != mimeapps_before or
+            mime_defaults_after != mime_defaults_before or timer_after != timer_before):
+        raise RuntimeError("production add changed settings, companion, URI handler, or timer state")
+    print("Production reviewed apply passed: exact independently resolved public release preview, explicit Notify mode, "
+          "one added source/tree, preserved prior source fingerprints and mode, unchanged pending/companion/settings/timer, "
+          "and unchanged GNOME enabled set. "
+          f"uuid={uuid!r} release={PINNED_RELEASE['release_tag']!r} digest={PINNED_RELEASE['digest']!r}")
 
 
 def process_matches(executable):
