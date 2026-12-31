@@ -131,6 +131,11 @@ if [[ -z "$ydotoold_bin" || -z "$ydotool_bin" ]]; then
     exit 1
 fi
 test -c /dev/uinput || { echo 'Input transport preflight failed: guest /dev/uinput is unavailable' >&2; exit 1; }
+uinput_identity="$(stat -c '%u:%g:%a' /dev/uinput)"
+if [[ "$uinput_identity" != "0:$(id -g):660" ]] || (( (8#$(stat -c '%a' /dev/uinput) & 0007) != 0 )); then
+    echo "Input transport preflight failed: /dev/uinput must be root-owned, private-group mode 0660 (actual=$uinput_identity)" >&2
+    exit 1
+fi
 if ! test -r /dev/uinput || ! test -w /dev/uinput; then
     echo "Input transport preflight failed: extstream-ci lacks guest /dev/uinput rights (mode=$(stat -c '%a' /dev/uinput) group=$(stat -c '%G' /dev/uinput))" >&2
     exit 1

@@ -40,7 +40,7 @@ test "$(id -u)" = 0
 test "$(rpm -E %fedora)" = 45
 # Fedora splits util-linux into subpackages. Ask DNF for the actual
 # required executables rather than assuming a package name provides them.
-dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon at-spi2-core mesa-dri-drivers libadwaita glib2 util-linux python3 python3-pyatspi python3-pillow ydotool gh curl iproute \
+dnf -y install --setopt=install_weak_deps=False gnome-shell gnome-shell-extension-tool gnome-session gnome-screenshot dbus-daemon at-spi2-core mesa-dri-drivers libadwaita glib2 util-linux acl python3 python3-pyatspi python3-pillow ydotool gh curl iproute \
     /usr/bin/prlimit /usr/bin/glib-compile-schemas /usr/bin/dbus-update-activation-environment \
     /usr/share/applications/org.gnome.Extensions.desktop
 # Native pending updates require a recognized extensions application.
@@ -60,13 +60,10 @@ for option in '--socket-path' '--socket-perm'; do
 done
 test -c /dev/uinput || { echo 'Input transport preflight failed: Fedora VM has no character device at /dev/uinput (virtual input unavailable)' >&2; exit 1; }
 uinput_mode=$(stat -c '%a' /dev/uinput)
-uinput_group=$(stat -c '%G' /dev/uinput)
-if [[ ! "$uinput_mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$uinput_mode & 0022) != 0 )); then
-    echo "Input transport preflight failed: /dev/uinput has unsafe rights mode=$uinput_mode group=$uinput_group; refusing group/world write" >&2
-    exit 1
-fi
-if [[ "$uinput_group" != input ]] || (( (8#$uinput_mode & 0060) != 0060 )); then
-    echo "Input transport preflight failed: /dev/uinput must be group input with group read/write (mode=$uinput_mode group=$uinput_group)" >&2
+uinput_uid=$(stat -c '%u' /dev/uinput)
+uinput_gid=$(stat -c '%g' /dev/uinput)
+if [[ ! "$uinput_mode" =~ ^[0-7]{3,4}$ ]] || [[ "$uinput_uid" != 0 ]] || (( (8#$uinput_mode & 0007) != 0 )); then
+    echo "Input transport preflight failed: /dev/uinput must be root-owned with no world rights (mode=$uinput_mode uid=$uinput_uid gid=$uinput_gid)" >&2
     exit 1
 fi
 export GITHUB_ACTIONS=true RUNNER_TEMP=/var/tmp/extstream-ci

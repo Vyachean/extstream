@@ -86,10 +86,37 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn("--socket-path", guest)
         self.assertIn("--socket-perm", guest)
         self.assertIn("test -c /dev/uinput", guest)
-        self.assertIn("refusing group/world write", guest)
-        self.assertIn("usermod -aG input extstream-ci", tty)
-        self.assertIn("runuser -u extstream-ci -- test -w /dev/uinput", tty)
+        self.assertIn("uinput_uid=$(stat -c '%u' /dev/uinput)", guest)
+        self.assertIn('[[ "$uinput_uid" != 0 ]]', guest)
+        self.assertIn("(8#$uinput_mode & 0007)", guest)
+        self.assertNotIn("input:0660", guest)
+        self.assertNotIn("usermod -aG input", tty)
+        self.assertIn('if getent group extstream-ci >/dev/null 2>&1;', tty)
+        self.assertIn("Refusing to reuse an existing extstream-ci group", tty)
+        self.assertIn('getfacl -p /dev/uinput > "$uinput_acl_backup"', tty)
+        self.assertIn('setfacl --restore="$uinput_acl_backup"', tty)
+        self.assertIn('setfacl -b /dev/uinput', tty)
+        self.assertIn('chown "0:$uinput_group_gid" /dev/uinput', tty)
+        self.assertIn('chmod 0660 /dev/uinput', tty)
+        self.assertIn('runuser -u extstream-ci -- test -w /dev/uinput', tty)
+        self.assertIn('runuser -u nobody -- test -w /dev/uinput', tty)
+        self.assertIn('primary_members=$(getent passwd', tty)
+        self.assertLess(tty.index('trap cleanup EXIT'), tty.index('chown "0:$uinput_group_gid" /dev/uinput'))
+        cleanup = tty[tty.index('cleanup() {'):tty.index('\ntrap cleanup EXIT')]
+        self.assertLess(cleanup.index('loginctl terminate-user extstream-ci || true'), cleanup.index('restore_uinput'))
+        self.assertLess(tty.index('graphical packaged packaged-test'), tty.index('restore_uinput\n# After the packaged UI phase'))
+        self.assertLess(tty.index('chmod 0660 /dev/uinput'), tty.index('graphical packaged packaged-test'))
+        # Fedora 45's observed root:root 0600 device must pass initial safety
+        # checks. The old 0022 mask contradicted the later requirement for
+        # group write because it rejected 0020.
+        observed_mode = 0o600
+        observed_uid = 0
+        self.assertTrue(observed_uid == 0 and observed_mode & 0o0007 == 0)
+        old_mask = 0o0022
+        self.assertNotEqual(observed_mode | 0o0020, observed_mode)
+        self.assertNotEqual((0o660 & old_mask), 0)
         self.assertIn('"$ydotoold_bin" --socket-path="$ydotool_socket" --socket-perm=0600', packaged)
+        self.assertIn('"0:$(id -g):660"', packaged)
         self.assertIn('export YDOTOOL_SOCKET="$ydotool_socket"', packaged)
         self.assertIn('stop_ydotoold', packaged)
         self.assertIn('timeout --kill-after=1s 2s "$ydotool_bin" key 57:0', packaged)

@@ -10,25 +10,49 @@ if id extstream-ci >/dev/null 2>&1; then
     echo "Refusing to reuse an existing test user"
     exit 1
 fi
+if getent group extstream-ci >/dev/null 2>&1; then
+    echo 'Refusing to reuse an existing extstream-ci group'
+    exit 1
+fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
-if ! getent group input >/dev/null || ! test -c /dev/uinput; then
-    echo 'Input transport preflight failed: disposable Fedora guest lacks input group or /dev/uinput' >&2
+if ! test -c /dev/uinput || [[ "$(stat -c '%u' /dev/uinput)" != 0 ]] || (( (8#$(stat -c '%a' /dev/uinput) & 0007) != 0 )); then
+    echo 'Input transport preflight failed: /dev/uinput must be a root-owned character device with no world rights' >&2
     exit 1
 fi
-usermod -aG input extstream-ci
-if ! runuser -u extstream-ci -- test -r /dev/uinput || ! runuser -u extstream-ci -- test -w /dev/uinput; then
-    echo "Input transport preflight failed: extstream-ci cannot read/write guest /dev/uinput (mode=$(stat -c '%a' /dev/uinput) group=$(stat -c '%G' /dev/uinput)); refusing unsafe device permission changes" >&2
-    exit 1
-fi
+uinput_uid=$(stat -c '%u' /dev/uinput)
+uinput_gid=$(stat -c '%g' /dev/uinput)
+uinput_mode=$(stat -c '%a' /dev/uinput)
+uinput_acl_backup="$(mktemp /run/extstream-uinput-acl.XXXXXX)"
+getfacl -p /dev/uinput > "$uinput_acl_backup"
+test -s "$uinput_acl_backup"
+test "$(id -u extstream-ci)" -ne 0
+test "$(id -g extstream-ci)" = "$(getent group extstream-ci | cut -d: -f3)"
+group_line=$(getent group extstream-ci)
+test -n "$group_line"
+test "$(printf '%s\n' "$group_line" | cut -d: -f4)" = ""
+primary_members=$(getent passwd | awk -F: -v gid="$(id -g extstream-ci)" '$4 == gid { print $1 }')
+test "$primary_members" = extstream-ci
 for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
     companion/extension.js companion/prefs.js companion/client.js companion/poll.js \
     companion/install-link.js companion/test-client.js; do
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done
+restore_uinput() {
+    if [[ -n "$uinput_acl_backup" ]]; then
+        chown "$uinput_uid:$uinput_gid" /dev/uinput || echo 'Failed to restore /dev/uinput owner' >&2
+        setfacl --restore="$uinput_acl_backup" || echo 'Failed to restore /dev/uinput ACL' >&2
+        chmod "$uinput_mode" /dev/uinput || echo 'Failed to restore /dev/uinput mode' >&2
+        rm -f -- "$uinput_acl_backup"
+        uinput_acl_backup=""
+    fi
+}
 cleanup() {
     # Export only the bounded standalone-link captures while the disposable
     # user's home still exists; the guest finish handler transports this set.
+    # Keep restoration reachable even if an artifact export or session cleanup
+    # command fails while this EXIT handler is running.
+    set +e
     local export_dir="${RUNNER_TEMP:?}/gnome-visual-export"
     install -d -o root -g root -m 0700 "$export_dir"
     python3 "$(dirname "$0")/export-gnome-link-captures.py" \
@@ -54,6 +78,7 @@ cleanup() {
         fi
         sleep 1
     done
+    restore_uinput
     userdel --remove extstream-ci || true
 }
 trap cleanup EXIT
@@ -237,8 +262,28 @@ stop_user
 graphical again
 stop_user
 # After the registered phases: explicit packaged setup, one ordinary Shell restart and the real GTK-to-CLI UI.
+uinput_group_gid=$(id -g extstream-ci)
+test "$(getent group extstream-ci | cut -d: -f3)" = "$uinput_group_gid"
+setfacl -b /dev/uinput
+chown "0:$uinput_group_gid" /dev/uinput
+chmod 0660 /dev/uinput
+test -c /dev/uinput
+test "$(stat -c '%u:%g:%a' /dev/uinput)" = "0:$uinput_group_gid:660"
+if (( (8#$(stat -c '%a' /dev/uinput) & 0007) != 0 )); then
+    echo 'Input transport setup failed: /dev/uinput has world access' >&2
+    exit 1
+fi
+if ! runuser -u extstream-ci -- test -r /dev/uinput || ! runuser -u extstream-ci -- test -w /dev/uinput; then
+    echo 'Input transport setup failed: extstream-ci lacks actual read/write access to /dev/uinput' >&2
+    exit 1
+fi
+if runuser -u nobody -- test -r /dev/uinput || runuser -u nobody -- test -w /dev/uinput; then
+    echo 'Input transport setup failed: /dev/uinput is accessible to an unrelated user' >&2
+    exit 1
+fi
 graphical packaged packaged-test
 stop_user
+restore_uinput
 # After the packaged UI phase: the packaged companion is explicitly enabled and notifies once for a verified
 # synthetic v2 candidate, then applies it at the next ordinary Shell startup. Runtime covers ~8 bounded minutes.
 graphical notification notification-test 1200
