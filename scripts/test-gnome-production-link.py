@@ -134,7 +134,9 @@ def text(node):
         values.append(iface.getText(0, iface.characterCount))
     except Exception:
         pass
-    return " ".join(values)
+    # GTK often reports identical Accessible.name and AccessibleText values.
+    # Collapse only that per-node duplicate, preserving distinct identity data.
+    return " ".join(dict.fromkeys(value for value in values if value))
 
 
 def windows(desktop):
@@ -272,15 +274,10 @@ app.run([System.programInvocationName]);
             raise RuntimeError("mapped Gtk accessibility probe control was not exposed; "
                                f"probe_status={status!r} stderr={stderr!r}; " + accessibility_info(desktop))
         frame, button = found
-        try:
-            actions = button.queryAction()
-            invoked = any(actions.getName(index).lower() in ("click", "activate") and actions.doAction(index)
-                          for index in range(actions.nActions))
-        except Exception:
-            invoked = False
-        if not invoked:
-            raise RuntimeError("mapped Gtk accessibility probe button had no usable click action; " +
-                               diagnostics(frame))
+        if not safe_state(button).contains(pyatspi.STATE_SENSITIVE):
+            raise RuntimeError("benign mapped Gtk probe button was not sensitive")
+        node_extents(button)
+        keyboard_activate(button, frame, "Return")
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and showing(frame):
             time.sleep(0.1)
@@ -341,17 +338,17 @@ def accessible_dump(frame):
     return "\n".join(lines)
 
 
-def mode_checkbox(frame, title):
-    """Find the real check button nested under its exact ActionRow title."""
+def mode_radio(frame, title):
+    """Find the real radio button nested under its exact ActionRow title."""
     matches = []
     for node, ancestors in walk_with_ancestors(frame):
-        if safe_role(node) != pyatspi.ROLE_CHECK_BOX or not showing(node):
+        if safe_role(node) != pyatspi.ROLE_RADIO_BUTTON or not showing(node):
             continue
         if any(safe_name(parent).strip() == title or
                any(line.strip() == title for line in text(parent).splitlines()) for parent in ancestors):
             matches.append(node)
     if len(matches) != 1:
-        raise RuntimeError(f"expected one visible checkbox under {title!r}, found {len(matches)}")
+        raise RuntimeError(f"expected one visible radio button under {title!r}, found {len(matches)}")
     return matches[0]
 
 
@@ -528,6 +525,69 @@ def visible_named_control(frame, role, name):
     return matches[0]
 
 
+def node_extents(node):
+    try:
+        component = node.queryComponent()
+        extents = component.getExtents(getattr(pyatspi, "DESKTOP_COORDS", 0))
+        values = (int(extents.x), int(extents.y), int(extents.width), int(extents.height))
+    except Exception as error:
+        raise RuntimeError(f"AT-SPI did not expose verified screen extents: {str(error)[:300]}") from error
+    if values[0] < 0 or values[1] < 0 or values[2] <= 0 or values[3] <= 0:
+        raise RuntimeError(f"AT-SPI returned invalid or offscreen control extents: {values!r}")
+    return values
+
+
+def keyboard_activate(node, frame, key):
+    """Focus through AT-SPI, then send actual keys through Wayland uinput."""
+    node_extents(node)
+    try:
+        if not node.queryComponent().grabFocus():
+            raise RuntimeError("accessible component refused keyboard focus")
+    except Exception as error:
+        raise RuntimeError(f"could not focus accessible control: {str(error)[:300]}; AT-SPI:\n{diagnostics(frame)}") from error
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not focused(node):
+        time.sleep(0.05)
+    if not focused(node):
+        raise RuntimeError(f"accessible control did not become focused; AT-SPI:\n{diagnostics(frame)}")
+    import shutil
+    ydotool = shutil.which("ydotool")
+    if not ydotool:
+        raise RuntimeError("Wayland input transport unsupported: ydotool is unavailable in the disposable VM")
+    keycode = {"Space": "57", "Return": "28"}.get(key)
+    if keycode is None:
+        raise RuntimeError(f"unsupported requested keyboard key: {key!r}")
+    try:
+        result = subprocess.run([ydotool, "key", f"{keycode}:1", f"{keycode}:0"], timeout=3,
+                                check=False, capture_output=True, text=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"Wayland ydotool input failed: {str(error)[:300]}") from error
+    if result.returncode:
+        raise RuntimeError(f"Wayland ydotool input failed ({result.returncode}): {result.stderr[-500:]!r}")
+
+
+def focused(node):
+    try:
+        return safe_state(node).contains(pyatspi.STATE_FOCUSED)
+    except Exception:
+        return False
+
+
+def wait_state(node, state, expected, timeout=2):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if safe_state(node).contains(state) == expected:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.05)
+    try:
+        return safe_state(node).contains(state) == expected
+    except Exception:
+        return False
+
+
 def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, executable,
                            state, extension_trees, pending_trees):
     global ACTIVE_REVIEW
@@ -607,10 +667,27 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     if "technical details" not in details.casefold() or "notify me (recommended)" not in details.casefold():
         raise RuntimeError(f"production preview did not expose its technical details and Notify choice through "
                            f"AT-SPI; visible text={details[:6000]!r}; AT-SPI:\n{diagnostics(review)}")
-    # The technical identity is exposed by the accessible expander after preview.
-    expander = visible_named_control(review, None, "Technical details")
-    if not activate(expander):
-        raise RuntimeError("accessible Technical details control did not expand")
+    try:
+        notify_radio = mode_radio(review, "Notify me (recommended)")
+        auto_radio = mode_radio(review, "Apply automatically")
+    except RuntimeError as error:
+        raise RuntimeError(f"could not identify mode choices by their actual ActionRow titles: {error}; AT-SPI:\n"
+                           + diagnostics(review)) from error
+    keyboard_activate(notify_radio, review, "Space")
+    if not wait_state(notify_radio, pyatspi.STATE_CHECKED, True):
+        raise RuntimeError("Notify radio did not respond to the bounded real Space key event")
+    try:
+        if not safe_state(notify_radio).contains(pyatspi.STATE_CHECKED):
+            raise RuntimeError("Notify radio button did not become selected")
+        if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):
+            raise RuntimeError("Apply automatically became selected instead of Notify me")
+    except AttributeError as error:
+        raise RuntimeError("AT-SPI did not expose mode radio selection state") from error
+
+    # Select while mode rows are still in their original position; expanding
+    # technical details may scroll them out of view in GTK.
+    expander = visible_named_control(review, pyatspi.ROLE_LIST_ITEM, "Technical details")
+    keyboard_activate(expander, review, "Return")
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         details = accessible_dump(review)
@@ -619,25 +696,10 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
         time.sleep(0.1)
     require_pinned_preview(details)
 
-    try:
-        notify_checkbox = mode_checkbox(review, "Notify me (recommended)")
-        auto_checkbox = mode_checkbox(review, "Apply automatically")
-    except RuntimeError as error:
-        raise RuntimeError(f"could not identify mode choices by their actual ActionRow titles: {error}; AT-SPI:\n"
-                           + diagnostics(review)) from error
-    if not activate(notify_checkbox):
-        raise RuntimeError("accessible Notify me checkbox did not activate")
-    try:
-        if not safe_state(notify_checkbox).contains(pyatspi.STATE_CHECKED):
-            raise RuntimeError("Notify me checkbox did not become selected")
-        if safe_state(auto_checkbox).contains(pyatspi.STATE_CHECKED):
-            raise RuntimeError("Apply automatically became selected instead of Notify me")
-    except AttributeError as error:
-        raise RuntimeError("AT-SPI did not expose mode checkbox selection state") from error
-
     apply_button = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")
-    if not activate(apply_button):
-        raise RuntimeError("accessible Add extension control did not activate")
+    if not safe_state(apply_button).contains(pyatspi.STATE_SENSITIVE):
+        raise RuntimeError("Add extension remained insensitive after exact release review and explicit Notify selection")
+    keyboard_activate(apply_button, review, "Return")
     deadline = time.monotonic() + 60
     result_message = ""
     while time.monotonic() < deadline:

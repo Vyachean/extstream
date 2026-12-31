@@ -12,9 +12,14 @@ HERE = pathlib.Path(__file__).resolve().parent
 pyatspi = types.ModuleType("pyatspi")
 pyatspi.ROLE_CHECK_BOX = 7
 pyatspi.ROLE_PUSH_BUTTON = 8
+pyatspi.ROLE_LIST_ITEM = 9
+pyatspi.ROLE_RADIO_BUTTON = 10
+pyatspi.ROLE_LABEL = 11
 pyatspi.STATE_CHECKED = 1
 pyatspi.STATE_SHOWING = 2
 pyatspi.STATE_VISIBLE = 3
+pyatspi.STATE_FOCUSED = 4
+pyatspi.STATE_SENSITIVE = 5
 pyatspi.Registry = types.SimpleNamespace(getDesktop=lambda _index: None)
 sys.modules.setdefault("pyatspi", pyatspi)
 spec = importlib.util.spec_from_file_location("production_link_driver", HERE / "test-gnome-production-link.py")
@@ -23,17 +28,32 @@ spec.loader.exec_module(driver)
 
 
 class Node:
-    def __init__(self, role, name="", children=(), visible=True, checked=False):
+    def __init__(self, role, name="", children=(), visible=True, checked=False, text_value=None, actions=()):
         self.role = role
         self.name = name
         self.children = list(children)
         self.visible = visible
         self.checked = checked
+        self.text_value = name if text_value is None else text_value
+        self.actions = list(actions)
         for child in self.children:
             child.parent = self
 
     def getRole(self):
         return self.role
+
+    def getRoleName(self):
+        return {pyatspi.ROLE_LIST_ITEM: "list item", pyatspi.ROLE_LABEL: "label",
+                pyatspi.ROLE_RADIO_BUTTON: "radio button"}.get(self.role, "unknown")
+
+    def queryText(self):
+        return types.SimpleNamespace(characterCount=len(self.text_value),
+                                     getText=lambda _start, _end: self.text_value)
+
+    def queryAction(self):
+        return types.SimpleNamespace(nActions=len(self.actions),
+                                     getName=lambda index: self.actions[index],
+                                     doAction=lambda _index: False)
 
     def childCount(self):
         return len(self.children)
@@ -78,22 +98,34 @@ class ProductionLinkDriverTest(unittest.TestCase):
             child.chmod(0o640)
             self.assertNotEqual(before, driver.snapshot(path))
 
-    def test_notify_checkbox_is_selected_by_anchored_row_identity(self):
-        notify = Node(pyatspi.ROLE_CHECK_BOX, checked=True)
-        auto = Node(pyatspi.ROLE_CHECK_BOX)
+    def test_actionless_radio_buttons_match_exact_rows_with_duplicate_name_text(self):
+        notify = Node(pyatspi.ROLE_RADIO_BUTTON, checked=True, text_value="Notify me (recommended)")
+        auto = Node(pyatspi.ROLE_RADIO_BUTTON, text_value="Apply automatically")
         root = Node(0, children=[
-            Node(0, "Notify me (recommended)", [notify]),
-            Node(0, "Apply automatically", [auto]),
+            Node(0, "Notify me (recommended)", [Node(pyatspi.ROLE_LABEL, "Notify me (recommended)"), notify]),
+            Node(0, "Apply automatically", [Node(pyatspi.ROLE_LABEL, "Apply automatically"), auto]),
         ])
-        self.assertIs(driver.mode_checkbox(root, "Notify me (recommended)"), notify)
-        self.assertIs(driver.mode_checkbox(root, "Apply automatically"), auto)
+        self.assertIs(driver.mode_radio(root, "Notify me (recommended)"), notify)
+        self.assertIs(driver.mode_radio(root, "Apply automatically"), auto)
+        self.assertEqual(driver.text(notify), "Notify me (recommended)")
 
-    def test_duplicate_checkbox_under_one_mode_is_rejected(self):
+    def test_duplicate_radio_buttons_under_one_mode_are_rejected(self):
         root = Node(0, children=[Node(0, "Notify me (recommended)", [
-            Node(pyatspi.ROLE_CHECK_BOX), Node(pyatspi.ROLE_CHECK_BOX),
+            Node(pyatspi.ROLE_RADIO_BUTTON), Node(pyatspi.ROLE_RADIO_BUTTON),
         ])])
         with self.assertRaisesRegex(RuntimeError, "found 2"):
-            driver.mode_checkbox(root, "Notify me (recommended)")
+            driver.mode_radio(root, "Notify me (recommended)")
+
+    def test_technical_details_anchors_visible_list_item_not_actionable_label(self):
+        list_item = Node(pyatspi.ROLE_LIST_ITEM, "Technical details")
+        label = Node(pyatspi.ROLE_LABEL, "Technical details", actions=("copy", "open link"))
+        root = Node(0, children=[list_item, label])
+        self.assertIs(driver.visible_named_control(root, pyatspi.ROLE_LIST_ITEM, "Technical details"), list_item)
+        self.assertNotEqual(driver.safe_role(label), pyatspi.ROLE_LIST_ITEM)
+
+    def test_name_text_dedup_keeps_distinct_identity_values(self):
+        node = Node(pyatspi.ROLE_LABEL, "Release tag: v1.2.6", text_value="Asset ID: 12345")
+        self.assertEqual(driver.text(node), "Release tag: v1.2.6 Asset ID: 12345")
 
     def test_accessible_completion_requires_exact_uuid_tag_and_notify(self):
         self.assertTrue(driver.apply_completion(
