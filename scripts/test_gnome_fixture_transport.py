@@ -357,7 +357,10 @@ process.stdout.write('ok');
         self.assertIn('probe_accessibility(desktop, prove_virtual_input=False)', driver)
         self.assertIn('benign GTK probe disappeared without its own clicked-signal marker', driver)
         self.assertIn('wait_state(expander, pyatspi.STATE_EXPANDED, True', driver)
-        self.assertIn('node_extents(digest_node)', driver)
+        self.assertIn('scroll_until_inside_viewport(review, digest_node', driver)
+        self.assertIn('prepare_add_after_detail_collapse(review, review_identity, details_keyboard)', driver)
+        self.assertIn('Technical details did not report collapsed state after the real click', driver)
+        self.assertIn('Add extension is SHOWING but not wholly inside root and scroll-pane viewport', driver)
         self.assertIn('require_pinned_preview(details)', driver)
         self.assertIn('activate_compositor_control(notify_radio, review, review_identity)', driver)
         self.assertIn('if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):', driver)
@@ -665,6 +668,108 @@ process.stdout.write('ok');
         unrelated["sources"].append({"uuid": "other@example.org"})
         with self.assertRaisesRegex(RuntimeError, "exactly one reviewed source"):
             validate(json.dumps(before).encode(), json.dumps(unrelated).encode())
+
+    def test_showing_offscreen_add_is_scrolled_then_relocated_after_real_detail_collapse(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"prepare_add_after_detail_collapse", "scroll_until_inside_viewport"}]
+        expander = object()
+        add_before, add_after = object(), object()
+        events = []
+        rect = {add_before: (287, 618, 130, 34), add_after: (287, 430, 130, 34)}
+        expanded = {"value": True}
+        calls = {"add_lookup": 0}
+        did_scroll = {"value": False}
+
+        class States:
+            def __init__(self, checked=False, sensitive=False):
+                self.checked, self.sensitive = checked, sensitive
+            def contains(self, flag):
+                return self.checked if flag == 3 else self.sensitive if flag == 2 else False
+
+        class Clock:
+            now = 0.0
+            def monotonic(self): return self.now
+            def sleep(self, duration): self.now += duration
+
+        clock = Clock()
+        notify, auto = object(), object()
+        def locate(_frame, role, name):
+            if name == "Technical details": return expander
+            calls["add_lookup"] += 1
+            return add_after if did_scroll["value"] else add_before
+        def activate(node, _frame, _identity):
+            events.append(("real_click", node))
+            expanded["value"] = False
+        def wait(node, _flag, wanted, timeout=5):
+            return node is expander and expanded["value"] is wanted
+        def state(node):
+            if node is notify: return States(checked=True)
+            if node is auto: return States(checked=False)
+            return States(sensitive=node in (add_before, add_after))
+        def mode(_frame, name):
+            events.append(("mode_query", name))
+            return notify if name.startswith("Notify") else auto
+        def viewport(_frame, node, _info):
+            bounds = rect.get(node, (200, 200, 20, 20))
+            pane = (0, 100, 430, 400)
+            inside = bounds[1] >= 0 and bounds[1] + bounds[3] <= 600 and \
+                bounds[1] >= pane[1] and bounds[1] + bounds[3] <= pane[1] + pane[3]
+            return inside, bounds, pane
+        def tap(_keyboard, keycode):
+            events.append(("bounded_scroll", keycode))
+            rect[add_before] = (287, 430, 130, 34)
+            did_scroll["value"] = True
+
+        namespace = {
+            "pyatspi": types.SimpleNamespace(ROLE_LIST_ITEM="list item", ROLE_PUSH_BUTTON="push button",
+                                               STATE_EXPANDED=1, STATE_SENSITIVE=2, STATE_CHECKED=3),
+            "visible_named_control": locate, "require_window_focus": lambda _identity: {
+                "focused": True, "bounds": (0, 0, 430, 600)},
+            "scroll_until_inside_viewport": None, "inside_review_viewport": viewport,
+            "activate_compositor_control": activate, "wait_state": wait,
+            "mode_radio": mode, "safe_state": state, "node_extents": lambda node: rect.get(node, (0, 0, 20, 20)),
+            "safe_name": lambda _node: "Add extension", "diagnostics": lambda _frame: "fixture",
+            "showing": lambda _node: True, "tap_virtual_key": tap, "compositor_window_call":
+                lambda _method, *_identity: {"focused": True, "bounds": (0, 0, 430, 600)},
+            "time": clock, "RuntimeError": RuntimeError,
+        }
+        # Run both production helpers: the driver must perform a real bounded
+        # page event, inspect fresh geometry, and return a freshly located target.
+        scroll_helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                          and node.name == "scroll_until_inside_viewport"]
+        exec(compile(ast.Module(body=scroll_helpers, type_ignores=[]), str(driver_path), "exec"), namespace)
+        namespace["inside_review_viewport"] = viewport
+        prepare_node = next(node for node in functions if node.name == "prepare_add_after_detail_collapse")
+        exec(compile(ast.Module(body=[prepare_node], type_ignores=[]), str(driver_path), "exec"), namespace)
+        result = namespace["prepare_add_after_detail_collapse"](object(), ("Review", 77), object())
+        # scroll_until_inside_viewport sees the Add button as offscreen even
+        # though the fixture's separate SHOWING state remains true.
+        self.assertIn(("bounded_scroll", 109), events)
+        self.assertIn(("real_click", expander), events)
+        self.assertIs(result, add_after, "Add must be re-located after the actual scroll")
+        self.assertEqual([name for kind, name in events if kind == "mode_query"],
+                         ["Notify me (recommended)", "Apply automatically"])
+        self.assertGreaterEqual(calls["add_lookup"], 2)
+
+    def test_review_viewport_requires_full_control_inside_root_and_scroll_pane(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"fully_inside", "inside_review_viewport"}]
+        pane = (0, 100, 430, 400)
+        namespace = {"global_control_extents": lambda _frame, node, _info, **_kwargs: node,
+                     "scroll_pane_for": lambda _frame, _node: pane,
+                     "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(driver_path), "exec"), namespace)
+        # GTK's SHOWING flag alone is not sufficient: this button spills below
+        # both the visible pane and the 430x600 root.
+        inside = namespace["inside_review_viewport"]
+        info = {"bounds": (0, 0, 430, 600)}
+        self.assertFalse(inside(object(), (287, 618, 130, 34), info)[0])
+        self.assertFalse(inside(object(), (287, 480, 130, 34), info)[0])
+        self.assertTrue(inside(object(), (287, 430, 130, 34), info)[0])
 
     def test_malformed_link_uses_real_binary_and_snapshot_covers_files_symlinks_and_absence(self):
         registered = (ROOT / "scripts/test-gnome-registered.sh").read_text()

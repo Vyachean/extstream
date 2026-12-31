@@ -233,6 +233,22 @@ def capture_atspi_failure():
         return f" screenshot_error={str(error)[:300]!r}"
 
 
+def capture_review_screenshot():
+    destination = pathlib.Path.home() / "extstream-link-captures" / "standalone-link-review.png"
+    try:
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if destination.parent.is_symlink() or destination.is_symlink():
+            return "review screenshot unavailable: capture path contains a symlink"
+        subprocess.run(["gnome-screenshot", "--file", str(destination)], timeout=5,
+                       check=True, capture_output=True, text=True)
+        if destination.is_symlink() or not destination.is_file() or destination.stat().st_size > 1_048_576:
+            destination.unlink(missing_ok=True)
+            return "review screenshot unavailable: invalid or oversized capture"
+        return f"review screenshot={destination.name!r} bytes={destination.stat().st_size}"
+    except Exception as error:
+        return f"review screenshot unavailable: {str(error)[:250]}"
+
+
 def probe_accessibility(desktop, prove_virtual_input=True):
     marker_dir = pathlib.Path(tempfile.mkdtemp(prefix="extstream-probe-marker-")) if prove_virtual_input else None
     marker = marker_dir / "clicked" if marker_dir else None
@@ -598,12 +614,12 @@ def compositor_origin(root_bounds, frame_bounds, buffer_bounds):
     return ox, oy, "+".join(candidate[2] for candidate in candidates)
 
 
-def global_control_extents(frame, node, info):
+def global_control_extents(frame, node, info, allow_outside_root=False):
     root_bounds = node_extents(frame)
     control = node_extents(node)
     rx, ry, rw, rh = root_bounds
     x, y, width, height = control
-    if x < rx or y < ry or x + width > rx + rw or y + height > ry + rh:
+    if not allow_outside_root and (x < rx or y < ry or x + width > rx + rw or y + height > ry + rh):
         raise RuntimeError(f"control WINDOW_COORDS extents {control!r} exceed root extents {root_bounds!r}")
     ox, oy, basis = compositor_origin(root_bounds, info["bounds"], info["buffer"])
     translated = (ox + x, oy + y, width, height)
@@ -611,6 +627,101 @@ def global_control_extents(frame, node, info):
           f"root_window={root_bounds!r} control_window={control!r} "
           f"origin_basis={basis!r} control_global={translated!r}")
     return translated
+
+
+def scroll_pane_for(frame, node):
+    matches = [ancestor for candidate, ancestors in walk_with_ancestors(frame)
+               if candidate is node or candidate == node for ancestor in ancestors
+               if safe_role(ancestor) == pyatspi.ROLE_SCROLL_PANE]
+    if not matches:
+        raise RuntimeError(f"no actual scroll-pane ancestor for {safe_name(node)!r}")
+    return matches[-1]
+
+
+def fully_inside(inner, outer):
+    x, y, width, height = inner
+    ox, oy, outer_width, outer_height = outer
+    return (width > 0 and height > 0 and x >= ox and y >= oy and
+            x + width <= ox + outer_width and y + height <= oy + outer_height)
+
+
+def inside_review_viewport(frame, node, info):
+    control = global_control_extents(frame, node, info, allow_outside_root=True)
+    pane = scroll_pane_for(frame, node)
+    viewport = global_control_extents(frame, pane, info)
+    root = info["bounds"]
+    return fully_inside(control, root) and fully_inside(control, viewport), control, viewport
+
+
+def scroll_until_inside_viewport(frame, node, keyboard, identity, info, max_pages=8):
+    for attempt in range(max_pages + 1):
+        if not showing(node):
+            raise RuntimeError(f"viewport target stopped SHOWING: {safe_name(node)!r}")
+        inside, control, viewport = inside_review_viewport(frame, node, info)
+        if inside:
+            return control, viewport
+        if attempt == max_pages:
+            break
+        # Real PageDown/PageUp events are bounded and followed by fresh geometry.
+        control_y = control[1] + control[3] // 2
+        viewport_y = viewport[1] + viewport[3] // 2
+        tap_virtual_key(keyboard, 109 if control_y >= viewport_y else 104)
+        time.sleep(0.08)
+        info = compositor_window_call("InspectWindow", *identity)
+        if not info["focused"]:
+            raise RuntimeError("exact review window lost foreground during bounded viewport scrolling")
+    raise RuntimeError(f"{safe_name(node)!r} remained outside the real review viewport "
+                       f"after {max_pages} bounded scroll events: control={control!r} "
+                       f"viewport={viewport!r}")
+
+
+def prepare_add_after_detail_collapse(review, identity, keyboard):
+    expander = visible_named_control(review, pyatspi.ROLE_LIST_ITEM, "Technical details")
+    info = require_window_focus(identity)
+    scroll_until_inside_viewport(review, expander, keyboard, identity, info)
+    activate_compositor_control(expander, review, identity)
+    if not wait_state(expander, pyatspi.STATE_EXPANDED, False, timeout=5):
+        raise RuntimeError(f"Technical details did not report collapsed state after the real click; "
+                           f"AT-SPI:\n{diagnostics(review)}")
+
+    previous_geometry = None
+    stable_geometry = 0
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and stable_geometry < 2:
+        button = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")
+        geometry = node_extents(button)
+        stable_geometry = stable_geometry + 1 if geometry == previous_geometry else 0
+        previous_geometry = geometry
+        time.sleep(0.1)
+    if stable_geometry < 2:
+        raise RuntimeError(f"review geometry did not settle after Technical details collapse: "
+                           f"last={previous_geometry!r}; AT-SPI:\n{diagnostics(review)}")
+
+    notify_radio = mode_radio(review, "Notify me (recommended)")
+    auto_radio = mode_radio(review, "Apply automatically")
+    try:
+        if not safe_state(notify_radio).contains(pyatspi.STATE_CHECKED):
+            raise RuntimeError("Notify radio lost its selected state after Technical details collapse")
+        if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):
+            raise RuntimeError("Apply automatically became selected after Technical details collapse")
+    except AttributeError as error:
+        raise RuntimeError("AT-SPI did not expose mode radio selection state after collapse") from error
+
+    button = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")
+    if not safe_state(button).contains(pyatspi.STATE_SENSITIVE):
+        raise RuntimeError("Add extension remained insensitive after exact release review and Notify selection")
+    info = require_window_focus(identity)
+    scroll_until_inside_viewport(review, button, keyboard, identity, info)
+    # Geometry or AT-SPI proxies can change after scrolling: re-query both.
+    button = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")
+    info = require_window_focus(identity)
+    inside, rect, viewport = inside_review_viewport(review, button, info)
+    if not inside:
+        raise RuntimeError(f"Add extension is SHOWING but not wholly inside root and scroll-pane viewport: "
+                           f"rect={rect!r} viewport={viewport!r} root={info['bounds']!r}")
+    if not safe_state(button).contains(pyatspi.STATE_SENSITIVE):
+        raise RuntimeError("re-located Add extension became insensitive after bounded viewport scrolling")
+    return button
 
 
 def _mutter_call(connection, path, interface, method, parameters=None, reply_type=None):
@@ -822,7 +933,7 @@ def click_compositor_target(identity, frame, node):
 
 def send_virtual_key(keyboard, keycode, pressed):
     from gi.repository import GLib
-    if keycode not in (15, 28, 42, 57, 109) or not isinstance(pressed, bool):
+    if keycode not in (15, 28, 42, 57, 104, 109) or not isinstance(pressed, bool):
         raise RuntimeError(f"unsupported Mutter virtual key event: {keycode!r}/{pressed!r}")
     _mutter_call(keyboard["connection"], keyboard["path"],
                  "org.gnome.Mutter.RemoteDesktop.Session", "NotifyKeyboardKeycode",
@@ -1048,6 +1159,8 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
             raise RuntimeError(f"Technical details did not report expanded state after the real Return event; "
                                f"AT-SPI:\n{diagnostics(review)}")
         digest_node = scroll_to_visible_identity(review, "published digest:", details_keyboard)
+        window_info = require_window_focus(review_identity)
+        scroll_until_inside_viewport(review, digest_node, details_keyboard, review_identity, window_info)
     finally:
         close_virtual_keyboard(details_keyboard)
     deadline = time.monotonic() + 5
@@ -1060,11 +1173,12 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     if not showing(digest_node) or "published digest:" not in text(digest_node).casefold():
         raise RuntimeError(f"published digest identity stopped being visible after detail expansion; "
                            f"AT-SPI:\n{diagnostics(review)}")
-    node_extents(digest_node)
-
-    apply_button = visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")
-    if not safe_state(apply_button).contains(pyatspi.STATE_SENSITIVE):
-        raise RuntimeError("Add extension remained insensitive after exact release review and explicit Notify selection")
+    print(capture_review_screenshot())
+    details_keyboard = create_virtual_keyboard()
+    try:
+        apply_button = prepare_add_after_detail_collapse(review, review_identity, details_keyboard)
+    finally:
+        close_virtual_keyboard(details_keyboard)
     activate_compositor_control(apply_button, review, review_identity)
     deadline = time.monotonic() + 60
     result_message = ""
