@@ -945,7 +945,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("documentHasFocus", browser)
         self.assertIn("normal_enable_delay_ms", browser)
         self.assertIn("activate_compositor_control(button, frame, browser_identity)", browser)
-        self.assertIn('command.extend(("--marionette", "--remote-allow-system-access"))', browser)
+        self.assertIn('env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"', browser)
+        self.assertIn('env.pop("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS", None)', browser)
         self.assertIn("launch_firefox(profile, url, marionette=True)", browser)
         self.assertIn("observer.navigate_fixture(url)", browser)
         self.assertIn("const selectedBrowser = browserWindow.gBrowser.selectedBrowser", browser)
@@ -989,7 +990,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                        if not any(keyword.arg == "marionette" for keyword in call.keywords)]
         self.assertEqual(len(plain_calls), 2,
                          "page readiness and missing-handler journeys must retain plain Firefox launch")
-        popen_calls, socket_calls = [], []
+        popen_calls, popen_kwargs, socket_calls = [], [], []
         class Executable:
             def is_file(self): return True
         class FakeSocket:
@@ -997,8 +998,9 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             def close(self): pass
         class Process:
             pass
-        def popen(command, **_kwargs):
+        def popen(command, **kwargs):
             popen_calls.append(command)
+            popen_kwargs.append(kwargs)
             return Process()
         with tempfile.TemporaryDirectory(prefix="extstream-launch-mode-") as temporary:
             profile = pathlib.Path(temporary) / "profile"
@@ -1007,7 +1009,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                                                             if str(value) == "/usr/bin/firefox"
                                                             else pathlib.Path(value)),
                          "os": types.SimpleNamespace(path=types.SimpleNamespace(realpath=os.path.realpath),
-                                                     environ={}, access=lambda *_args: True, X_OK=os.X_OK),
+                                                     environ={"MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "inherited"},
+                                                     access=lambda *_args: True, X_OK=os.X_OK),
                          "subprocess": types.SimpleNamespace(Popen=popen, DEVNULL=-3),
                          "socket": types.SimpleNamespace(socket=lambda *_args: FakeSocket(), AF_INET=2,
                                                           SOCK_STREAM=1), "RuntimeError": RuntimeError}
@@ -1015,11 +1018,17 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             plain = namespace["launch_firefox"](profile, "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes")
             self.assertNotIn("--marionette", popen_calls[-1])
             self.assertNotIn("--remote-allow-system-access", popen_calls[-1])
+            self.assertNotIn("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS", popen_kwargs[-1]["env"],
+                             "ordinary Firefox must not inherit system access")
             self.assertEqual(socket_calls, [], "ordinary page readiness must not reserve the Marionette port")
             controlled = namespace["launch_firefox"](profile, "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes",
                                                       marionette=True)
             self.assertIn("--marionette", popen_calls[-1])
-            self.assertIn("--remote-allow-system-access", popen_calls[-1])
+            self.assertNotIn("--remote-allow-system-access", popen_calls[-1])
+            self.assertEqual(popen_kwargs[-1]["env"].get("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"), "1",
+                             "only the affirmative disposable observer gets system access")
+            self.assertEqual(namespace["os"].environ["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"], "inherited",
+                             "launch scoping must not modify the driver or production environment")
             self.assertEqual(socket_calls, [("127.0.0.1", 2828)])
             for process in (plain, controlled):
                 process.extstream_stdout_file.close()
