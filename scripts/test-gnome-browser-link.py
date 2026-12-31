@@ -142,9 +142,98 @@ def exact_link(frame, label):
     return matches[0] if matches else None
 
 
-def activate_firefox_link(frame, link, process, profile):
-    """Activate the exact Firefox link through its advertised accessibility action."""
-    if exact_link(frame, "Open in Extstream") is not link:
+def link_is_focused(frame, label):
+    """Read focus from a newly acquired exact link proxy, never compare proxy identity."""
+    link = exact_link(frame, label)
+    if link is None:
+        return None
+    states = driver.safe_state(link)
+    try:
+        required = (pyatspi.STATE_SHOWING, pyatspi.STATE_VISIBLE,
+                    pyatspi.STATE_ENABLED, pyatspi.STATE_SENSITIVE, pyatspi.STATE_FOCUSED)
+        return link if states is not None and all(states.contains(flag) for flag in required) else None
+    except Exception:
+        return None
+
+
+def focus_firefox_link(desktop, process, profile, identity, keyboard, label="Open in Extstream"):
+    """Focus the exact live link, with bounded foreground Tab traversal if grabFocus fails."""
+    frame = accessible_browser_frame(desktop, process, profile)
+    if frame is None or (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id")) != identity:
+        raise RuntimeError("verified Firefox frame disappeared before link focus")
+    link = exact_link(frame, label)
+    if link is None:
+        raise RuntimeError(f"exact showing Firefox link {label!r} disappeared before focus")
+    states = driver.safe_state(link)
+    required = (pyatspi.STATE_SHOWING, pyatspi.STATE_VISIBLE,
+                pyatspi.STATE_ENABLED, pyatspi.STATE_SENSITIVE)
+    try:
+        if states is None or any(not states.contains(flag) for flag in required):
+            raise RuntimeError(f"fresh exact Firefox link {label!r} is not showing/enabled/sensitive")
+    except Exception as error:
+        raise RuntimeError(f"fresh exact Firefox link {label!r} has unreadable or invalid state: {error}") from error
+    attempts = []
+    try:
+        component = link.queryComponent()
+        focus_result = component.grabFocus()
+        attempts.append(f"grabFocus={focus_result!r}")
+    except Exception as error:
+        attempts.append(f"grabFocus_error={str(error)[:180]!r}")
+
+    def focused_live_link():
+        current_frame = accessible_browser_frame(desktop, process, profile)
+        if current_frame is None:
+            return None
+        current_identity = (driver.safe_name(current_frame).strip(),
+                            driver.safe_read(current_frame, "get_process_id"))
+        if current_identity != identity:
+            return None
+        focused_nodes = []
+        for node in driver.walk(current_frame):
+            try:
+                states = driver.safe_state(node)
+                if states is not None and states.contains(pyatspi.STATE_FOCUSED):
+                    focused_nodes.append((driver.safe_role(node), driver.safe_name(node).strip()))
+            except Exception:
+                continue
+        exact = link_is_focused(current_frame, label)
+        return (exact, focused_nodes) if exact is not None else None
+
+    try:
+        focused = wait_for(focused_live_link, "fresh exact Firefox link focused state", 1)
+    except RuntimeError:
+        focused = None
+    if focused is not None:
+        print(f"Firefox focus chain={attempts!r} focused_nodes={focused[1]!r} "
+              f"result=exact-link-focused title={identity[0]!r} pid={identity[1]}")
+        return
+
+    for step in range(16):
+        # Shift+Tab is a complete, real key chord; every traversal step is
+        # followed by fresh frame, exact-link and focused-state reads.
+        backward = step >= 8
+        if backward:
+            driver.send_virtual_key(keyboard, 42, True)
+        driver.tap_virtual_key(keyboard, 15)  # evdev KEY_TAB
+        if backward:
+            driver.send_virtual_key(keyboard, 42, False)
+        try:
+            focused = wait_for(focused_live_link, "fresh exact Firefox link focused state", 0.5)
+        except RuntimeError:
+            focused = None
+        attempts.append(f"{'Shift+Tab' if backward else 'Tab'}[{step % 8 + 1}]="
+                        f"{'exact-link-focused' if focused is not None else 'other/no-focused-link'}")
+        if focused is not None:
+            print(f"Firefox focus chain={attempts!r} focused_nodes={focused[1]!r} result=exact-link-focused "
+                  f"title={identity[0]!r} pid={identity[1]}")
+            return
+    raise RuntimeError(f"bounded Firefox focus traversal could not resolve the exact focused link; "
+                       f"focus chain={attempts!r}")
+
+
+def activate_firefox_link(desktop, frame, link, process, profile):
+    """Focus and activate the exact link through verified Mutter foreground keyboard input."""
+    if exact_link(frame, "Open in Extstream") is None:
         raise RuntimeError("Firefox Open in Extstream link is no longer the unique showing accessible link")
     states = driver.safe_state(link)
     required = (pyatspi.STATE_SHOWING, pyatspi.STATE_VISIBLE,
@@ -157,43 +246,54 @@ def activate_firefox_link(frame, link, process, profile):
         raise RuntimeError(f"accessible Firefox frame PID {pid!r} is outside the verified profile process tree")
     identity = (driver.safe_name(frame).strip(), pid)
     driver.require_window_focus(identity)
-    actions = link.queryAction()
-    names = [actions.getName(index).strip().casefold() for index in range(actions.nActions)]
-    if names.count("jump") != 1:
-        raise RuntimeError(f"Firefox link must expose exactly one supported 'jump' action; actions={names!r}")
-    index = names.index("jump")
-    activated = actions.doAction(index)
-    print(f"Firefox user action path=AT-SPI Action.jump title={driver.safe_name(frame).strip()!r} "
-          f"pid={pid} action_result={activated!r}")
-    if activated is not True:
-        try:
-            focused = link.queryComponent().grabFocus()
-        except Exception as error:
-            raise RuntimeError(f"Firefox AT-SPI Action.jump failed and exact link grabFocus failed: {error}") from error
-        focused_states = driver.safe_state(link)
-        if (focused is not True or focused_states is None or
-                not focused_states.contains(pyatspi.STATE_FOCUSED)):
-            raise RuntimeError("Firefox AT-SPI Action.jump failed and exact accessible link did not become focused")
+    action_names = []
+    try:
+        actions = link.queryAction()
+        action_names = [actions.getName(index).strip() for index in range(actions.nActions)]
+    except Exception:
+        pass
+    print(f"Firefox link activation diagnostics: action_count={len(action_names)} "
+          f"actions={action_names!r} title={identity[0]!r} pid={pid}")
+    keyboard = driver.create_virtual_keyboard()
+    try:
+        focus_firefox_link(desktop, process, profile, identity, keyboard)
+        # Reacquire all identities after focus; never trust the original proxy.
+        live_frame = accessible_browser_frame(desktop, process, profile)
+        if live_frame is None or (driver.safe_name(live_frame).strip(),
+                                  driver.safe_read(live_frame, "get_process_id")) != identity:
+            raise RuntimeError("verified Firefox frame changed before final keyboard activation")
+        if link_is_focused(live_frame, "Open in Extstream") is None:
+            raise RuntimeError("refusing Enter because the exact fresh Firefox link is not focused")
         driver.require_window_focus(identity)
-        keyboard = driver.create_virtual_keyboard()
-        try:
-            # Mutter's verified RemoteDesktop API uses Linux evdev KEY_ENTER=28.
-            driver.tap_virtual_key(keyboard, 28)
-        finally:
-            driver.close_virtual_keyboard(keyboard)
-        print(f"Firefox user action path=AT-SPI Component.grabFocus + Mutter virtual KEY_ENTER "
-              f"title={identity[0]!r} pid={pid} focused_link=True")
+        # Confirm exact focus after the foreground check and before the sole Enter.
+        live_frame = accessible_browser_frame(desktop, process, profile)
+        if live_frame is None or (driver.safe_name(live_frame).strip(),
+                                  driver.safe_read(live_frame, "get_process_id")) != identity or \
+                link_is_focused(live_frame, "Open in Extstream") is None:
+            raise RuntimeError("refusing Enter because exact link focus changed before activation")
+        driver.tap_virtual_key(keyboard, 28)  # exactly one evdev KEY_ENTER
+    finally:
+        driver.close_virtual_keyboard(keyboard)
+    print(f"Firefox user action path=Mutter KEY_ENTER title={identity[0]!r} pid={pid} "
+          "fresh_exact_link_focused=True enter_count=1")
 
 
 def chooser_candidates(desktop):
-    """Find ordinary browser/portal dialog descendants as well as top-level frames."""
+    """Return actual showing chooser dialogs or explicitly titled chooser frames."""
     found = []
     seen = set()
     for node in driver.walk(desktop):
-        if (driver.safe_role(node) not in (pyatspi.ROLE_FRAME, pyatspi.ROLE_DIALOG)
-                or not driver.showing(node)):
+        role = driver.safe_role(node)
+        title = driver.safe_name(node).strip().casefold()
+        if not driver.showing(node):
             continue
-        key = (driver.safe_read(node, "get_process_id"), driver.safe_name(node).strip(), id(node))
+        if role != pyatspi.ROLE_DIALOG and not (
+                role == pyatspi.ROLE_FRAME and any(token in title for token in
+                                                   ("open link", "launch application", "choose application"))):
+            continue
+        # Avoid returning generic parent windows whose descendants happen to
+        # contain chooser text. Controls are searched only below this boundary.
+        key = (driver.safe_read(node, "get_process_id"), title, role)
         if key not in seen:
             seen.add(key)
             found.append(node)
@@ -400,6 +500,21 @@ def wait_dialog(desktop, expected, seconds=15):
     return wait_for(find, f"standard external-protocol chooser containing {expected!r}", seconds)
 
 
+def actionable(node):
+    """Require fresh showing controls to report enabled and sensitive where AT-SPI exposes those states."""
+    states = driver.safe_state(node)
+    if states is None:
+        return False
+    try:
+        for name in ("STATE_ENABLED", "STATE_SENSITIVE"):
+            flag = getattr(pyatspi, name, None)
+            if flag is not None and not states.contains(flag):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def portal_status():
     output = []
     for unit in ("xdg-desktop-portal.service", "xdg-desktop-portal-gnome.service",
@@ -433,6 +548,7 @@ def portal_status():
 
 def click_button(frame, names, identity):
     matches = [node for node in driver.walk(frame) if driver.showing(node)
+               and actionable(node)
                and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON
                and driver.safe_name(node).strip().casefold() in {name.casefold() for name in names}]
     if len(matches) != 1:
@@ -456,7 +572,70 @@ def activate_chooser_control(node, frame, identity):
         if result is not True:
             raise RuntimeError(f"chooser AT-SPI activation action returned failure: {result!r}")
         return
+    info = driver.require_window_focus(identity)
+    try:
+        # Determine whether real extents exist before attempting a pointer
+        # event. Once input is sent, never retry via a second input path.
+        driver.global_control_extents(frame, node, info)
+    except Exception as extent_error:
+        keyboard_activate_chooser_control(node, frame, identity, extent_error)
+        return
     driver.activate_compositor_control(node, frame, identity)
+
+
+def keyboard_activate_chooser_control(node, frame, identity, pointer_error=None):
+    """Use real foreground keyboard input when an exact chooser control has no usable action/extents."""
+    target_role, target_name = driver.safe_role(node), driver.safe_name(node).strip()
+    if not target_name:
+        raise RuntimeError("refusing keyboard activation of an unnamed chooser control")
+
+    def current_target():
+        candidates = [candidate for candidate in driver.walk(frame) if driver.showing(candidate)
+                      and driver.safe_role(candidate) == target_role
+                      and driver.safe_name(candidate).strip() == target_name]
+        if len(candidates) != 1:
+            return None, candidates
+        candidate = candidates[0]
+        states = driver.safe_state(candidate)
+        try:
+            focused = states is not None and states.contains(pyatspi.STATE_FOCUSED)
+        except Exception:
+            focused = False
+        return (candidate if focused else None), candidates
+
+    driver.require_window_focus(identity)
+    try:
+        node.queryComponent().grabFocus()
+    except Exception:
+        pass
+    focused, candidates = current_target()
+    keyboard = None
+    try:
+        if focused is None:
+            keyboard = driver.create_virtual_keyboard()
+            for step in range(12):
+                driver.tap_virtual_key(keyboard, 15)  # evdev KEY_TAB
+                focused, candidates = current_target()
+                if focused is not None:
+                    break
+        if focused is None or len(candidates) != 1:
+            raise RuntimeError(f"exact chooser control never became focused after bounded traversal; "
+                               f"role={target_role!r} name={target_name!r} matches={len(candidates)}")
+        driver.require_window_focus(identity)
+        focused, candidates = current_target()
+        if focused is None or len(candidates) != 1:
+            raise RuntimeError("refusing chooser Enter because exact fresh control focus changed")
+        if keyboard is None:
+            keyboard = driver.create_virtual_keyboard()
+        driver.tap_virtual_key(keyboard, 28)  # one explicit Enter after exact focus
+        print(f"Chooser keyboard consent title={identity[0]!r} pid={identity[1]} "
+              f"role={target_role!r} name={target_name!r} enter_count=1")
+    except Exception as error:
+        raise RuntimeError(f"chooser control input failed after pointer path: {str(pointer_error)[:220]}; "
+                           f"keyboard path: {str(error)[:400]}") from error
+    finally:
+        if keyboard is not None:
+            driver.close_virtual_keyboard(keyboard)
 
 
 def chooser_control_state(frame):
@@ -565,6 +744,7 @@ def complete_external_chooser(desktop, process, profile):
               f"title={identity[0]!r} pid={pid} owner_kind={'firefox' if pid in browser_pids else 'portal'}")
         keep_handler_nondefault(frame, identity)
         choices = [node for node in driver.walk(frame) if driver.showing(node)
+                   and actionable(node)
                    and driver.safe_role(node) in (pyatspi.ROLE_LIST_ITEM, pyatspi.ROLE_RADIO_BUTTON,
                                                   pyatspi.ROLE_PUSH_BUTTON)
                   and "extstream" in driver.safe_name(node).casefold()
@@ -581,6 +761,7 @@ def complete_external_chooser(desktop, process, profile):
             wait_chooser_change(desktop, previous)
             continue
         buttons = [node for node in driver.walk(frame) if driver.showing(node)
+                   and actionable(node)
                    and driver.safe_role(node) == pyatspi.ROLE_PUSH_BUTTON]
         labels = {driver.safe_name(node).strip().casefold(): node for node in buttons}
         if any(label in labels for label in ("open link", "launch application", "open")):
@@ -626,6 +807,7 @@ def wait_missing_handler_terminal(desktop, process, profile, seconds=12):
 
 def keep_handler_nondefault(frame, identity):
     candidates = [node for node in driver.walk(frame) if driver.showing(node)
+                  and actionable(node)
                   and driver.safe_role(node) == pyatspi.ROLE_CHECK_BOX
                   and any(word in driver.safe_name(node).casefold() for word in ("always", "remember"))]
     if len(candidates) > 1:
@@ -812,7 +994,7 @@ def main():
             print("Firefox bridge JS ready: exact accessible Open in Extstream link is visible.")
             print(f"Firefox fixture HTTP requests: {QuietHandler.requests[-30:]!r}")
             identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
-            activate_firefox_link(frame, open_link, firefox, profile)
+            activate_firefox_link(desktop, frame, open_link, firefox, profile)
             complete_external_chooser(desktop, firefox, profile)
             uri = "extstream://install/github/vyachean/gnome-extension-market-quotes"
             verify_native_review(desktop, uri, "https://github.com/vyachean/gnome-extension-market-quotes")
@@ -852,7 +1034,7 @@ def main():
                 fallback_link = wait_for(lambda: link_if_live(desktop, fallback, fallback_profile, "Open in Extstream"),
                                          "fallback Open in Extstream link")
                 live_frame = accessible_browser_frame(desktop, fallback, fallback_profile)
-                activate_firefox_link(live_frame, fallback_link, fallback, fallback_profile)
+                activate_firefox_link(desktop, live_frame, fallback_link, fallback, fallback_profile)
                 outcome = wait_missing_handler_terminal(desktop, fallback, fallback_profile)
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline and driver.process_matches(home / "extstream"):

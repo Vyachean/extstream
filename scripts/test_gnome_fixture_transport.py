@@ -537,11 +537,11 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             'timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"',
             '"openssl", "x509", "-req"', 'subjectAltName = IP:127.0.0.1',
             'certutil", "-A"', 'Extstream disposable HTTPS test CA',
-            'activate_firefox_link(frame, open_link, firefox, profile)',
-            'actions.doAction(index)', 'names.count("jump") != 1',
-            'Component.grabFocus + Mutter virtual KEY_ENTER',
+            'activate_firefox_link(desktop, frame, open_link, firefox, profile)',
+            'action_count={len(action_names)}', 'focus_firefox_link(desktop, process, profile, identity, keyboard)',
+            'driver.tap_virtual_key(keyboard, 28)', 'refusing Enter because exact link focus changed',
             'chooser_candidates(desktop)', 'portal_service_pids()',
-            'ROLE_FRAME, pyatspi.ROLE_DIALOG',
+            'role != pyatspi.ROLE_DIALOG', '"choose application"',
             'click_button(frame, {"Open Link", "Launch Application", "Open"}',
             'verify_native_review(desktop, uri,', 'driver.close_frame(frame)',
             'handler.unlink()', 'Browser fallback terminal prompt dismissed with handler absent',
@@ -658,66 +658,81 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         with self.assertRaisesRegex(RuntimeError, "ambiguous"):
             namespace["exact_link"](object(), "Open")
 
-    def test_firefox_link_activation_validates_exact_action_and_uses_real_fallback_only_on_failure(self):
+    def test_firefox_actionless_link_uses_fresh_focus_and_never_enters_without_exact_focus(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"exact_link", "activate_firefox_link"}]
+                     and node.name in {"exact_link", "link_is_focused", "focus_firefox_link",
+                                       "activate_firefox_link"}]
 
         class StateSet:
             def __init__(self, values): self.values = set(values)
             def contains(self, value): return value in self.values
         class Actions:
-            def __init__(self, names, result): self.names, self.result = names, result
+            def __init__(self, names): self.names = names
             @property
             def nActions(self): return len(self.names)
             def getName(self, index): return self.names[index]
-            def doAction(self, index):
-                self.index = index
-                return self.result
         class Node:
-            def __init__(self, actions): self.actions = actions
+            def __init__(self, states, actions=()): self.states, self.actions = states, Actions(actions)
             def queryAction(self): return self.actions
+            def queryComponent(self):
+                def focus():
+                    if behavior["grab"]:
+                        self.states.add(5)
+                        return True
+                    raise RuntimeError("focus rejected")
+                return types.SimpleNamespace(grabFocus=focus)
         class Frame: pass
         class Process:
             pid = 10
             extstream_firefox_executable = "/usr/bin/firefox"
-        showing = StateSet((1, 2, 3, 4))
+        behavior = {"grab": False, "tab_focus": True, "focused": False}
         constants = types.SimpleNamespace(ROLE_LINK=7, STATE_SHOWING=1, STATE_VISIBLE=2,
                                           STATE_ENABLED=3, STATE_SENSITIVE=4, STATE_FOCUSED=5)
         calls = []
-        node = Node(Actions(["jump"], True))
         frame = Frame()
+        nodes = []
+        def new_node():
+            states = {1, 2, 3, 4}
+            if behavior["focused"]:
+                states.add(5)
+            node = Node(states, [])  # Exact missing-action path from Firefox.
+            nodes.append(node)
+            return node
         fake_driver = types.SimpleNamespace(
-            walk=lambda _frame: [node], showing=lambda _node: True,
+            walk=lambda _frame: [new_node()], showing=lambda _node: True,
             safe_role=lambda _node: 7, safe_name=lambda _node: "Open in Extstream",
-            safe_state=lambda _node: showing, safe_read=lambda *_args: 12)
+            safe_state=lambda node: StateSet(node.states), safe_read=lambda *_args: 12)
         namespace = {"pyatspi": constants, "driver": fake_driver,
-                     "firefox_process_tree": lambda *_args: {12}, "RuntimeError": RuntimeError}
+                     "firefox_process_tree": lambda *_args: {12}, "RuntimeError": RuntimeError,
+                     "wait_for": lambda predicate, _description, _seconds=15: (
+                         predicate() or (_ for _ in ()).throw(RuntimeError("bounded wait expired"))),
+                     "accessible_browser_frame": lambda *_args: frame,
+                     "time": types.SimpleNamespace(sleep=lambda _delay: None)}
         fake_driver.require_window_focus = lambda identity: calls.append(("foreground", identity))
+        fake_driver.create_virtual_keyboard = lambda: object()
+        def tap(keyboard, keycode):
+            calls.append(("key", keycode))
+            if keycode == 15 and behavior["tab_focus"]:
+                behavior["focused"] = True
+        fake_driver.tap_virtual_key = tap
+        fake_driver.send_virtual_key = lambda _keyboard, keycode, pressed: calls.append(("modifier", keycode, pressed))
+        fake_driver.close_virtual_keyboard = lambda _keyboard: calls.append(("close",))
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
-        namespace["activate_firefox_link"](frame, node, Process(), pathlib.Path("/profile"))
-        self.assertEqual(node.actions.index, 0)
+        stale_proxy = new_node()
+        namespace["activate_firefox_link"](object(), frame, stale_proxy, Process(), pathlib.Path("/profile"))
+        self.assertEqual(sum(call == ("key", 28) for call in calls), 1)
+        self.assertGreater(len(nodes), 4, "every focus check should reacquire an AT-SPI link proxy")
+        self.assertTrue(any(call == ("key", 15) for call in calls), "missing Action must reach keyboard path")
 
-        for action_names, message in ((["click"], "supported 'jump' action"),
-                                      (["jump", "jump"], "exactly one")):
-            node.actions = Actions(action_names, True)
-            with self.assertRaisesRegex(RuntimeError, message):
-                namespace["activate_firefox_link"](frame, node, Process(), pathlib.Path("/profile"))
-
-        # A reported Action failure permits the specified accessible-focus + real
-        # Mutter Enter path; the exact link must report FOCUSED before key input.
-        node.actions = Actions(["jump"], False)
-        node.queryComponent = lambda: types.SimpleNamespace(grabFocus=lambda: True)
-        showing.values.add(constants.STATE_FOCUSED)
-        keyboard = object()
-        fake_driver.require_window_focus = lambda identity: calls.append(("focus-window", identity))
-        fake_driver.create_virtual_keyboard = lambda: keyboard
-        fake_driver.tap_virtual_key = lambda device, keycode: calls.append(("key", device, keycode))
-        fake_driver.close_virtual_keyboard = lambda device: calls.append(("close-keyboard", device))
-        namespace["activate_firefox_link"](frame, node, Process(), pathlib.Path("/profile"))
-        self.assertIn(("key", keyboard, 28), calls)
-        self.assertIn(("close-keyboard", keyboard), calls)
+        calls.clear()
+        behavior["tab_focus"] = False
+        behavior["focused"] = False
+        nodes.clear()
+        with self.assertRaisesRegex(RuntimeError, "could not resolve the exact focused link"):
+            namespace["activate_firefox_link"](object(), frame, new_node(), Process(), pathlib.Path("/profile"))
+        self.assertNotIn(("key", 28), calls, "Enter must never be sent without exact fresh focus")
 
     def test_browser_launch_and_link_readiness_have_distinct_executable_failure_stages(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
@@ -822,7 +837,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         path = ROOT / "scripts/test-gnome-browser-link.py"
         tree = ast.parse(path.read_text())
         names = {"complete_external_chooser", "click_button", "activate_chooser_control",
-                 "chooser_control_state", "wait_chooser_change", "wait_final_chooser_transition"}
+                 "chooser_control_state", "wait_chooser_change", "wait_final_chooser_transition", "actionable"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         class Node:
             def __init__(self, name, role=2):
@@ -846,6 +861,8 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             safe_read=lambda _node, _method: 44,
             safe_state=lambda node: StateSet(node.selected),
             activate_compositor_control=activate,
+            require_window_focus=lambda _identity: {"focused": True},
+            global_control_extents=lambda _frame, _node, _info: (1, 1, 10, 10),
             diagnostics=lambda _frame: "fake tree",
         )
         namespace = {"wait_dialog": lambda _desktop, _expected, _seconds=15: next(frames), "wait_for": lambda predicate, _description, _seconds=15: predicate(), "portal_status": lambda: "bounded portal fixture", "driver": fake_driver,
