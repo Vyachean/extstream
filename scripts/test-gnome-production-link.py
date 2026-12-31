@@ -233,7 +233,7 @@ def capture_atspi_failure():
         return f" screenshot_error={str(error)[:300]!r}"
 
 
-def probe_accessibility(desktop):
+def probe_accessibility(desktop, prove_virtual_input=True):
     source = r"""
 imports.gi.versions.Gtk = '4.0';
 const Gtk = imports.gi.Gtk;
@@ -279,8 +279,11 @@ app.run([System.programInvocationName]);
         if not safe_state(button).contains(pyatspi.STATE_SENSITIVE):
             raise RuntimeError("benign mapped Gtk probe button was not sensitive")
         node_extents(button)
-        keyboard = create_virtual_keyboard()
-        keyboard_activate(button, frame, "Return", keyboard)
+        if prove_virtual_input:
+            keyboard = create_virtual_keyboard()
+            keyboard_activate(button, frame, "Return", keyboard)
+        elif not activate(button):
+            raise RuntimeError("mapped Gtk accessibility probe button did not expose a working click/activate action")
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline and showing(frame):
             time.sleep(0.1)
@@ -573,7 +576,7 @@ def _require_mutter_method(xml, interface_name, method_name, input_signature, ou
 def create_virtual_keyboard():
     """Create a bounded keyboard session through Mutter's real session bus API."""
     from gi.repository import Gio
-    address = Gio.DBusAddress.get_for_bus_sync(Gio.BusType.SESSION, None)
+    address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
     flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
              Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
     connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
@@ -684,16 +687,40 @@ def keyboard_activate(node, frame, key, keyboard=None):
 def scroll_to_visible_identity(frame, fragment, keyboard, max_pages=8):
     for page in range(max_pages + 1):
         matches = [node for node in walk(frame) if showing(node) and fragment.casefold() in text(node).casefold()]
-        if len(matches) == 1:
-            node_extents(matches[0])
-            return matches[0]
-        if len(matches) > 1:
+        # GTK can expose the same visible value through both a row and its
+        # label. Collapse equal values, while refusing distinct identities.
+        identities = {}
+        for node in matches:
+            identities.setdefault(text(node), node)
+        if len(identities) == 1:
+            node = next(iter(identities.values()))
+            node_extents(node)
+            return node
+        if len(identities) > 1:
             raise RuntimeError(f"visible detail identity was ambiguous for {fragment!r}; "
                                f"AT-SPI:\n{diagnostics(frame)}")
         if page < max_pages:
             tap_virtual_key(keyboard, 109)  # Linux evdev KEY_PAGEDOWN
             time.sleep(0.05)
     raise RuntimeError(f"bounded detail scrolling did not reveal {fragment!r}; AT-SPI:\n{diagnostics(frame)}")
+
+
+def gi_api_preflight():
+    """Exercise the real PyGObject Gio names and session-bus connection path."""
+    from gi.repository import Gio
+    address_getter = getattr(Gio, "dbus_address_get_for_bus_sync", None)
+    connection_factory = getattr(Gio.DBusConnection, "new_for_address_sync", None)
+    if not callable(address_getter) or not callable(connection_factory):
+        raise RuntimeError("PyGObject Gio session-bus address/connection API is unavailable")
+    address = address_getter(Gio.BusType.SESSION, None)
+    flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+             Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
+    connection = connection_factory(address, flags, None, None)
+    try:
+        if not callable(getattr(connection, "close_sync", None)):
+            raise RuntimeError("PyGObject Gio connection lacks close_sync cleanup")
+    finally:
+        connection.close_sync(None)
 
 
 def focused(node):
@@ -1017,6 +1044,9 @@ def launch_gio(desktop_file, uri, launch_env, diagnostics_dir, label):
 
 
 def main(phase="cancel"):
+    if phase == "gi-preflight":
+        gi_api_preflight()
+        return
     global ACTIVE_REVIEW
     global PINNED_RELEASE
     home = pathlib.Path.home()
@@ -1077,7 +1107,7 @@ def main(phase="cancel"):
         raise RuntimeError("a production Extstream link process was already running before the acceptance launch")
     desktop = pyatspi.Registry.getDesktop(0)
     FAILURE_CONTEXT["desktop"] = desktop
-    bus_info = probe_accessibility(desktop)
+    bus_info = probe_accessibility(desktop, prove_virtual_input=False)
     first = "extstream://install/github/vyachean/extstream"
     second = "extstream://install/github/vyachean/other-extension"
     launch_env = os.environ.copy()

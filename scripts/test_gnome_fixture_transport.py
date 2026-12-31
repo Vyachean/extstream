@@ -87,8 +87,12 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         for content in (guest, tty, packaged):
             self.assertNotIn("ydotool", content)
             self.assertNotIn("/dev/uinput", content)
-        self.assertIn('Gio.DBusAddress.get_for_bus_sync(Gio.BusType.SESSION, None)', driver)
+        self.assertIn('Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)', driver)
+        self.assertNotIn('Gio.DBusAddress', driver)
         self.assertIn('connection.close_sync(None)', driver)
+        self.assertIn('def gi_api_preflight():', driver)
+        self.assertIn('gi-preflight', driver)
+        self.assertIn('python3 "$HOME/test-gnome-production-link.py" gi-preflight', packaged)
         self.assertIn('"CreateSession"', driver)
         self.assertIn('"NotifyKeyboardKeycode", "ub"', driver)
         self.assertIn('"Start", "")', driver)
@@ -99,6 +103,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('"NotifyKeyboardKeycode", "ub"', driver)
         self.assertNotIn("grabFocus", driver)
         self.assertIn('keyboard_activate(button, frame, "Return", keyboard)', driver)
+        self.assertIn('elif not activate(button):', driver)
+        self.assertIn('probe_accessibility(desktop, prove_virtual_input=False)', driver)
         self.assertIn('mapped Gtk accessibility probe did not close through its real focused control', driver)
         self.assertIn('wait_state(expander, pyatspi.STATE_EXPANDED, True', driver)
         self.assertIn('node_extents(digest_node)', driver)
@@ -106,6 +112,44 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('keyboard_activate(notify_radio, review, "Space")', driver)
         self.assertIn('if safe_state(auto_radio).contains(pyatspi.STATE_CHECKED):', driver)
         self.assertIn('actions.doAction(index)', driver)  # cancel keeps the native AT-SPI click path
+
+    def test_cancel_probe_uses_atspi_action_and_real_gio_preflight_uses_exported_api(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        probe = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name == "probe_accessibility")
+        calls = [node for node in ast.walk(probe) if isinstance(node, ast.Call)]
+        keyboard_calls = [node for node in calls if isinstance(node.func, ast.Name)
+                          and node.func.id == "create_virtual_keyboard"]
+        self.assertEqual(len(keyboard_calls), 1)
+        guarded = any(isinstance(parent, ast.If) and parent.test is not None
+                      and isinstance(parent.test, ast.Name) and parent.test.id == "prove_virtual_input"
+                      and keyboard_calls[0] in list(ast.walk(parent))
+                      for parent in ast.walk(probe))
+        self.assertTrue(guarded, "virtual keyboard creation must be conditional on apply-only proof")
+        source = driver_path.read_text()
+        self.assertIn('Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)', source)
+        self.assertIn('Gio.DBusConnection.new_for_address_sync(address, flags, None, None)', source)
+        self.assertIn('address_getter = getattr(Gio, "dbus_address_get_for_bus_sync", None)', source)
+
+    def test_visible_detail_identity_collapses_equal_values_and_rejects_distinct_values(self):
+        driver_path = ROOT / "scripts/test-gnome-production-link.py"
+        tree = ast.parse(driver_path.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "scroll_to_visible_identity")
+        first, duplicate = object(), object()
+        namespace = {
+            "walk": lambda _frame: [first, duplicate], "showing": lambda _node: True,
+            "text": lambda _node: "Published digest: sha256:abc", "node_extents": lambda _node: None,
+            "diagnostics": lambda _frame: "fixture", "tap_virtual_key": lambda *_args: None,
+            "time": time, "RuntimeError": RuntimeError,
+        }
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(driver_path), "exec"), namespace)
+        self.assertIs(namespace["scroll_to_visible_identity"](object(), "published digest:", object()), first)
+        namespace["text"] = lambda node: ("Published digest: sha256:abc" if node is first
+                                          else "Published digest: sha256:def")
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            namespace["scroll_to_visible_identity"](object(), "published digest:", object())
 
     def test_mutter_remote_desktop_signature_is_checked_before_real_input(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"

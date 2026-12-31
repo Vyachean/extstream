@@ -110,6 +110,8 @@ unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
 export GNOME_SHELL_SESSION_MODE=user XDG_CURRENT_DESKTOP=GNOME LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 export WAYLAND_DISPLAY=extstream-packaged
 export GTK_A11Y=atspi
+# Catch PyGObject binding/name/signature failures before the lengthy lifecycle setup.
+timeout --kill-after=1s 5s python3 "$HOME/test-gnome-production-link.py" gi-preflight
 toolkit_accessibility_before="$(gsettings get org.gnome.desktop.interface toolkit-accessibility)"
 gsettings set org.gnome.desktop.interface toolkit-accessibility true
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
