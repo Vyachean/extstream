@@ -13,6 +13,7 @@ phase="$1"
 test "$phase" = packaged
 # Keep the transcript and failing command even when the service exits early.
 exec > "$HOME/registered-$phase-test.log" 2>&1
+python3 "$HOME/test-gnome-browser-link.py" preflight
 shell_pid=""
 prefs_pid=""
 handoff="$HOME/.config/extstream-packaged"
@@ -451,6 +452,7 @@ test ! -e "$companion_dir"
 refresh_empty_state="$HOME/refresh-empty-state"
 mkdir -m 0700 "$refresh_empty_state"
 test ! -e "$XDG_CONFIG_HOME/autostart/extstream-companion-refresh.desktop"
+test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 (
     original_manager_state_home="$(systemctl --user show-environment | sed -n 's/^XDG_STATE_HOME=//p')"
     restore_manager_state_home() {
@@ -572,6 +574,9 @@ test "$(readlink "$stable_launcher")" = '../Cellar/extstream/1.4.3/bin/extstream
 test "$(realpath -e "$stable_launcher")" = "$old_keg/bin/extstream"
 test "$("$stable_launcher" --version)" = 'extstream 1.4.3'
 run_companion_lifecycle v143-setup 'Companion installed at' "$stable_launcher" setup
+gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime-after-setup.txt"
+grep -F 'Default application for' "$HOME/v143-gio-mime-after-setup.txt" | grep -F 'user-owned-link-target.desktop'
+grep -F 'extstream-install-link.desktop' "$HOME/v143-gio-mime-after-setup.txt"
 python3 -I "$verify" tree legacy "$companion_dir" "$companion_state" "$old_keg/bin/extstream" "$old_keg/share/extstream/companion.zip" "$old_manifest"
 stop_shell
 start_shell
@@ -591,6 +596,9 @@ test ! -e "$old_keg"
 # background-check dispatch path after the predecessor keg has disappeared.
 # Its local companion refresh must succeed before the normal due-source work.
 service_log="$HOME/packaged-background-migration.log"
+gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime-before-refresh.txt"
+grep -F 'Default application for' "$HOME/v143-gio-mime-before-refresh.txt" | grep -F 'user-owned-link-target.desktop'
+grep -F 'extstream-install-link.desktop' "$HOME/v143-gio-mime-before-refresh.txt"
 # Observe this invocation itself. A prior successful Result is not evidence
 # that systemd accepted and ran this service start.
 systemctl --user reset-failed extstream-check.service 2>/dev/null || true
@@ -613,7 +621,10 @@ test -f "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 test ! -L "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx "Exec=$stable_launcher open-install-link %u" "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
 grep -Fx 'MimeType=x-scheme-handler/extstream;' "$XDG_DATA_HOME/applications/extstream-install-link.desktop"
-gio mime x-scheme-handler/extstream | grep -F 'extstream-install-link.desktop'
+gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime.txt"
+grep -F 'Default application for' "$HOME/v143-gio-mime.txt" | grep -F 'user-owned-link-target.desktop'
+grep -F 'extstream-install-link.desktop' "$HOME/v143-gio-mime.txt"
+cmp "$HOME/v143-gio-mime-before-refresh.txt" "$HOME/v143-gio-mime.txt"
 cmp "$mimeapps" "$work/pre-background-mimeapps.list"
 if grep -Fq 'extstream-install-link.desktop' "$mimeapps"; then
     echo 'Automatic v1.4.3 migration replaced the existing user URI-handler choice' >&2
@@ -1142,6 +1153,12 @@ test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.service"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/extstream-check.timer"
 test ! -e "$XDG_CONFIG_HOME/systemd/user/timers.target.wants/extstream-check.timer"
 cmp "$mimeapps" "$work/mimeapps-before-unsetup.list"
+gio mime x-scheme-handler/extstream | tee "$HOME/gio-mime-after-unsetup.txt"
+grep -F 'Default application for' "$HOME/gio-mime-after-unsetup.txt" | grep -F 'user-owned-link-target.desktop'
+if grep -Fq 'extstream-install-link.desktop' "$HOME/gio-mime-after-unsetup.txt"; then
+    echo 'GIO retained the exact-removed Extstream handler in its per-user MIME cache' >&2
+    exit 1
+fi
 test -f "$owned_association"
 test "$(systemctl --user show extstream-check.timer -p LoadState --value)" = not-found
 test "$(systemctl --user is-active extstream-check.timer || true)" = inactive

@@ -71,6 +71,13 @@ recognized companion exists. Preserve unknown or modified desktop files and
 the user's default-handler preference. `unsetup` may remove only an exact
 owned entry. The desktop entry is not made the default scheme handler; browser/GIO
 chooser behavior still needs isolated GNOME and Firefox portal evidence.
+Setup, recognized refresh and exact-owned unsetup regenerate only the
+`$XDG_DATA_HOME/applications` MIME cache with the trusted system
+`update-desktop-database` utility. Cache failure is reported as degraded
+install-link integration and does not interrupt companion or scheduler work;
+install `desktop-file-utils` or repair its trusted executable, then retry
+`extstream refresh-companion`. Extstream never edits `mimeapps.list` or selects
+a default handler.
 
 The exact-head GNOME 51 guest still needs to verify production desktop-entry
 discovery, real CLI dispatch, mapped review state, cancellation and second-link

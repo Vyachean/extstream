@@ -396,16 +396,16 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             '"openssl", "x509", "-req"', 'subjectAltName=IP:127.0.0.1',
             'certutil", "-A"', 'Extstream disposable HTTPS test CA',
             'activate_compositor_control(open_link, frame, identity)',
-            'click_button(confirmation, {"Open Link", "Launch Application", "Choose Application"}',
+            'click_button(frame, {"Open Link", "Launch Application", "Open"}',
             'verify_native_review(desktop, uri,', 'driver.close_frame(frame)',
-            'handler.unlink()', 'Browser fallback with owned handler absent',
+            'handler.unlink()', 'Browser fallback clicked Open with the handler absent',
         ):
             self.assertIn(expected, host + tty + guest + packaged + browser)
         self.assertIn("firefox nss-tools openssl", guest)
         self.assertIn('"$seed/install/index.html" "$seed/install/bridge.js"', guest)
         self.assertLess(packaged.index('cmp "$mimeapps" "$work/mimeapps-before-unsetup.list"',
                                        packaged.index('restored-setup')),
-                        packaged.index('test-gnome-browser-link.py'))
+                        packaged.rindex('timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"'))
         self.assertNotIn("--ignore-certificate-errors", browser)
         self.assertNotIn("security.enterprise_roots.enabled", browser)
         self.assertNotIn('"gio", "open"', browser)
@@ -423,7 +423,9 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn('test ! -e "$XDG_DATA_HOME/applications/extstream-install-link.desktop"', block)
         self.assertIn("Recognized GNOME companion refreshed from verified local package.", block)
         self.assertIn('Exec=$stable_launcher open-install-link %u', block)
-        self.assertIn("gio mime x-scheme-handler/extstream | grep -F 'extstream-install-link.desktop'", block)
+        self.assertIn('gio mime x-scheme-handler/extstream | tee "$HOME/v143-gio-mime.txt"', block)
+        self.assertIn("grep -F 'Default application for' \"$HOME/v143-gio-mime.txt\" | grep -F 'user-owned-link-target.desktop'", block)
+        self.assertIn("grep -F 'extstream-install-link.desktop' \"$HOME/v143-gio-mime.txt\"", block)
         self.assertIn("Automatic v1.4.3 migration replaced the existing user URI-handler choice", block)
         self.assertIn('cp -p -- "$mimeapps" "$work/pre-background-mimeapps.list"', block)
         self.assertIn('upgrade_source_settings_snapshot | cmp - "$work/pre-background-sources-settings.txt"', block)
@@ -466,11 +468,94 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         main = source[source.index("def main():"):source.index("if __name__ == \"__main__\"")]
         self.assertIn('handler.unlink()', main)
         self.assertIn('handler.write_bytes(saved.read_bytes())', main)
-        self.assertIn('handler.chmod(0o644)', main)
+        self.assertIn('handler.chmod(handler_mode)', main)
+        self.assertIn('update-desktop-database", str(handler.parent)', main)
         self.assertIn("installation instructions</a>", (ROOT / "install/index.html").read_text())
         self.assertIn('commandLine.hidden = false', (ROOT / "install/index.html").read_text())
         self.assertIn("with its owned desktop entry absent", main)
         self.assertIn('process_matches(home / "extstream")', main)
+
+    def test_browser_wait_and_process_control_helpers_execute_bounded_transient_paths(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        names = {"wait_for", "exact_link", "firefox_process_tree", "firefox_profile"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        namespace = {"time": types.SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _delay: None),
+                     "re": re, "pathlib": pathlib, "pyatspi": types.SimpleNamespace(ROLE_LINK=1),
+                     "driver": types.SimpleNamespace(walk=lambda _frame: [], showing=lambda _node: True,
+                         safe_role=lambda _node: 1, safe_name=lambda _node: "Open"),
+                     "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+        calls = iter([None, "ready"])
+        self.assertEqual(namespace["wait_for"](lambda: next(calls), "page link", .1), "ready")
+        self.assertIsNone(namespace["exact_link"](object(), "Open"))
+        class Node: pass
+        namespace["driver"].walk = lambda _frame: [Node(), Node()]
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            namespace["exact_link"](object(), "Open")
+
+    def test_browser_profile_parent_creation_and_pam_transport_execute(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "firefox_profile")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary) / "missing-parent" / "fallback-profile"
+            commands = []
+            def fake_run(args, **_kwargs):
+                commands.append(args)
+                return types.SimpleNamespace(stdout="Extstream disposable HTTPS test CA")
+            namespace = {"pathlib": pathlib, "run": fake_run, "os": os, "ROOT": pathlib.Path(temporary)}
+            exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+            result = namespace["firefox_profile"](root, pathlib.Path(temporary) / "ca.pem")
+            self.assertTrue(result.is_dir())
+            self.assertTrue((result / "user.js").is_file())
+            self.assertEqual(len(commands), 3)
+
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        staging = re.search(r"^install -d -o extstream-ci -g extstream-ci -m 0755 /home/extstream-ci/install\ninstall -o extstream-ci -g extstream-ci -m 0644 .*? /home/extstream-ci/install/", tty, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(staging)
+        with tempfile.TemporaryDirectory() as temporary:
+            target = pathlib.Path(temporary) / "home/install"
+            rewritten = staging.group(0).replace("/home/extstream-ci/install", str(target))
+            rewritten = rewritten.replace("-o extstream-ci -g extstream-ci ", "")
+            script = "set -eu\n" + rewritten
+            result = subprocess.run(["bash", "-c", script, "scripts/test-gnome-tty.sh"], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(item.name for item in target.iterdir()), ["bridge.js", "index.html"])
+            for name in ("bridge.js", "index.html"):
+                self.assertEqual((target / name).read_bytes(), (ROOT / "install" / name).read_bytes())
+
+    def test_external_chooser_executes_two_step_application_selection_and_confirmation(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        names = {"complete_external_chooser", "click_button"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        class Node:
+            def __init__(self, name, role=2):
+                self.name, self.role = name, role
+        class Frame:
+            def __init__(self, nodes): self.nodes = nodes
+        first = Frame([Node("Choose Application")])
+        second = Frame([Node("Extstream", 1)])
+        third = Frame([Node("Open", 2)])
+        frames = iter([first, second, third])
+        activated = []
+        fake_driver = types.SimpleNamespace(
+            walk=lambda frame: frame.nodes, showing=lambda _node: True,
+            safe_name=lambda node: getattr(node, "name", "Chooser"), safe_role=lambda node: getattr(node, "role", 0),
+            safe_read=lambda _node, _method: 44,
+            activate_compositor_control=lambda node, _frame, identity: activated.append((node.name, identity)),
+            diagnostics=lambda _frame: "fake tree",
+        )
+        namespace = {"wait_dialog": lambda _desktop, _expected: next(frames), "driver": fake_driver,
+                     "pyatspi": types.SimpleNamespace(ROLE_PUSH_BUTTON=2, ROLE_LIST_ITEM=1,
+                                                     ROLE_RADIO_BUTTON=3),
+                     "keep_handler_nondefault": lambda *_args: None,
+                     "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+        namespace["complete_external_chooser"](object())
+        self.assertEqual([name for name, _identity in activated], ["Choose Application", "Extstream", "Open"])
 
     def test_production_link_acceptance_checks_visible_controls_process_exit_and_timer_pause(self):
         driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()

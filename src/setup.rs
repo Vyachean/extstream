@@ -686,17 +686,142 @@ pub(super) fn companion_login_hook_preflight() -> Result<(), Box<dyn std::error:
 /// accepted by the login hook. It does not change the user's default handler.
 pub(super) fn install_link_handler(install: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (path, applications, content) = install_link_handler_file()?;
+    let mut changed = false;
     if install {
         gnome::setup_directory(
             applications.parent().ok_or("Missing data parent")?,
             Path::new("applications"),
         )?;
+        changed = !inspect(&path, content.as_bytes())?;
         install_file(&path, content.as_bytes(), None)?;
     } else if inspect(&path, content.as_bytes())? {
         fs::remove_file(&path)?;
-        File::open(applications)?.sync_all()?;
+        File::open(&applications)?.sync_all()?;
+        changed = true;
+    }
+    if let Err(error) = update_user_mime_cache(&applications, &path, changed) {
+        eprintln!(
+            "Install-link integration degraded: GIO's per-user MIME cache could not be refreshed: {error}. Install desktop-file-utils (update-desktop-database) or repair its trusted /usr/bin installation, then run extstream refresh-companion."
+        );
     }
     Ok(())
+}
+
+fn update_user_mime_cache(
+    applications: &Path,
+    handler: &Path,
+    changed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cache = applications.join("mimeinfo.cache");
+    inspect_user_mime_cache(&cache)?;
+    let fresh = match (fs::metadata(handler), fs::metadata(&cache)) {
+        (Ok(desktop), Ok(cache)) => cache.is_file() && cache.modified()? >= desktop.modified()?,
+        _ => false,
+    };
+    if !changed && fresh {
+        return Ok(());
+    }
+    update_user_mime_cache_with(
+        applications,
+        handler,
+        changed,
+        trusted_desktop_database_updater()?,
+    )
+}
+
+fn inspect_user_mime_cache(cache: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match fs::symlink_metadata(cache) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(metadata)
+            if metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == nix::unistd::geteuid().as_raw()
+                && metadata.mode() & 0o022 == 0
+                && metadata.nlink() == 1 =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(format!(
+            "existing MIME cache is not a private regular user file: {}",
+            cache.display()
+        )
+        .into()),
+    }
+}
+
+fn update_user_mime_cache_with(
+    applications: &Path,
+    handler: &Path,
+    changed: bool,
+    updater: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cache = applications.join("mimeinfo.cache");
+    let fresh = match (fs::metadata(handler), fs::metadata(&cache)) {
+        (Ok(desktop), Ok(cache)) => cache.is_file() && cache.modified()? >= desktop.modified()?,
+        _ => false,
+    };
+    if !changed && fresh {
+        return Ok(());
+    }
+    let mut child = Command::new(updater)
+        .arg(applications)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            return Err(format!("update-desktop-database exited with {status}").into());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("update-desktop-database exceeded its 5 second limit".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn trusted_desktop_database_updater() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    trusted_desktop_database_updater_at(Path::new("/"), 0)
+}
+
+fn trusted_desktop_database_updater_at(
+    root: &Path,
+    expected_owner: u32,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    for relative in [Path::new("."), Path::new("usr"), Path::new("usr/bin")] {
+        let directory = root.join(relative);
+        let metadata = fs::symlink_metadata(&directory)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != expected_owner
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(format!("unsafe trusted system directory {}", directory.display()).into());
+        }
+    }
+    let path = root.join("usr/bin/update-desktop-database");
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|_| "Install desktop-file-utils to provide /usr/bin/update-desktop-database")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != expected_owner
+        || metadata.mode() & 0o022 != 0
+        || metadata.mode() & 0o111 == 0
+    {
+        return Err("update-desktop-database has unsafe ownership, type, or permissions".into());
+    }
+    if root == Path::new("/") {
+        Ok(PathBuf::from("/usr/bin/update-desktop-database"))
+    } else {
+        Ok(path)
+    }
 }
 
 pub(super) fn install_link_handler_preflight() -> Result<(), Box<dyn std::error::Error>> {
@@ -997,6 +1122,110 @@ mod tests {
         ] {
             assert!(install_link_handler_content(launcher).is_err());
         }
+    }
+
+    #[test]
+    fn owned_mime_cache_refresh_is_scoped_and_skips_only_fresh_unchanged_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("extstream-mime-cache-{}", std::process::id()));
+        let applications = root.join("applications");
+        fs::create_dir_all(&applications).unwrap();
+        let handler = applications.join("extstream-install-link.desktop");
+        let unrelated = applications.join("other.desktop");
+        fs::write(&handler, b"owned").unwrap();
+        fs::write(&unrelated, b"unrelated").unwrap();
+        let command = root.join("updater");
+        let log = root.join("argv");
+        fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nprintf fresh > \"$1/mimeinfo.cache\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+        update_user_mime_cache_with(&applications, &handler, true, command.clone()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().trim(),
+            applications.to_string_lossy()
+        );
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+        let before = fs::read(&log).unwrap();
+        update_user_mime_cache_with(&applications, &handler, false, command.clone()).unwrap();
+        assert_eq!(
+            fs::read(&log).unwrap(),
+            before,
+            "healthy unchanged cache must not rebuild"
+        );
+        fs::write(applications.join("mimeinfo.cache"), b"stale").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&handler, b"owned").unwrap();
+        update_user_mime_cache_with(&applications, &handler, false, command.clone()).unwrap();
+        assert!(
+            fs::read(&log).unwrap().len() > before.len(),
+            "stale cache must rebuild even for identical desktop bytes"
+        );
+        fs::remove_file(&handler).unwrap();
+        fs::remove_file(applications.join("mimeinfo.cache")).unwrap();
+        update_user_mime_cache_with(&applications, &handler, false, command.clone()).unwrap();
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+        assert!(!applications.join("extstream-install-link.desktop").exists());
+        let failed = root.join("failed-updater");
+        fs::write(&failed, "#!/bin/sh\nexit 9\n").unwrap();
+        fs::set_permissions(&failed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(update_user_mime_cache_with(&applications, &handler, true, failed).is_err());
+        assert!(
+            update_user_mime_cache_with(
+                &applications,
+                &handler,
+                true,
+                root.join("missing-updater")
+            )
+            .is_err()
+        );
+        let shared = root.join("shared-cache");
+        fs::write(&shared, b"preserve shared").unwrap();
+        let cache = applications.join("mimeinfo.cache");
+        fs::remove_file(&cache).unwrap();
+        std::os::unix::fs::symlink(&shared, &cache).unwrap();
+        assert!(inspect_user_mime_cache(&cache).is_err());
+        assert_eq!(fs::read(&shared).unwrap(), b"preserve shared");
+        fs::remove_file(&cache).unwrap();
+        fs::hard_link(&shared, &cache).unwrap();
+        assert!(inspect_user_mime_cache(&cache).is_err());
+        assert_eq!(fs::read(&shared).unwrap(), b"preserve shared");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_database_trust_boundary_accepts_only_fixed_owned_system_shape() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root =
+            std::env::temp_dir().join(format!("extstream-mime-trust-{}", std::process::id()));
+        let bin = root.join("usr/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("usr"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = bin.join("update-desktop-database");
+        fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = fs::metadata(&root).unwrap().uid();
+        assert_eq!(
+            trusted_desktop_database_updater_at(&root, owner).unwrap(),
+            executable
+        );
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(trusted_desktop_database_updater_at(&root, owner).is_err());
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(&executable).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &executable).unwrap();
+        assert!(trusted_desktop_database_updater_at(&root, owner).is_err());
+        fs::remove_file(&executable).unwrap();
+        assert!(trusted_desktop_database_updater_at(&root, owner).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
