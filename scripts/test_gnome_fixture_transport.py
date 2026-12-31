@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.parse
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
 import zipfile
@@ -944,7 +945,9 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("documentHasFocus", browser)
         self.assertIn("normal_enable_delay_ms", browser)
         self.assertIn("activate_compositor_control(button, frame, browser_identity)", browser)
-        self.assertIn("--remote-allow-system-access", browser)
+        self.assertIn('command.extend(("--marionette", "--remote-allow-system-access"))', browser)
+        self.assertIn("launch_firefox(profile, url, marionette=True)", browser)
+        self.assertIn("observer.navigate_fixture(url)", browser)
         self.assertIn("const selectedBrowser = browserWindow.gBrowser.selectedBrowser", browser)
         self.assertIn("const box = selectedBrowser.tabDialogBox", browser)
         self.assertIn("const manager = box?.getTabDialogManager?.()", browser)
@@ -965,6 +968,87 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         self.assertIn("def close(self):", browser)
         self.assertIn("observer.close()", browser)
         self.assertNotIn('user_pref("security.dialog_enable_delay"', browser)
+
+    def test_firefox_launch_modes_isolate_marionette_and_navigation_is_fixture_bounded(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        launch = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "launch_firefox")
+        origin = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "canonical_fixture_origin")
+        observer = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                        and node.name == "BrowserChromeObserver")
+        launch_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name) and node.func.id == "launch_firefox"]
+        self.assertEqual(len(launch_calls), 3)
+        self.assertEqual(sum(any(keyword.arg == "marionette" and isinstance(keyword.value, ast.Constant)
+                                 and keyword.value.value is True for keyword in call.keywords)
+                             for call in launch_calls), 1,
+                         "only the affirmative permission journey may enable Marionette")
+        plain_calls = [call for call in launch_calls
+                       if not any(keyword.arg == "marionette" for keyword in call.keywords)]
+        self.assertEqual(len(plain_calls), 2,
+                         "page readiness and missing-handler journeys must retain plain Firefox launch")
+        popen_calls, socket_calls = [], []
+        class Executable:
+            def is_file(self): return True
+        class FakeSocket:
+            def bind(self, address): socket_calls.append(address)
+            def close(self): pass
+        class Process:
+            pass
+        def popen(command, **_kwargs):
+            popen_calls.append(command)
+            return Process()
+        with tempfile.TemporaryDirectory(prefix="extstream-launch-mode-") as temporary:
+            profile = pathlib.Path(temporary) / "profile"
+            profile.mkdir()
+            namespace = {"pathlib": types.SimpleNamespace(Path=lambda value: Executable()
+                                                            if str(value) == "/usr/bin/firefox"
+                                                            else pathlib.Path(value)),
+                         "os": types.SimpleNamespace(path=types.SimpleNamespace(realpath=os.path.realpath),
+                                                     environ={}, access=lambda *_args: True, X_OK=os.X_OK),
+                         "subprocess": types.SimpleNamespace(Popen=popen, DEVNULL=-3),
+                         "socket": types.SimpleNamespace(socket=lambda *_args: FakeSocket(), AF_INET=2,
+                                                          SOCK_STREAM=1), "RuntimeError": RuntimeError}
+            exec(compile(ast.Module(body=[launch], type_ignores=[]), str(path), "exec"), namespace)
+            plain = namespace["launch_firefox"](profile, "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes")
+            self.assertNotIn("--marionette", popen_calls[-1])
+            self.assertNotIn("--remote-allow-system-access", popen_calls[-1])
+            self.assertEqual(socket_calls, [], "ordinary page readiness must not reserve the Marionette port")
+            controlled = namespace["launch_firefox"](profile, "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes",
+                                                      marionette=True)
+            self.assertIn("--marionette", popen_calls[-1])
+            self.assertIn("--remote-allow-system-access", popen_calls[-1])
+            self.assertEqual(socket_calls, [("127.0.0.1", 2828)])
+            for process in (plain, controlled):
+                process.extstream_stdout_file.close()
+                process.extstream_stderr_file.close()
+
+        namespace = {"os": os, "json": json, "time": time, "socket": __import__("socket"),
+                     "urllib": urllib,
+                     "RuntimeError": RuntimeError, "firefox_process_tree": lambda *_args: {1},
+                     "canonical_fixture_origin": None}
+        exec(compile(ast.Module(body=[origin, observer], type_ignores=[]), str(path), "exec"), namespace)
+        requests = []
+        instance = namespace["BrowserChromeObserver"].__new__(namespace["BrowserChromeObserver"])
+        instance._request = lambda name, params: (
+            requests.append((name, params)) or
+            ({"value": fixture} if name == "WebDriver:ExecuteScript" else {}))
+        fixture = "https://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes"
+        instance.navigate_fixture(fixture)
+        self.assertEqual([name for name, _ in requests], [
+            "Marionette:SetContext", "WebDriver:NavigateTo", "WebDriver:ExecuteScript", "Marionette:SetContext"])
+        self.assertEqual(requests[1][1], {"url": fixture})
+        self.assertEqual(requests[0][1], {"value": "content"})
+        self.assertEqual(requests[-1][1], {"value": "chrome"})
+        requests.clear()
+        for bad in ("http://127.0.0.1:45678/index.html?repo=Vyachean/gnome-extension-market-quotes",
+                    "https://127.0.0.2:45678/index.html?repo=Vyachean/gnome-extension-market-quotes",
+                    "https://127.0.0.1:45678/extstream://install"):
+            with self.subTest(url=bad), self.assertRaisesRegex(RuntimeError, "refusing non-fixture"):
+                instance.navigate_fixture(bad)
+        self.assertEqual(requests, [], "invalid destinations must be rejected before any WebDriver command")
 
     def test_permission_controller_compares_gecko_with_fresh_atspi_and_returns_stale_state(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"

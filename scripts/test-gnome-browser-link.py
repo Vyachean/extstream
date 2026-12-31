@@ -431,7 +431,7 @@ def firefox_profile(root, ca_cert):
     return profile
 
 
-def launch_firefox(profile, url):
+def launch_firefox(profile, url, *, marionette=False):
     executable = pathlib.Path(os.path.realpath("/usr/bin/firefox"))
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise RuntimeError("could not resolve the packaged Firefox executable")
@@ -440,22 +440,25 @@ def launch_firefox(profile, url):
     env = dict(os.environ)
     env["MOZ_ACCESSIBILITY_ATK2"] = "1"
     env["MOZ_ENABLE_WAYLAND"] = "1"
-    marionette_port = 2828
-    port_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        port_socket.bind(("127.0.0.1", marionette_port))
-    except OSError as error:
+    command = [str(executable), "--no-remote"]
+    if marionette:
+        marionette_port = 2828
+        port_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            port_socket.bind(("127.0.0.1", marionette_port))
+        except OSError as error:
+            port_socket.close()
+            raise RuntimeError("Firefox Marionette loopback port 2828 is already occupied") from error
         port_socket.close()
-        raise RuntimeError("Firefox Marionette loopback port 2828 is already occupied") from error
-    port_socket.close()
-    process = subprocess.Popen([str(executable), "--no-remote", "--marionette",
-                                "--remote-allow-system-access",
-                                "--profile", str(profile), url],
+        command.extend(("--marionette", "--remote-allow-system-access"))
+    command.extend(("--profile", str(profile), url))
+    process = subprocess.Popen(command,
                                stdin=subprocess.DEVNULL, stdout=stdout_file,
                                stderr=stderr_file, env=env, close_fds=True)
     process.extstream_firefox_executable = str(executable)
     process.extstream_firefox_profile = str(profile)
-    process.extstream_marionette_port = marionette_port
+    if marionette:
+        process.extstream_marionette_port = marionette_port
     process.extstream_stdout_path, process.extstream_stderr_path = stdout_path, stderr_path
     process.extstream_stdout_file, process.extstream_stderr_file = stdout_file, stderr_file
     return process
@@ -552,7 +555,7 @@ class BrowserChromeObserver:
                 if hello.get("applicationType") != "gecko" or hello.get("marionetteProtocol") != 3:
                     raise RuntimeError(f"unexpected Marionette greeting: {hello!r}")
                 self._start_session(process)
-                self._request("Marionette:SetContext", {"value": "chrome"})
+                self._request("Marionette:SetContext", {"value": "content"})
                 return
             except (OSError, TimeoutError):
                 if self.connection is not None:
@@ -637,6 +640,23 @@ class BrowserChromeObserver:
             "newSandbox": True, "scriptTimeout": 1000,
         })
         return result.get("value") if isinstance(result, dict) else result
+
+    def navigate_fixture(self, url):
+        """Navigate only to the exact bounded controlled HTTPS fixture in content context."""
+        try:
+            canonical_fixture_origin(url)
+        except RuntimeError as error:
+            raise RuntimeError("refusing non-fixture Marionette navigation") from error
+        self._request("Marionette:SetContext", {"value": "content"})
+        self._request("WebDriver:NavigateTo", {"url": url})
+        result = self._request("WebDriver:ExecuteScript", {
+            "script": "return window.location.href;", "args": [], "sandbox": "default",
+            "newSandbox": True, "scriptTimeout": 1000,
+        })
+        current_url = result.get("value") if isinstance(result, dict) else result
+        if current_url != url:
+            raise RuntimeError("WebDriver did not remain on the exact controlled HTTPS fixture URL")
+        self._request("Marionette:SetContext", {"value": "chrome"})
 
     def close(self):
         if self.connection is None:
@@ -1455,7 +1475,7 @@ def main():
             raise RuntimeError(f"HTTPS document/JS readiness stage failed: {error}; "
                                f"requests={QuietHandler.requests[-20:]!r}") from error
         print(f"Browser HTTPS stage passed: exact checked bytes and MIME {fixture_response!r}")
-        firefox = launch_firefox(profile, url)
+        firefox = launch_firefox(profile, url, marionette=True)
         observer = None
         try:
             try:
@@ -1473,6 +1493,7 @@ def main():
                   f"pid={firefox.pid} descendants={sorted(descendants)[:40]!r}; "
                   f"AT-SPI applications={[(driver.safe_name(node), driver.safe_read(node, 'get_process_id')) for node in apps]!r}")
             observer = BrowserChromeObserver(firefox)
+            observer.navigate_fixture(url)
             print("Firefox browser-chrome Marionette observation ready on verified loopback only; "
                   "authoritative DOM state is read-only and security preferences are unchanged.")
             try:
