@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the checked HTTPS bridge in Firefox inside the disposable GNOME guest."""
 import importlib.util
+import mimetypes
 import os
 import pathlib
 import ssl
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import pyatspi
@@ -38,6 +40,75 @@ def wait_for(predicate, description, seconds=15):
             return value
         time.sleep(0.2)
     raise RuntimeError(f"timed out waiting for {description}")
+
+
+def bounded_file(path, limit=8192):
+    try:
+        return pathlib.Path(path).read_bytes()[-limit:].decode(errors="replace")
+    except OSError as error:
+        return f"<unavailable: {error}>"
+
+
+def browser_inventory(desktop):
+    rows = []
+    for node in driver.walk(desktop):
+        role = driver.safe_read(node, "getRoleName", "unknown")
+        if role not in ("application", "frame", "window"):
+            continue
+        states = driver.safe_read(node, "getState")
+        state_names = ("SHOWING", "VISIBLE", "ENABLED", "SENSITIVE", "ACTIVE", "FOCUSED", "ICONIFIED")
+        state_summary = []
+        for state_name in state_names:
+            flag = getattr(pyatspi, f"STATE_{state_name}", None)
+            if flag is not None and states is not None:
+                try:
+                    if states.contains(flag):
+                        state_summary.append(state_name.lower())
+                except Exception:
+                    state_summary = ["<unavailable>"]
+                    break
+        rows.append(f"name={driver.safe_name(node)[:120]!r} role={role!r} "
+                    f"pid={driver.safe_read(node, 'get_process_id')!r} "
+                    f"showing={driver.showing(node)} state={state_summary!r}")
+        if len(rows) >= 40:
+            rows.append("... AT-SPI inventory truncated")
+            break
+    return "\n".join(rows) or "<no AT-SPI application/frame nodes>"
+
+
+def compositor_inventory():
+    result = subprocess.run(["ps", "-eo", "pid,ppid,stat,etime,comm,args"], timeout=3,
+                            check=False, capture_output=True, text=True)
+    rows = [line[:400] for line in result.stdout.splitlines()
+            if re.search(r"firefox|gnome-shell|mutter", line, re.I)][:40]
+    windows = subprocess.run(["gdbus", "call", "--session", "--dest",
+                              "org.vyachean.Extstream.CiInputFixture", "--object-path",
+                              "/org/vyachean/Extstream/CiInputFixture", "--method",
+                              "org.vyachean.Extstream.CiInputFixture.ListWindows"],
+                             timeout=3, check=False, capture_output=True, text=True)
+    return ("GNOME compositor windows (title, PID, frame rect): "
+            f"status={windows.returncode} output={windows.stdout[-6000:]!r} "
+            f"error={windows.stderr[-500:]!r}\nprocesses:\n" +
+            ("\n".join(rows) or "<no compositor/browser process rows>"))
+
+
+def verify_fixture_https(url, ca_cert, directory, expected_files=None):
+    context = ssl.create_default_context(cafile=str(ca_cert))
+    observed = {}
+    for name in ("index.html", "bridge.js"):
+        path = pathlib.Path(directory) / name
+        request_url = re.sub(r"/index\.html(?:\?.*)?$", f"/{name}", url)
+        with urllib.request.urlopen(request_url, context=context, timeout=5) as response:
+            body = response.read(1_048_577)
+            mime = response.headers.get_content_type()
+            expected = (expected_files or {}).get(name, path.read_bytes())
+            expected_mime = mimetypes.guess_type(str(path))[0]
+            if len(body) > 1_048_576 or body != expected or mime != expected_mime:
+                raise RuntimeError(f"HTTPS fixture mismatch for {name}: status={response.status} "
+                                   f"mime={mime!r} expected_mime={expected_mime!r} "
+                                   f"bytes={len(body)} expected_bytes={len(expected)}")
+            observed[name] = (response.status, mime, len(body))
+    return observed
 
 
 def accessible_browser_frame(desktop, process, profile):
@@ -87,8 +158,21 @@ def firefox_process_tree(root_pid, executable, profile):
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
+    requests = []
+    request_lock = threading.Lock()
+
     def log_message(self, *_args):
-        pass
+        fmt, *args = _args
+        path = self.path.split("?", 1)[0]
+        if path not in ("/index.html", "/bridge.js"):
+            path = "<non-fixture-path>"
+        try:
+            detail = fmt % tuple(args)
+        except (TypeError, ValueError):
+            detail = f"{fmt} {args!r}"
+        with self.request_lock:
+            self.requests.append(f"{path} {detail}"[:300])
+            del self.requests[:-100]
 
 
 def make_ca(directory):
@@ -107,6 +191,8 @@ def make_ca(directory):
 
 
 def start_server(directory, key, cert):
+    with QuietHandler.request_lock:
+        QuietHandler.requests.clear()
     class Handler(QuietHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(directory), **kwargs)
@@ -131,12 +217,10 @@ def firefox_profile(root, ca_cert):
         'user_pref("app.normandy.enabled", false);',
         'user_pref("app.shield.optoutstudies.enabled", false);',
         'user_pref("app.update.enabled", false);',
-        'user_pref("extensions.blocklist.enabled", false);',
         'user_pref("browser.newtabpage.activity-stream.telemetry", false);',
-        'user_pref("network.captive-portal-service.enabled", false);',
-        'user_pref("browser.safebrowsing.provider.mozilla.updateURL", "");',
-        'user_pref("browser.safebrowsing.provider.google.updateURL", "");',
-        'user_pref("services.settings.server", "http://127.0.0.1:9/v1");',
+        'user_pref("browser.aboutwelcome.enabled", false);',
+        'user_pref("browser.startup.homepage_override.mstone", "ignore");',
+        'user_pref("accessibility.force_disabled", -1);',
     )) + "\n")
     run(["certutil", "-N", "-d", f"sql:{profile}", "--empty-password"])
     run(["certutil", "-A", "-d", f"sql:{profile}", "-n", "Extstream disposable HTTPS test CA",
@@ -151,11 +235,74 @@ def launch_firefox(profile, url):
     executable = pathlib.Path(os.path.realpath("/usr/bin/firefox"))
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise RuntimeError("could not resolve the packaged Firefox executable")
+    stdout_path, stderr_path = profile.parent / "firefox.stdout.log", profile.parent / "firefox.stderr.log"
+    stdout_file, stderr_file = stdout_path.open("wb"), stderr_path.open("wb")
+    env = dict(os.environ)
+    env["MOZ_ACCESSIBILITY_ATK2"] = "1"
+    env["MOZ_ENABLE_WAYLAND"] = "1"
     process = subprocess.Popen([str(executable), "--no-remote", "--profile", str(profile), url],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, env=dict(os.environ))
+                               stdin=subprocess.DEVNULL, stdout=stdout_file,
+                               stderr=stderr_file, env=env, close_fds=True)
     process.extstream_firefox_executable = str(executable)
+    process.extstream_stdout_path, process.extstream_stderr_path = stdout_path, stderr_path
+    process.extstream_stdout_file, process.extstream_stderr_file = stdout_file, stderr_file
     return process
+
+
+def stop_firefox(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=4)
+    for attr in ("extstream_stdout_file", "extstream_stderr_file"):
+        stream = getattr(process, attr, None)
+        if stream is not None:
+            stream.close()
+
+
+def wait_for_browser_launch(desktop, process, profile, seconds=45):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        status = process.poll()
+        if status is not None:
+            raise RuntimeError(f"Firefox exited during native launch with status {status}")
+        frame = accessible_browser_frame(desktop, process, profile)
+        if frame is not None:
+            return frame
+        time.sleep(0.2)
+    raise RuntimeError(f"no profile-bound Firefox window after {seconds}s")
+
+
+def wait_for_open_link(desktop, process, profile, seconds=30):
+    def find():
+        status = process.poll()
+        if status is not None:
+            raise RuntimeError(f"Firefox exited during document/JS readiness with status {status}")
+        frame = accessible_browser_frame(desktop, process, profile)
+        if frame is None:
+            return None
+        link = exact_link(frame, "Open in Extstream")
+        return (frame, link) if link is not None else None
+    return wait_for(find, "profile-bound accessible Open in Extstream link", seconds)
+
+
+def browser_failure(stage, desktop, process, profile):
+    status = process.poll()
+    descendants = firefox_process_tree(process.pid, process.extstream_firefox_executable, profile)
+    matching = [frame for frame in driver.windows(desktop)
+                if driver.safe_read(frame, "get_process_id") in descendants]
+    tree = "\n--- profile-bound Firefox frame ---\n".join(driver.diagnostics(frame) for frame in matching[:2])
+    requests = "\n".join(QuietHandler.requests[-40:]) or "<no fixture HTTP requests>"
+    return (f"Firefox stage={stage!r} launcher_pid={process.pid} executable={process.extstream_firefox_executable!r} "
+            f"descendants={sorted(descendants)[:80]!r} exit_status={status!r} profile={str(profile)!r}\n"
+            f"stderr tail:\n{bounded_file(process.extstream_stderr_path)}\nstdout tail:\n{bounded_file(process.extstream_stdout_path)}\n"
+            f"fixture HTTP requests:\n{requests}\nAT-SPI applications/frames:\n{browser_inventory(desktop)}\n"
+            f"compositor process inventory:\n{compositor_inventory()}\nmatching frame tree:\n"
+            f"{tree[:10000] or '<no profile-bound Firefox frame>'}\n{portal_status()}"
+            + driver.capture_atspi_failure())
 
 
 def wait_dialog(desktop, expected, seconds=15):
@@ -183,6 +330,21 @@ def portal_status():
                               "xdg-desktop-portal-gtk.service", "-n", "30", "--no-pager", "-o", "cat"],
                              timeout=4, check=False, capture_output=True, text=True)
     output.append("portal journal tail:\n" + journal.stdout[-4000:])
+    owner = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                            "--object-path", "/org/freedesktop/DBus", "--method",
+                            "org.freedesktop.DBus.GetNameOwner", "org.freedesktop.portal.Desktop"],
+                           timeout=3, check=False, capture_output=True, text=True)
+    output.append(f"portal bus owner status={owner.returncode} output={owner.stdout[-600:]!r} "
+                  f"error={owner.stderr[-400:]!r}")
+    if owner.returncode == 0:
+        interface = subprocess.run(["gdbus", "introspect", "--session", "--dest",
+                                    "org.freedesktop.portal.Desktop", "--object-path",
+                                    "/org/freedesktop/portal/desktop"], timeout=4, check=False,
+                                   capture_output=True, text=True)
+        lines = [line for line in interface.stdout.splitlines()
+                 if "OpenURI" in line or "org.freedesktop.portal.OpenURI" in line][:20]
+        output.append(f"portal OpenURI introspection status={interface.returncode} "
+                      f"interface_lines={lines!r} error={interface.stderr[-400:]!r}")
     return "\n".join(output)
 
 
@@ -352,10 +514,47 @@ def verify_native_review(desktop, uri, expected_repo):
         raise RuntimeError(f"browser-launched native D-Bus owner remained after close: {no_owner.stdout!r}")
 
 
+def page_readiness(install_dir, desktop):
+    """Short browser-only readiness check; it never activates the protocol link."""
+    with tempfile.TemporaryDirectory(prefix="extstream-browser-readiness-") as temporary:
+        temp = pathlib.Path(temporary)
+        ca, key, cert = make_ca(temp)
+        server, url = start_server(install_dir, key, cert)
+        firefox = None
+        try:
+            atspi = driver.accessibility_info(desktop)
+            if "AT-SPI registry owner status=0" not in atspi:
+                raise RuntimeError(f"AT-SPI registry was not running before Firefox launch: {atspi[:3000]}")
+            checked = {name: (install_dir / name).read_bytes() for name in ("index.html", "bridge.js")}
+            observed = verify_fixture_https(url, ca, install_dir, checked)
+            profile = firefox_profile(temp, ca)
+            firefox = launch_firefox(profile, url)
+            wait_for_browser_launch(desktop, firefox, profile, 45)
+            descendants = firefox_process_tree(firefox.pid, firefox.extstream_firefox_executable, profile)
+            if not any(driver.safe_role(node) == pyatspi.ROLE_APPLICATION
+                       and driver.safe_read(node, "get_process_id") in descendants
+                       for node in driver.walk(desktop)):
+                raise RuntimeError("Firefox application did not start its AT-SPI tree")
+            _frame, _link = wait_for_open_link(desktop, firefox, profile, 20)
+            print(f"Browser page readiness passed: HTTPS exact bytes/MIME={observed!r}; "
+                  f"Firefox pid={firefox.pid}; accessible link visible; "
+                  f"fixture requests={QuietHandler.requests[-20:]!r}; native chooser not activated.")
+        except Exception as error:
+            if firefox is None:
+                raise RuntimeError(f"browser readiness failed before Firefox launch: {error}") from error
+            raise RuntimeError("browser readiness stage failed: "
+                               + browser_failure("page-readiness", desktop, firefox, profile)) from error
+        finally:
+            if firefox is not None:
+                stop_firefox(firefox)
+            server.shutdown()
+            server.server_close()
+
+
 def main():
     if len(sys.argv) > 1:
-        if sys.argv[1:] != ["preflight"]:
-            raise RuntimeError("usage: test-gnome-browser-link.py [preflight]")
+        if sys.argv[1:] not in (["preflight"], ["readiness"]):
+            raise RuntimeError("usage: test-gnome-browser-link.py [preflight|readiness]")
         if os.environ.get("XDG_SESSION_TYPE") != "wayland" or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
             raise RuntimeError("browser test preflight requires the actual PAM Wayland session and user bus")
         if not all((ROOT / "install" / name).is_file() for name in ("index.html", "bridge.js")):
@@ -364,6 +563,9 @@ def main():
             raise RuntimeError("PAM browser driver or packaged Firefox is unavailable")
         if not pathlib.Path("/usr/bin/update-desktop-database").is_file():
             raise RuntimeError("desktop-file-utils was not provisioned in the guest")
+        if sys.argv[1:] == ["readiness"]:
+            page_readiness(ROOT / "install", pyatspi.Registry.getDesktop(0))
+            return
         print("Browser fixture PAM transport preflight passed.")
         return
     install_dir = ROOT / "install"
@@ -385,33 +587,56 @@ def main():
                              check=False).stdout for action in ("is-active", "is-enabled"))
     mime_before = run(["gio", "mime", "x-scheme-handler/extstream"], check=False).stdout
     desktop = pyatspi.Registry.getDesktop(0)
+    if os.environ.get("XDG_SESSION_TYPE") != "wayland" or not os.environ.get("WAYLAND_DISPLAY"):
+        raise RuntimeError("browser trial requires the imported native Wayland session")
     print("Browser protocol portal services before launch:\n" + portal_status())
+    atspi = driver.accessibility_info(desktop)
+    if "AT-SPI registry owner status=0" not in atspi:
+        raise RuntimeError(f"AT-SPI registry was not running before Firefox launch: {atspi[:3000]}")
     with tempfile.TemporaryDirectory(prefix="extstream-browser-https-") as temporary:
         temp = pathlib.Path(temporary)
         ca, key, cert = make_ca(temp)
         server, url = start_server(install_dir, key, cert)
         profile = firefox_profile(temp, ca)
+        try:
+            checked_bytes = {name: (install_dir / name).read_bytes() for name in ("index.html", "bridge.js")}
+            fixture_response = verify_fixture_https(url, ca, install_dir, checked_bytes)
+        except Exception as error:
+            server.shutdown()
+            server.server_close()
+            raise RuntimeError(f"HTTPS document/JS readiness stage failed: {error}; "
+                               f"requests={QuietHandler.requests[-20:]!r}") from error
+        print(f"Browser HTTPS stage passed: exact checked bytes and MIME {fixture_response!r}")
         firefox = launch_firefox(profile, url)
         try:
-            def live_open_link():
-                live_frame = accessible_browser_frame(desktop, firefox, profile)
-                if live_frame is None:
-                    return None
-                link = exact_link(live_frame, "Open in Extstream")
-                return (live_frame, link) if link is not None else None
-            frame, open_link = wait_for(live_open_link, "accessible Open in Extstream link")
+            try:
+                wait_for_browser_launch(desktop, firefox, profile, 45)
+            except Exception as error:
+                raise RuntimeError("Firefox launch stage failed: " + browser_failure("launch", desktop, firefox, profile)) from error
+            descendants = firefox_process_tree(firefox.pid, firefox.extstream_firefox_executable, profile)
+            apps = [node for node in driver.walk(desktop)
+                    if driver.safe_role(node) == pyatspi.ROLE_APPLICATION
+                    and driver.safe_read(node, "get_process_id") in descendants]
+            if not apps:
+                raise RuntimeError("Firefox accessibility startup failed: no AT-SPI application for verified "
+                                   "profile-bound Firefox process; " + browser_failure("accessibility", desktop, firefox, profile))
+            print(f"Firefox native Wayland launch passed: executable={firefox.extstream_firefox_executable!r} "
+                  f"pid={firefox.pid} descendants={sorted(descendants)[:40]!r}; "
+                  f"AT-SPI applications={[(driver.safe_name(node), driver.safe_read(node, 'get_process_id')) for node in apps]!r}")
+            try:
+                frame, open_link = wait_for_open_link(desktop, firefox, profile, 30)
+            except Exception as error:
+                raise RuntimeError("Firefox bridge JS/link readiness stage failed: "
+                                   + browser_failure("link", desktop, firefox, profile)) from error
+            print("Firefox bridge JS ready: exact accessible Open in Extstream link is visible.")
+            print(f"Firefox fixture HTTP requests: {QuietHandler.requests[-30:]!r}")
             identity = (driver.safe_name(frame).strip(), driver.safe_read(frame, "get_process_id"))
             driver.activate_compositor_control(open_link, frame, identity)
             complete_external_chooser(desktop)
             uri = "extstream://install/github/vyachean/gnome-extension-market-quotes"
             verify_native_review(desktop, uri, "https://github.com/vyachean/gnome-extension-market-quotes")
         finally:
-            firefox.terminate()
-            try:
-                firefox.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                firefox.kill()
-                firefox.wait(timeout=4)
+            stop_firefox(firefox)
         after = [driver.snapshot(path) for path in before_paths]
         settings_after = run(["gsettings", "list-recursively", "org.gnome.shell"]).stdout
         timer_after = tuple(run(["systemctl", "--user", action, "extstream-check.timer"],
@@ -456,12 +681,7 @@ def main():
                     raise RuntimeError("fallback click did not leave a usable exact copy command visible")
                 print("Browser fallback clicked Open with the handler absent; no native launch and exact copy command remains usable.")
             finally:
-                fallback.terminate()
-                try:
-                    fallback.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    fallback.kill()
-                    fallback.wait(timeout=4)
+                stop_firefox(fallback)
         finally:
             handler.write_bytes(saved.read_bytes())
             handler.chmod(handler_mode)

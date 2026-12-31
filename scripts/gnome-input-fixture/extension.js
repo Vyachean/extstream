@@ -9,6 +9,9 @@ const BUS_NAME = 'org.vyachean.Extstream.CiInputFixture';
 const OBJECT_PATH = '/org/vyachean/Extstream/CiInputFixture';
 const XML = `<node>
   <interface name="org.vyachean.Extstream.CiInputFixture">
+    <method name="ListWindows">
+      <arg type="a(suiiii)" direction="out"/>
+    </method>
     <method name="FocusWindow">
       <arg type="s" direction="in"/>
       <arg type="u" direction="in"/>
@@ -167,6 +170,15 @@ export default class CiInputFixture extends Extension {
             const extension = this;
             this._connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
             this._exported = Gio.DBusExportedObject.wrapJSObject(XML, {
+                ListWindows() {
+                    return [global.get_window_actors().map(actor => actor.meta_window)
+                        .filter(window => window && window.get_title() && window.get_pid() > 1)
+                        .slice(0, 80).map(window => {
+                            const frame = rect(window);
+                            return [window.get_title().slice(0, 180), window.get_pid(),
+                                frame.x, frame.y, frame.width, frame.height];
+                        })];
+                },
                 FocusWindow(title, pid) {
                     const window = matchWindow(title, pid);
                     window.activate(global.get_current_time());

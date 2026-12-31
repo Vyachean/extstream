@@ -22,6 +22,7 @@ visual_dir="$HOME/gnome-visual-artifacts"
 toolkit_accessibility_before=""
 input_fixture_files_active=0
 input_fixture_activation_active=0
+browser_session_target_active=0
 enabled_before_input_fixture=""
 disabled_before_input_fixture=""
 stop_shell() {
@@ -170,6 +171,12 @@ on_exit() {
         gsettings set org.gnome.desktop.interface toolkit-accessibility "$toolkit_accessibility_before" || true
     fi
     cleanup_input_fixture || status=1
+    if ((browser_session_target_active)); then
+        systemctl --user stop extstream-browser-session.target || status=1
+        rm -f "$HOME/.config/systemd/user/extstream-browser-session.target"
+        systemctl --user daemon-reload || status=1
+        browser_session_target_active=0
+    fi
     stop_shell
     exit "$status"
 }
@@ -1276,6 +1283,9 @@ for attempt in {1..50}; do
 done
 gdbus introspect --session --dest org.vyachean.Extstream.CiInputFixture \
     --object-path /org/vyachean/Extstream/CiInputFixture >/dev/null
+# Check TLS, the exact staged page/script, native Firefox startup and its
+# accessible link before the longer production apply journey starts.
+timeout --kill-after=2s 65s python3 "$HOME/test-gnome-browser-link.py" readiness
 EXTSTREAM_APPLY_EXPECTED="$apply_expected" \
     timeout --kill-after=2s 165s python3 "$HOME/test-gnome-production-link.py" apply
 # The earlier exact mimeapps comparisons proved unsetup/setup preserved the
@@ -1288,6 +1298,41 @@ if ((mimeapps_existed_before_fixture)); then
 else
     rm -- "$mimeapps"
 fi
+test -x /usr/bin/update-desktop-database
+/usr/bin/update-desktop-database "$XDG_DATA_HOME/applications"
+gio mime x-scheme-handler/extstream | tee "$HOME/browser-gio-discovery.txt"
+grep -Eq '(^|[^[:alnum:]_.-])extstream-install-link\.desktop([^[:alnum:]_.-]|$)' "$HOME/browser-gio-discovery.txt"
+# This PAM Wayland compositor is the real session for this user manager. Import
+# its current activation environment, inspect the installed target dependencies,
+# then activate a test-scoped graphical target so normal portal dependencies run.
+systemctl --user import-environment HOME XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP \
+    WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GTK_A11Y GDK_BACKEND
+dbus-update-activation-environment --systemd HOME XDG_RUNTIME_DIR XDG_SESSION_TYPE \
+    XDG_CURRENT_DESKTOP WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GTK_A11Y GDK_BACKEND
+systemctl --user show graphical-session.target -p LoadState -p ActiveState -p BindsTo -p Requires -p Requisite \
+    | tee "$HOME/browser-graphical-session-unit.txt"
+for unit in xdg-desktop-portal.service xdg-desktop-portal-gnome.service xdg-desktop-portal-gtk.service; do
+    systemctl --user show "$unit" -p LoadState -p ActiveState -p BindsTo -p Requires -p Requisite \
+        | tee -a "$HOME/browser-portal-unit-dependencies.txt"
+    test "$(systemctl --user show "$unit" -p LoadState --value)" = loaded
+done
+cat > "$HOME/.config/systemd/user/extstream-browser-session.target" <<'EOF'
+[Unit]
+Description=Extstream disposable browser test inside the verified PAM Wayland session
+BindsTo=graphical-session.target
+Wants=xdg-desktop-autostart.target
+After=graphical-session.target
+EOF
+systemctl --user daemon-reload
+browser_session_target_active=1
+systemctl --user start extstream-browser-session.target
+systemctl --user show extstream-browser-session.target graphical-session.target \
+    xdg-desktop-portal.service xdg-desktop-portal-gnome.service xdg-desktop-portal-gtk.service \
+    -p Id -p ActiveState -p SubState -p Result | tee "$HOME/browser-session-units-after-start.txt"
+test "$(systemctl --user show graphical-session.target -p ActiveState --value)" = active
+gdbus introspect --session --dest org.freedesktop.portal.Desktop \
+    --object-path /org/freedesktop/portal/desktop | tee "$HOME/browser-portal-introspection.txt"
+grep -F 'org.freedesktop.portal.OpenURI' "$HOME/browser-portal-introspection.txt"
 timeout --kill-after=2s 150s python3 "$HOME/test-gnome-browser-link.py"
 cleanup_input_fixture
 test ! -e "$input_fixture_dir"

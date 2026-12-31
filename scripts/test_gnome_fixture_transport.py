@@ -271,7 +271,11 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         for method in root.findall(".//method"):
             output_signature = "".join(argument.attrib["type"] for argument in method.findall("arg")
                                         if argument.attrib["direction"] == "out")
-            self.assertEqual(output_signature, actual_signature, method.attrib["name"])
+            expected_signature = "a(suiiii)" if method.attrib["name"] == "ListWindows" else actual_signature
+            self.assertEqual(output_signature, expected_signature, method.attrib["name"])
+        self.assertIn("ListWindows()", fixture)
+        self.assertIn("global.get_window_actors().map(actor => actor.meta_window)", fixture)
+        self.assertIn("window.get_title().slice(0, 180), window.get_pid()", fixture)
         for method_name in ("MovePointer", "ClickPrimary"):
             method = root.find(f".//method[@name='{method_name}']")
             input_signature = "".join(argument.attrib["type"] for argument in method.findall("arg")
@@ -634,6 +638,65 @@ test "$disabled" = "['extstream@vyachean.github.io']"
         namespace["driver"].walk = lambda _frame: [Node(), Node()]
         with self.assertRaisesRegex(RuntimeError, "ambiguous"):
             namespace["exact_link"](object(), "Open")
+
+    def test_browser_launch_and_link_readiness_have_distinct_executable_failure_stages(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        names = {"wait_for", "wait_for_browser_launch", "wait_for_open_link", "accessible_browser_frame", "exact_link"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        class Process:
+            def __init__(self, status=None): self.status = status
+            def poll(self): return self.status
+        frame = object()
+        fake_driver = types.SimpleNamespace(walk=lambda _frame: [], showing=lambda _node: True,
+                                            safe_role=lambda _node: 1, safe_name=lambda _node: "Open",
+                                            safe_read=lambda *_args: 12)
+        namespace = {"time": types.SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _delay: None),
+                     "re": re, "pathlib": pathlib, "pyatspi": types.SimpleNamespace(ROLE_LINK=1),
+                     "driver": fake_driver, "firefox_process_tree": lambda *_args: {12},
+                     "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+        process = Process(status=9)
+        with self.assertRaisesRegex(RuntimeError, "native launch with status 9"):
+            namespace["wait_for_browser_launch"](object(), process, pathlib.Path("/profile"), 1)
+        process.status = None
+        with self.assertRaisesRegex(RuntimeError, "document/JS readiness with status 9"):
+            process.status = 9
+            namespace["wait_for_open_link"](object(), process, pathlib.Path("/profile"), 1)
+
+    def test_browser_https_fixture_checks_exact_served_bytes_mime_and_logs_only_fixture_paths(self):
+        path = ROOT / "scripts/test-gnome-browser-link.py"
+        tree = ast.parse(path.read_text())
+        names = {"run", "make_ca", "start_server", "verify_fixture_https"}
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        handler = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "QuietHandler")
+        namespace = {"pathlib": pathlib, "subprocess": subprocess, "ssl": __import__("ssl"),
+                     "mimetypes": __import__("mimetypes"),
+                     "urllib": types.SimpleNamespace(request=__import__("urllib.request", fromlist=["urlopen"])),
+                     "threading": __import__("threading"), "ThreadingHTTPServer": __import__("http.server").server.ThreadingHTTPServer,
+                     "SimpleHTTPRequestHandler": __import__("http.server").server.SimpleHTTPRequestHandler,
+                     "re": re, "run": None, "RuntimeError": RuntimeError}
+        exec(compile(ast.Module(body=[handler] + functions, type_ignores=[]), str(path), "exec"), namespace)
+        with tempfile.TemporaryDirectory(prefix="extstream-browser-https-stage-") as temporary:
+            root = pathlib.Path(temporary)
+            (root / "index.html").write_bytes(b"<!doctype html><script src=bridge.js></script>")
+            (root / "bridge.js").write_bytes(b"document.title='ready';")
+            ca, key, cert = namespace["make_ca"](root)
+            server, url = namespace["start_server"](root, key, cert)
+            try:
+                expected = {name: (root / name).read_bytes() for name in ("index.html", "bridge.js")}
+                observed = namespace["verify_fixture_https"](url, ca, root, expected)
+                self.assertEqual(observed["index.html"], (200, "text/html", len((root / "index.html").read_bytes())))
+                self.assertEqual(observed["bridge.js"][0:2], (200, "text/javascript"))
+                self.assertTrue(namespace["QuietHandler"].requests)
+                self.assertTrue(all(line.split(" ", 1)[0] in ("/index.html", "/bridge.js")
+                                    for line in namespace["QuietHandler"].requests))
+                (root / "bridge.js").write_bytes(b"changed")
+                with self.assertRaisesRegex(RuntimeError, "HTTPS fixture mismatch for bridge.js"):
+                    namespace["verify_fixture_https"](url, ca, root, expected)
+            finally:
+                server.shutdown()
+                server.server_close()
 
     def test_browser_profile_parent_creation_and_pam_transport_execute(self):
         path = ROOT / "scripts/test-gnome-browser-link.py"
