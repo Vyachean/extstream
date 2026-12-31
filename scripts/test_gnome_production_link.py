@@ -109,12 +109,39 @@ class ProductionLinkDriverTest(unittest.TestCase):
             "NotAdded stocks@infinicode.de at v41 with notify mode.",
             "stocks@infinicode.de", "v41"))
 
+    def test_review_refusal_is_detected_from_visible_status_text(self):
+        self.assertEqual(
+            driver.apply_refusal("UUID is listed in the official GNOME catalog; use the official update mechanism"),
+            "listed in the official gnome catalog",
+        )
+        self.assertEqual(driver.apply_refusal("Could not verify the release"), "could not ")
+        self.assertIsNone(driver.apply_refusal("Technical details Notify me (recommended)"))
+
+    def test_catalog_preflight_requires_exact_absence_result(self):
+        uuid = "market-quotes@vyachean.github.io"
+        expected = f"{uuid}: not found in official GNOME catalog\n"
+        driver.require_catalog_absence_result(
+            types.SimpleNamespace(returncode=0, stdout=expected, stderr=""), uuid)
+        for result in (
+            types.SimpleNamespace(returncode=0, stdout=f"{uuid}: listed in official GNOME catalog\n", stderr=""),
+            types.SimpleNamespace(returncode=1, stdout=expected, stderr="catalog unavailable"),
+            types.SimpleNamespace(returncode=0, stdout=expected + expected, stderr=""),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "did not confirm absence"):
+                driver.require_catalog_absence_result(result, uuid)
+
     def test_apply_uri_uses_independently_verified_repository_identity(self):
         self.assertEqual(
             driver.apply_repository_uri({
                 "repository_url": "https://github.com/internetstaff/stocks-extension",
             }),
             "extstream://install/github/internetstaff/stocks-extension",
+        )
+        self.assertEqual(
+            driver.apply_repository_uri({
+                "repository_url": "https://github.com/Vyachean/gnome-extension-market-quotes",
+            }),
+            "extstream://install/github/vyachean/gnome-extension-market-quotes",
         )
         with self.assertRaisesRegex(RuntimeError, "canonical GitHub repository"):
             driver.apply_repository_uri({"repository_url": "https://example.org/owner/repo"})

@@ -360,6 +360,37 @@ def apply_completion(text_value, uuid, release_tag):
     return re.search(rf"(?:^|\s){re.escape(expected)}(?:$|\s)", text_value, re.IGNORECASE) is not None
 
 
+def apply_refusal(text_value):
+    lowered = text_value.casefold()
+    markers = (
+        "listed in the official gnome catalog", "catalog status unknown", "could not ",
+        "unable to ", "refused", "failed to ", "installation error", "not supported",
+    )
+    return next((marker for marker in markers if marker in lowered), None)
+
+
+def require_catalog_absence_result(result, uuid):
+    expected = f"{uuid}: not found in official GNOME catalog"
+    stdout = result.stdout[-1000:]
+    stderr = result.stderr[-1000:]
+    if result.returncode != 0 or stdout.strip() != expected or stderr.strip():
+        raise RuntimeError(
+            f"catalog-status preflight did not confirm absence for {uuid}: "
+            f"exit={result.returncode} stdout={stdout!r} stderr={stderr!r}"
+        )
+
+
+def require_catalog_absence(executable, uuid):
+    try:
+        result = subprocess.run(
+            [str(executable), "catalog-status", uuid], timeout=15,
+            check=False, capture_output=True, text=True,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"catalog-status preflight failed for {uuid}: {str(error)[:1000]}") from error
+    require_catalog_absence_result(result, uuid)
+
+
 def apply_repository_uri(expected):
     """Build the launch URI from the separately verified repository identity."""
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)",
@@ -567,12 +598,15 @@ def apply_reviewed_release(desktop, desktop_file, launch_env, diagnostics_dir, e
     details = ""
     while time.monotonic() < deadline:
         details = accessible_dump(review)
+        refusal = apply_refusal(details)
+        if refusal:
+            raise RuntimeError(f"production review refused the release ({refusal}): {details[:6000]!r}")
         if "technical details" in details.casefold() and "notify me (recommended)" in details.casefold():
             break
         time.sleep(0.2)
     if "technical details" not in details.casefold() or "notify me (recommended)" not in details.casefold():
-        raise RuntimeError("production preview did not expose its technical details and Notify choice through AT-SPI; "
-                           + diagnostics(review))
+        raise RuntimeError(f"production preview did not expose its technical details and Notify choice through "
+                           f"AT-SPI; visible text={details[:6000]!r}; AT-SPI:\n{diagnostics(review)}")
     # The technical identity is exposed by the accessible expander after preview.
     expander = visible_named_control(review, None, "Technical details")
     if not activate(expander):
@@ -800,6 +834,7 @@ def main(phase="cancel"):
         data = pathlib.Path(os.environ["XDG_DATA_HOME"])
         state = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "extstream"
         verify_apply_fixture(data, state, PINNED_RELEASE["uuid"])
+        require_catalog_absence(executable, PINNED_RELEASE["uuid"])
         launch_env = os.environ.copy()
         launch_env.pop("EXTSTREAM_GITHUB_TOKEN", None)
         diagnostics_dir = pathlib.Path(tempfile.mkdtemp(prefix="extstream-link-apply-"))

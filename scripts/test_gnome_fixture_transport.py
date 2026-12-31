@@ -79,6 +79,7 @@ class GnomeFixtureTransportTests(unittest.TestCase):
     def test_production_apply_is_a_separate_real_pinned_review_and_local_identity_logic_fails_closed(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         source = driver_path.read_text()
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
         for expected in (
             'visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Review release")',
             'visible_named_control(review, pyatspi.ROLE_PUSH_BUTTON, "Add extension")',
@@ -91,8 +92,14 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             'apply_reviewed_release(desktop, desktop_file',
             'PINNED_RELEASE = json.loads(expected_path.read_text())',
             'EXTSTREAM_APPLY_EXPECTED',
+            'require_catalog_absence(executable, PINNED_RELEASE["uuid"])',
+            'listed in the official gnome catalog',
         ):
             self.assertIn(expected, source)
+        self.assertIn('Vyachean/gnome-extension-market-quotes', packaged)
+        self.assertIn('market-quotes@vyachean.github.io', packaged)
+        self.assertIn('market-quotes.shell-extension.zip', packaged)
+        self.assertNotIn('internetstaff/stocks-extension', packaged)
         tree = ast.parse(source)
         wanted = {"require_pinned_preview", "require_single_registered_source"}
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]

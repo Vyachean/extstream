@@ -1077,14 +1077,14 @@ python3 -I "$verify" tree current "$companion_dir" "$companion_state" "$HOME/ext
 # Cancellation is still required to leave the original packaged fixture byte-for-byte unchanged.
 upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 # Apply uses the same coherent original XDG/session environment as the cancel-only phase.
-# The independently resolved public Stocks Extension is absent from this fixture's source
-# registry and installed trees; the Python driver rechecks both and refuses an existing target.
+# Market Quotes is independently resolved as an exact latest stable compatible asset. The
+# production driver rechecks catalog absence and absence from the fixture registry and trees.
 apply_expected="$work/apply-expected.json"
-python3 -I "$verify" expect "$HOME/.extstream-ci-token" internetstaff/stocks-extension \
-    stocks@infinicode.de "$candidate_manifest" "$apply_expected" 51 stocks-extension.zip
+python3 -I "$verify" expect "$HOME/.extstream-ci-token" Vyachean/gnome-extension-market-quotes \
+    market-quotes@vyachean.github.io "$candidate_manifest" "$apply_expected" 51 market-quotes.shell-extension.zip
 EXTSTREAM_APPLY_EXPECTED="$apply_expected" \
     timeout --kill-after=2s 165s python3 "$HOME/test-gnome-production-link.py" apply
-test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/stocks@infinicode.de"
+test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/market-quotes@vyachean.github.io"
 stop_shell
 touch "$HOME/registered-$phase-passed"
 echo "Packaged companion UI phase passed: uuid=$canonical_uuid driver=$driver_uuid dash=$dash_uuid"
