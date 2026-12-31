@@ -12,6 +12,15 @@ if id extstream-ci >/dev/null 2>&1; then
 fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
+if ! getent group input >/dev/null || ! test -c /dev/uinput; then
+    echo 'Input transport preflight failed: disposable Fedora guest lacks input group or /dev/uinput' >&2
+    exit 1
+fi
+usermod -aG input extstream-ci
+if ! runuser -u extstream-ci -- test -r /dev/uinput || ! runuser -u extstream-ci -- test -w /dev/uinput; then
+    echo "Input transport preflight failed: extstream-ci cannot read/write guest /dev/uinput (mode=$(stat -c '%a' /dev/uinput) group=$(stat -c '%G' /dev/uinput)); refusing unsafe device permission changes" >&2
+    exit 1
+fi
 for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
     companion/extension.js companion/prefs.js companion/client.js companion/poll.js \
     companion/install-link.js companion/test-client.js; do

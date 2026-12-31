@@ -15,6 +15,8 @@ test "$phase" = packaged
 exec > "$HOME/registered-$phase-test.log" 2>&1
 shell_pid=""
 prefs_pid=""
+ydotoold_pid=""
+ydotool_socket=""
 handoff="$HOME/.config/extstream-packaged"
 shell_log="$HOME/packaged-shell.log"
 visual_dir="$HOME/gnome-visual-artifacts"
@@ -24,6 +26,17 @@ stop_shell() {
         kill "$shell_pid" 2>/dev/null || true
         wait "$shell_pid" 2>/dev/null || true
         shell_pid=""
+    fi
+}
+stop_ydotoold() {
+    if [[ -n "$ydotoold_pid" ]]; then
+        kill "$ydotoold_pid" 2>/dev/null || true
+        wait "$ydotoold_pid" 2>/dev/null || true
+        ydotoold_pid=""
+    fi
+    if [[ -n "$ydotool_socket" ]]; then
+        rm -f -- "$ydotool_socket"
+        ydotool_socket=""
     fi
 }
 run_companion_lifecycle() {
@@ -93,6 +106,7 @@ on_exit() {
         gsettings set org.gnome.desktop.interface toolkit-accessibility "$toolkit_accessibility_before" || true
     fi
     stop_shell
+    stop_ydotoold
     exit "$status"
 }
 trap on_exit EXIT
@@ -110,6 +124,49 @@ unset DBUS_SYSTEM_BUS_ADDRESS DISPLAY
 export GNOME_SHELL_SESSION_MODE=user XDG_CURRENT_DESKTOP=GNOME LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 export WAYLAND_DISPLAY=extstream-packaged
 export GTK_A11Y=atspi
+ydotoold_bin="$(command -v ydotoold || true)"
+ydotool_bin="$(command -v ydotool || true)"
+if [[ -z "$ydotoold_bin" || -z "$ydotool_bin" ]]; then
+    echo 'Input transport preflight failed: Fedora guest ydotool/ydotoold package is unavailable' >&2
+    exit 1
+fi
+test -c /dev/uinput || { echo 'Input transport preflight failed: guest /dev/uinput is unavailable' >&2; exit 1; }
+if ! test -r /dev/uinput || ! test -w /dev/uinput; then
+    echo "Input transport preflight failed: extstream-ci lacks guest /dev/uinput rights (mode=$(stat -c '%a' /dev/uinput) group=$(stat -c '%G' /dev/uinput))" >&2
+    exit 1
+fi
+ydotool_socket="$XDG_RUNTIME_DIR/extstream-ci-ydotool.sock"
+test ! -e "$ydotool_socket" && test ! -L "$ydotool_socket" || {
+    echo "Input transport preflight failed: private ydotool socket path already exists: $ydotool_socket" >&2
+    exit 1
+}
+umask 077
+"$ydotoold_bin" --socket-path="$ydotool_socket" --socket-perm=0600 > "$HOME/ydotoold.log" 2>&1 &
+ydotoold_pid=$!
+export YDOTOOL_SOCKET="$ydotool_socket"
+ready=no
+for attempt in {1..50}; do
+    if ! kill -0 "$ydotoold_pid" 2>/dev/null; then
+        echo 'Input transport preflight failed: ydotoold exited before creating its socket' >&2
+        tail -c 4096 "$HOME/ydotoold.log" >&2 || true
+        exit 1
+    fi
+    if [[ -S "$ydotool_socket" ]]; then
+        socket_mode="$(stat -c '%a' "$ydotool_socket")"
+        socket_uid="$(stat -c '%u' "$ydotool_socket")"
+        if [[ "$socket_mode" = 600 && "$socket_uid" = "$(id -u)" ]] && \
+            timeout --kill-after=1s 2s "$ydotool_bin" key 57:0 >/dev/null 2>&1; then
+            ready=yes
+            break
+        fi
+    fi
+    sleep 0.1
+done
+if [[ "$ready" != yes ]]; then
+    echo "Input transport preflight failed: ydotoold did not become ready on private mode-0600 socket $ydotool_socket" >&2
+    tail -c 4096 "$HOME/ydotoold.log" >&2 || true
+    exit 1
+fi
 toolkit_accessibility_before="$(gsettings get org.gnome.desktop.interface toolkit-accessibility)"
 gsettings set org.gnome.desktop.interface toolkit-accessibility true
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"

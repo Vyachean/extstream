@@ -76,6 +76,36 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('timeout --kill-after=1s 10s env DBUS_SYSTEM_BUS_ADDRESS=invalid', registered)
         self.assertIn('test "$link_invalid_status" = 1', registered)
 
+    def test_ydotool_transport_is_private_guest_only_and_probe_proves_real_key_effect(self):
+        guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        packaged = (ROOT / "scripts/test-gnome-packaged.sh").read_text()
+        driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()
+        self.assertIn("python3-pillow ydotool gh", guest)
+        self.assertIn('command -v ydotoold', guest)
+        self.assertIn("--socket-path", guest)
+        self.assertIn("--socket-perm", guest)
+        self.assertIn("test -c /dev/uinput", guest)
+        self.assertIn("refusing group/world write", guest)
+        self.assertIn("usermod -aG input extstream-ci", tty)
+        self.assertIn("runuser -u extstream-ci -- test -w /dev/uinput", tty)
+        self.assertIn('"$ydotoold_bin" --socket-path="$ydotool_socket" --socket-perm=0600', packaged)
+        self.assertIn('export YDOTOOL_SOCKET="$ydotool_socket"', packaged)
+        self.assertIn('stop_ydotoold', packaged)
+        self.assertIn('timeout --kill-after=1s 2s "$ydotool_bin" key 57:0', packaged)
+        self.assertNotIn("ydotool", (ROOT / "Cargo.toml").read_text())
+        product_paths = list((ROOT / "src").rglob("*.rs")) + list((ROOT / "companion").rglob("*.js"))
+        self.assertFalse(any("ydotool" in path.read_text() for path in product_paths))
+        probe = driver[driver.index("def probe_accessibility("):driver.index("def close_frame(")]
+        self.assertIn('keyboard_activate(button, frame, "Return")', probe)
+        self.assertIn('if showing(frame):', probe)
+        self.assertIn('did not close through its exposed control', probe)
+        apply_start = driver.index('    if phase == "apply":')
+        apply_end = driver.index('\n    state = pathlib.Path(os.environ["XDG_STATE_HOME"])', apply_start)
+        apply_phase = driver[apply_start:apply_end]
+        self.assertLess(apply_phase.index("probe_accessibility(desktop)"),
+                        apply_phase.index("apply_reviewed_release("))
+
     def test_production_apply_is_a_separate_real_pinned_review_and_local_identity_logic_fails_closed(self):
         driver_path = ROOT / "scripts/test-gnome-production-link.py"
         source = driver_path.read_text()

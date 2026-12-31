@@ -897,6 +897,11 @@ def main(phase="cancel"):
         state = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "extstream"
         verify_apply_fixture(data, state, PINNED_RELEASE["uuid"])
         require_catalog_absence(executable, PINNED_RELEASE["uuid"])
+        # Prove real focus + uinput keyboard delivery against a benign mapped
+        # GTK control before opening the production review where consent occurs.
+        desktop = pyatspi.Registry.getDesktop(0)
+        FAILURE_CONTEXT["desktop"] = desktop
+        probe_accessibility(desktop)
         launch_env = os.environ.copy()
         launch_env.pop("EXTSTREAM_GITHUB_TOKEN", None)
         diagnostics_dir = pathlib.Path(tempfile.mkdtemp(prefix="extstream-link-apply-"))
