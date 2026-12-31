@@ -660,13 +660,20 @@ class BrowserChromeObserver:
             raise RuntimeError(f"Marionette command {name} failed: {response[2]!r}")
         return response[3]
 
+    @staticmethod
+    def _wrapped_value(response, command):
+        if not isinstance(response, dict) or set(response) != {"value"}:
+            detail = repr(response)[:240]
+            raise RuntimeError(f"Marionette {command} returned a malformed value wrapper: {detail}")
+        return response["value"]
+
     def observe(self, expected_origin, expected_browser_title):
         result = self._request("WebDriver:ExecuteScript", {
             "script": f"return {self.OBSERVE}(arguments[0], arguments[1]);",
             "args": [expected_origin, expected_browser_title], "sandbox": "default",
             "newSandbox": True, "scriptTimeout": 1000,
         })
-        return result.get("value") if isinstance(result, dict) else result
+        return self._wrapped_value(result, "WebDriver:ExecuteScript")
 
     def navigate_fixture(self, url):
         """Navigate only to the exact bounded controlled HTTPS fixture in content context."""
@@ -680,7 +687,7 @@ class BrowserChromeObserver:
             "script": "return window.location.href;", "args": [], "sandbox": "default",
             "newSandbox": True, "scriptTimeout": 1000,
         })
-        current_url = result.get("value") if isinstance(result, dict) else result
+        current_url = self._wrapped_value(result, "WebDriver:ExecuteScript")
         if current_url != url:
             raise RuntimeError("WebDriver did not remain on the exact controlled HTTPS fixture URL")
         self._request("Marionette:SetContext", {"value": "chrome"})
@@ -709,19 +716,30 @@ class BrowserChromeObserver:
                     return s.visibility !== 'hidden' && s.display !== 'none' && r.length > 0; })()};""",
                 "args": [], "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
             })
-            observed = observed.get("value") if isinstance(observed, dict) else observed
+            observed = self._wrapped_value(observed, "WebDriver:ExecuteScript")
             if observed != {"url": url, "count": 1, "visible": True}:
                 raise RuntimeError(f"fixture URL or unique visible #open anchor mismatch: {observed!r}")
-            found = self._request("WebDriver:FindElement", {"using": "css selector", "value": "#open"})
-            if not isinstance(found, dict) or len(found) != 1:
-                raise RuntimeError(f"WebDriver returned an invalid #open element identity: {found!r}")
-            element_id = next(iter(found.values()))
-            if not isinstance(element_id, str) or not element_id:
-                raise RuntimeError("WebDriver returned an invalid element UUID")
-            href = self._request("WebDriver:GetElementAttribute", {"id": element_id, "name": "href"})
-            text_value = self._request("WebDriver:GetElementText", {"id": element_id})
-            if href != expected_href or text_value.strip() != expected_text:
-                raise RuntimeError(f"WebDriver #open identity mismatch: href={href!r} text={text_value!r}")
+            found_response = self._request("WebDriver:FindElement", {
+                "using": "css selector", "value": "#open"})
+            found = self._wrapped_value(found_response, "WebDriver:FindElement")
+            element_key = "element-6066-11e4-a52e-4f735466cecf"
+            if not isinstance(found, dict) or set(found) != {element_key}:
+                detail = repr(found)[:240]
+                raise RuntimeError(f"WebDriver returned an invalid #open element identity: {detail}")
+            element_id = found[element_key]
+            if not isinstance(element_id, str) or not re.fullmatch(
+                    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+                    element_id):
+                raise RuntimeError(f"WebDriver returned an invalid element UUID: {repr(element_id)[:160]}")
+            href = self._wrapped_value(
+                self._request("WebDriver:GetElementAttribute", {"id": element_id, "name": "href"}),
+                "WebDriver:GetElementAttribute")
+            text_value = self._wrapped_value(
+                self._request("WebDriver:GetElementText", {"id": element_id}), "WebDriver:GetElementText")
+            if not isinstance(href, str) or not isinstance(text_value, str) \
+                    or href != expected_href or text_value != expected_text:
+                raise RuntimeError(f"WebDriver #open identity mismatch: href={repr(href)[:240]} "
+                                   f"text={repr(text_value)[:240]}")
             print(f"Firefox WebDriver link identity: fixture_url={url!r} href={href!r} "
                   f"text={text_value!r} accessible_name={driver.safe_name(live_accessible_link)!r} "
                   f"element_id={element_id!r}")
@@ -748,7 +766,7 @@ class BrowserChromeObserver:
               return rows; })();""",
             "args": [], "sandbox": "default", "newSandbox": True, "scriptTimeout": 1000,
         })
-        return result.get("value") if isinstance(result, dict) else result
+        return self._wrapped_value(result, "WebDriver:ExecuteScript")
 
     def close(self):
         if self.connection is None:

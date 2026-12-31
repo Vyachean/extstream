@@ -1,6 +1,7 @@
 """Local wire regressions for the disposable Firefox browser observer."""
 import ast
 import pathlib
+import re
 import types
 import unittest
 
@@ -14,7 +15,7 @@ OBSERVER = next(node for node in TREE.body if isinstance(node, ast.ClassDef)
 class BrowserLinkObserverTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
-        self.element_id = "webdriver-element-uuid"
+        self.element_id = "8a7b6c5d-4e3f-2a19-8b7c-6d5e4f3a2b1c"
         self.observer = self.observer_type.__new__(self.observer_type)
         self.observer._request = self.request
 
@@ -23,11 +24,11 @@ class BrowserLinkObserverTests(unittest.TestCase):
         if command == "WebDriver:ExecuteScript":
             return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
         if command == "WebDriver:FindElement":
-            return {"element-6066-11e4-a52e-4f735466cecf": self.element_id}
+            return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
         if command == "WebDriver:GetElementAttribute":
-            return EXPECTED_HREF
+            return {"value": EXPECTED_HREF}
         if command == "WebDriver:GetElementText":
-            return EXPECTED_TEXT
+            return {"value": EXPECTED_TEXT}
         return None
 
     def test_exact_webdriver_wire_identity_and_one_element_pointer_click(self):
@@ -84,17 +85,56 @@ class BrowserLinkObserverTests(unittest.TestCase):
                     if command == "WebDriver:ExecuteScript":
                         return {"value": observed}
                     if command == "WebDriver:FindElement":
-                        return {"element-6066-11e4-a52e-4f735466cecf": self.element_id}
+                        return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
                     if command == "WebDriver:GetElementAttribute":
-                        return href
+                        return {"value": href}
                     if command == "WebDriver:GetElementText":
-                        return text_value
+                        return {"value": text_value}
                     return None
 
                 self.observer._request = request
                 with self.assertRaises(RuntimeError):
                     self.observer.click_fixture_link(FIXTURE_URL, link)
                 self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
+
+    def test_malformed_wrappers_element_keys_and_values_never_click(self):
+        link = types.SimpleNamespace(role=1, name=EXPECTED_TEXT, visible=True,
+                                     states=types.SimpleNamespace(contains=lambda _flag: True))
+        malformed = (
+            ("WebDriver:FindElement", {"element-6066-11e4-a52e-4f735466cecf": self.element_id}),
+            ("WebDriver:FindElement", {"value": {"wrong-key": self.element_id}}),
+            ("WebDriver:FindElement", {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id,
+                                                  "extra": "no"}}),
+            ("WebDriver:FindElement", {"value": {"element-6066-11e4-a52e-4f735466cecf": ""}}),
+            ("WebDriver:FindElement", {"value": {"element-6066-11e4-a52e-4f735466cecf": 7}}),
+            ("WebDriver:GetElementAttribute", EXPECTED_HREF),
+            ("WebDriver:GetElementAttribute", {"value": None}),
+            ("WebDriver:GetElementText", {"value": EXPECTED_TEXT + " "}),
+            ("WebDriver:GetElementText", {"value": [EXPECTED_TEXT]}),
+        )
+        for bad_command, bad_response in malformed:
+            with self.subTest(command=bad_command, response=bad_response):
+                self.requests.clear()
+
+                def request(command, payload):
+                    self.requests.append((command, payload))
+                    if command == "WebDriver:ExecuteScript":
+                        return {"value": {"url": FIXTURE_URL, "count": 1, "visible": True}}
+                    if command == bad_command:
+                        return bad_response
+                    if command == "WebDriver:FindElement":
+                        return {"value": {"element-6066-11e4-a52e-4f735466cecf": self.element_id}}
+                    if command == "WebDriver:GetElementAttribute":
+                        return {"value": EXPECTED_HREF}
+                    if command == "WebDriver:GetElementText":
+                        return {"value": EXPECTED_TEXT}
+                    return None
+
+                self.observer._request = request
+                with self.assertRaises(RuntimeError):
+                    self.observer.click_fixture_link(FIXTURE_URL, link)
+                self.assertNotIn("WebDriver:ElementClick", [name for name, _ in self.requests])
+                self.assertEqual(self.requests[-1], ("Marionette:SetContext", {"value": "chrome"}))
 
 
 FIXTURE_URL = "https://127.0.0.1:4443/index.html?repo=fixture"
@@ -124,6 +164,7 @@ namespace = {
     "driver": FakeDriver,
     "pyatspi": types.SimpleNamespace(ROLE_LINK=1, STATE_ENABLED=2, STATE_SENSITIVE=3),
     "canonical_fixture_origin": lambda _url: ("https", "127.0.0.1:4443"),
+    "re": re,
     "RuntimeError": RuntimeError,
     "print": lambda *_args: None,
 }

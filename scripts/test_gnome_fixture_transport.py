@@ -539,7 +539,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
             '"openssl", "x509", "-req"', 'subjectAltName = IP:127.0.0.1',
             'certutil", "-A"', 'Extstream disposable HTTPS test CA',
             'observer.click_fixture_link(url, live_link)',
-            '"WebDriver:FindElement", {"using": "css selector", "value": "#open"}',
+            '"WebDriver:FindElement", {', '"using": "css selector", "value": "#open"',
             '"WebDriver:GetElementAttribute", {"id": element_id, "name": "href"}',
             '"WebDriver:GetElementText", {"id": element_id}',
             '"WebDriver:ElementClick", {"id": element_id}',
