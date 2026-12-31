@@ -636,6 +636,8 @@ def compositor_window_call(method, title, pid):
             "org.vyachean.Extstream.CiInputFixture", method,
             GLib.Variant("(su)", (title, pid)), None, Gio.DBusCallFlags.NONE, 1000, None,
         )
+        if reply.get_type_string() != "(biiiiii)":
+            raise RuntimeError("CI compositor fixture returned an unexpected D-Bus tuple signature")
         values = reply.unpack()
         if len(values) != 7 or not isinstance(values[0], bool):
             raise RuntimeError("CI compositor fixture returned an invalid bounded window record")

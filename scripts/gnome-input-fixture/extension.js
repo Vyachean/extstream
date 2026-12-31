@@ -1,5 +1,6 @@
 /* Test-only GNOME Shell fixture. This directory is never part of companion.zip. */
-const { Gio } = imports.gi;
+import Gio from 'gi://Gio';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const BUS_NAME = 'org.vyachean.Extstream.CiInputFixture';
 const OBJECT_PATH = '/org/vyachean/Extstream/CiInputFixture';
@@ -7,21 +8,20 @@ const XML = `<node>
   <interface name="org.vyachean.Extstream.CiInputFixture">
     <method name="FocusWindow">
       <arg type="s" direction="in"/><arg type="u" direction="in"/>
-      <arg type="b" direction="out"/><arg type="i" direction="out"/>
+      <arg type="b" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
       <arg type="i" direction="out"/><arg type="i" direction="out"/>
       <arg type="i" direction="out"/><arg type="i" direction="out"/>
     </method>
     <method name="InspectWindow">
       <arg type="s" direction="in"/><arg type="u" direction="in"/>
-      <arg type="b" direction="out"/><arg type="i" direction="out"/>
+      <arg type="b" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/>
       <arg type="i" direction="out"/><arg type="i" direction="out"/>
       <arg type="i" direction="out"/><arg type="i" direction="out"/>
     </method>
   </interface>
 </node>`;
-
-let ownerId = 0;
-let exported = null;
 
 function matchWindow(title, pid) {
     if (typeof title !== 'string' || title.length < 1 || title.length > 180 ||
@@ -49,36 +49,34 @@ function describe(window, focused) {
         Math.trunc(pointerX), Math.trunc(pointerY)];
 }
 
-function enable() {
-    const connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
-    const iface = Gio.DBusExportedObject.wrapJSObject(XML, {
-        FocusWindow(title, pid) {
-            const window = matchWindow(title, pid);
-            window.activate(global.get_current_time());
-            return describe(window, global.display.focus_window === window);
-        },
-        InspectWindow(title, pid) {
-            const window = matchWindow(title, pid);
-            return describe(window, global.display.focus_window === window);
-        },
-    });
-    iface.export(connection, OBJECT_PATH);
-    exported = iface;
-    ownerId = Gio.bus_own_name_on_connection(connection, BUS_NAME,
-        Gio.BusNameOwnerFlags.DO_NOT_QUEUE, null, null);
-}
-
-function disable() {
-    if (ownerId) {
-        Gio.bus_unown_name(ownerId);
-        ownerId = 0;
+export default class CiInputFixture extends Extension {
+    enable() {
+        this._connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
+        this._exported = Gio.DBusExportedObject.wrapJSObject(XML, {
+            FocusWindow(title, pid) {
+                const window = matchWindow(title, pid);
+                window.activate(global.get_current_time());
+                return describe(window, global.display.focus_window === window);
+            },
+            InspectWindow(title, pid) {
+                const window = matchWindow(title, pid);
+                return describe(window, global.display.focus_window === window);
+            },
+        });
+        this._exported.export(this._connection, OBJECT_PATH);
+        this._ownerId = Gio.bus_own_name_on_connection(this._connection, BUS_NAME,
+            Gio.BusNameOwnerFlags.DO_NOT_QUEUE, null, null);
     }
-    if (exported) {
-        exported.unexport();
-        exported = null;
-    }
-}
 
-function init() {
-    return {enable, disable};
+    disable() {
+        if (this._ownerId) {
+            Gio.bus_unown_name(this._ownerId);
+            this._ownerId = 0;
+        }
+        if (this._exported) {
+            this._exported.unexport();
+            this._exported = null;
+        }
+        this._connection = null;
+    }
 }

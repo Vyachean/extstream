@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 import zipfile
 import zlib
@@ -32,6 +33,58 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_fedora_seed_executes_complete_input_fixture_staging(self):
+        host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        match = re.search(r"^stage_gnome_input_fixture\(\) \{\n(.*?)^\}", host,
+                          re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, "Fedora host has no input fixture staging function")
+        function = "stage_gnome_input_fixture() {\n" + match.group(1) + "}\n"
+        self.assertIn('stage_gnome_input_fixture "$root/seed"', host)
+        self.assertLess(host.index('stage_gnome_input_fixture "$root/seed"'), host.index('genisoimage '))
+        with tempfile.TemporaryDirectory(prefix="extstream-gnome-input-seed-") as temporary:
+            seed = pathlib.Path(temporary) / "seed"
+            result = subprocess.run(
+                ["bash", "-c", function + '\nstage_gnome_input_fixture "$1"', "stage-test", str(seed)],
+                cwd=ROOT, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            staged = seed / "gnome-input-fixture"
+            self.assertEqual(sorted(path.name for path in staged.iterdir()), ["extension.js", "metadata.json"])
+            for name in ("metadata.json", "extension.js"):
+                self.assertEqual((staged / name).read_bytes(),
+                                 (ROOT / "scripts/gnome-input-fixture" / name).read_bytes())
+
+    def test_input_fixture_is_gnome_51_esm_and_xml_matches_executed_result(self):
+        fixture = (ROOT / "scripts/gnome-input-fixture/extension.js").read_text()
+        self.assertIn("import Gio from 'gi://Gio';", fixture)
+        self.assertIn("import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';", fixture)
+        self.assertIn("export default class CiInputFixture extends Extension", fixture)
+        self.assertNotIn("imports.gi", fixture)
+        self.assertNotIn("function init()", fixture)
+        driver = (ROOT / "scripts/test-gnome-production-link.py").read_text()
+        self.assertIn('reply.get_type_string() != "(biiiiii)"', driver)
+        syntax = subprocess.run(["node", "--input-type=module", "--check"], input=fixture,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        xml_text = re.search(r"const XML = `(.+?)`;", fixture, re.DOTALL).group(1)
+        root = ET.fromstring(xml_text)
+        js = "class Extension {}\n" + re.sub(r"^import .*?;\n", "", fixture, count=2, flags=re.MULTILINE)
+        js += "\nglobal.get_pointer = () => [19, 23];\n"
+        js += "process.stdout.write(JSON.stringify(describe({get_frame_rect: () => " \
+              "({x: 2, y: 3, width: 640, height: 480})}, true)));\n"
+        executed = subprocess.run(["node", "--input-type=module"], input=js,
+                                  capture_output=True, text=True, check=False)
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        result = json.loads(executed.stdout)
+        self.assertEqual([type(value) for value in result], [bool, int, int, int, int, int, int])
+        actual_signature = "b" + "i" * (len(result) - 1)
+        self.assertEqual(actual_signature, "biiiiii")
+        for method in root.findall(".//method"):
+            output_signature = "".join(argument.attrib["type"] for argument in method.findall("arg")
+                                        if argument.attrib["direction"] == "out")
+            self.assertEqual(output_signature, actual_signature, method.attrib["name"])
+
     def test_shell_input_fixture_is_test_only_and_excluded_from_companion_archive(self):
         fixture = ROOT / "scripts/gnome-input-fixture"
         metadata = json.loads((fixture / "metadata.json").read_text())
@@ -46,6 +99,12 @@ class GnomeFixtureTransportTests(unittest.TestCase):
         self.assertIn('"$(dirname "$0")/gnome-input-fixture/extension.js"', tty)
         self.assertLess(packaged.index('upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"'),
                         packaged.index('gnome-extensions enable "$input_fixture_uuid"'))
+        self.assertLess(packaged.index('install -d -m 0755 "$input_fixture_dir"'),
+                        packaged.index('start_shell\n'))
+        self.assertIn('input_fixture_active=1', packaged)
+        self.assertIn('gsettings set org.gnome.shell enabled-extensions "$enabled_before_input_fixture"', packaged)
+        self.assertIn('gsettings set org.gnome.shell disabled-extensions "$disabled_before_input_fixture"', packaged)
+        self.assertIn('shell-info-input-fixture.json', packaged)
         self.assertIn('gnome-extensions disable "$input_fixture_uuid"', packaged)
         self.assertIn('rm -rf -- "$input_fixture_dir"', packaged)
 

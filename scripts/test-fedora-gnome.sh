@@ -10,6 +10,15 @@ root="$(mktemp -d "${RUNNER_TEMP:?}/extstream-fedora.XXXXXX")"
 logs="$RUNNER_TEMP/extstream-fedora-logs"
 mkdir -p "$logs" "$root/seed"
 trap 'rm -rf -- "$root"' EXIT
+stage_gnome_input_fixture() {
+    local seed_dir="$1"
+    install -d -m 0755 "$seed_dir/gnome-input-fixture"
+    install -m 0644 scripts/gnome-input-fixture/metadata.json \
+        scripts/gnome-input-fixture/extension.js "$seed_dir/gnome-input-fixture/"
+    test -s "$seed_dir/gnome-input-fixture/metadata.json"
+    test -s "$seed_dir/gnome-input-fixture/extension.js"
+}
+stage_gnome_input_fixture "$root/seed"
 printf '%s' "$EXTSTREAM_GITHUB_TOKEN" > "$root/seed/github-token"
 unset EXTSTREAM_GITHUB_TOKEN
 # The cache contains only the exact original image; reverify on every use.

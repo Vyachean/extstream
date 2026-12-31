@@ -21,6 +21,7 @@ visual_dir="$HOME/gnome-visual-artifacts"
 toolkit_accessibility_before=""
 input_fixture_active=0
 enabled_before_input_fixture=""
+disabled_before_input_fixture=""
 stop_shell() {
     if [[ -n "$shell_pid" ]]; then
         kill "$shell_pid" 2>/dev/null || true
@@ -100,7 +101,24 @@ on_exit() {
         if [[ -n "$enabled_before_input_fixture" ]]; then
             current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
             if [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
+                gsettings set org.gnome.shell enabled-extensions "$enabled_before_input_fixture" || status=1
+                current_enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+            fi
+            current_disabled="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
+            if [[ "$current_disabled" != "$disabled_before_input_fixture" ]]; then
+                gsettings set org.gnome.shell disabled-extensions "$disabled_before_input_fixture" || status=1
+                current_disabled="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
+            fi
+            if [[ "$current_enabled" != "$enabled_before_input_fixture" ]]; then
                 echo 'Test-only input fixture cleanup did not restore the exact GNOME enabled-extension set' >&2
+                status=1
+            fi
+            if [[ "$current_disabled" != "$disabled_before_input_fixture" ]]; then
+                echo 'Test-only input fixture cleanup did not restore the exact GNOME disabled-extension set' >&2
+                status=1
+            fi
+            if [[ -e "$input_fixture_dir" || -L "$input_fixture_dir" ]]; then
+                echo 'Test-only input fixture cleanup left a shipped or installed artifact' >&2
                 status=1
             fi
         fi
@@ -378,7 +396,25 @@ restriction_background_snapshot() {
 
 # First Shell: no packaged companion is present yet. Start it so the real CLI
 # can run its Shell-aware lifecycle checks, then install through explicit setup.
+test ! -e "$input_fixture_dir" || { echo 'CI input fixture UUID already exists' >&2; exit 1; }
+enabled_before_input_fixture="$(gsettings get org.gnome.shell enabled-extensions)"
+disabled_before_input_fixture="$(gsettings get org.gnome.shell disabled-extensions)"
+if grep -Fq "$input_fixture_uuid" <<<"$enabled_before_input_fixture"; then
+    echo 'CI input fixture must be disabled before the normal Shell startup' >&2
+    exit 1
+fi
+input_fixture_active=1
+install -d -m 0755 "$input_fixture_dir"
+install -m 0644 "$HOME/gnome-input-fixture/metadata.json" "$HOME/gnome-input-fixture/extension.js" \
+    "$input_fixture_dir/"
+test -s "$input_fixture_dir/metadata.json" && test -s "$input_fixture_dir/extension.js"
 start_shell
+shell_info "$input_fixture_uuid" > "$work/shell-info-input-fixture.json"
+python3 -I "$verify" driver-info "$work/shell-info-input-fixture.json" "$input_fixture_uuid" "$input_fixture_dir"
+if grep -Fq "$input_fixture_uuid" < <(gsettings get org.gnome.shell enabled-extensions); then
+    echo 'CI input fixture was unexpectedly enabled during discovery' >&2
+    exit 1
+fi
 if [[ -e "$companion_state/receipt.json" || -e "$companion_dir" ]]; then
     run_companion_lifecycle unsetup-before 'Companion removed from' "$HOME/extstream" unsetup
 fi
@@ -1099,14 +1135,11 @@ upgrade_state_snapshot | cmp - "$work/post-D1-state.txt"
 apply_expected="$work/apply-expected.json"
 python3 -I "$verify" expect "$HOME/.extstream-ci-token" Vyachean/gnome-extension-market-quotes \
     market-quotes@vyachean.github.io "$candidate_manifest" "$apply_expected" 51 market-quotes.shell-extension.zip
-# Install and enable the distinct CI-side compositor fixture after the exact
-# cancel no-mutation comparison. The apply driver's baseline includes it.
-test ! -e "$input_fixture_dir" || { echo 'CI input fixture UUID already exists' >&2; exit 1; }
-input_fixture_active=1
-install -d -m 0755 "$input_fixture_dir"
-install -m 0644 "$HOME/gnome-input-fixture/metadata.json" "$HOME/gnome-input-fixture/extension.js" \
-    "$input_fixture_dir/"
-enabled_before_input_fixture="$(gsettings get org.gnome.shell enabled-extensions)"
+# The fixture was discovered, while disabled, during normal Shell startup.
+# Enable it only after the exact cancel no-mutation comparison.
+test -d "$input_fixture_dir"
+shell_info "$input_fixture_uuid" > "$work/shell-info-input-fixture-before-enable.json"
+python3 -I "$verify" driver-info "$work/shell-info-input-fixture-before-enable.json" "$input_fixture_uuid" "$input_fixture_dir"
 gnome-extensions enable "$input_fixture_uuid"
 for attempt in {1..50}; do
     if gdbus introspect --session --dest org.vyachean.Extstream.CiInputFixture \
@@ -1123,6 +1156,8 @@ gnome-extensions disable "$input_fixture_uuid"
 rm -rf -- "$input_fixture_dir"
 input_fixture_active=0
 test "$(gsettings get org.gnome.shell enabled-extensions)" = "$enabled_before_input_fixture"
+test "$(gsettings get org.gnome.shell disabled-extensions)" = "$disabled_before_input_fixture"
+test ! -e "$input_fixture_dir" && test ! -L "$input_fixture_dir"
 test ! -e "$XDG_DATA_HOME/gnome-shell/extension-updates/market-quotes@vyachean.github.io"
 stop_shell
 touch "$HOME/registered-$phase-passed"
