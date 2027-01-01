@@ -3,12 +3,13 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {executablePath} from './config.js';
 import {applyInstall, applySourceAction, isValidRepositoryUrl, previewInstall, previewSourceAction, readView, sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
-import {installPreviewDetails, normalizeUrl, plain, restrictionSummary, sourceActionDetails, sourceActionDone, sourceActionEffect, sourceActionLabel, sourceSnapshot} from './preferences-presentation.js';
+import {installPreviewDetails, normalizeUrl, plain, sourceSnapshot} from './preferences-presentation.js';
 import {createAddReviewView} from './preferences-add-view.js';
 import {createOverviewView, createSourceRow as createOverviewSourceRow} from './preferences-overview.js';
 import {createSourceDetailsView} from './preferences-source-view.js';
 import {PreferencesOperation} from './preferences-operation.js';
 import {createInstallReviewFlow} from './preferences-install-flow.js';
+import {createSourceActionFlow} from './preferences-source-flow.js';
 import {createSourceListRow, SourceListState} from './preferences-source-list.js';
 
 export default class ExtstreamPreferencesUI {
@@ -21,9 +22,7 @@ export default class ExtstreamPreferencesUI {
             this.showInstallLinkRefusal('Another Extstream review is active. Finish or close it before opening this link.');
             return false;
         }
-        this._sourceActionResult = null;
-        this._sourceActionResultKind = null;
-        this._sourceActionResultRefreshPending = false;
+        this._sourceFlow.resetResult();
         this._status.set_label('');
         this._status.set_visible(false);
         this._clearReview('');
@@ -44,11 +43,7 @@ export default class ExtstreamPreferencesUI {
         window.set_default_size(620, 680);
         this._window = window;
         this._operation = new PreferencesOperation();
-        this._sourceReview = null;
-        this._sourceReviewSnapshot = null;
-        this._sourceActionResult = null;
-        this._sourceActionResultKind = null;
-        this._sourceActionResultRefreshPending = false;
+        this._selectedSource = null;
         this._sourceList = new SourceListState();
         this._refreshIdle = 0;
         this._activeSubpage = null;
@@ -59,9 +54,7 @@ export default class ExtstreamPreferencesUI {
             onRefresh: () => this._refresh(),
             onAdd: () => {
                 if (this._activeSubpage === null && !this._applying) {
-                    this._sourceActionResult = null;
-                    this._sourceActionResultKind = null;
-                    this._sourceActionResultRefreshPending = false;
+                    this._sourceFlow.resetResult();
                     this._status.set_label('');
                     this._status.set_visible(false);
                     this._clearReview('');
@@ -90,7 +83,7 @@ export default class ExtstreamPreferencesUI {
         const add = createAddReviewView({
             onUrlChanged: () => {
                 // A changed add target must not leave a source review on screen that no longer matches the add flow.
-                if (this._sourceReview !== null) this._clearSourceReview('Repository URL changed. Choose the source action again to review it.');
+                if (this._sourceReview !== null) this._sourceFlow.clear('Repository URL changed. Choose the source action again to review it.');
                 this._invalidateReview();
                 this._syncPreviewButton();
             },
@@ -117,7 +110,7 @@ export default class ExtstreamPreferencesUI {
         this._reviewStatus = add.reviewStatus;
         this._installReview = createInstallReviewFlow(add, {
             applyInstall: (reviewed, mode, cancellable) => applyInstall(executablePath, reviewed, mode, cancellable),
-            clearSourceReview: message => this._clearSourceReview(message),
+            clearSourceReview: message => this._sourceFlow.clear(message),
             isClosed: () => this._closed,
             isBusy: () => this._busy,
             isValidRepositoryUrl,
@@ -143,9 +136,9 @@ export default class ExtstreamPreferencesUI {
         this._installReview.syncPreviewButton();
 
         const details = createSourceDetailsView({
-            onAction: action => this._beginSourceAction(action),
-            onConfirm: () => this._applySourceAction(),
-            onCancel: () => this._clearSourceReview('Source review cancelled. No source action was applied.'),
+            onAction: action => this._sourceFlow.begin(this._selectedSource, action),
+            onConfirm: () => this._sourceFlow.apply(),
+            onCancel: () => this._sourceFlow.clear('Source review cancelled. No source action was applied.'),
             onCancelPreview: () => this._cancelRead('Source action preview cancelled. No action was applied.'),
         });
         this._detailContentPage = details.detailPage;
@@ -173,6 +166,21 @@ export default class ExtstreamPreferencesUI {
         this._detailToolbarView = details.toolbarView;
         this._detailHeaderBar = details.headerBar;
         this._detailPage = details.navigationPage;
+        this._sourceFlow = createSourceActionFlow(details, {
+            applyAction: (reviewed, cancellable) => applySourceAction(executablePath, reviewed, cancellable),
+            clearInstallReview: message => this._clearReview(message),
+            isBusy: () => this._busy,
+            isClosed: () => this._closed,
+            latestListRow: () => this._selectedListRow(),
+            operationKind: () => this._operationKind,
+            previewAction: (uuid, action, cancellable) => previewSourceAction(executablePath, uuid, action, cancellable),
+            requestPop: () => this._operation.requestPop(),
+            requestRefresh: () => this._operation.requestRefresh(),
+            resultTitle: uuid => this._sourceTitleFor(uuid),
+            runExclusive: (kind, action) => this._exclusive(kind, action),
+            showToast: title => this._showToast(title),
+            snapshotFor: uuid => this._snapshots.get(uuid),
+        });
         this._window.add(this._page);
         for (const page of [this._addNavigationPage, this._detailPage]) {
             page.connect('showing', () => { this._activeSubpage = page; });
@@ -203,7 +211,7 @@ export default class ExtstreamPreferencesUI {
         this._timer = 0;
         if (this._refreshIdle) GLib.Source.remove(this._refreshIdle);
         this._refreshIdle = 0;
-        this._sourceReview = null;
+        this._sourceFlow.dropReview();
         return false;
     }
 
@@ -218,49 +226,22 @@ export default class ExtstreamPreferencesUI {
 
     get _review() { return this._installReview?.reviewed ?? null; }
 
+    get _sourceReview() { return this._sourceFlow?.reviewed ?? null; }
+
     _invalidateReview() { this._installReview?.invalidate(); }
 
     _syncApplySensitive() { this._installReview?.syncApplySensitive(); }
 
     _clearReview(message) { this._installReview.clear(message); }
 
-    _forgetSourceReview(message) {
-        this._sourceReview = null;
-        this._sourceReviewSnapshot = null;
-        this._sourceReviewLabel.set_label('');
-        this._sourceReviewStatus.set_label(message);
-        this._sourceReviewStatus.set_visible(Boolean(message));
-        this._sourceTechnicalText.set_label('');
-        this._sourceTechnical.set_visible(false);
-        this._sourceTechnical.set_expanded(false);
-        this._syncSourceControls();
+    _selectedListRow() {
+        const uuid = this._selectedSource?.uuid;
+        return uuid === undefined ? null : this._sourceRowsByUuid.get(uuid) ?? null;
     }
 
-    _clearSourceReview(message) {
-        this._forgetSourceReview(message);
-    }
-
-    _syncSourceControls() {
-        if (!this._sourceConfirm) return;
-        const reviewed = this._sourceReview;
-        this._sourceReviewStatus.set_visible(this._sourceReviewStatus.get_label() !== '');
-        this._sourceGroup.set_visible(reviewed !== null || this._operationKind === 'source-preview' || this._sourceReviewStatus.get_label() !== '');
-        this._sourceConfirm.set_visible(reviewed !== null);
-        this._sourceCancel.set_visible(reviewed !== null);
-        this._sourceConfirm.set_sensitive(!this._busy && reviewed !== null && reviewed.restrictions.length === 0);
-        this._sourceCancel.set_sensitive(!this._busy && reviewed !== null);
-        const selected = this._selectedSource?.uuid;
-        const available = selected !== undefined && this._sourceRowsByUuid.has(selected);
-        for (const button of [this._detailNotify, this._detailAuto, this._detailRemove]) button?.set_sensitive(!this._busy && available);
-        if (available) {
-            const mode = this._sourceRowsByUuid.get(selected).mode;
-            this._detailNotify.set_label(mode === 'notify' ? 'Current' : 'Choose');
-            this._detailAuto.set_label(mode === 'auto' ? 'Current' : 'Choose');
-            this._detailNotify.remove_css_class('suggested-action');
-            this._detailAuto.remove_css_class('suggested-action');
-            if (mode !== 'notify') this._detailNotify.add_css_class('suggested-action');
-            if (mode !== 'auto') this._detailAuto.add_css_class('suggested-action');
-        }
+    _sourceTitleFor(uuid) {
+        const source = this._selectedSource?.uuid === uuid ? this._selectedSource : this._sourceRowsByUuid.get(uuid) ?? {uuid};
+        return sourceTitle(source);
     }
 
     get _busy() { return this._operation?.busy ?? false; }
@@ -281,7 +262,7 @@ export default class ExtstreamPreferencesUI {
         this._addCancelButton.set_visible(cancellableRead && this._operationKind === 'preview');
         this._sourcePreviewCancel.set_sensitive(cancellableRead && this._operationKind === 'source-preview');
         this._sourcePreviewCancel.set_visible(cancellableRead && this._operationKind === 'source-preview');
-        this._syncSourceControls();
+        this._sourceFlow.syncControls();
     }
 
     _cancelRead(message) {
@@ -364,9 +345,7 @@ export default class ExtstreamPreferencesUI {
         // the native Back transition before activating another source row.
         if (this._activeSubpage !== null) return;
         this._selectedSource = row;
-        this._sourceActionResult = null;
-        this._sourceActionResultKind = null;
-        this._sourceActionResultRefreshPending = false;
+        this._sourceFlow.prepareSelection();
         this._status.set_label('');
         this._status.set_visible(false);
         this._technicalExpander.set_expanded(false);
@@ -374,11 +353,7 @@ export default class ExtstreamPreferencesUI {
         this._detailSummary.set_title(sourceTitle(row));
         this._detailText.set_label(sourceSummary(row));
         this._technicalText.set_label(sourceTechnicalDetails(row));
-        this._sourceReview = null;
-        this._sourceReviewSnapshot = null;
-        this._sourceReviewLabel.set_label('');
-        this._sourceReviewStatus.set_label('');
-        this._syncSourceControls();
+        this._sourceFlow.syncControls();
         this._window.push_subpage(this._detailPage);
     }
 
@@ -397,24 +372,9 @@ export default class ExtstreamPreferencesUI {
         if (page === this._detailPage) {
             if (this._operationKind === 'source-preview') this._cancellable?.cancel();
             if (this._sourceReview !== null || this._operationKind === 'source-preview')
-                this._clearSourceReview('Source review closed. No source action was applied.');
+                this._sourceFlow.clear('Source review closed. No source action was applied.');
             this._selectedSource = null;
-            this._sourceReview = null;
-            this._sourceReviewSnapshot = null;
         }
-    }
-
-    _beginSourceAction(action) {
-        const row = this._selectedSource;
-        if (!row || this._busy) return;
-        this._sourceActionResult = null;
-        if (action !== 'remove' && row.mode === action) {
-            this._clearSourceReview('');
-            this._sourceReviewStatus.set_label(`Already using ${sourceActionLabel(action)}. No action is needed.`);
-            this._syncSourceControls();
-            return;
-        }
-        this._previewSourceAction(row.uuid, action);
     }
 
     async _refresh() {
@@ -425,17 +385,11 @@ export default class ExtstreamPreferencesUI {
                 const previousListSnapshot = this._sourceList.fingerprint();
                 const nextListSnapshot = JSON.stringify(rows.map(sourceSnapshot)
                     .sort((left, right) => left.localeCompare(right)));
-                if (this._sourceActionResultKind === 'success' && this._sourceActionResult !== null &&
-                    !this._sourceActionResultRefreshPending &&
-                    previousListSnapshot !== nextListSnapshot) {
-                    this._sourceActionResult = null;
-                    this._sourceActionResultKind = null;
-                }
-                this._sourceActionResultRefreshPending = false;
+                this._sourceFlow.completeListRefresh(previousListSnapshot !== nextListSnapshot);
                 // Keep a review only when its exact target still has the snapshot that was reviewed.
                 const reviewed = this._sourceReview;
                 const reviewedIndex = reviewed === null ? -1 : rows.findIndex(row => row.uuid === reviewed.uuid);
-                const keepReview = reviewedIndex >= 0 && sourceSnapshot(rows[reviewedIndex]) === this._sourceReviewSnapshot;
+                const keepReview = reviewedIndex >= 0 && sourceSnapshot(rows[reviewedIndex]) === this._sourceFlow.reviewedSnapshot;
                 const selectedUuid = this._selectedSource?.uuid;
                 const previousSelectedSnapshot = selectedUuid === undefined ? undefined : this._snapshots.get(selectedUuid);
                 const focus = this._window.get_focus();
@@ -456,122 +410,35 @@ export default class ExtstreamPreferencesUI {
                         this._detailPage.set_title(sourceTitle(selected));
                         this._detailText.set_label(sourceSummary(selected));
                         this._technicalText.set_label(sourceTechnicalDetails(selected));
-                        if (reviewed === null && this._sourceActionResult === null && previousSelectedSnapshot !== this._snapshots.get(selected.uuid))
-                            this._clearSourceReview('');
+                        if (reviewed === null && this._sourceFlow.resultMessage === null && previousSelectedSnapshot !== this._snapshots.get(selected.uuid))
+                            this._sourceFlow.clear('');
                     } else {
                         this._selectedSource = null;
                         this._detailText.set_label('This source is no longer tracked. Return to the extension list.');
-                        if (this._sourceActionResult === null) this._clearSourceReview('');
-                        else this._forgetSourceReview(this._sourceActionResult);
+                        this._sourceFlow.clear(this._sourceFlow.resultMessage ?? '');
                         for (const button of [this._detailNotify, this._detailAuto, this._detailRemove]) button.set_sensitive(false);
                     }
                 }
                 if (reviewed !== null) {
                     if (keepReview) this._selectedSource = rows[reviewedIndex];
-                    else this._forgetSourceReview('Source changed or is no longer tracked since review. Review the action again; nothing was applied.');
+                    else this._sourceFlow.clear('Source changed or is no longer tracked since review. Review the action again; nothing was applied.');
                 }
                 this._status.set_label(rows.length === 0 ? '' : `${rows.length} tracked ${rows.length === 1 ? 'extension' : 'extensions'}`);
                 this._status.set_visible(rows.length > 0);
                 this._emptyGuidance.set_visible(rows.length === 0);
-                if (this._sourceActionResult !== null && this._selectedSource === null) {
-                    this._status.set_label(this._sourceActionResult);
+                if (this._sourceFlow.resultMessage !== null && this._selectedSource === null) {
+                    this._status.set_label(this._sourceFlow.resultMessage);
                     this._status.set_visible(true);
                 }
                 if (removedFocusIndex >= 0) {
                     this._sourceList.focusFallback(removedFocusIndex, this._addButton).grab_focus();
                 }
-                this._syncSourceControls();
+                this._sourceFlow.syncControls();
             } catch (error) {
                 if (!this._closed && !cancellable.is_cancelled()) {
                     this._status.set_label(`Could not refresh tracked sources. ${plain(error.message ?? error)}`);
                     this._status.set_visible(true);
                 }
-            }
-        });
-    }
-
-    async _previewSourceAction(uuid, action) {
-        if (this._busy || this._closed) return;
-        const snapshot = this._snapshots.get(uuid);
-        if (snapshot === undefined) {
-            this._sourceReviewStatus.set_label('This source is no longer tracked. Refresh sources before reviewing it.');
-            this._syncSourceControls();
-            return;
-        }
-        this._sourceActionResult = null;
-        this._sourceActionResultKind = null;
-        this._sourceActionResultRefreshPending = false;
-        this._clearReview('');
-        this._forgetSourceReview('');
-        this._sourceReviewLabel.set_label(`Checking ${sourceActionLabel(action)}…`);
-        this._sourceReviewStatus.set_label('');
-        this._sourceReviewStatus.set_visible(false);
-        this._sourceGroup.set_visible(true);
-        await this._exclusive('source-preview', async cancellable => {
-            try {
-                const preview = await previewSourceAction(executablePath, uuid, action, cancellable);
-                if (this._closed || cancellable.is_cancelled()) return;
-                this._sourceReview = preview;
-                this._sourceReviewSnapshot = snapshot;
-                this._sourceReviewLabel.set_label(sourceActionEffect(preview.action));
-                this._sourceTechnicalText.set_label(sourceActionDetails(preview));
-                this._sourceTechnical.set_visible(true);
-                this._sourceConfirm.set_label(preview.action === 'remove' ? 'Stop tracking' : sourceActionLabel(preview.action));
-                this._sourceConfirm.remove_css_class('destructive-action');
-                this._sourceConfirm.remove_css_class('suggested-action');
-                this._sourceConfirm.add_css_class(preview.action === 'remove' ? 'destructive-action' : 'suggested-action');
-                this._sourceTechnical.set_expanded(false);
-                this._sourceReviewStatus.set_label(preview.restrictions.length > 0
-                    ? restrictionSummary(preview.restrictions) : 'Confirm to apply this change.');
-                this._sourceReviewStatus.set_visible(true);
-                this._syncSourceControls();
-            } catch (error) {
-                if (!this._closed && !cancellable.is_cancelled()) {
-                    this._sourceReview = null;
-                    this._sourceReviewSnapshot = null;
-                    this._sourceReviewLabel.set_label('');
-                    this._sourceReviewStatus.set_label(`Source action preview refused or failed. No source was changed. ${plain(error.message ?? error)}`);
-                    this._sourceReviewStatus.set_visible(true);
-                    this._syncSourceControls();
-                }
-            }
-        });
-    }
-
-    async _applySourceAction() {
-        // An inert or duplicate confirm event while an operation is running must not start another mutation.
-        if (this._busy || this._closed) return;
-        const reviewed = this._sourceReview;
-        if (!reviewed) {
-            this._sourceReviewStatus.set_label('Choose a source action and review it before confirming.');
-            return;
-        }
-        if (reviewed.restrictions.length > 0) {
-            this._sourceReviewStatus.set_label(restrictionSummary(reviewed.restrictions));
-            return;
-        }
-        await this._exclusive('source-apply', async cancellable => {
-            this._sourceReviewStatus.set_label('Source action in progress. Waiting for the result; do not close this window until it finishes.');
-            try {
-                const result = await applySourceAction(executablePath, reviewed, cancellable);
-                if (this._closed) return;
-                const resultSource = this._selectedSource?.uuid === result.uuid
-                    ? this._selectedSource : this._sourceRowsByUuid.get(result.uuid) ?? {uuid: result.uuid};
-                this._sourceActionResult = `${sourceActionDone(result.action)} for ${sourceTitle(resultSource)}.`;
-                this._sourceActionResultKind = 'success';
-                this._sourceActionResultRefreshPending = true;
-                this._clearSourceReview(this._sourceActionResult);
-                this._showToast(this._sourceActionResult);
-                if (result.action === 'remove') this._operation.requestPop();
-                this._operation.requestRefresh();
-            } catch (error) {
-                if (this._closed) return;
-                this._sourceActionResult = `Could not confirm source action. Do not retry automatically. ${plain(error.message ?? error)}`;
-                this._sourceActionResultKind = 'uncertain';
-                this._sourceActionResultRefreshPending = false;
-                this._clearSourceReview(this._sourceActionResult);
-                this._showToast('Source action needs attention');
-                this._operation.requestRefresh();
             }
         });
     }

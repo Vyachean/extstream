@@ -56,6 +56,8 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             "preferences-install-flow.js",
             "preferences-source-view.js",
             "preferences-source-list.js",
+            "preferences-source-flow.js",
+            "preferences-source-review.js",
         }
         imported_names = {module.name for module in imported}
         self.assertTrue(view_modules <= imported_names,

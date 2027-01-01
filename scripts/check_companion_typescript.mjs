@@ -32,7 +32,9 @@ const expectedSources = [
     'preferences-operation.ts',
     'preferences-overview.ts',
     'preferences-presentation.ts',
+    'preferences-source-flow.ts',
     'preferences-source-list.ts',
+    'preferences-source-review.ts',
     'preferences-source-view.ts',
     'preferences-ui.d.ts',
 ];
@@ -58,7 +60,9 @@ const expectedOutputs = [
     'preferences-operation.js',
     'preferences-overview.js',
     'preferences-presentation.js',
+    'preferences-source-flow.js',
     'preferences-source-list.js',
+    'preferences-source-review.js',
     'preferences-source-view.js',
 ];
 const legacyJavaScript = ['prefs.js', 'preferences-ui.js'];

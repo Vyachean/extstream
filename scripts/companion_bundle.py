@@ -20,7 +20,7 @@ from pathlib import Path
 
 from versioning import version_number
 
-COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-source-list.js", "preferences-operation.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-install-flow.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
+COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-source-list.js", "preferences-source-flow.js", "preferences-source-review.js", "preferences-operation.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-install-flow.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
 BUNDLE_FILES = COMPANION_FILES + ("LICENSE",)
 # Exact previously published layout. It is accepted only by identity checks for
 # the named releases; candidates always use BUNDLE_FILES byte-for-byte.
