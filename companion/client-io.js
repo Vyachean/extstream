@@ -148,7 +148,12 @@ export async function cleanupChild(child, stdout, stderr, stdin, cancellable, mu
         closeStream(stdin);
     }
     if (!mutation) {
-        child.force_exit();
+        try {
+            child.force_exit();
+        }
+        catch {
+            // Cleanup still drains pipes and waits if the child cannot be signalled.
+        }
     }
     const cleanup = [
         stdout === undefined ? Promise.resolve('') : readBounded(stdout, cancellable),
