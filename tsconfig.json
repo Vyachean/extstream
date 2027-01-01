@@ -46,6 +46,7 @@
         "companion/install-link-app.ts",
         "companion/preferences-presentation.ts",
         "companion/preferences-overview.ts",
+        "companion/preferences-operation.ts",
         "companion/preferences-add-view.ts",
         "companion/preferences-source-view.ts"
     ]

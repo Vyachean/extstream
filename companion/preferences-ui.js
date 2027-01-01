@@ -7,6 +7,7 @@ import {installPreviewDetails, normalizeUrl, plain, restrictionSummary, sourceAc
 import {createAddReviewView} from './preferences-add-view.js';
 import {createOverviewView, createSourceRow as createOverviewSourceRow} from './preferences-overview.js';
 import {createSourceDetailsView} from './preferences-source-view.js';
+import {PreferencesOperation} from './preferences-operation.js';
 
 export default class ExtstreamPreferencesUI {
     openInstallReview(repositoryUrl) {
@@ -40,10 +41,7 @@ export default class ExtstreamPreferencesUI {
         window.set_title('Extstream');
         window.set_default_size(620, 680);
         this._window = window;
-        this._closed = false;
-        this._busy = false;
-        this._applying = false;
-        this._cancellable = null;
+        this._operation = new PreferencesOperation();
         this._review = null;
         this._sourceReview = null;
         this._sourceReviewSnapshot = null;
@@ -53,11 +51,9 @@ export default class ExtstreamPreferencesUI {
         this._snapshots = new Map();
         this._sourceRowsByUuid = new Map();
         this._rows = [];
-        this._refreshQueued = false;
         this._refreshIdle = 0;
         this._activeSubpage = null;
         this._shownSubpage = null;
-        this._popAfterApply = false;
         this._activeToast = null;
 
         const overview = createOverviewView({
@@ -179,19 +175,16 @@ export default class ExtstreamPreferencesUI {
     }
 
     _handleCloseRequest() {
-        if (this._applying) {
+        if (this._operation.close() === 'refused') {
             this._status.set_label('An operation is still running. Wait for its result before closing this window.');
             return true;
         }
-        this._closed = true;
         if (this._timer) GLib.Source.remove(this._timer);
         this._timer = 0;
         if (this._refreshIdle) GLib.Source.remove(this._refreshIdle);
         this._refreshIdle = 0;
-        this._refreshQueued = false;
         this._review = null;
         this._sourceReview = null;
-        this._cancellable?.cancel();
         return false;
     }
 
@@ -302,8 +295,15 @@ export default class ExtstreamPreferencesUI {
         }
     }
 
+    get _busy() { return this._operation?.busy ?? false; }
+    get _applying() { return this._operation?.applying ?? false; }
+    get _closed() { return this._operation?.isClosed ?? true; }
+    get _operationKind() { return this._operation?.kind ?? null; }
+    get _cancellable() { return this._operation?.cancellable ?? null; }
+    get _refreshQueued() { return this._operation?.hasQueuedRefresh ?? false; }
+    get _popAfterApply() { return this._operation?.hasQueuedPop ?? false; }
+
     _setBusy(busy) {
-        this._busy = busy;
         for (const widget of [this._retry, this._addButton, this._url, this._notifyChoice, this._autoChoice]) widget.set_sensitive(!busy);
         this._syncPreviewButton();
         this._syncApplySensitive();
@@ -352,13 +352,11 @@ export default class ExtstreamPreferencesUI {
     }
 
     async _exclusive(kind, action) {
-        if (this._closed) return;
-        if (this._busy) {
-            if (kind === 'refresh') this._refreshQueued = true;
-            return;
-        }
-        const mutating = kind === 'apply' || kind === 'source-apply';
-        this._applying = mutating;
+        const cancellable = new Gio.Cancellable();
+        const operation = this._operation;
+        const token = operation.begin(kind, cancellable);
+        if (token === null) return;
+        const mutating = token.mutating;
         // Disable the ordinary native close affordance before a mutation starts.
         // This is not a host-lifetime guarantee: GNOME can still end the
         // preferences service independently, so Rust state and recovery remain authoritative.
@@ -372,30 +370,23 @@ export default class ExtstreamPreferencesUI {
             this._reviewStatus.set_label('Installation in progress. Waiting for the result; do not close this window until it finishes.');
             this._reviewStatus.set_visible(true);
         }
-        const cancellable = new Gio.Cancellable();
-        this._cancellable = cancellable;
-        this._operationKind = kind;
         this._setBusy(true);
         try { await action(cancellable); }
         finally {
-            this._applying = false;
-            this._operationKind = null;
-            if (restoreDeletable !== null) this._window.set_deletable(restoreDeletable);
-            for (const page of [this._addNavigationPage, this._detailPage]) page.set_can_pop(true);
-            if (this._cancellable === cancellable) this._cancellable = null;
-            if (!this._closed) {
-                this._setBusy(false);
-                if (this._refreshQueued) {
-                    this._refreshQueued = false;
-                    this._refreshIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                        this._refreshIdle = 0;
-                        if (!this._closed) this._refresh();
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
-                if (this._popAfterApply) {
-                    this._popAfterApply = false;
-                    this._popSubpage();
+            const requests = operation.finish(token);
+            if (requests !== null && this._operation === operation) {
+                if (restoreDeletable !== null) this._window.set_deletable(restoreDeletable);
+                for (const page of [this._addNavigationPage, this._detailPage]) page.set_can_pop(true);
+                if (!this._closed) {
+                    this._setBusy(false);
+                    if (requests.refresh) {
+                        this._refreshIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                            this._refreshIdle = 0;
+                            if (!this._closed) this._refresh();
+                            return GLib.SOURCE_REMOVE;
+                        });
+                    }
+                    if (requests.pop) this._popSubpage();
                 }
             }
         }
@@ -630,8 +621,8 @@ export default class ExtstreamPreferencesUI {
                 this._sourceActionResultRefreshPending = true;
                 this._clearSourceReview(this._sourceActionResult);
                 this._showToast(this._sourceActionResult);
-                if (result.action === 'remove') this._popAfterApply = true;
-                this._refreshQueued = true;
+                if (result.action === 'remove') this._operation.requestPop();
+                this._operation.requestRefresh();
             } catch (error) {
                 if (this._closed) return;
                 this._sourceActionResult = `Could not confirm source action. Do not retry automatically. ${plain(error.message ?? error)}`;
@@ -639,7 +630,7 @@ export default class ExtstreamPreferencesUI {
                 this._sourceActionResultRefreshPending = false;
                 this._clearSourceReview(this._sourceActionResult);
                 this._showToast('Source action needs attention');
-                this._refreshQueued = true;
+                this._operation.requestRefresh();
             }
         });
     }
@@ -720,9 +711,9 @@ export default class ExtstreamPreferencesUI {
                 this._reviewStatus.set_label(`Added ${result.uuid} at ${result.installed_tag} with ${result.mode} mode.`);
                 this._syncApplySensitive();
                 this._cancelReviewButton.set_sensitive(false);
-                this._popAfterApply = true;
+                this._operation.requestPop();
                 this._showToast('Extension added');
-                this._refreshQueued = true;
+                this._operation.requestRefresh();
             } catch (error) {
                 this._review = null;
                 this._setMode(0);
@@ -732,7 +723,7 @@ export default class ExtstreamPreferencesUI {
                 this._cancelReviewButton.set_sensitive(false);
                 if (!this._closed) {
                     this._reviewStatus.set_label(`Could not confirm installation. Do not retry automatically. ${plain(error.message ?? error)} Inspect with extstream list and extstream doctor.`);
-                    this._refreshQueued = true;
+                    this._operation.requestRefresh();
                 }
             }
         });
