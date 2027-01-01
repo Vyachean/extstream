@@ -14,9 +14,9 @@ function sleep(ms) {
     }));
 }
 async function waitForPreview(preferences) {
-    preferences._previewButton.emit('clicked');
+    preferences._addView.previewButton.emit('clicked');
     for (let i = 0; i < 200 && preferences._review === null && preferences._busy; i++) await sleep(25);
-    if (preferences._review === null) throw new Error(`Preview failed: ${preferences._reviewStatus.get_label()}`);
+    if (preferences._review === null) throw new Error(`Preview failed: ${preferences._addView.reviewStatus.get_label()}`);
 }
 async function capture(window, name, directory, review) {
     await sleep(200);
@@ -74,16 +74,16 @@ function makeReviewWindow(app, repositoryUrl) {
         },
         testCancelReview: async () => {
             await waitForPreview(preferences);
-            preferences._cancelReviewButton.emit('clicked');
+            preferences._addView.cancelReviewButton.emit('clicked');
             print('EXTSTREAM_INSTALL_LINK_REVIEW_CANCELLED');
         },
         testApplyNotify: async () => {
             await waitForPreview(preferences);
-            preferences._notifyChoice.set_active(true);
-            preferences._applyButton.emit('clicked');
+            preferences._addView.notifyChoice.set_active(true);
+            preferences._addView.applyButton.emit('clicked');
             for (let i = 0; i < 400 && preferences._busy; i++) await sleep(25);
-            if (preferences._busy || preferences._review !== null || !preferences._reviewStatus.get_label().includes('Added '))
-                throw new Error(`Apply failed: ${preferences._reviewStatus.get_label()}`);
+            if (preferences._busy || preferences._review !== null || !preferences._addView.reviewStatus.get_label().includes('Added '))
+                throw new Error(`Apply failed: ${preferences._addView.reviewStatus.get_label()}`);
             print('EXTSTREAM_INSTALL_LINK_APPLY_COMPLETE');
         },
     };
