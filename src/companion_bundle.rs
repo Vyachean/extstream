@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! twenty-six-member canonical layout written by `scripts/companion_bundle.py`, and
+//! twenty-seven-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,11 +20,12 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 26] = [
+pub const FILES: [&str; 27] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "preferences-ui.js",
+    "preferences-source-list.js",
     "preferences-operation.js",
     "preferences-presentation.js",
     "preferences-overview.js",
@@ -53,6 +54,7 @@ const METADATA: &str = "metadata.json";
 const EXTENSION_JS: &[u8] = include_bytes!("../companion/extension.js");
 const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js");
+const PREFERENCES_SOURCE_LIST_JS: &[u8] = include_bytes!("../companion/preferences-source-list.js");
 const PREFERENCES_OPERATION_JS: &[u8] = include_bytes!("../companion/preferences-operation.js");
 const PREFERENCES_PRESENTATION_JS: &[u8] =
     include_bytes!("../companion/preferences-presentation.js");
@@ -273,6 +275,7 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "extension.js" => EXTENSION_JS,
         "prefs.js" => PREFS_JS,
         "preferences-ui.js" => PREFERENCES_UI_JS,
+        "preferences-source-list.js" => PREFERENCES_SOURCE_LIST_JS,
         "preferences-operation.js" => PREFERENCES_OPERATION_JS,
         "preferences-presentation.js" => PREFERENCES_PRESENTATION_JS,
         "preferences-overview.js" => PREFERENCES_OVERVIEW_JS,

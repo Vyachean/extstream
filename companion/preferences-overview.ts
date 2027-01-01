@@ -2,6 +2,14 @@ import Adw from 'gi://Adw';
 import Gtk from 'gi://Gtk';
 import { sourceSummary, sourceTitle } from './client.js';
 import type { SourceRow } from './client-views.js';
+import type {
+    createSourceListRow,
+    SourceListRow,
+    SourceListState,
+} from './preferences-source-list.js';
+
+type Assert<T extends true> = T;
+type IsAssignable<From, To> = From extends To ? true : false;
 
 export interface OverviewCallbacks {
     readonly onRefresh: () => void;
@@ -30,6 +38,17 @@ export function createSourceRow(
     });
     return { row: item, source: row };
 }
+
+type ExtractedOverviewRow = ReturnType<
+    typeof createSourceListRow<ReturnType<typeof createSourceRow>['row']>
+>;
+
+export type OverviewSourceListCompositionCheck = [
+    Assert<IsAssignable<ReturnType<typeof createSourceRow>['row'], Adw.ActionRow>>,
+    Assert<IsAssignable<ExtractedOverviewRow, Adw.ActionRow>>,
+    Assert<IsAssignable<SourceListState<ExtractedOverviewRow>['rows'][number], Adw.ActionRow>>,
+    Assert<IsAssignable<ExtractedOverviewRow, SourceListRow>>,
+];
 
 function createOverviewButtons(callbacks: OverviewCallbacks): {
     readonly addButton: Gtk.Button;
