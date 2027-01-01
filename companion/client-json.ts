@@ -283,17 +283,9 @@ function cleanText(value: string, limit: number): string {
 export function unicodePointLength(value: string): number {
     return codePoints(value).length;
 }
-export function boundedText(value: unknown): string | null {
-    if (value === null || value === undefined) {
+export function boundedText(value: string | null): string | null {
+    if (value === null) {
         return null;
     }
-    if (
-        typeof value === 'string' ||
-        typeof value === 'number' ||
-        typeof value === 'boolean' ||
-        typeof value === 'bigint'
-    ) {
-        return cleanText(String(value), TEXT_MAX_LENGTH);
-    }
-    return cleanText(JSON.stringify(value), TEXT_MAX_LENGTH);
+    return cleanText(value, TEXT_MAX_LENGTH);
 }

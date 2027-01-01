@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseJson } from '../companion/client-json.js';
+import { boundedText, parseJson, unicodePointLength } from '../companion/client-json.js';
 import {
     isReviewedInstall,
     isReviewedSourceAction,
@@ -77,12 +77,13 @@ await test('read response validates unknown and missing rows', () => {
                 '{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"bad"}]}',
                 'sources',
             ),
-        /invalid/u,
+        /invalid source row/u,
     );
-    const tolerantRows = validateResponse(
+    const sourceRows = validateResponse(
         '{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"project@example.org","url":"https://github.com/example/project","mode":"notify","state":"installed","installed_version":null,"available_version":null,"extra_field":"preserved","__proto__":{"polluted":true}}]}',
         'sources',
     );
+    const tolerantRows = sourceRows;
     const [tolerantRow] = tolerantRows;
     if (tolerantRow === undefined) {
         throw new Error('validated source row is missing');
@@ -90,13 +91,36 @@ await test('read response validates unknown and missing rows', () => {
     assert.equal(tolerantRow['extra_field'], 'preserved');
     assert.equal(Object.hasOwn(tolerantRow, '__proto__'), true);
     assert.equal(Object.getPrototypeOf(tolerantRow), Object.prototype);
-    assert.deepEqual(
-        validateResponse(
-            '{"format":"extstream-companion-pending","version":1,"pending":[{"uuid":"project@example.org","version":"2"}]}',
-            'pending',
-        ),
-        [{ uuid: 'project@example.org', version: '2' }],
+    const pendingRows = validateResponse(
+        '{"format":"extstream-companion-pending","version":1,"pending":[{"uuid":"project@example.org","version":"2"}]}',
+        'pending',
     );
+    assert.deepEqual(pendingRows, [{ uuid: 'project@example.org', version: '2' }]);
+    assert.throws(
+        () =>
+            validateResponse(
+                '{"format":"extstream-companion-sources","version":1,"sources":[{"uuid":"project@example.org"}]}',
+                'sources',
+            ),
+        /invalid source row/u,
+    );
+    assert.throws(
+        () =>
+            validateResponse(
+                '{"format":"extstream-companion-sources","version":1,"sources":[' +
+                    '{"uuid":"project@example.org","url":"https://github.com/example/project","mode":"notify","state":"installed","installed_version":null,"available_version":null},' +
+                    '{"uuid":"project@example.org","url":"https://github.com/example/project","mode":"notify","state":"installed","installed_version":null,"available_version":null}]}',
+                'sources',
+            ),
+        /invalid or duplicate UUID/u,
+    );
+});
+
+await test('bounded protocol text cleans controls and truncates by code point', () => {
+    const text = boundedText(`${'😀'.repeat(80)}\n`);
+    assert.equal(text, `${'😀'.repeat(79)}…`);
+    assert.equal(unicodePointLength(text), 80);
+    assert.equal(boundedText(null), null);
 });
 
 await test('reviewed install preserves u64 decimal IDs and binds exact result', () => {

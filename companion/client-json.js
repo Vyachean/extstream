@@ -242,14 +242,8 @@ export function unicodePointLength(value) {
     return codePoints(value).length;
 }
 export function boundedText(value) {
-    if (value === null || value === undefined) {
+    if (value === null) {
         return null;
     }
-    if (typeof value === 'string' ||
-        typeof value === 'number' ||
-        typeof value === 'boolean' ||
-        typeof value === 'bigint') {
-        return cleanText(String(value), TEXT_MAX_LENGTH);
-    }
-    return cleanText(JSON.stringify(value), TEXT_MAX_LENGTH);
+    return cleanText(value, TEXT_MAX_LENGTH);
 }

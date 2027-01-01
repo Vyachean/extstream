@@ -417,11 +417,17 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    const VERSION: &str = "1.4.3";
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    /// Deterministic current bundle rendered by scripts/companion_bundle.py.
-    fn fixture_bytes() -> &'static [u8] {
-        include_bytes!("../tests/fixtures/companion-1.4.3-candidate.zip")
+    /// Render the current compiled members into the canonical test archive.
+    /// This stays coupled to source, not to a checked-in current-version ZIP.
+    fn fixture_bytes() -> Vec<u8> {
+        let bundle = synthetic_for_tests(VERSION).unwrap();
+        let entries = bundle
+            .files()
+            .map(|(name, data)| Entry::canonical(name, data.to_vec()))
+            .collect::<Vec<_>>();
+        build(&entries, &[])
     }
 
     /// Read every member of an archive through the zip crate, for test rebuilds.
@@ -539,7 +545,7 @@ mod tests {
     }
 
     fn rebuild_with(mutate: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) -> Vec<u8> {
-        let mut parts = members(fixture_bytes());
+        let mut parts = members(&fixture_bytes());
         mutate(&mut parts);
         build(&canonical_entries(&parts), &[])
     }
@@ -554,14 +560,16 @@ mod tests {
 
     #[test]
     fn canonical_test_encoder_reproduces_the_renderer_layout() {
-        let rebuilt = build(&canonical_entries(&members(fixture_bytes())), &[]);
-        assert_eq!(rebuilt, fixture_bytes());
+        let fixture = fixture_bytes();
+        let rebuilt = build(&canonical_entries(&members(&fixture)), &[]);
+        assert_eq!(rebuilt, fixture);
         assert!(verify_as(&rebuilt, VERSION).is_ok());
     }
 
     #[test]
     fn compiled_test_bundle_verifies_against_source_identity() {
-        let bundle = verify_as(fixture_bytes(), VERSION).unwrap();
+        let fixture = fixture_bytes();
+        let bundle = verify_as(&fixture, VERSION).unwrap();
         assert_eq!(bundle.version(), VERSION);
         let names: Vec<&str> = bundle.files().map(|(name, _)| name).collect();
         assert_eq!(names, FILES);
@@ -573,7 +581,7 @@ mod tests {
         assert_eq!(bundle.file("LICENSE"), Some(LICENSE));
         let metadata: Metadata = serde_json::from_slice(bundle.file(METADATA).unwrap()).unwrap();
         assert_eq!(metadata.version_name, VERSION);
-        assert_eq!(metadata.version, 1_004_003);
+        assert_eq!(metadata.version, numeric_version(VERSION).unwrap());
         assert_eq!(metadata.uuid, "extstream@vyachean.github.io");
         let template: Metadata = serde_json::from_slice(METADATA_TEMPLATE).unwrap();
         assert_eq!(metadata.shell_version, template.shell_version);
@@ -637,7 +645,7 @@ mod tests {
 
     #[test]
     fn metadata_identity_version_and_shape_tampering_is_rejected() {
-        let good = members(fixture_bytes());
+        let good = members(&fixture_bytes());
         let original = String::from_utf8(
             good.iter()
                 .find(|(member, _)| member == METADATA)
@@ -646,9 +654,13 @@ mod tests {
                 .clone(),
         )
         .unwrap();
+        let numeric = numeric_version(VERSION).unwrap().to_string();
         let cases = [
-            ("version-name", original.replace("\"1.4.3\"", "\"1.4.4\"")),
-            ("numeric version", original.replace("1004003", "1004004")),
+            (
+                "version-name",
+                original.replace(&format!("\"{VERSION}\""), "\"0.0.0\""),
+            ),
+            ("numeric version", original.replace(&numeric, "0")),
             (
                 "uuid",
                 original.replace("extstream@vyachean.github.io", "other@example.org"),
@@ -671,7 +683,10 @@ mod tests {
                 "unknown field",
                 original.replacen("{\n", "{\n  \"extra\": true,\n", 1),
             ),
-            ("float version", original.replace("1004003", "1004003.0")),
+            (
+                "float version",
+                original.replace(&numeric, &format!("{numeric}.0")),
+            ),
             ("trailing json", format!("{original}{{}}")),
             ("malformed json", original.replacen("{", "[", 1)),
         ];
@@ -689,9 +704,10 @@ mod tests {
 
     #[test]
     fn metadata_version_must_match_the_running_version() {
-        assert!(verify_as(fixture_bytes(), "1.3.2").is_err());
-        assert!(verify_as(fixture_bytes(), "1.3").is_err());
-        assert!(verify_as(fixture_bytes(), "v1.3.1").is_err());
+        let fixture = fixture_bytes();
+        assert!(verify_as(&fixture, "1.3.2").is_err());
+        assert!(verify_as(&fixture, "1.3").is_err());
+        assert!(verify_as(&fixture, "v1.3.1").is_err());
     }
 
     #[test]
@@ -724,7 +740,7 @@ mod tests {
 
     #[test]
     fn container_anomalies_are_rejected() {
-        let good = members(fixture_bytes());
+        let good = members(&fixture_bytes());
         let mut duplicate = canonical_entries(&good);
         duplicate.insert(1, Entry::canonical(METADATA, good[0].1.clone()));
         let mut extra = canonical_entries(&good);
@@ -768,10 +784,10 @@ mod tests {
                 "trailing archive",
                 [fixture_bytes(), fixture_bytes()].concat(),
             ),
-            (
-                "truncated",
-                fixture_bytes()[..fixture_bytes().len() - 1].to_vec(),
-            ),
+            ("truncated", {
+                let fixture = fixture_bytes();
+                fixture[..fixture.len() - 1].to_vec()
+            }),
             ("empty", Vec::new()),
             ("oversized package", vec![0u8; MAX_BUNDLE_BYTES + 1]),
         ];
@@ -788,14 +804,15 @@ mod tests {
 
     #[test]
     fn member_corruption_and_commented_container_are_rejected() {
-        let mut corrupt = fixture_bytes().to_vec();
-        let at = fixture_bytes()
+        let fixture = fixture_bytes();
+        let mut corrupt = fixture.clone();
+        let at = fixture
             .windows(12)
             .position(|window| window == b"executablePa")
             .unwrap();
         corrupt[at] ^= 0x01;
         assert!(verify_as(&corrupt, VERSION).is_err());
-        let mut commented = fixture_bytes().to_vec();
+        let mut commented = fixture;
         let end = commented.len() - END_LEN;
         commented[end + 20] = 1;
         commented.push(b'x');

@@ -1,28 +1,5 @@
-import { parseJson, record, reject, unicodePointLength, validMode, validUrl, validUuid, } from './client-json.js';
+import { boundedText, parseJson, record, reject, unicodePointLength, validMode, validUrl, validUuid, } from './client-json.js';
 const TEXT_LIMIT = 80;
-function codePoints(value) {
-    const points = [];
-    for (const point of value) {
-        points.push(point);
-    }
-    return points;
-}
-function bounded(value) {
-    if (value === null) {
-        return null;
-    }
-    let text = '';
-    for (const character of value) {
-        text +=
-            character <= '\u001F' || (character >= '\u007F' && character <= '\u009F')
-                ? ' '
-                : character;
-    }
-    const characters = codePoints(text);
-    return characters.length > TEXT_LIMIT
-        ? `${characters.slice(0, TEXT_LIMIT - 1).join('')}…`
-        : text;
-}
 function isSourceState(value) {
     return (value === 'installed' ||
         value === 'registered' ||
@@ -57,7 +34,10 @@ export function validateResponse(raw, kind) {
     if (kind === 'sources') {
         const output = [];
         for (const item of rows) {
-            if (!isSourceRow(item) || seen.has(item.uuid)) {
+            if (!isSourceRow(item)) {
+                reject('Extstream returned an invalid source row.');
+            }
+            if (seen.has(item.uuid)) {
                 reject('Extstream returned an invalid or duplicate UUID.');
             }
             seen.add(item.uuid);
@@ -67,7 +47,10 @@ export function validateResponse(raw, kind) {
     }
     const output = [];
     for (const item of rows) {
-        if (!isPendingRow(item) || seen.has(item.uuid)) {
+        if (!isPendingRow(item)) {
+            reject('Extstream returned an invalid or duplicate UUID.');
+        }
+        if (seen.has(item.uuid)) {
             reject('Extstream returned an invalid or duplicate UUID.');
         }
         seen.add(item.uuid);
@@ -88,7 +71,7 @@ export function sourceTitle(row) {
 export function sourceSummary(row) {
     const mode = row.mode === 'auto' ? 'Automatic updates' : 'Notify me';
     if (row.state === 'pending') {
-        return `Update ready · ${bounded(row.available_version) ?? 'version unavailable'}${row.mode === 'auto' ? ' · restart may be needed' : ' · restart to apply'}`;
+        return `Update ready · ${boundedText(row.available_version) ?? 'version unavailable'}${row.mode === 'auto' ? ' · restart may be needed' : ' · restart to apply'}`;
     }
     if (row.state === 'conflict') {
         return `Needs attention · ${mode}`;
@@ -100,7 +83,7 @@ export function sourceSummary(row) {
         return `Status unavailable · ${mode}`;
     }
     if (row.installed_version !== null) {
-        return `${bounded(row.installed_version)} · ${mode}`;
+        return `${boundedText(row.installed_version)} · ${mode}`;
     }
     return `Installed · ${mode}`;
 }
@@ -109,8 +92,8 @@ export function sourceTechnicalDetails(row) {
         `UUID: ${row.uuid}`,
         `Repository: ${row.url}`,
         `Mode: ${row.mode === 'auto' ? 'Automatic updates' : 'Notify me'}`,
-        `Installed version: ${bounded(row.installed_version) ?? 'Unknown'}`,
-        `Available version: ${bounded(row.available_version) ?? 'None recorded'}`,
+        `Installed version: ${boundedText(row.installed_version) ?? 'Unknown'}`,
+        `Available version: ${boundedText(row.available_version) ?? 'None recorded'}`,
         `State: ${row.state}`,
     ].join('\n');
 }
