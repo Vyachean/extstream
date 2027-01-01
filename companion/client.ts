@@ -1,5 +1,6 @@
 import type Gio from 'gi://Gio';
-import { validUrl } from './client-json.js';
+import { reject, validUrl } from './client-json.js';
+import { isReadKind } from './client-io.js';
 import { ClientProcess, type ClientDependencies } from './client-process.js';
 import type {
     InstallPreview,
@@ -115,9 +116,13 @@ export function readView(
     kind: 'sources' | 'pending',
     cancellable: Gio.Cancellable | null = null,
 ): Promise<SourceRow[] | PendingRow[]> {
-    return kind === 'sources'
-        ? defaultClient.readView(path, 'sources', cancellable)
-        : defaultClient.readView(path, 'pending', cancellable);
+    if (!isReadKind(kind)) {
+        reject('Unsupported Extstream read kind.');
+    }
+    if (kind === 'sources') {
+        return defaultClient.readView(path, 'sources', cancellable);
+    }
+    return defaultClient.readView(path, 'pending', cancellable);
 }
 export const previewInstall = (
     path: string,

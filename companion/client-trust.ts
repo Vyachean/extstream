@@ -1,17 +1,12 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { reject } from './client-json.js';
+import { hasAnyExecutePermission, hasUnsafeWritePermissions } from './client-flags.js';
 
 export type MetadataQuery = (
     file: Gio.File,
     cancellable: Gio.Cancellable | null,
 ) => Promise<Gio.FileInfo>;
-const GROUP_WRITE_BIT = 0o020;
-const OTHER_WRITE_BIT = 0o002;
-const OWNER_EXECUTE_BIT = 0o100;
-const GROUP_EXECUTE_BIT = 0o010;
-const OTHER_EXECUTE_BIT = 0o001;
-const PERMISSION_BIT_RADIX = 2;
 
 export function queryMetadata(
     file: Gio.File,
@@ -57,18 +52,6 @@ async function queryComponent(
     }
 }
 
-function hasPermissionBit(permissions: number, bit: number): boolean {
-    return Math.floor(permissions / bit) % PERMISSION_BIT_RADIX === 1;
-}
-
-function hasAnyExecutePermission(permissions: number): boolean {
-    return (
-        hasPermissionBit(permissions, OWNER_EXECUTE_BIT) ||
-        hasPermissionBit(permissions, GROUP_EXECUTE_BIT) ||
-        hasPermissionBit(permissions, OTHER_EXECUTE_BIT)
-    );
-}
-
 function checkComponent(info: Gio.FileInfo, uid: number, executable: boolean): void {
     if (!info.has_attribute('unix::uid') || !info.has_attribute('unix::mode')) {
         reject(
@@ -79,8 +62,7 @@ function checkComponent(info: Gio.FileInfo, uid: number, executable: boolean): v
     if (
         info.get_is_symlink() ||
         ![uid, 0].includes(info.get_attribute_uint32('unix::uid')) ||
-        hasPermissionBit(permissions, GROUP_WRITE_BIT) ||
-        hasPermissionBit(permissions, OTHER_WRITE_BIT)
+        hasUnsafeWritePermissions(permissions)
     ) {
         reject(
             'Configured Extstream executable path has unsafe ownership or permissions; ' +

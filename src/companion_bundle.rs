@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! nineteen-member canonical layout written by `scripts/companion_bundle.py`, and
+//! twenty-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,13 +20,14 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 19] = [
+pub const FILES: [&str; 20] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "preferences-ui.js",
     "client.js",
     "client-io.js",
+    "client-flags.js",
     "client-process.js",
     "client-trust.js",
     "client-errors.js",
@@ -48,6 +49,7 @@ const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js");
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
 const CLIENT_IO_JS: &[u8] = include_bytes!("../companion/client-io.js");
+const CLIENT_FLAGS_JS: &[u8] = include_bytes!("../companion/client-flags.js");
 const CLIENT_PROCESS_JS: &[u8] = include_bytes!("../companion/client-process.js");
 const CLIENT_TRUST_JS: &[u8] = include_bytes!("../companion/client-trust.js");
 const CLIENT_ERRORS_JS: &[u8] = include_bytes!("../companion/client-errors.js");
@@ -259,6 +261,7 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "preferences-ui.js" => PREFERENCES_UI_JS,
         "client.js" => CLIENT_JS,
         "client-io.js" => CLIENT_IO_JS,
+        "client-flags.js" => CLIENT_FLAGS_JS,
         "client-process.js" => CLIENT_PROCESS_JS,
         "client-trust.js" => CLIENT_TRUST_JS,
         "client-errors.js" => CLIENT_ERRORS_JS,

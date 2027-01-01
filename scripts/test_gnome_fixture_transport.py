@@ -2252,6 +2252,7 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                 ("companion/install-link.js", companion / "install-link.js"),
                 ("companion/client.js", companion / "client.js"),
                 ("companion/client-io.js", companion / "client-io.js"),
+                ("companion/client-flags.js", companion / "client-flags.js"),
                 ("companion/client-process.js", companion / "client-process.js"),
                 ("companion/client-trust.js", companion / "client-trust.js"),
                 ("companion/client-errors.js", companion / "client-errors.js"),

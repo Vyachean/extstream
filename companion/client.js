@@ -1,4 +1,5 @@
-import { validUrl } from './client-json.js';
+import { reject, validUrl } from './client-json.js';
+import { isReadKind } from './client-io.js';
 import { ClientProcess } from './client-process.js';
 import { createReadView, applyInstallWith, applySourceActionWith, previewInstallWith, previewSourceActionWith, } from './client-operations.js';
 export { sourceTitle, sourceSummary, sourceTechnicalDetails, validateResponse, } from './client-views.js';
@@ -19,9 +20,13 @@ const defaultClient = createClient();
 export const isValidRepositoryUrl = (value) => defaultClient.isValidRepositoryUrl(value);
 export const validateExecutable = (path, cancellable = null) => defaultClient.validateExecutable(path, cancellable);
 export function readView(path, kind, cancellable = null) {
-    return kind === 'sources'
-        ? defaultClient.readView(path, 'sources', cancellable)
-        : defaultClient.readView(path, 'pending', cancellable);
+    if (!isReadKind(kind)) {
+        reject('Unsupported Extstream read kind.');
+    }
+    if (kind === 'sources') {
+        return defaultClient.readView(path, 'sources', cancellable);
+    }
+    return defaultClient.readView(path, 'pending', cancellable);
 }
 export const previewInstall = (path, url, cancellable = null) => defaultClient.previewInstall(path, url, cancellable);
 export const applyInstall = (path, preview, mode, cancellable = null) => defaultClient.applyInstall(path, preview, mode, cancellable);

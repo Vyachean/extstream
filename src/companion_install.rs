@@ -1708,6 +1708,7 @@ mod tests {
                     "preferences-ui.js"
                         | "client-json.js"
                         | "client-io.js"
+                        | "client-flags.js"
                         | "client-process.js"
                         | "client-trust.js"
                         | "client-errors.js"

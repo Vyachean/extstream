@@ -1,24 +1,35 @@
 import { reject, validMode, validUrl, validUuid } from './client-json.js';
-import { MAX_BYTES } from './client-io.js';
+import { isReadKind, MAX_BYTES } from './client-io.js';
 import { ClientFailureError, cleanError } from './client-errors.js';
 import { isReviewedInstall, isReviewedSourceAction, isSourceAction, validateInstallResult, validatePreview, validateSourceActionPreview, validateSourceActionResult, } from './client-review.js';
 import { validateResponse } from './client-views.js';
 export async function readViewWith(process, executablePath, kind, cancellable) {
+    if (!isReadKind(kind)) {
+        reject('Unsupported Extstream read kind.');
+    }
     const output = await process.run(executablePath, [kind, '--json'], cancellable);
     return kind === 'sources'
         ? validateResponse(output, 'sources')
         : validateResponse(output, 'pending');
 }
 function readClientView(process, path, kind, cancellable) {
-    return kind === 'sources'
-        ? readViewWith(process, path, 'sources', cancellable)
-        : readViewWith(process, path, 'pending', cancellable);
+    if (!isReadKind(kind)) {
+        return reject('Unsupported Extstream read kind.');
+    }
+    if (kind === 'sources') {
+        return readViewWith(process, path, 'sources', cancellable);
+    }
+    return readViewWith(process, path, 'pending', cancellable);
 }
 export function createReadView(process) {
     function read(path, kind, cancellable = null) {
-        return kind === 'sources'
-            ? readClientView(process, path, 'sources', cancellable)
-            : readClientView(process, path, 'pending', cancellable);
+        if (!isReadKind(kind)) {
+            return reject('Unsupported Extstream read kind.');
+        }
+        if (kind === 'sources') {
+            return readClientView(process, path, 'sources', cancellable);
+        }
+        return readClientView(process, path, 'pending', cancellable);
     }
     return read;
 }

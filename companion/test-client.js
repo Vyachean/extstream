@@ -3,6 +3,7 @@ import GLib from 'gi://GLib';
 import {createClient, validatePreview, validateResponse, validateSourceActionPreview} from './client.js';
 import {clearNotificationError, clearPollError, eligibleNotifications, shouldReportNotificationError, shouldReportPollError} from './poll.js';
 import {sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
+import {hasAnyExecutePermission, hasUnsafeWritePermissions, subprocessPipeFlags} from './client-flags.js';
 
 function assert(condition, message) { if (!condition) throw new Error(message); }
 function rejected(fn, fragment) {
@@ -78,6 +79,11 @@ const noCandidate = validateResponse(JSON.stringify({format: 'extstream-companio
     {uuid: 'plain@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: 'v1', available_version: null, state: 'installed'},
 ]}), 'sources')[0];
 assert(!sourceSummary(noCandidate).toLowerCase().includes('up to date'), 'absence of a known candidate was presented as up to date');
+assert(subprocessPipeFlags(false) === (Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE), 'read pipe flags were not exact');
+assert(subprocessPipeFlags(true) === (Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE), 'apply pipe flags were not exact');
+assert(!hasUnsafeWritePermissions(0o755) && !hasUnsafeWritePermissions(0o4755) &&
+    hasUnsafeWritePermissions(0o020) && hasUnsafeWritePermissions(0o002), 'permission write masks were not exact');
+assert(hasAnyExecutePermission(0o100) && hasAnyExecutePermission(0o010) && hasAnyExecutePermission(0o001) && !hasAnyExecutePermission(0o600), 'permission execute masks were not exact');
 assert(sourceSummary({...noCandidate, state: 'conflict'}).startsWith('Needs attention'), 'conflict was not presented as a warning');
 assert(sourceSummary({...noCandidate, state: 'registered', installed_version: null}).startsWith('Registered'), 'registered-only source was described as installed');
 const hostileVersion = sourceSummary({uuid: 'markup@example.org', url: 'https://github.com/owner/repo', mode: 'notify',
@@ -338,9 +344,14 @@ try {
     await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 900, () => { resolve(); return GLib.SOURCE_REMOVE; }));
     assert(GLib.file_test(completionMarker, GLib.FileTest.EXISTS), 'timed out mutation did not finish naturally');
     GLib.unlink(completionMarker);
+    await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => { resolve(); return GLib.SOURCE_REMOVE; }));
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nprint(${JSON.stringify(valid)})\n`);
+    Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
+    assert((await client.readView(executable, 'sources')).length === 1,
+        'client owner remained stale after the timed out child and pipes settled');
     deadlineMs = 1_000;
     configureClient();
-    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport sys,time\nsys.stdin.read(); sys.stdout.write('x' * (257 * 1024)); sys.stdout.flush(); time.sleep(0.4); open('${completionMarker}','w').write('done')\n`);
+    GLib.file_set_contents(executable, `#!/usr/bin/python3\nimport os,sys,time\nsys.stdin.read(); sys.stdout.buffer.write(b'x' * (2 * 1024 * 1024)); sys.stderr.buffer.write(b'y' * (2 * 1024 * 1024)); sys.stdout.flush(); sys.stderr.flush(); time.sleep(0.4); open('${completionMarker}','w').write('done')\n`);
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);
     const overflowApply = client.applyInstall(executable, preview, 'notify');
     try { await client.readView(executable, 'pending'); throw new Error('overflowing apply released the operation slot early'); }
@@ -380,6 +391,9 @@ try {
     try { await client.readView(executable, 'sources', alreadyCancelled); throw new Error('pre-cancelled read was accepted'); }
     catch (error) { assert(String(error).includes('cancelled'), 'pre-cancelled read did not report cancellation'); }
     assert(!GLib.file_test(spawnMarker, GLib.FileTest.EXISTS), 'pre-cancelled read spawned the executable');
+    await rejectedAsync(async () => client.readView(executable, 'unsupported'), 'Unsupported Extstream read kind.');
+    await rejectedAsync(async () => client.readView(23, 'sources'), 'executable path must be a string');
+    assert(!GLib.file_test(spawnMarker, GLib.FileTest.EXISTS), 'invalid runtime arguments spawned the executable');
     const cancellation = new Gio.Cancellable();
     GLib.file_set_contents(executable, '#!/usr/bin/python3\nimport subprocess,time\nsubprocess.Popen(["/bin/sleep","2"])\ntime.sleep(30)\n');
     Gio.File.new_for_path(executable).set_attribute_uint32('unix::mode', 0o100700, Gio.FileQueryInfoFlags.NONE, null);

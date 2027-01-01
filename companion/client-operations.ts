@@ -1,6 +1,6 @@
 import type Gio from 'gi://Gio';
 import { reject, validMode, validUrl, validUuid } from './client-json.js';
-import { MAX_BYTES } from './client-io.js';
+import { isReadKind, MAX_BYTES } from './client-io.js';
 import { ClientFailureError, cleanError } from './client-errors.js';
 import type { ClientProcess } from './client-process.js';
 import {
@@ -21,12 +21,19 @@ import {
 import { validateResponse, type PendingRow, type SourceRow } from './client-views.js';
 import type { CompanionClient } from './client.js';
 
+declare class TextEncoder {
+    public encode(input?: string): Uint8Array;
+}
+
 export async function readViewWith(
     process: ClientProcess,
     executablePath: string,
     kind: 'sources' | 'pending',
     cancellable: Gio.Cancellable | null,
 ): Promise<SourceRow[] | PendingRow[]> {
+    if (!isReadKind(kind)) {
+        reject('Unsupported Extstream read kind.');
+    }
     const output = await process.run(executablePath, [kind, '--json'], cancellable);
     return kind === 'sources'
         ? validateResponse(output, 'sources')
@@ -51,9 +58,13 @@ function readClientView(
     kind: 'sources' | 'pending',
     cancellable: Gio.Cancellable | null,
 ): Promise<SourceRow[] | PendingRow[]> {
-    return kind === 'sources'
-        ? readViewWith(process, path, 'sources', cancellable)
-        : readViewWith(process, path, 'pending', cancellable);
+    if (!isReadKind(kind)) {
+        return reject('Unsupported Extstream read kind.');
+    }
+    if (kind === 'sources') {
+        return readViewWith(process, path, 'sources', cancellable);
+    }
+    return readViewWith(process, path, 'pending', cancellable);
 }
 
 export function createReadView(process: ClientProcess): CompanionClient['readView'] {
@@ -72,9 +83,13 @@ export function createReadView(process: ClientProcess): CompanionClient['readVie
         kind: 'sources' | 'pending',
         cancellable: Gio.Cancellable | null = null,
     ): Promise<SourceRow[] | PendingRow[]> {
-        return kind === 'sources'
-            ? readClientView(process, path, 'sources', cancellable)
-            : readClientView(process, path, 'pending', cancellable);
+        if (!isReadKind(kind)) {
+            return reject('Unsupported Extstream read kind.');
+        }
+        if (kind === 'sources') {
+            return readClientView(process, path, 'sources', cancellable);
+        }
+        return readClientView(process, path, 'pending', cancellable);
     }
     return read;
 }

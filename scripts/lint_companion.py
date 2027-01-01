@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 def lint(root=Path(__file__).resolve().parents[1]):
-    files = ("client.js", "client-io.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "config.js", "extension.js", "poll.js", "prefs.js")
+    files = ("client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "config.js", "extension.js", "poll.js", "prefs.js")
     failures = []
     for name in files:
         path = root / "companion" / name

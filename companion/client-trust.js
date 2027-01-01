@@ -1,12 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import { reject } from './client-json.js';
-const GROUP_WRITE_BIT = 0o020;
-const OTHER_WRITE_BIT = 0o002;
-const OWNER_EXECUTE_BIT = 0o100;
-const GROUP_EXECUTE_BIT = 0o010;
-const OTHER_EXECUTE_BIT = 0o001;
-const PERMISSION_BIT_RADIX = 2;
+import { hasAnyExecutePermission, hasUnsafeWritePermissions } from './client-flags.js';
 export function queryMetadata(file, cancellable) {
     return new Promise((resolve, rejectPromise) => {
         file.query_info_async('standard::type,standard::is-symlink,unix::uid,unix::mode', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, GLib.PRIORITY_DEFAULT, cancellable, (source, result) => {
@@ -36,14 +31,6 @@ async function queryComponent(file, cancellable, metadata) {
             'otherwise run `extstream refresh-companion` from the current trusted launcher.');
     }
 }
-function hasPermissionBit(permissions, bit) {
-    return Math.floor(permissions / bit) % PERMISSION_BIT_RADIX === 1;
-}
-function hasAnyExecutePermission(permissions) {
-    return (hasPermissionBit(permissions, OWNER_EXECUTE_BIT) ||
-        hasPermissionBit(permissions, GROUP_EXECUTE_BIT) ||
-        hasPermissionBit(permissions, OTHER_EXECUTE_BIT));
-}
 function checkComponent(info, uid, executable) {
     if (!info.has_attribute('unix::uid') || !info.has_attribute('unix::mode')) {
         reject('Configured Extstream executable path has incomplete file metadata; refusing to run it.');
@@ -51,8 +38,7 @@ function checkComponent(info, uid, executable) {
     const permissions = info.get_attribute_uint32('unix::mode');
     if (info.get_is_symlink() ||
         ![uid, 0].includes(info.get_attribute_uint32('unix::uid')) ||
-        hasPermissionBit(permissions, GROUP_WRITE_BIT) ||
-        hasPermissionBit(permissions, OTHER_WRITE_BIT)) {
+        hasUnsafeWritePermissions(permissions)) {
         reject('Configured Extstream executable path has unsafe ownership or permissions; ' +
             'refusing to run it. Resolve the installation trust issue before retrying.');
     }

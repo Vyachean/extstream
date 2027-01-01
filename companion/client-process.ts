@@ -4,6 +4,7 @@ import { awaitProcessOutcome, mapProcessFailure } from './client-errors.js';
 import { cleanupChild, closeChildInput, settleChild } from './client-io.js';
 import { TrackedSources, type SourceObserver } from './client-sources.js';
 import { queryMetadata, validateExecutable, type MetadataQuery } from './client-trust.js';
+import { subprocessPipeFlags } from './client-flags.js';
 
 const DEFAULT_DEADLINE_MS = 30_000;
 export interface ClientDependencies {
@@ -38,6 +39,9 @@ export class ClientProcess {
     }
 
     public validateExecutable(path: string, cancellable: Gio.Cancellable | null): Promise<string> {
+        if (typeof path !== 'string') {
+            reject('Configured Extstream executable path must be a string.');
+        }
         return validateExecutable(path, cancellable, this.metadata);
     }
 
@@ -48,6 +52,9 @@ export class ClientProcess {
         input: Uint8Array | null = null,
         mutation = false,
     ): Promise<string> {
+        if (typeof executablePath !== 'string') {
+            reject('Configured Extstream executable path must be a string.');
+        }
         if (this.activeOwner !== null) {
             reject('An Extstream operation is already in progress.');
         }
@@ -79,13 +86,14 @@ export class ClientProcess {
         };
         const validationCancellable = new Gio.Cancellable();
         const ioCancellable = mutation ? null : validationCancellable;
-        const cancelHandler = ClientProcess.connectCancellation(
-            externalCancellable,
-            validationCancellable,
-            state,
-            mutation,
-        );
+        let cancelHandler = 0;
         try {
+            cancelHandler = ClientProcess.connectCancellation(
+                externalCancellable,
+                validationCancellable,
+                state,
+                mutation,
+            );
             return await this.performOwned(
                 owner,
                 state,
@@ -101,7 +109,11 @@ export class ClientProcess {
             throw mapProcessFailure(error, state, mutation);
         } finally {
             if (cancelHandler !== 0 && externalCancellable !== null) {
-                externalCancellable.disconnect(cancelHandler);
+                try {
+                    externalCancellable.disconnect(cancelHandler);
+                } catch {
+                    // Cancellation handler cleanup is best effort.
+                }
             }
             this.trackedSources.removeAll(state.sources);
             await this.finishSettlement(owner, state, mutation);
@@ -125,26 +137,25 @@ export class ClientProcess {
             mutation,
             input,
         );
-        const executable = await this.validateBeforeLaunch(
-            executablePath,
-            validationCancellable,
-            deadline,
-            state,
-        );
-        ClientProcess.throwIfStopped(state);
+        const validation = await Promise.race([
+            validateExecutable(executablePath, validationCancellable, this.metadata).then(
+                (value) => ({ value }),
+            ),
+            deadline.then(() => ({ timedOut: true as const })),
+        ]);
+        if ('timedOut' in validation || state.timedOut) {
+            throw new Error('deadline');
+        }
+        if (state.cancelled) {
+            throw new Error('cancelled');
+        }
+        const executable = validation.value;
         ClientProcess.startChild(state, executable, argv, input, ioCancellable);
         const { operation } = state;
         if (operation === undefined) {
             throw new Error('Extstream subprocess operation did not start.');
         }
-        operation.then(
-            () => {
-                this.release(owner);
-            },
-            () => {
-                this.release(owner);
-            },
-        );
+        this.releaseWhenSettled(owner, operation);
         const output = await awaitProcessOutcome(operation, deadline, state, mutation);
         return output;
     }
@@ -158,9 +169,7 @@ export class ClientProcess {
     ): void {
         const child = Gio.Subprocess.new(
             [executable, ...argv],
-            Gio.SubprocessFlags.STDOUT_PIPE |
-                Gio.SubprocessFlags.STDERR_PIPE |
-                (input === null ? Gio.SubprocessFlags.NONE : Gio.SubprocessFlags.STDIN_PIPE),
+            subprocessPipeFlags(input !== null),
         );
         state.child = child;
         state.stdout = child.get_stdout_pipe() ?? undefined;
@@ -202,14 +211,7 @@ export class ClientProcess {
             cancellable,
             mutation,
         );
-        state.operation.then(
-            () => {
-                this.release(owner);
-            },
-            () => {
-                this.release(owner);
-            },
-        );
+        this.releaseWhenSettled(owner, state.operation);
     }
 
     private async finishSettlement(
@@ -221,9 +223,23 @@ export class ClientProcess {
             this.release(owner);
             return;
         }
-        if (!mutation && (state.cancelled || state.timedOut)) {
+        if (mutation) {
+            return;
+        }
+        if (state.cancelled || state.timedOut) {
             await this.trackedSources.settleGrace(state.operation, state.sources);
         }
+    }
+
+    private releaseWhenSettled(owner: object, operation: Promise<string>): void {
+        operation.then(
+            () => {
+                this.release(owner);
+            },
+            () => {
+                this.release(owner);
+            },
+        );
     }
 
     private static connectCancellation(
@@ -239,7 +255,11 @@ export class ClientProcess {
             state.cancelled = true;
             validation.cancel();
             if (!mutation) {
-                state.child?.force_exit();
+                try {
+                    state.child?.force_exit();
+                } catch {
+                    // Cancellation remains recorded even if the child cannot be signalled.
+                }
             }
         });
     }
@@ -257,39 +277,17 @@ export class ClientProcess {
                 validation.cancel();
                 io?.cancel();
                 if (state.child !== undefined && !mutation) {
-                    state.child.force_exit();
+                    try {
+                        state.child.force_exit();
+                    } catch {
+                        // Timeout cleanup continues if the child cannot be signalled.
+                    }
                 } else if (state.child !== undefined && input !== null) {
                     closeChildInput(state.child);
                 }
                 resolve();
             });
         });
-    }
-
-    private async validateBeforeLaunch(
-        path: string,
-        cancellable: Gio.Cancellable,
-        deadline: Promise<void>,
-        state: ProcessState,
-    ): Promise<string> {
-        const result = await Promise.race([
-            validateExecutable(path, cancellable, this.metadata).then((value) => ({ value })),
-            deadline.then(() => ({ timedOut: true as const })),
-        ]);
-        if ('timedOut' in result) {
-            throw new Error('deadline');
-        }
-        ClientProcess.throwIfStopped(state);
-        return result.value;
-    }
-
-    private static throwIfStopped(state: ProcessState): void {
-        if (state.cancelled) {
-            throw new Error('cancelled');
-        }
-        if (state.timedOut) {
-            throw new Error('deadline');
-        }
     }
 
     private release(owner: object): void {

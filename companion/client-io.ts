@@ -3,6 +3,15 @@ import GLib from 'gi://GLib';
 import { reject } from './client-json.js';
 import { ClientFailureError, cleanError } from './client-errors.js';
 
+export function isReadKind(kind: unknown): kind is 'sources' | 'pending' {
+    return kind === 'sources' || kind === 'pending';
+}
+
+declare class TextDecoder {
+    public constructor(label?: string, options?: { readonly fatal?: boolean });
+    public decode(input?: Uint8Array): string;
+}
+
 const KIBIBYTE = 1024;
 const OUTPUT_LIMIT_KIBIBYTES = 256;
 const OUTPUT_CHUNK_BYTES = 8192;
@@ -14,12 +23,10 @@ interface ReadResult {
     readonly overflow: boolean;
 }
 
-async function readChunks(
+async function readOneChunk(
     stream: Gio.InputStream,
     cancellable: Gio.Cancellable | null,
-    chunks: Uint8Array[],
-    size: number,
-): Promise<ReadResult> {
+): Promise<Uint8Array> {
     const bytes = await new Promise<GLib.Bytes>((resolve, rejectPromise) => {
         stream.read_bytes_async(
             OUTPUT_CHUNK_BYTES,
@@ -41,19 +48,38 @@ async function readChunks(
     if (data === null) {
         reject('Extstream returned unreadable output bytes.');
     }
-    if (data.length === 0) {
-        return { chunks, overflow: size > MAX_BYTES, size };
+    return new Uint8Array(data);
+}
+
+async function readChunks(
+    stream: Gio.InputStream,
+    cancellable: Gio.Cancellable | null,
+): Promise<ReadResult> {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let overflow = false;
+    for (;;) {
+        const data = await readOneChunk(stream, cancellable);
+        if (data.length === 0) {
+            return { chunks, overflow, size };
+        }
+        const remaining = MAX_BYTES - size;
+        const retained = Math.min(remaining, data.length);
+        if (retained > 0) {
+            chunks.push(data.slice(0, retained));
+            size += retained;
+        }
+        if (retained < data.length) {
+            overflow = true;
+        }
     }
-    const nextSize = size + data.length;
-    const nextChunks = nextSize > MAX_BYTES ? chunks : [...chunks, new Uint8Array(data)];
-    return readChunks(stream, cancellable, nextChunks, nextSize);
 }
 
 export async function readBounded(
     stream: Gio.InputStream,
     cancellable: Gio.Cancellable | null,
 ): Promise<string> {
-    const result = await readChunks(stream, cancellable, [], 0);
+    const result = await readChunks(stream, cancellable);
     if (result.overflow) {
         reject('Extstream output exceeded the 256 KiB limit.');
     }

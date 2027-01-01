@@ -9,6 +9,7 @@ const repositoryRoot = resolve(process.argv[2] ?? join(scriptDirectory, '..'));
 const companionDirectory = join(repositoryRoot, 'companion');
 const expectedSources = [
     'client-errors.ts',
+    'client-flags.ts',
     'client-io.ts',
     'client-json.ts',
     'client-operations.ts',
@@ -23,6 +24,7 @@ const expectedSources = [
 ];
 const expectedOutputs = [
     'client-errors.js',
+    'client-flags.js',
     'client-io.js',
     'client-json.js',
     'client-operations.js',
