@@ -4,7 +4,7 @@
         "module": "ES2022",
         "moduleResolution": "Bundler",
         "lib": ["ES2023"],
-        "types": ["@girs/gjs", "@girs/gnome-shell"],
+        "types": ["@girs/gjs", "@girs/gnome-shell", "@girs/gio-2.0", "@girs/glib-2.0"],
         "strict": true,
         "noEmitOnError": true,
         "noImplicitOverride": true,
@@ -52,6 +52,7 @@
         "companion/preferences-source-view.ts",
         "companion/preferences-source-flow.ts",
         "companion/preferences-source-review.ts",
-        "companion/preferences-source-list.ts"
+        "companion/preferences-source-list.ts",
+        "companion/preferences-refresh.ts"
     ]
 }
