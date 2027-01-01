@@ -251,7 +251,7 @@ SH
     test -r "$HOME/gnome-companion-source-scenario.js"
     mkdir -p "$fixture_dir/scripts" "$fixture_dir/companion"
     cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/scripts/gnome-companion-source-scenario.js"
-    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$fixture_dir/companion/"
+    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-io.js" "$seed_dir/companion/client-process.js" "$seed_dir/companion/client-trust.js" "$seed_dir/companion/client-errors.js" "$seed_dir/companion/client-operations.js" "$seed_dir/companion/client-sources.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$fixture_dir/companion/"
     chmod 0644 "$fixture_dir/scripts/gnome-companion-source-scenario.js" "$fixture_dir/companion/"*.js
     python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
 import json, pathlib, sys
@@ -1334,7 +1334,7 @@ PYMIMESEED
     test ! -e "$HOME/extstream-link-captures"
     mkdir -p "$link_app_dir" "$(dirname "$link_launcher")" "$XDG_DATA_HOME/applications"
     cp "$seed_dir/companion/install-link-app.js" "$seed_dir/companion/install-link.js" \
-        "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$link_app_dir/"
+        "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-io.js" "$seed_dir/companion/client-process.js" "$seed_dir/companion/client-trust.js" "$seed_dir/companion/client-errors.js" "$seed_dir/companion/client-operations.js" "$seed_dir/companion/client-sources.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$link_app_dir/"
     cp "$seed_dir/scripts/install-link-test-app.js" "$link_app_dir/install-link-test-app.js"
     printf 'export const executablePath = %s;\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$test_binary")" > "$link_app_dir/config.js"
     cat > "$link_launcher" <<'SHLAUNCH'

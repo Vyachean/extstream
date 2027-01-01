@@ -3,7 +3,7 @@
         "target": "ES2023",
         "module": "ES2022",
         "moduleResolution": "Bundler",
-        "lib": ["ES2023"],
+        "lib": ["ES2023", "DOM"],
         "types": ["@girs/gjs", "@girs/gnome-shell"],
         "strict": true,
         "noEmitOnError": true,
@@ -32,6 +32,13 @@
         "companion/poll.ts",
         "companion/client-json.ts",
         "companion/client-views.ts",
-        "companion/client-review.ts"
+        "companion/client-review.ts",
+        "companion/client-trust.ts",
+        "companion/client-io.ts",
+        "companion/client-process.ts",
+        "companion/client-operations.ts",
+        "companion/client-errors.ts",
+        "companion/client-sources.ts",
+        "companion/client.ts"
     ]
 }

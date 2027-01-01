@@ -11,7 +11,7 @@ binary=$(realpath -e -- "$1")
 }
 out=$2
 mkdir -p -- "$out"
-for file in metadata.json extension.js prefs.js preferences-ui.js client.js client-json.js client-views.js client-review.js poll.js; do
+for file in metadata.json extension.js prefs.js preferences-ui.js client.js client-io.js client-process.js client-trust.js client-errors.js client-operations.js client-sources.js client-json.js client-views.js client-review.js poll.js; do
     install -m 0644 "$(dirname "$0")/$file" "$out/$file"
 done
 manifest="$(dirname "$0")/../Cargo.toml"

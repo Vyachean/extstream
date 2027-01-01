@@ -36,6 +36,7 @@
         "typescript/no-extraneous-class": "error",
         "eslint/no-debugger": "error",
         "eslint/no-eval": "error",
+        "eslint/no-bitwise": ["error", { "allow": ["|"] }],
         "eslint/no-restricted-imports": [
             "error",
             {
