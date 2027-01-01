@@ -6,7 +6,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 import System from 'system';
 import ExtstreamPreferencesUI from './preferences-ui.js';
-import {setReviewWindowFactory, installLinkApplication, parseInstallUri} from './install-link.js';
+import {installLinkApplication, parseInstallUri} from './install-link.js';
 
 function sleep(ms) {
     return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
@@ -96,11 +96,13 @@ function makeErrorWindow(app, message) {
     window.set_content(box);
     return {window, present: () => window.present(), showInstallLinkRefusal: () => {}};
 }
-setReviewWindowFactory((app, url) => (current = makeReviewWindow(app, url)), makeErrorWindow);
 const uri = ARGV.length === 2 && ARGV[0] === 'open-install-link' ? ARGV[1] : ARGV.length === 1 ? ARGV[0] : null;
 if (uri === null) System.exit(2);
 parseInstallUri(uri);
-const app = installLinkApplication();
+const app = installLinkApplication({
+    createReviewWindow: (application, url) => (current = makeReviewWindow(application, url)),
+    createErrorWindow: makeErrorWindow,
+});
 let openCount = 0;
 app.connect('open', (_app, files) => {
     openCount++;

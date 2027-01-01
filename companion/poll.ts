@@ -127,3 +127,23 @@ export function shouldReportNotificationError(
 export function clearNotificationError(reportedErrors: Set<string>, uuid: string): void {
     clearPollError(reportedErrors, `notify:${uuid}`);
 }
+
+export function clearResolvedNotificationErrors(
+    reportedErrors: Set<string>,
+    pendingUuids: ReadonlySet<string>,
+): void {
+    for (const operationKey of reportedErrors) {
+        if (!operationKey.startsWith('notify:')) {
+            continue;
+        }
+        const uuidStart = 'notify:'.length;
+        const separator = operationKey.indexOf(': ', uuidStart);
+        if (separator < uuidStart) {
+            continue;
+        }
+        const uuid = operationKey.slice(uuidStart, separator);
+        if (!pendingUuids.has(uuid)) {
+            reportedErrors.delete(operationKey);
+        }
+    }
+}

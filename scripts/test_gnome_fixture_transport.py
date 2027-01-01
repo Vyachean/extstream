@@ -2260,8 +2260,10 @@ test "$disabled" = "['extstream@vyachean.github.io']"
     def test_guest_gjs_smoke_test_runs_from_staged_relative_paths(self):
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
         app = (ROOT / "companion/install-link-app.js").read_text()
-        self.assertIn("installLinkApplication().run([System.programInvocationName, ...ARGV]);", app)
-        self.assertNotIn("installLinkApplication().run(ARGV);", app)
+        self.assertIn("installLinkApplication({ createErrorWindow, createReviewWindow }).run([", app)
+        self.assertIn("System.programInvocationName", app)
+        self.assertIn("...ARGV", app)
+        self.assertNotIn("installLinkApplication({ createErrorWindow, createReviewWindow }).run(ARGV)", app)
         self.assertIn('"$seed/gnome-companion-source-scenario.js"', guest)
         self.assertIn('"$seed/install-link-test-app.js"', guest)
         self.assertIn('gjs -m "$RUNNER_TEMP/scripts/test-install-link.js"', guest)

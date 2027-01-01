@@ -40,6 +40,9 @@
         "companion/client-operations.ts",
         "companion/client-errors.ts",
         "companion/client-sources.ts",
-        "companion/client.ts"
+        "companion/client.ts",
+        "companion/extension.ts",
+        "companion/install-link.ts",
+        "companion/install-link-app.ts"
     ]
 }

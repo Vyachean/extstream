@@ -91,3 +91,19 @@ export function shouldReportNotificationError(reportedErrors, uuid, error) {
 export function clearNotificationError(reportedErrors, uuid) {
     clearPollError(reportedErrors, `notify:${uuid}`);
 }
+export function clearResolvedNotificationErrors(reportedErrors, pendingUuids) {
+    for (const operationKey of reportedErrors) {
+        if (!operationKey.startsWith('notify:')) {
+            continue;
+        }
+        const uuidStart = 'notify:'.length;
+        const separator = operationKey.indexOf(': ', uuidStart);
+        if (separator < uuidStart) {
+            continue;
+        }
+        const uuid = operationKey.slice(uuidStart, separator);
+        if (!pendingUuids.has(uuid)) {
+            reportedErrors.delete(operationKey);
+        }
+    }
+}

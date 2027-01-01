@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const scriptDirectory = resolve(fileURLToPath(new URL('.', import.meta.url)));
-const repositoryRoot = resolve(process.argv[2] ?? join(scriptDirectory, '..'));
+const writeOutputs = process.argv[2] === '--write';
+const repositoryRoot = resolve(
+    (writeOutputs ? process.argv[3] : process.argv[2]) ?? join(scriptDirectory, '..'),
+);
 const companionDirectory = join(repositoryRoot, 'companion');
 const expectedSources = [
     'client-errors.ts',
@@ -20,7 +23,11 @@ const expectedSources = [
     'client-views.ts',
     'client.ts',
     'config.ts',
+    'extension.ts',
+    'install-link-app.ts',
+    'install-link.ts',
     'poll.ts',
+    'preferences-ui.d.ts',
 ];
 const expectedOutputs = [
     'client-errors.js',
@@ -35,15 +42,12 @@ const expectedOutputs = [
     'client-views.js',
     'client.js',
     'config.js',
+    'extension.js',
+    'install-link-app.js',
+    'install-link.js',
     'poll.js',
 ];
-const legacyJavaScript = [
-    'extension.js',
-    'prefs.js',
-    'preferences-ui.js',
-    'install-link.js',
-    'install-link-app.js',
-];
+const legacyJavaScript = ['prefs.js', 'preferences-ui.js'];
 const companionTestJavaScript = ['test-client.js'];
 const expectedJavaScript = [
     ...expectedOutputs,
@@ -94,6 +98,10 @@ try {
             for (const name of expectedOutputs) {
                 const emitted = await readFile(join(outputDirectory, name));
                 let checkedIn;
+                if (writeOutputs) {
+                    await writeFile(join(companionDirectory, name), emitted);
+                    continue;
+                }
                 try {
                     checkedIn = await readFile(join(companionDirectory, name));
                 } catch {
