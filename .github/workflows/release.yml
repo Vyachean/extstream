@@ -144,6 +144,10 @@ jobs:
         with:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
+      - name: Verify pinned companion toolchain and source output
+        run: |
+          npm ci
+          npm run check
       # Ubuntu 22.04 ships Python 3.10, but scripts/companion_bundle.py needs
       # tomllib (3.11+). Provision 3.12 so every Python call in this job uses it.
       - name: Provision Python 3.12

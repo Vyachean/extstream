@@ -1,0 +1,94 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const scriptDirectory = resolve(fileURLToPath(new URL('.', import.meta.url)));
+const repositoryRoot = resolve(process.argv[2] ?? join(scriptDirectory, '..'));
+const companionDirectory = join(repositoryRoot, 'companion');
+const expectedSources = ['config.ts', 'poll.ts'];
+const expectedOutputs = ['config.js', 'poll.js'];
+const legacyJavaScript = [
+    'extension.js',
+    'prefs.js',
+    'preferences-ui.js',
+    'client.js',
+    'install-link.js',
+    'install-link-app.js',
+];
+const companionTestJavaScript = ['test-client.js'];
+const expectedJavaScript = [
+    ...expectedOutputs,
+    ...legacyJavaScript,
+    ...companionTestJavaScript,
+].sort();
+
+function fail(message) {
+    console.error(`Companion TypeScript drift: ${message}`);
+    process.exitCode = 1;
+}
+
+const sourceNames = (await readdir(companionDirectory))
+    .filter((name) => name.endsWith('.ts'))
+    .sort();
+if (JSON.stringify(sourceNames) !== JSON.stringify(expectedSources)) {
+    fail(
+        `TypeScript sources must be exactly ${expectedSources.join(', ')}; found ${sourceNames.join(', ') || '(none)'}`,
+    );
+}
+
+const compiler = join(repositoryRoot, 'node_modules', 'typescript', 'bin', 'tsc');
+try {
+    await stat(compiler);
+} catch {
+    fail('pinned TypeScript compiler is missing; run npm ci');
+    process.exit(1);
+}
+
+const outputDirectory = await mkdtemp(join(tmpdir(), 'extstream-companion-ts-'));
+try {
+    const result = spawnSync(
+        process.execPath,
+        [compiler, '--project', join(repositoryRoot, 'tsconfig.json'), '--outDir', outputDirectory],
+        { cwd: repositoryRoot, encoding: 'utf8' },
+    );
+    if (result.status !== 0) {
+        process.stderr.write(result.stdout);
+        process.stderr.write(result.stderr);
+        process.exitCode = result.status ?? 1;
+    } else {
+        const emittedNames = (await readdir(outputDirectory)).sort();
+        if (JSON.stringify(emittedNames) !== JSON.stringify(expectedOutputs)) {
+            fail(
+                `clean emit must contain exactly ${expectedOutputs.join(', ')}; found ${emittedNames.join(', ') || '(none)'}`,
+            );
+        } else {
+            for (const name of expectedOutputs) {
+                const emitted = await readFile(join(outputDirectory, name));
+                let checkedIn;
+                try {
+                    checkedIn = await readFile(join(companionDirectory, name));
+                } catch {
+                    fail(`missing generated companion/${name}`);
+                    continue;
+                }
+                if (!emitted.equals(checkedIn))
+                    fail(`companion/${name} differs from clean TypeScript output`);
+            }
+            if (expectedOutputs.some((name) => legacyJavaScript.includes(name))) {
+                fail('generated outputs overlap the explicit legacy JavaScript allowlist');
+            }
+            const companionJavaScript = (await readdir(companionDirectory))
+                .filter((name) => name.endsWith('.js'))
+                .sort();
+            if (JSON.stringify(companionJavaScript) !== JSON.stringify(expectedJavaScript)) {
+                fail(
+                    `companion JavaScript files must be exactly ${expectedJavaScript.join(', ')}; found ${companionJavaScript.join(', ') || '(none)'}`,
+                );
+            }
+        }
+    }
+} finally {
+    await rm(outputDirectory, { recursive: true, force: true });
+}

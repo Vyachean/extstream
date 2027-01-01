@@ -35,6 +35,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Install pinned companion toolchain and verify emitted sources
+        run: |
+          npm ci
+          npm run check
       - name: Prepare Rust
         run: |
           rustup update stable

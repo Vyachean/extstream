@@ -1,0 +1,24 @@
+{
+    "compilerOptions": {
+        "target": "ES2022",
+        "module": "ES2022",
+        "moduleResolution": "Bundler",
+        "lib": ["ES2022"],
+        "types": ["@girs/gjs", "@girs/gnome-shell"],
+        "strict": true,
+        "noEmitOnError": true,
+        "noImplicitOverride": true,
+        "noFallthroughCasesInSwitch": true,
+        "noUncheckedIndexedAccess": true,
+        "exactOptionalPropertyTypes": true,
+        "skipLibCheck": false,
+        "outDir": ".companion-ts-build",
+        "rootDir": "companion",
+        "emitBOM": false,
+        "newLine": "lf",
+        "removeComments": false,
+        "sourceMap": false,
+        "declaration": false
+    },
+    "include": ["companion/config.ts", "companion/poll.ts"]
+}

@@ -1,0 +1,25 @@
+{
+    "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxlint/configuration_schema.json",
+    "plugins": ["typescript"],
+    "categories": {
+        "correctness": "off",
+        "suspicious": "off",
+        "pedantic": "off",
+        "perf": "off",
+        "style": "off"
+    },
+    "rules": {
+        "typescript/no-explicit-any": "deny",
+        "typescript/ban-ts-comment": "deny",
+        "typescript/no-non-null-assertion": "deny",
+        "typescript/no-unsafe-type-assertion": "deny",
+        "typescript/no-unsafe-assignment": "deny",
+        "typescript/no-unsafe-call": "deny",
+        "typescript/no-unsafe-member-access": "deny",
+        "typescript/no-unsafe-return": "deny"
+    },
+    "options": {
+        "typeAware": true,
+        "typeCheck": true
+    }
+}
