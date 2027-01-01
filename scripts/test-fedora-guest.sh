@@ -73,7 +73,7 @@ install -m 0755 "$seed/host-test" "$RUNNER_TEMP/host-test"
 install -d -m 0755 "$RUNNER_TEMP/companion"
 install -m 0644 "$seed/companion/render-dev-fixture.sh" \
     "$seed/companion/metadata.json" "$seed/companion/extension.js" \
-    "$seed/companion/prefs.js" "$seed/companion/preferences-ui.js" "$seed/companion/preferences-presentation.js" "$seed/companion/preferences-overview.js" "$seed/companion/preferences-add-view.js" "$seed/companion/preferences-source-view.js" "$seed/companion/client.js" "$seed/companion/client-io.js" "$seed/companion/client-flags.js" "$seed/companion/client-process.js" "$seed/companion/client-trust.js" "$seed/companion/client-errors.js" "$seed/companion/client-operations.js" "$seed/companion/client-sources.js" "$seed/companion/client-json.js" "$seed/companion/client-views.js" "$seed/companion/client-review.js" "$seed/companion/poll.js" \
+    "$seed/companion/prefs.js" "$seed/companion/preferences-ui.js" "$seed/companion/preferences-operation.js" "$seed/companion/preferences-presentation.js" "$seed/companion/preferences-overview.js" "$seed/companion/preferences-add-view.js" "$seed/companion/preferences-source-view.js" "$seed/companion/client.js" "$seed/companion/client-io.js" "$seed/companion/client-flags.js" "$seed/companion/client-process.js" "$seed/companion/client-trust.js" "$seed/companion/client-errors.js" "$seed/companion/client-operations.js" "$seed/companion/client-sources.js" "$seed/companion/client-json.js" "$seed/companion/client-views.js" "$seed/companion/client-review.js" "$seed/companion/poll.js" \
     "$seed/companion/install-link.js" "$seed/companion/install-link-app.js" \
     "$seed/companion/test-client.js" "$RUNNER_TEMP/companion/"
 install -d -m 0755 "$RUNNER_TEMP/scripts"

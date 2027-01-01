@@ -18,7 +18,7 @@ from companion_bundle import (
 from release import ARCHES
 
 REPO = Path(__file__).resolve().parents[1]
-SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
+SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-operation.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
 
 
 def make_root(directory, version="1.3.1"):
@@ -307,7 +307,7 @@ class CompanionBundleTest(unittest.TestCase):
                 validate_bundle_identity(legacy, version)
         mixed = rebuild([(name, (json.dumps(metadata, indent=2).encode() + b"\n"
                                  if name == "metadata.json" else entries[name]))
-                         for name in (*LEGACY_BUNDLE_FILES, "preferences-ui.js")])
+                         for name in (*LEGACY_BUNDLE_FILES, "preferences-ui.js", "preferences-operation.js")])
         with self.assertRaises(BundleError):
             validate_bundle_identity(mixed, "1.4.3")
         with self.assertRaises(BundleError):
