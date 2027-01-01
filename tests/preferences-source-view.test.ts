@@ -28,4 +28,14 @@ await test('source details expose the real remove row to the geometry checkpoint
         nativeDriver,
         /detail_actions:[\s\S]*?remove:\s*\{mapped:\s*production\._sourceDetailsView\.detailRemoveRow\.get_mapped\(\)/u,
     );
+    assert.match(
+        nativeDriver,
+        /case 'notify': return production\._sourceDetailsView\.detailNotify;/u,
+    );
+    assert.match(nativeDriver, /case 'auto': return production\._sourceDetailsView\.detailAuto;/u);
+    assert.match(
+        nativeDriver,
+        /case 'remove': return production\._sourceDetailsView\.detailRemove;/u,
+    );
+    assert.doesNotMatch(nativeDriver, /production\s*\[[^\]]*_detail(?:Notify|Auto|Remove)/u);
 });

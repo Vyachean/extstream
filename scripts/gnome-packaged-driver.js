@@ -247,9 +247,17 @@ async function runScenario(production, window, expected) {
         await until('add page fully shown', () => production._activeSubpage === production._addView.navigationPage &&
             production._shownSubpage === production._addView.navigationPage);
     };
+    const detailActionButton = action => {
+        switch (action) {
+            case 'notify': return production._sourceDetailsView.detailNotify;
+            case 'auto': return production._sourceDetailsView.detailAuto;
+            case 'remove': return production._sourceDetailsView.detailRemove;
+            default: throw new Error(`unknown detail action: ${action}`);
+        }
+    };
     const choose = async (action, expectedAction) => {
         await openSource(DASH_UUID);
-        production[`_detail${action === 'notify' ? 'Notify' : action === 'auto' ? 'Auto' : 'Remove'}`].emit('clicked');
+        detailActionButton(action).emit('clicked');
         await until(`${action} review`, () => idle() && production._sourceReview !== null &&
             production._sourceReview.uuid === DASH_UUID && production._sourceReview.action === expectedAction);
         production._sourceDetailsView.sourceTechnical.set_expanded(true);
@@ -264,7 +272,7 @@ async function runScenario(production, window, expected) {
     };
     const chooseFor = async (uuid, action) => {
         await openSource(uuid);
-        production[`_detail${action === 'notify' ? 'Notify' : action === 'auto' ? 'Auto' : 'Remove'}`].emit('clicked');
+        detailActionButton(action).emit('clicked');
         await until(`${action} review for ${uuid}`, () => idle() && production._sourceReview !== null &&
             production._sourceReview.uuid === uuid && production._sourceReview.action === action);
     };
