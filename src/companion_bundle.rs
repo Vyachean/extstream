@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! twenty-member canonical layout written by `scripts/companion_bundle.py`, and
+//! twenty-four-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,11 +20,15 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 20] = [
+pub const FILES: [&str; 24] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "preferences-ui.js",
+    "preferences-presentation.js",
+    "preferences-overview.js",
+    "preferences-add-view.js",
+    "preferences-source-view.js",
     "client.js",
     "client-io.js",
     "client-flags.js",
@@ -47,6 +51,11 @@ const METADATA: &str = "metadata.json";
 const EXTENSION_JS: &[u8] = include_bytes!("../companion/extension.js");
 const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js");
+const PREFERENCES_PRESENTATION_JS: &[u8] =
+    include_bytes!("../companion/preferences-presentation.js");
+const PREFERENCES_OVERVIEW_JS: &[u8] = include_bytes!("../companion/preferences-overview.js");
+const PREFERENCES_ADD_VIEW_JS: &[u8] = include_bytes!("../companion/preferences-add-view.js");
+const PREFERENCES_SOURCE_VIEW_JS: &[u8] = include_bytes!("../companion/preferences-source-view.js");
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
 const CLIENT_IO_JS: &[u8] = include_bytes!("../companion/client-io.js");
 const CLIENT_FLAGS_JS: &[u8] = include_bytes!("../companion/client-flags.js");
@@ -259,6 +268,10 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "extension.js" => EXTENSION_JS,
         "prefs.js" => PREFS_JS,
         "preferences-ui.js" => PREFERENCES_UI_JS,
+        "preferences-presentation.js" => PREFERENCES_PRESENTATION_JS,
+        "preferences-overview.js" => PREFERENCES_OVERVIEW_JS,
+        "preferences-add-view.js" => PREFERENCES_ADD_VIEW_JS,
+        "preferences-source-view.js" => PREFERENCES_SOURCE_VIEW_JS,
         "client.js" => CLIENT_JS,
         "client-io.js" => CLIENT_IO_JS,
         "client-flags.js" => CLIENT_FLAGS_JS,

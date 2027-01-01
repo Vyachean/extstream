@@ -1,74 +1,12 @@
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import Gtk from 'gi://Gtk';
-import Pango from 'gi://Pango';
 import {executablePath} from './config.js';
 import {applyInstall, applySourceAction, isValidRepositoryUrl, previewInstall, previewSourceAction, readView, sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
-
-const SOURCE_ACTION_LABEL = {notify: 'Notify me', auto: 'Apply automatically', remove: 'Stop tracking'};
-const SOURCE_ACTION_EFFECT = {
-    notify: 'Notify mode asks for your approval before future deliveries. Pending or installed content is not changed.',
-    auto: 'Automatic mode lets future compatible verified releases be delivered without prompts.',
-    remove: 'Stop tracking this source only. Installed extension files and settings are kept.',
-};
-const SOURCE_ACTION_DONE = {notify: 'Notify mode set', auto: 'Automatic mode set', remove: 'Tracking stopped; installed files kept'};
-
-function plain(value) { return String(value); }
-function normalizeUrl(value) {
-    const input = value.trim();
-    const match = /^https:\/\/github\.com\/([^/?#]+)\/([^/?#]+)\/?$/i.exec(input);
-    if (!match) throw new Error('Enter a GitHub repository URL such as https://github.com/owner/repository.');
-    return `https://github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}`;
-}
-function sourceSnapshot(row) {
-    return JSON.stringify([row.url, row.mode, row.installed_version, row.available_version, row.state]);
-}
-function sourceActionDetails(preview) {
-    const flag = value => value ? 'yes' : 'no';
-    const restrictions = preview.restrictions.length === 0 ? 'none' : preview.restrictions.map(item => `- ${plain(item)}`).join('\n');
-    return [
-        `Action: ${SOURCE_ACTION_LABEL[preview.action]}`,
-        `UUID: ${preview.uuid}`,
-        `Repository URL: ${preview.repository_url}`,
-        `Repository ID: ${preview.repository_id}`,
-        `Owner ID: ${preview.owner_id}`,
-        `Accepted release: ${preview.release_tag} (ID ${preview.release_id})`,
-        `Asset ID: ${preview.asset_id}`,
-        `Published digest: ${preview.digest}`,
-        `Current mode: ${preview.current_mode}`,
-        `Pending delivery: ${flag(preview.pending)}`,
-        `Previous tree recorded: ${flag(preview.has_previous)}`,
-        `Verified installed baseline: ${flag(preview.verified_baseline)}`,
-        `Restrictions: ${restrictions}`,
-        preview.warning ? `Warning: ${preview.warning}` : '',
-    ].filter(Boolean).join('\n');
-}
-function installPreviewDetails(preview) {
-    return [
-        `UUID: ${preview.uuid}`,
-        `Repository URL: ${preview.repository_url}`,
-        `Repository ID: ${preview.repository_id}`,
-        `Owner ID: ${preview.owner_id}`,
-        `Release tag: ${preview.release_tag}`,
-        `Release ID: ${preview.release_id}`,
-        `Asset: ${preview.asset_name}`,
-        `Asset ID: ${preview.asset_id}`,
-        `Published digest: ${preview.digest}`,
-        `GNOME major: ${preview.gnome_major}`,
-    ].join('\n');
-}
-function restrictionSummary(restrictions) {
-    return restrictions.map(reason => {
-        if (reason === 'pending delivery blocks automatic mode' || reason === 'pending delivery blocks source removal')
-            return 'Pending delivery must finish before this change can be made.';
-        if (reason === 'recorded previous tree blocks source removal')
-            return 'A recorded previous extension tree must be resolved before tracking can stop.';
-        if (reason === 'automatic mode requires a verified installed baseline')
-            return 'A verified installed baseline is required before automatic delivery can be enabled.';
-        return `This change is blocked: ${plain(reason)}.`;
-    }).join('\n');
-}
+import {installPreviewDetails, normalizeUrl, plain, restrictionSummary, sourceActionDetails, sourceActionDone, sourceActionEffect, sourceActionLabel, sourceSnapshot} from './preferences-presentation.js';
+import {createAddReviewView} from './preferences-add-view.js';
+import {createOverviewView, createSourceRow as createOverviewSourceRow} from './preferences-overview.js';
+import {createSourceDetailsView} from './preferences-source-view.js';
 
 export default class ExtstreamPreferencesUI {
     openInstallReview(repositoryUrl) {
@@ -122,183 +60,103 @@ export default class ExtstreamPreferencesUI {
         this._popAfterApply = false;
         this._activeToast = null;
 
-        this._page = new Adw.PreferencesPage({title: 'Extensions', icon_name: 'view-list-symbolic'});
-        this._group = new Adw.PreferencesGroup({title: 'Tracked extensions'});
-        this._status = new Gtk.Label({label: 'Loading tracked sources…', xalign: 0, wrap: true, selectable: true, use_markup: false});
-        this._status.set_margin_top(8);
-        this._status.set_margin_bottom(8);
-        this._retry = new Gtk.Button({icon_name: 'view-refresh-symbolic', tooltip_text: 'Refresh extension list'});
-        this._retry.update_property([Gtk.AccessibleProperty.LABEL], ['Refresh extension list']);
-        this._retry.connect('clicked', () => this._refresh());
-        this._addButton = new Gtk.Button({label: 'Add extension…'});
-        this._addButton.add_css_class('suggested-action');
-        this._addButton.connect('clicked', () => {
-            if (this._activeSubpage === null && !this._applying) {
-                this._sourceActionResult = null;
-                this._sourceActionResultKind = null;
-                this._sourceActionResultRefreshPending = false;
-                this._status.set_label('');
-                this._status.set_visible(false);
-                this._clearReview('');
-                this._window.push_subpage(this._addNavigationPage);
-            }
+        const overview = createOverviewView({
+            onRefresh: () => this._refresh(),
+            onAdd: () => {
+                if (this._activeSubpage === null && !this._applying) {
+                    this._sourceActionResult = null;
+                    this._sourceActionResultKind = null;
+                    this._sourceActionResultRefreshPending = false;
+                    this._status.set_label('');
+                    this._status.set_visible(false);
+                    this._clearReview('');
+                    this._window.push_subpage(this._addNavigationPage);
+                }
+            },
+            onCancel: () => {
+                this._cancellable?.cancel();
+                if (this._operationKind === 'preview') this._reviewLabel.set_label('Preview cancelled. No source was added.');
+                else if (this._operationKind === 'source-preview') this._sourceReviewLabel.set_label('Source preview cancelled. No source action was applied.');
+                else if (this._operationKind === 'refresh') {
+                    this._status.set_label('Refresh cancelled. Existing source rows are unchanged.');
+                    this._status.set_visible(true);
+                }
+            },
+            onOpen: row => this._openSource(this._sourceRowsByUuid.get(row.uuid) ?? row),
         });
-        const sourceHeader = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 6});
-        sourceHeader.append(this._addButton);
-        sourceHeader.append(this._retry);
-        this._group.set_header_suffix(sourceHeader);
-        this._emptyGuidance = new Gtk.Label({label: 'No tracked extensions yet. Choose “Add extension…” to review a GitHub release.',
-            xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
-        this._emptyGuidance.set_margin_top(8);
-        this._emptyGuidance.set_margin_bottom(8);
-        this._group.add(this._emptyGuidance);
-        this._cancelButton = new Gtk.Button({label: 'Cancel', halign: Gtk.Align.START, sensitive: false});
-        this._cancelButton.connect('clicked', () => {
-            this._cancellable?.cancel();
-            if (this._operationKind === 'preview') this._reviewLabel.set_label('Preview cancelled. No source was added.');
-            else if (this._operationKind === 'source-preview') this._sourceReviewLabel.set_label('Source preview cancelled. No source action was applied.');
-            else if (this._operationKind === 'refresh') {
-                this._status.set_label('Refresh cancelled. Existing source rows are unchanged.');
-                this._status.set_visible(true);
-            }
-        });
-        this._cancelButton.set_visible(false);
-        this._group.add(this._status);
-        this._group.add(this._cancelButton);
-        this._page.add(this._group);
+        this._page = overview.page;
+        this._group = overview.group;
+        this._status = overview.status;
+        this._retry = overview.retry;
+        this._addButton = overview.addButton;
+        this._emptyGuidance = overview.emptyGuidance;
+        this._cancelButton = overview.cancelButton;
 
-        this._addGroup = new Adw.PreferencesGroup({title: 'Repository', description: 'Review the verified release before adding this extension.'});
-        this._url = new Adw.EntryRow({title: 'GitHub repository URL', hexpand: true});
-        this._url.connect('changed', () => {
-            // A changed add target must not leave a source review on screen that no longer matches the add flow.
-            if (this._sourceReview !== null) this._clearSourceReview('Repository URL changed. Choose the source action again to review it.');
-            this._invalidateReview();
-            this._syncPreviewButton();
+        const add = createAddReviewView({
+            onUrlChanged: () => {
+                // A changed add target must not leave a source review on screen that no longer matches the add flow.
+                if (this._sourceReview !== null) this._clearSourceReview('Repository URL changed. Choose the source action again to review it.');
+                this._invalidateReview();
+                this._syncPreviewButton();
+            },
+            onPreview: () => this._previewInstall(),
+            onCancelPreview: () => this._cancelRead('Preview cancelled. No source was added.'),
+            onChoiceChanged: () => this._syncApplySensitive(),
+            onApply: () => this._applyInstall(),
+            onCancelReview: () => this._clearReview('Review cancelled. No source was added.'),
         });
-        this._url.set_show_apply_button(false);
-        this._url.set_activates_default(true);
-        this._url.set_input_purpose(Gtk.InputPurpose.URL);
-        this._addGroup.add(this._url);
-        this._urlMessage = new Gtk.Label({label: '', xalign: 0, wrap: true, use_markup: false, visible: false});
-        this._addGroup.add(this._urlMessage);
-        this._previewButton = new Gtk.Button({label: 'Review release'});
-        this._previewButton.add_css_class('suggested-action');
-        this._previewButton.connect('clicked', () => this._previewInstall());
-        this._addCancelButton = new Gtk.Button({label: 'Cancel', visible: false});
-        this._addCancelButton.connect('clicked', () => this._cancelRead('Preview cancelled. No source was added.'));
-        this._previewActions = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, halign: Gtk.Align.END});
-        this._previewActions.append(this._addCancelButton);
-        this._previewActions.append(this._previewButton);
-        this._addGroup.add(this._previewActions);
+        this._addGroup = add.group;
+        this._url = add.url;
+        this._urlMessage = add.urlMessage;
+        this._previewButton = add.previewButton;
+        this._addCancelButton = add.addCancelButton;
+        this._reviewLabel = add.reviewLabel;
+        this._reviewTechnical = add.reviewTechnical;
+        this._reviewTechnicalText = add.reviewTechnicalText;
+        this._notifyChoice = add.notifyChoice;
+        this._autoChoice = add.autoChoice;
+        this._notifyRow = add.notifyRow;
+        this._autoRow = add.autoRow;
+        this._applyButton = add.applyButton;
+        this._cancelReviewButton = add.cancelReviewButton;
+        this._reviewStatus = add.reviewStatus;
+        this._addContentPage = add.page;
+        this._addToolbarView = add.toolbarView;
+        this._addHeaderBar = add.headerBar;
+        this._addNavigationPage = add.navigationPage;
         this._syncPreviewButton();
-        this._reviewLabel = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
-        this._reviewLabel.set_margin_top(6);
-        this._reviewLabel.set_margin_bottom(6);
-        this._addGroup.add(this._reviewLabel);
-        this._reviewTechnical = new Adw.ExpanderRow({title: 'Technical details', visible: false});
-        this._reviewTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
-        this._reviewTechnical.add_row(new Adw.PreferencesRow({child: this._reviewTechnicalText}));
-        this._addGroup.add(this._reviewTechnical);
-        this._notifyChoice = new Gtk.CheckButton();
-        this._autoChoice = new Gtk.CheckButton();
-        this._autoChoice.set_group(this._notifyChoice);
-        this._notifyChoice.connect('toggled', () => this._syncApplySensitive());
-        this._autoChoice.connect('toggled', () => this._syncApplySensitive());
-        this._notifyRow = new Adw.ActionRow({title: 'Notify me (recommended)', subtitle: 'Ask before future deliveries.', use_markup: false, visible: false});
-        this._notifyRow.add_suffix(this._notifyChoice);
-        this._notifyRow.set_activatable_widget(this._notifyChoice);
-        this._autoRow = new Adw.ActionRow({title: 'Apply automatically', subtitle: 'Authorize future verified releases during scheduled checks.', use_markup: false, visible: false});
-        this._autoRow.add_suffix(this._autoChoice);
-        this._autoRow.set_activatable_widget(this._autoChoice);
-        this._addGroup.add(this._notifyRow);
-        this._addGroup.add(this._autoRow);
-        this._applyButton = new Gtk.Button({label: 'Add extension', halign: Gtk.Align.START, sensitive: false});
-        this._applyButton.add_css_class('suggested-action');
-        this._applyButton.set_visible(false);
-        this._applyButton.connect('clicked', () => this._applyInstall());
-        this._cancelReviewButton = new Gtk.Button({label: 'Cancel review', sensitive: false});
-        this._cancelReviewButton.set_visible(false);
-        this._cancelReviewButton.connect('clicked', () => this._clearReview('Review cancelled. No source was added.'));
-        this._addActions = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, halign: Gtk.Align.END});
-        this._addActions.append(this._cancelReviewButton);
-        this._addActions.append(this._applyButton);
-        this._addGroup.add(this._addActions);
-        this._reviewStatus = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
-        this._addGroup.add(this._reviewStatus);
 
-        this._sourceGroup = new Adw.PreferencesGroup({title: 'Review change', description: 'Confirm the change to apply it.'});
-        this._sourceReviewLabel = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false});
-        this._sourceReviewLabel.set_margin_top(6);
-        this._sourceReviewLabel.set_margin_bottom(6);
-        this._sourceGroup.add(this._sourceReviewLabel);
-        this._sourceReviewStatus = new Gtk.Label({label: '', xalign: 0, wrap: true, selectable: true, use_markup: false, visible: false});
-        this._sourceGroup.add(this._sourceReviewStatus);
-        this._sourceTechnical = new Adw.ExpanderRow({title: 'Technical details', visible: false});
-        this._sourceTechnicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
-        this._sourceTechnical.add_row(new Adw.PreferencesRow({child: this._sourceTechnicalText}));
-        this._sourceGroup.add(this._sourceTechnical);
-        this._sourceConfirm = new Gtk.Button({label: 'Confirm change', sensitive: false});
-        this._sourceConfirm.set_visible(false);
-        this._sourceConfirm.connect('clicked', () => this._applySourceAction());
-        this._sourceCancel = new Gtk.Button({label: 'Cancel', sensitive: false});
-        this._sourceCancel.set_visible(false);
-        this._sourceCancel.connect('clicked', () => this._clearSourceReview('Source review cancelled. No source action was applied.'));
-        this._sourceActions = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8, halign: Gtk.Align.END});
-        this._sourceActions.append(this._sourceCancel);
-        this._sourceActions.append(this._sourceConfirm);
-        this._sourceGroup.add(this._sourceActions);
-        this._sourcePreviewCancel = new Gtk.Button({label: 'Cancel preview', halign: Gtk.Align.START, visible: false});
-        this._sourcePreviewCancel.connect('clicked', () => this._cancelRead('Source action preview cancelled. No action was applied.'));
-        this._sourceGroup.add(this._sourcePreviewCancel);
-        this._sourceGroup.set_visible(false);
-
-        const addPage = new Adw.PreferencesPage({title: 'Add extension'});
-        this._addContentPage = addPage;
-        addPage.add(this._addGroup);
-        const detailPage = new Adw.PreferencesPage({title: 'Extension details'});
-        this._detailContentPage = detailPage;
-        this._detailSummary = new Adw.PreferencesGroup({title: 'Extension'});
-        this._detailText = new Gtk.Label({xalign: 0, wrap: true, selectable: true, use_markup: false});
-        this._detailSummary.add(this._detailText);
-        this._technicalExpander = new Adw.ExpanderRow({title: 'Technical details'});
-        this._technicalText = new Gtk.Label({xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR, hexpand: true, selectable: true, use_markup: false});
-        this._technicalRow = new Adw.PreferencesRow({title: 'Source identity', child: this._technicalText});
-        this._technicalExpander.add_row(this._technicalRow);
-        this._detailSummary.add(this._technicalExpander);
-        detailPage.add(this._detailSummary);
-        this._detailActions = new Adw.PreferencesGroup({title: 'Update mode', description: 'Choose how future verified releases are delivered.'});
-        this._detailNotify = new Gtk.Button({label: 'Choose', valign: Gtk.Align.CENTER});
-        this._detailAuto = new Gtk.Button({label: 'Choose', valign: Gtk.Align.CENTER});
-        this._detailNotifyRow = new Adw.ActionRow({title: 'Notify me', subtitle: 'Ask before installing future releases.', use_markup: false});
-        this._detailAutoRow = new Adw.ActionRow({title: 'Apply automatically', subtitle: 'Install eligible verified releases during scheduled checks.', use_markup: false});
-        this._detailNotifyRow.add_suffix(this._detailNotify);
-        this._detailAutoRow.add_suffix(this._detailAuto);
-        this._detailNotifyRow.set_activatable_widget(this._detailNotify);
-        this._detailAutoRow.set_activatable_widget(this._detailAuto);
-        this._detailNotify.connect('clicked', () => this._beginSourceAction('notify'));
-        this._detailAuto.connect('clicked', () => this._beginSourceAction('auto'));
-        this._detailActions.add(this._detailNotifyRow);
-        this._detailActions.add(this._detailAutoRow);
-        detailPage.add(this._detailActions);
-        detailPage.add(this._sourceGroup);
-        this._detailDanger = new Adw.PreferencesGroup({title: 'Stop tracking'});
-        this._detailRemove = new Gtk.Button({label: 'Stop tracking…', css_classes: ['destructive-action']});
-        this._detailRemoveRow = new Adw.ActionRow({title: 'Remove this source', subtitle: 'Keeps the installed extension files and settings.', use_markup: false});
-        this._detailRemoveRow.add_suffix(this._detailRemove);
-        this._detailRemoveRow.set_activatable_widget(this._detailRemove);
-        this._detailRemove.connect('clicked', () => this._beginSourceAction('remove'));
-        this._detailDanger.add(this._detailRemoveRow);
-        detailPage.add(this._detailDanger);
-        this._addToolbarView = new Adw.ToolbarView();
-        this._addHeaderBar = new Adw.HeaderBar();
-        this._addToolbarView.add_top_bar(this._addHeaderBar);
-        this._addToolbarView.set_content(addPage);
-        this._detailToolbarView = new Adw.ToolbarView();
-        this._detailHeaderBar = new Adw.HeaderBar();
-        this._detailToolbarView.add_top_bar(this._detailHeaderBar);
-        this._detailToolbarView.set_content(detailPage);
-        this._addNavigationPage = new Adw.NavigationPage({title: 'Add extension', child: this._addToolbarView});
-        this._detailPage = new Adw.NavigationPage({title: 'Extension details', child: this._detailToolbarView});
+        const details = createSourceDetailsView({
+            onAction: action => this._beginSourceAction(action),
+            onConfirm: () => this._applySourceAction(),
+            onCancel: () => this._clearSourceReview('Source review cancelled. No source action was applied.'),
+            onCancelPreview: () => this._cancelRead('Source action preview cancelled. No action was applied.'),
+        });
+        this._detailContentPage = details.detailPage;
+        this._detailSummary = details.detailSummary;
+        this._detailText = details.detailText;
+        this._technicalExpander = details.technicalExpander;
+        this._technicalText = details.technicalText;
+        this._technicalRow = details.technicalRow;
+        this._detailActions = details.detailActions;
+        this._detailNotify = details.detailNotify;
+        this._detailAuto = details.detailAuto;
+        this._detailRemove = details.detailRemove;
+        this._detailRemoveRow = details.detailRemoveRow;
+        this._detailNotifyRow = details.detailNotifyRow;
+        this._detailAutoRow = details.detailAutoRow;
+        this._detailDanger = details.detailDanger;
+        this._sourceGroup = details.sourceGroup;
+        this._sourceReviewLabel = details.sourceReviewLabel;
+        this._sourceReviewStatus = details.sourceReviewStatus;
+        this._sourceTechnical = details.sourceTechnical;
+        this._sourceTechnicalText = details.sourceTechnicalText;
+        this._sourceConfirm = details.sourceConfirm;
+        this._sourceCancel = details.sourceCancel;
+        this._sourcePreviewCancel = details.sourcePreviewCancel;
+        this._detailToolbarView = details.toolbarView;
+        this._detailHeaderBar = details.headerBar;
+        this._detailPage = details.navigationPage;
         this._window.add(this._page);
         for (const page of [this._addNavigationPage, this._detailPage]) {
             page.connect('showing', () => { this._activeSubpage = page; });
@@ -544,16 +402,7 @@ export default class ExtstreamPreferencesUI {
     }
 
     _createSourceRow(row) {
-        const item = new Adw.ActionRow({use_markup: false});
-        item.set_title(sourceTitle(row));
-        item.set_subtitle(sourceSummary(row));
-        item.set_title_lines(1);
-        item.set_subtitle_lines(1);
-        item.set_tooltip_text(`${sourceTitle(row)}\n${sourceSummary(row)}`);
-        item.add_suffix(new Gtk.Image({icon_name: 'go-next-symbolic', valign: Gtk.Align.CENTER}));
-        item.set_activatable(true);
-        item.connect('activated', () => this._openSource(this._sourceRowsByUuid.get(row.uuid) ?? row));
-        return {row: item, source: row};
+        return createOverviewSourceRow(row, source => this._openSource(this._sourceRowsByUuid.get(source.uuid) ?? source));
     }
 
     _openSource(row) {
@@ -609,7 +458,7 @@ export default class ExtstreamPreferencesUI {
         this._sourceActionResult = null;
         if (action !== 'remove' && row.mode === action) {
             this._clearSourceReview('');
-            this._sourceReviewStatus.set_label(`Already using ${SOURCE_ACTION_LABEL[action]}. No action is needed.`);
+            this._sourceReviewStatus.set_label(`Already using ${sourceActionLabel(action)}. No action is needed.`);
             this._syncSourceControls();
             return;
         }
@@ -722,7 +571,7 @@ export default class ExtstreamPreferencesUI {
         this._sourceActionResultRefreshPending = false;
         this._clearReview('');
         this._forgetSourceReview('');
-        this._sourceReviewLabel.set_label(`Checking ${SOURCE_ACTION_LABEL[action]}…`);
+        this._sourceReviewLabel.set_label(`Checking ${sourceActionLabel(action)}…`);
         this._sourceReviewStatus.set_label('');
         this._sourceReviewStatus.set_visible(false);
         this._sourceGroup.set_visible(true);
@@ -732,10 +581,10 @@ export default class ExtstreamPreferencesUI {
                 if (this._closed || cancellable.is_cancelled()) return;
                 this._sourceReview = preview;
                 this._sourceReviewSnapshot = snapshot;
-                this._sourceReviewLabel.set_label(SOURCE_ACTION_EFFECT[preview.action]);
+                this._sourceReviewLabel.set_label(sourceActionEffect(preview.action));
                 this._sourceTechnicalText.set_label(sourceActionDetails(preview));
                 this._sourceTechnical.set_visible(true);
-                this._sourceConfirm.set_label(preview.action === 'remove' ? 'Stop tracking' : SOURCE_ACTION_LABEL[preview.action]);
+                this._sourceConfirm.set_label(preview.action === 'remove' ? 'Stop tracking' : sourceActionLabel(preview.action));
                 this._sourceConfirm.remove_css_class('destructive-action');
                 this._sourceConfirm.remove_css_class('suggested-action');
                 this._sourceConfirm.add_css_class(preview.action === 'remove' ? 'destructive-action' : 'suggested-action');
@@ -776,7 +625,7 @@ export default class ExtstreamPreferencesUI {
                 if (this._closed) return;
                 const resultSource = this._selectedSource?.uuid === result.uuid
                     ? this._selectedSource : this._sourceRowsByUuid.get(result.uuid) ?? {uuid: result.uuid};
-                this._sourceActionResult = `${SOURCE_ACTION_DONE[result.action]} for ${sourceTitle(resultSource)}.`;
+                this._sourceActionResult = `${sourceActionDone(result.action)} for ${sourceTitle(resultSource)}.`;
                 this._sourceActionResultKind = 'success';
                 this._sourceActionResultRefreshPending = true;
                 this._clearSourceReview(this._sourceActionResult);

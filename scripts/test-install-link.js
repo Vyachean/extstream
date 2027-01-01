@@ -50,6 +50,11 @@ for (const uri of rejected) {
     try { parseInstallUri(uri); } catch { refused = true; }
     check(refused, `hostile URI was accepted: ${uri}`);
 }
+for (const value of [undefined, null, 7, {}]) {
+    let refused = false;
+    try { parseInstallUri(value); } catch { refused = true; }
+    check(refused, `native parser accepted non-string URI input: ${String(value)}`);
+}
 
 const entry = desktopEntry('/home/test/.local/bin/extstream');
 check(entry.includes('Exec=/home/test/.local/bin/extstream open-install-link %u\n'),

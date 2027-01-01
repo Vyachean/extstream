@@ -43,6 +43,10 @@
         "companion/client.ts",
         "companion/extension.ts",
         "companion/install-link.ts",
-        "companion/install-link-app.ts"
+        "companion/install-link-app.ts",
+        "companion/preferences-presentation.ts",
+        "companion/preferences-overview.ts",
+        "companion/preferences-add-view.ts",
+        "companion/preferences-source-view.ts"
     ]
 }
