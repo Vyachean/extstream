@@ -1,63 +1,88 @@
 import Gio from 'gi://Gio';
 import Adw from 'gi://Adw';
-import {isValidRepositoryUrl} from './client.js';
-
-const MAX_URI_LENGTH = 512;
-const URI = /^extstream:\/\/install\/github\/([^/?#]+)\/([^/?#]+)$/;
-
-// Accept only the versioned GitHub repository form. Checking the raw URI before
-// constructing a URL rejects normalization, escapes, credentials and ports.
+import { isValidRepositoryUrl } from './client.js';
+const URI = /^extstream:\/\/install\/github\/(?<owner>[^/?#]+)\/(?<repository>[^/?#]+)$/u;
+const OWNER = /^(?!-)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u;
+const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/u;
+const URI_LENGTH_LIMIT = 512;
+const CONTROL_CHARACTER_MAX = 32;
+const ASCII_DELETE = 127;
+const C1_CONTROL_MAX = 159;
+function messageFor(error) {
+    if (error instanceof Error) {
+        return error.message;
+    }
+    if (typeof error === 'object' && error !== null && 'message' in error) {
+        const { message } = error;
+        return typeof message === 'string' ? message : 'This link could not be opened safely.';
+    }
+    return typeof error === 'string' ? error : 'This link could not be opened safely.';
+}
+function hasControlCharacter(value) {
+    for (const character of value) {
+        const codePoint = character.codePointAt(0);
+        if (codePoint !== undefined &&
+            (codePoint <= CONTROL_CHARACTER_MAX ||
+                (codePoint >= ASCII_DELETE && codePoint <= C1_CONTROL_MAX))) {
+            return true;
+        }
+    }
+    return false;
+}
+// Validate the raw ASCII URI before GFile or URL normalization can hide its spelling.
 export function parseInstallUri(value) {
-    if (typeof value !== 'string' || value.length > MAX_URI_LENGTH || /[\u0000-\u0020\u007f-\u009f]/.test(value))
+    if (typeof value !== 'string' ||
+        value.length > URI_LENGTH_LIMIT ||
+        hasControlCharacter(value)) {
         throw new Error('This Extstream link is too long or contains invalid characters.');
+    }
     const match = URI.exec(value);
-    if (!match) throw new Error('This Extstream link is not a supported GitHub repository link.');
-    // Validate the raw path components as ASCII before case folding: Unicode
-    // characters such as Kelvin sign can lowercase into accepted ASCII.
-    const component = /^(?!-)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-    const repository = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
-    if (!component.test(match[1]) || !repository.test(match[2]) || match[2] === '.' ||
-        match[2] === '..' || match[2].toLowerCase().endsWith('.git'))
+    const owner = match?.groups?.['owner'];
+    const repository = match?.groups?.['repository'];
+    if (owner === undefined || repository === undefined) {
+        throw new Error('This Extstream link is not a supported GitHub repository link.');
+    }
+    if (!OWNER.test(owner) ||
+        !REPOSITORY.test(repository) ||
+        repository === '.' ||
+        repository === '..' ||
+        repository.toLowerCase().endsWith('.git')) {
         throw new Error('This Extstream link does not name a canonical GitHub owner and repository.');
-    const repositoryUrl = `https://github.com/${match[1].toLowerCase()}/${match[2].toLowerCase()}`;
-    if (!isValidRepositoryUrl(repositoryUrl))
+    }
+    const repositoryUrl = `https://github.com/${owner.toLowerCase()}/${repository.toLowerCase()}`;
+    if (!isValidRepositoryUrl(repositoryUrl)) {
         throw new Error('This Extstream link does not name a canonical GitHub owner and repository.');
+    }
     return repositoryUrl;
 }
-
-export function installLinkApplication() {
+export function installLinkApplication(factories) {
     const app = new Adw.Application({
         application_id: 'org.vyachean.Extstream.InstallLink',
         flags: Gio.ApplicationFlags.HANDLES_OPEN,
     });
     let reviewWindow = null;
-    app.connect('open', (_app, files) => {
+    app.connect('open', (_application, files) => {
         if (reviewWindow !== null) {
-            // A second process cannot overwrite the current review target.
             reviewWindow.showInstallLinkRefusal('Another Extstream review is already open. Finish or close it before opening this link.');
             reviewWindow.present();
             return;
         }
+        let target;
         try {
-            const uri = files.length === 1 ? files[0].get_uri() : '';
-            const repositoryUrl = parseInstallUri(uri);
-            reviewWindow = createReviewWindow(app, repositoryUrl);
-            reviewWindow.window.connect('close-request', () => { reviewWindow = null; return false; });
-            reviewWindow.present();
-        } catch (error) {
-            reviewWindow = createErrorWindow(app, String(error.message ?? error));
-            reviewWindow.window.connect('close-request', () => { reviewWindow = null; return false; });
-            reviewWindow.present();
+            const uri = files.length === 1 ? (files[0]?.get_uri() ?? '') : '';
+            target = factories.createReviewWindow(app, parseInstallUri(uri));
         }
+        catch (error) {
+            target = factories.createErrorWindow(app, messageFor(error));
+        }
+        reviewWindow = target;
+        target.window.connect('close-request', () => {
+            if (reviewWindow === target) {
+                reviewWindow = null;
+            }
+            return false;
+        });
+        target.present();
     });
     return app;
-}
-
-// Set by the GNOME fixture entry module so this contract module remains usable
-// in parser/desktop-entry tests without importing the Shell preferences module.
-let createReviewWindow = null;
-let createErrorWindow = null;
-export function setReviewWindowFactory(reviewFactory, errorFactory) {
-    createReviewWindow = reviewFactory;
-    createErrorWindow = errorFactory;
 }
