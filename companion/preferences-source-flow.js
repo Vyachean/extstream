@@ -57,7 +57,7 @@ async function preview(view, callbacks, state, uuid, action) {
     });
 }
 async function begin(view, callbacks, state, selected, action) {
-    if (selected === null || callbacks.isBusy()) {
+    if (callbacks.isClosed() || selected === null || callbacks.isBusy()) {
         return;
     }
     resetResult(state);

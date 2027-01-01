@@ -171,7 +171,9 @@ function runnerFor(
             await action(token.cancellable);
         } finally {
             operation.finish(token);
-            resync();
+            if (!operation.isClosed) {
+                resync();
+            }
         }
     };
 }

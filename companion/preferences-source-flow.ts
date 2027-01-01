@@ -143,7 +143,7 @@ async function begin<T extends CancellablePort>(
     selected: SourceRow | null,
     action: SourceAction,
 ): Promise<void> {
-    if (selected === null || callbacks.isBusy()) {
+    if (callbacks.isClosed() || selected === null || callbacks.isBusy()) {
         return;
     }
     resetResult(state);

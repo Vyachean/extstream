@@ -33,13 +33,19 @@ await test('selecting the current mode is a no-op that clears any review', async
 });
 
 await test('preview keeps the exact returned object and its creation snapshot', async () => {
-    const reviewed = preview({ action: 'auto' });
+    const reviewed = Object.freeze(
+        Object.assign(preview({ action: 'auto' }), {
+            restrictions: Object.freeze([]),
+        }),
+    );
     const h = harness({ previewResult: () => Promise.resolve(reviewed) });
     await h.flow.begin(row(), 'auto');
     assert.equal(h.flow.reviewed, reviewed);
     assert.equal(h.flow.reviewedSnapshot, SNAPSHOT);
     assert.equal(h.controls.sourceConfirm.sensitive, true);
     assert.equal(h.controls.sourceConfirm.label, 'Apply automatically');
+    await h.flow.apply();
+    assert.equal(h.applied[0], reviewed);
 });
 
 await test('restricted review refuses confirm without mutation', async () => {
@@ -76,6 +82,85 @@ await test('cancelled preview never publishes a review', async () => {
     await started;
     assert.equal(h.flow.reviewed, null);
     assert.equal(h.flow.reviewedSnapshot, null);
+});
+
+await test('closed during deferred preview never publishes or updates widgets', async () => {
+    const pending = deferred<SourceActionPreview>();
+    const h = harness({ previewResult: () => pending.promise });
+    const started = h.flow.begin(row(), 'auto');
+    await flush();
+    h.operation.close();
+    const before = Object.fromEntries(
+        Object.entries(h.controls).map(([key, control]) => [
+            key,
+            {
+                classes: [...control.classes],
+                expanded: control.expanded,
+                label: control.label,
+                sensitive: control.sensitive,
+                visible: control.visible,
+            },
+        ]),
+    );
+    pending.resolve(preview());
+    await started;
+    assert.equal(h.flow.reviewed, null);
+    assert.deepEqual(
+        Object.fromEntries(
+            Object.entries(h.controls).map(([key, control]) => [
+                key,
+                {
+                    classes: [...control.classes],
+                    expanded: control.expanded,
+                    label: control.label,
+                    sensitive: control.sensitive,
+                    visible: control.visible,
+                },
+            ]),
+        ),
+        before,
+    );
+});
+
+await test('begin after close does not reset state or update widgets', async () => {
+    const h = harness();
+    await h.flow.begin(row(), 'auto');
+    await h.flow.apply();
+    const before = Object.fromEntries(
+        Object.entries(h.controls).map(([key, control]) => [
+            key,
+            {
+                classes: [...control.classes],
+                expanded: control.expanded,
+                label: control.label,
+                sensitive: control.sensitive,
+                visible: control.visible,
+            },
+        ]),
+    );
+    const { resultMessage } = h.flow;
+    const previewCount = h.previews.length;
+    const appliedCount = h.applied.length;
+    h.operation.close();
+    await h.flow.begin(row('auto'), 'auto');
+    assert.equal(h.flow.resultMessage, resultMessage);
+    assert.equal(h.previews.length, previewCount);
+    assert.equal(h.applied.length, appliedCount);
+    assert.deepEqual(
+        Object.fromEntries(
+            Object.entries(h.controls).map(([key, control]) => [
+                key,
+                {
+                    classes: [...control.classes],
+                    expanded: control.expanded,
+                    label: control.label,
+                    sensitive: control.sensitive,
+                    visible: control.visible,
+                },
+            ]),
+        ),
+        before,
+    );
 });
 
 await test('refused preview reports the error and keeps no review', async () => {

@@ -43,6 +43,7 @@ export default class ExtstreamPreferencesUI {
         window.set_default_size(620, 680);
         this._window = window;
         this._operation = new PreferencesOperation();
+        this._selectedSource = null;
         this._sourceList = new SourceListState();
         this._refreshIdle = 0;
         this._activeSubpage = null;
