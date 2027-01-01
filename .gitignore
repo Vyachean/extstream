@@ -2,3 +2,5 @@
 /node_modules/
 /.companion-ts-build/
 /.companion-test-build/
+__pycache__/
+*.pyc

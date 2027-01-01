@@ -274,7 +274,7 @@ export default class ExtstreamPreferencesUI {
 
     _setBusy(busy) {
         for (const widget of [this._retry, this._addButton, this._url, this._notifyChoice, this._autoChoice]) widget.set_sensitive(!busy);
-        this._installReview.setBusy(busy);
+        this._installReview.syncControls();
         const cancellableRead = busy && !this._applying;
         this._cancelButton.set_sensitive(cancellableRead && this._operationKind === 'refresh');
         this._cancelButton.set_visible(cancellableRead && this._operationKind === 'refresh');

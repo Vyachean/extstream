@@ -34,11 +34,11 @@ export interface InstallReviewView {
     readonly url: { readonly get_text: () => string; readonly set_text: (text: string) => void };
     readonly urlMessage: LabelPort;
 }
-export interface InstallReviewCallbacks {
+export interface InstallReviewCallbacks<T extends CancellablePort> {
     readonly applyInstall: (
         preview: InstallPreview,
         mode: UpdateMode,
-        cancellable: CancellablePort,
+        cancellable: T,
     ) => Promise<InstallResult>;
     readonly clearSourceReview: (message: string) => void;
     readonly isClosed: () => boolean;
@@ -47,15 +47,15 @@ export interface InstallReviewCallbacks {
     readonly normalizeUrl: (url: string) => string;
     readonly onAdded: (result: InstallResult) => void;
     readonly onApplyError: (error: unknown) => void;
-    readonly onPreview: (url: string, cancellable: CancellablePort) => Promise<InstallPreview>;
+    readonly onPreview: (url: string, cancellable: T) => Promise<InstallPreview>;
     readonly plain: (value: unknown) => string;
     readonly runExclusive: (
         kind: 'preview' | 'apply',
-        action: (cancellable: CancellablePort) => Promise<void>,
+        action: (cancellable: T) => Promise<void>,
     ) => Promise<void>;
     readonly reviewDetails: (preview: InstallPreview) => string;
 }
-export interface InstallReviewFlow {
+export interface InstallReviewFlow<T extends CancellablePort> {
     readonly reviewed: InstallPreview | null;
     readonly clear: (message: string) => void;
     readonly invalidate: () => void;
@@ -63,7 +63,7 @@ export interface InstallReviewFlow {
     readonly apply: () => Promise<void>;
     readonly syncApplySensitive: () => void;
     readonly syncPreviewButton: () => void;
-    readonly setBusy: (busy: boolean) => void;
+    readonly syncControls: () => void;
 }
 interface ReviewState {
     reviewed: InstallPreview | null;
@@ -86,9 +86,9 @@ function setMode(view: InstallReviewView, mode: UpdateMode | null): void {
     view.notifyChoice.set_active(mode === 'notify');
     view.autoChoice.set_active(mode === 'auto');
 }
-function syncApplySensitive(
+function syncApplySensitive<T extends CancellablePort>(
     view: InstallReviewView,
-    callbacks: InstallReviewCallbacks,
+    callbacks: InstallReviewCallbacks<T>,
     state: ReviewState,
 ): void {
     view.applyButton.set_visible(state.reviewed !== null);
@@ -99,9 +99,9 @@ function syncApplySensitive(
     view.cancelReviewButton.set_visible(state.reviewed !== null);
     view.cancelReviewButton.set_sensitive(!callbacks.isBusy() && state.reviewed !== null);
 }
-function clearReview(
+function clearReview<T extends CancellablePort>(
     view: InstallReviewView,
-    callbacks: InstallReviewCallbacks,
+    callbacks: InstallReviewCallbacks<T>,
     state: ReviewState,
     message: string,
 ): void {
@@ -118,9 +118,9 @@ function clearReview(
     view.autoRow.set_visible(false);
     syncApplySensitive(view, callbacks, state);
 }
-function showPreview(
+function showPreview<T extends CancellablePort>(
     view: InstallReviewView,
-    callbacks: InstallReviewCallbacks,
+    callbacks: InstallReviewCallbacks<T>,
     state: ReviewState,
     previewResult: InstallPreview,
 ): void {
@@ -142,9 +142,9 @@ function showPreview(
     syncApplySensitive(view, callbacks, state);
     view.cancelReviewButton.set_sensitive(true);
 }
-function showPreviewError(
+function showPreviewError<T extends CancellablePort>(
     view: InstallReviewView,
-    callbacks: InstallReviewCallbacks,
+    callbacks: InstallReviewCallbacks<T>,
     state: ReviewState,
     error: unknown,
 ): void {
@@ -158,9 +158,9 @@ function showPreviewError(
     );
     view.reviewStatus.set_visible(true);
 }
-async function previewInstall(
+async function previewInstall<T extends CancellablePort>(
     view: InstallReviewView,
-    callbacks: InstallReviewCallbacks,
+    callbacks: InstallReviewCallbacks<T>,
     state: ReviewState,
 ): Promise<void> {
     let canonical: string;
@@ -205,9 +205,9 @@ async function previewInstall(
         }
     });
 }
-async function applyInstall(
+async function applyInstall<T extends CancellablePort>(
     view: InstallReviewView,
-    callbacks: InstallReviewCallbacks,
+    callbacks: InstallReviewCallbacks<T>,
     state: ReviewState,
 ): Promise<void> {
     const exactReview = state.reviewed;
@@ -245,7 +245,10 @@ async function applyInstall(
         }
     });
 }
-function syncPreviewButton(view: InstallReviewView, callbacks: InstallReviewCallbacks): void {
+function syncPreviewButton<T extends CancellablePort>(
+    view: InstallReviewView,
+    callbacks: InstallReviewCallbacks<T>,
+): void {
     let valid = false;
     try {
         valid = callbacks.isValidRepositoryUrl(callbacks.normalizeUrl(view.url.get_text()));
@@ -259,26 +262,25 @@ function syncPreviewButton(view: InstallReviewView, callbacks: InstallReviewCall
     );
     view.urlMessage.set_visible(invalid);
 }
-export function createInstallReviewFlow(
+export function createInstallReviewFlow<T extends CancellablePort>(
     view: InstallReviewView,
-    callbacks: InstallReviewCallbacks,
-): InstallReviewFlow {
-    const controls: InstallReviewView = view;
+    callbacks: InstallReviewCallbacks<T>,
+): InstallReviewFlow<T> {
     const state: ReviewState = { reviewed: null };
     function clear(message: string): void {
-        clearReview(controls, callbacks, state, message);
+        clearReview(view, callbacks, state, message);
     }
     function preview(): Promise<void> {
-        return previewInstall(controls, callbacks, state);
+        return previewInstall(view, callbacks, state);
     }
     function apply(): Promise<void> {
-        return applyInstall(controls, callbacks, state);
+        return applyInstall(view, callbacks, state);
     }
     const syncPreview = (): void => {
-        syncPreviewButton(controls, callbacks);
+        syncPreviewButton(view, callbacks);
     };
     const syncApply = (): void => {
-        syncApplySensitive(controls, callbacks, state);
+        syncApplySensitive(view, callbacks, state);
     };
     return {
         apply,
@@ -290,7 +292,7 @@ export function createInstallReviewFlow(
         get reviewed() {
             return state.reviewed;
         },
-        setBusy: () => {
+        syncControls: () => {
             syncPreview();
             syncApply();
         },
