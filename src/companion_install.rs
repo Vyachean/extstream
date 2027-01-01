@@ -1707,6 +1707,8 @@ mod tests {
                     *name,
                     "preferences-ui.js"
                         | "preferences-source-list.js"
+                        | "preferences-source-flow.js"
+                        | "preferences-source-review.js"
                         | "preferences-operation.js"
                         | "preferences-presentation.js"
                         | "preferences-overview.js"

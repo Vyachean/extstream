@@ -50,6 +50,8 @@
         "companion/preferences-add-view.ts",
         "companion/preferences-install-flow.ts",
         "companion/preferences-source-view.ts",
+        "companion/preferences-source-flow.ts",
+        "companion/preferences-source-review.ts",
         "companion/preferences-source-list.ts"
     ]
 }

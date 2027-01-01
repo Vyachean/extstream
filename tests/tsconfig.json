@@ -27,5 +27,6 @@
         "sourceMap": false,
         "declaration": false
     },
-    "include": ["./**/*.ts"]
+    "include": ["./**/*.ts"],
+    "exclude": ["./gjs-composition/**"]
 }
