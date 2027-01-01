@@ -10,5 +10,5 @@
     "arrowParens": "always",
     "bracketSameLine": false,
     "bracketSpacing": true,
-    "ignorePatterns": ["node_modules", "target", ".companion-ts-build"]
+    "ignorePatterns": ["node_modules", "target", ".companion-ts-build", ".companion-test-build"]
 }

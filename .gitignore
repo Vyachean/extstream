@@ -1,3 +1,4 @@
 /target/
 /node_modules/
 /.companion-ts-build/
+/.companion-test-build/

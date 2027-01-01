@@ -1,0 +1,31 @@
+{
+    "compilerOptions": {
+        "target": "ES2023",
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
+        "lib": ["ES2023"],
+        "types": ["node"],
+        "strict": true,
+        "noEmitOnError": true,
+        "noImplicitOverride": true,
+        "noImplicitReturns": true,
+        "noFallthroughCasesInSwitch": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "noUncheckedIndexedAccess": true,
+        "noPropertyAccessFromIndexSignature": true,
+        "exactOptionalPropertyTypes": true,
+        "allowUnreachableCode": false,
+        "allowUnusedLabels": false,
+        "verbatimModuleSyntax": true,
+        "skipLibCheck": false,
+        "outDir": "../.companion-test-build",
+        "rootDir": "..",
+        "emitBOM": false,
+        "newLine": "lf",
+        "removeComments": false,
+        "sourceMap": false,
+        "declaration": false
+    },
+    "include": ["./**/*.ts"]
+}

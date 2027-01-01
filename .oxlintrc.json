@@ -1,25 +1,93 @@
 {
-    "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxlint/configuration_schema.json",
-    "plugins": ["typescript"],
+    "$schema": "./node_modules/oxlint/configuration_schema.json",
+    "plugins": ["eslint", "typescript", "unicorn", "oxc"],
     "categories": {
-        "correctness": "off",
-        "suspicious": "off",
-        "pedantic": "off",
-        "perf": "off",
-        "style": "off"
-    },
-    "rules": {
-        "typescript/no-explicit-any": "deny",
-        "typescript/ban-ts-comment": "deny",
-        "typescript/no-non-null-assertion": "deny",
-        "typescript/no-unsafe-type-assertion": "deny",
-        "typescript/no-unsafe-assignment": "deny",
-        "typescript/no-unsafe-call": "deny",
-        "typescript/no-unsafe-member-access": "deny",
-        "typescript/no-unsafe-return": "deny"
+        "correctness": "error",
+        "suspicious": "error",
+        "perf": "error",
+        "pedantic": "error",
+        "restriction": "error",
+        "style": "error"
     },
     "options": {
         "typeAware": true,
-        "typeCheck": true
-    }
+        "maxWarnings": 0
+    },
+    "ignorePatterns": [
+        ".companion-ts-build/**",
+        ".companion-test-build/**",
+        "companion/*.js",
+        "node_modules/**"
+    ],
+    "rules": {
+        "typescript/no-explicit-any": "error",
+        "typescript/no-non-null-assertion": "error",
+        "typescript/no-unsafe-assignment": "error",
+        "typescript/no-unsafe-argument": "error",
+        "typescript/no-unsafe-call": "error",
+        "typescript/no-unsafe-member-access": "error",
+        "typescript/no-unsafe-return": "error",
+        "typescript/no-floating-promises": "error",
+        "typescript/no-misused-promises": "error",
+        "typescript/strict-boolean-expressions": "error",
+        "typescript/no-unnecessary-type-assertion": "error",
+        "typescript/no-unnecessary-condition": "error",
+        "typescript/consistent-type-imports": "error",
+        "typescript/no-extraneous-class": "error",
+        "eslint/no-debugger": "error",
+        "eslint/no-eval": "error",
+        "eslint/no-restricted-imports": [
+            "error",
+            {
+                "patterns": ["node:*"]
+            }
+        ],
+        "oxc/no-async-await": "off",
+        "oxc/no-optional-chaining": "off",
+        "eslint/no-undefined": "off",
+        "unicorn/no-null": "off",
+        "eslint/no-continue": "off",
+        "eslint/no-ternary": "off",
+        "eslint/no-magic-numbers": [
+            "error",
+            {
+                "ignore": [0, 1],
+                "ignoreArrayIndexes": true
+            }
+        ],
+        "eslint/id-length": "off",
+        "eslint/sort-imports": "off",
+        "eslint/sort-vars": "off",
+        "eslint/one-var": "off",
+        "eslint/func-style": "off",
+        "eslint/max-statements": "off",
+        "eslint/max-params": "off",
+        "eslint/init-declarations": "off",
+        "typescript/prefer-readonly-parameter-types": "off",
+        "typescript/promise-function-async": "off",
+        "typescript/explicit-function-return-type": [
+            "error",
+            {
+                "allowExpressions": true
+            }
+        ],
+        "eslint/max-lines-per-function": [
+            "error",
+            {
+                "max": 70,
+                "skipBlankLines": true,
+                "skipComments": true
+            }
+        ]
+    },
+    "overrides": [
+        {
+            "files": ["tests/**/*.ts"],
+            "rules": {
+                "eslint/no-restricted-imports": "off",
+                "eslint/no-magic-numbers": "off",
+                "eslint/no-console": "off"
+            }
+        }
+    ]
 }
