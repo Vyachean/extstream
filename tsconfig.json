@@ -32,6 +32,14 @@
         "companion/poll.ts",
         "companion/client-json.ts",
         "companion/client-views.ts",
-        "companion/client-review.ts"
+        "companion/client-review.ts",
+        "companion/client-trust.ts",
+        "companion/client-flags.ts",
+        "companion/client-io.ts",
+        "companion/client-process.ts",
+        "companion/client-operations.ts",
+        "companion/client-errors.ts",
+        "companion/client-sources.ts",
+        "companion/client.ts"
     ]
 }

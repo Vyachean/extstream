@@ -1707,6 +1707,13 @@ mod tests {
                     *name,
                     "preferences-ui.js"
                         | "client-json.js"
+                        | "client-io.js"
+                        | "client-flags.js"
+                        | "client-process.js"
+                        | "client-trust.js"
+                        | "client-errors.js"
+                        | "client-operations.js"
+                        | "client-sources.js"
                         | "client-views.js"
                         | "client-review.js"
                         | "install-link.js"

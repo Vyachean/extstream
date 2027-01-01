@@ -34,6 +34,38 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_guest_transports_all_client_runtime_imports(self):
+        guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        transport = re.search(
+            r'install -m 0644 (?P<sources>.*?)"\$RUNNER_TEMP/companion/"',
+            guest,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(transport, "guest companion transport command was not found")
+        transported = set(re.findall(r'"\$seed/companion/([^" ]+\.js)"', transport.group("sources")))
+
+        pending = [ROOT / "companion/install-link.js"]
+        imported = set()
+        import_pattern = re.compile(r"(?:import|export)\b.*?\bfrom\s+['\"](\./[^'\"]+\.js)['\"]", re.DOTALL)
+        while pending:
+            module = pending.pop()
+            if module in imported:
+                continue
+            imported.add(module)
+            for relative in import_pattern.findall(module.read_text()):
+                dependency = (module.parent / relative).resolve()
+                self.assertTrue(dependency.is_relative_to(ROOT / "companion"))
+                pending.append(dependency)
+
+        client_runtime = {
+            module.name for module in imported
+            if module.parent == ROOT / "companion"
+            and (module.name == "client.js" or module.name.startswith("client-"))
+        }
+        self.assertTrue(client_runtime, "install-link client import closure was empty")
+        self.assertTrue(client_runtime <= transported,
+                        f"guest transport omits imported client modules: {sorted(client_runtime - transported)}")
+
     def test_timed_background_boundary_normalizes_absence_and_preserves_identity(self):
         verify_path = ROOT / "scripts/gnome-packaged-verify.py"
         spec = importlib.util.spec_from_file_location("packaged_verify_journal_boundary", verify_path)
@@ -2251,6 +2283,13 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                  scripts / "gnome-companion-source-scenario.js"),
                 ("companion/install-link.js", companion / "install-link.js"),
                 ("companion/client.js", companion / "client.js"),
+                ("companion/client-io.js", companion / "client-io.js"),
+                ("companion/client-flags.js", companion / "client-flags.js"),
+                ("companion/client-process.js", companion / "client-process.js"),
+                ("companion/client-trust.js", companion / "client-trust.js"),
+                ("companion/client-errors.js", companion / "client-errors.js"),
+                ("companion/client-operations.js", companion / "client-operations.js"),
+                ("companion/client-sources.js", companion / "client-sources.js"),
                 ("companion/client-json.js", companion / "client-json.js"),
                 ("companion/client-views.js", companion / "client-views.js"),
                 ("companion/client-review.js", companion / "client-review.js"),

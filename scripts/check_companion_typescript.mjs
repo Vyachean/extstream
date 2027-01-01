@@ -8,21 +8,36 @@ const scriptDirectory = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const repositoryRoot = resolve(process.argv[2] ?? join(scriptDirectory, '..'));
 const companionDirectory = join(repositoryRoot, 'companion');
 const expectedSources = [
+    'client-errors.ts',
+    'client-flags.ts',
+    'client-io.ts',
     'client-json.ts',
+    'client-operations.ts',
+    'client-process.ts',
     'client-review.ts',
+    'client-sources.ts',
+    'client-trust.ts',
     'client-views.ts',
+    'client.ts',
     'config.ts',
     'poll.ts',
 ];
 const expectedOutputs = [
+    'client-errors.js',
+    'client-flags.js',
+    'client-io.js',
     'client-json.js',
+    'client-operations.js',
+    'client-process.js',
     'client-review.js',
+    'client-sources.js',
+    'client-trust.js',
     'client-views.js',
+    'client.js',
     'config.js',
     'poll.js',
 ];
 const legacyJavaScript = [
-    'client.js',
     'extension.js',
     'prefs.js',
     'preferences-ui.js',

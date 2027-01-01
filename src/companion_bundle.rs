@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! thirteen-member canonical layout written by `scripts/companion_bundle.py`, and
+//! twenty-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,12 +20,19 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 13] = [
+pub const FILES: [&str; 20] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "preferences-ui.js",
     "client.js",
+    "client-io.js",
+    "client-flags.js",
+    "client-process.js",
+    "client-trust.js",
+    "client-errors.js",
+    "client-operations.js",
+    "client-sources.js",
     "client-json.js",
     "client-views.js",
     "client-review.js",
@@ -41,6 +48,13 @@ const EXTENSION_JS: &[u8] = include_bytes!("../companion/extension.js");
 const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js");
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
+const CLIENT_IO_JS: &[u8] = include_bytes!("../companion/client-io.js");
+const CLIENT_FLAGS_JS: &[u8] = include_bytes!("../companion/client-flags.js");
+const CLIENT_PROCESS_JS: &[u8] = include_bytes!("../companion/client-process.js");
+const CLIENT_TRUST_JS: &[u8] = include_bytes!("../companion/client-trust.js");
+const CLIENT_ERRORS_JS: &[u8] = include_bytes!("../companion/client-errors.js");
+const CLIENT_OPERATIONS_JS: &[u8] = include_bytes!("../companion/client-operations.js");
+const CLIENT_SOURCES_JS: &[u8] = include_bytes!("../companion/client-sources.js");
 const CLIENT_JSON_JS: &[u8] = include_bytes!("../companion/client-json.js");
 const CLIENT_VIEWS_JS: &[u8] = include_bytes!("../companion/client-views.js");
 const CLIENT_REVIEW_JS: &[u8] = include_bytes!("../companion/client-review.js");
@@ -246,6 +260,13 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "prefs.js" => PREFS_JS,
         "preferences-ui.js" => PREFERENCES_UI_JS,
         "client.js" => CLIENT_JS,
+        "client-io.js" => CLIENT_IO_JS,
+        "client-flags.js" => CLIENT_FLAGS_JS,
+        "client-process.js" => CLIENT_PROCESS_JS,
+        "client-trust.js" => CLIENT_TRUST_JS,
+        "client-errors.js" => CLIENT_ERRORS_JS,
+        "client-operations.js" => CLIENT_OPERATIONS_JS,
+        "client-sources.js" => CLIENT_SOURCES_JS,
         "client-json.js" => CLIENT_JSON_JS,
         "client-views.js" => CLIENT_VIEWS_JS,
         "client-review.js" => CLIENT_REVIEW_JS,

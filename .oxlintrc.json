@@ -36,6 +36,7 @@
         "typescript/no-extraneous-class": "error",
         "eslint/no-debugger": "error",
         "eslint/no-eval": "error",
+        "eslint/no-bitwise": "error",
         "eslint/no-restricted-imports": [
             "error",
             {
@@ -81,6 +82,18 @@
         ]
     },
     "overrides": [
+        {
+            "files": ["companion/client-flags.ts"],
+            "rules": {
+                "eslint/no-bitwise": "off"
+            }
+        },
+        {
+            "files": ["companion/client-io.ts"],
+            "rules": {
+                "eslint/no-await-in-loop": "off"
+            }
+        },
         {
             "files": ["tests/**/*.ts"],
             "rules": {
