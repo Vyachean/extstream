@@ -1710,6 +1710,7 @@ mod tests {
                         | "preferences-presentation.js"
                         | "preferences-overview.js"
                         | "preferences-add-view.js"
+                        | "preferences-install-flow.js"
                         | "preferences-source-view.js"
                         | "client-json.js"
                         | "client-io.js"

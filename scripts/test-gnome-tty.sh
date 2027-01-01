@@ -17,7 +17,7 @@ fi
 useradd --create-home --shell /bin/bash extstream-ci
 chmod 0700 /home/extstream-ci
 for input in Cargo.toml companion/render-dev-fixture.sh companion/metadata.json \
-    companion/extension.js companion/prefs.js companion/preferences-ui.js companion/preferences-operation.js companion/preferences-presentation.js companion/preferences-overview.js companion/preferences-add-view.js companion/preferences-source-view.js companion/client.js companion/client-io.js companion/client-flags.js companion/client-process.js companion/client-trust.js companion/client-errors.js companion/client-operations.js companion/client-sources.js companion/client-json.js companion/client-views.js companion/client-review.js companion/poll.js \
+    companion/extension.js companion/prefs.js companion/preferences-ui.js companion/preferences-operation.js companion/preferences-presentation.js companion/preferences-overview.js companion/preferences-add-view.js companion/preferences-install-flow.js companion/preferences-source-view.js companion/client.js companion/client-io.js companion/client-flags.js companion/client-process.js companion/client-trust.js companion/client-errors.js companion/client-operations.js companion/client-sources.js companion/client-json.js companion/client-views.js companion/client-review.js companion/poll.js \
     companion/install-link.js companion/test-client.js; do
     runuser -u extstream-ci -- test -r "/var/tmp/extstream-ci/$input"
 done

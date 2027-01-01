@@ -53,6 +53,7 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             "preferences-presentation.js",
             "preferences-overview.js",
             "preferences-add-view.js",
+            "preferences-install-flow.js",
             "preferences-source-view.js",
         }
         imported_names = {module.name for module in imported}
