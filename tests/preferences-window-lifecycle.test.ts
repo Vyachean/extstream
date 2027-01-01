@@ -17,6 +17,7 @@ class TestCancellable implements CancellablePort {
 interface TestScheduler extends WindowLifecycleScheduler {
     readonly callbacks: Map<number, () => boolean>;
     readonly removed: number[];
+    readonly intervals: number[];
     fire: (sourceId: number) => boolean;
 }
 
@@ -24,6 +25,7 @@ function makeScheduler(events: string[]): TestScheduler {
     let nextId = 1;
     const callbacks = new Map<number, () => boolean>();
     const removed: number[] = [];
+    const intervals: number[] = [];
     const add = (callback: () => boolean): number => {
         const id = nextId;
         nextId += 1;
@@ -45,12 +47,14 @@ function makeScheduler(events: string[]): TestScheduler {
             events.push('idle-scheduled');
             return add(callback);
         },
+        intervals,
         remove(sourceId: number) {
             removed.push(sourceId);
             callbacks.delete(sourceId);
         },
         removed,
-        timeout_add_seconds(_seconds: number, callback: () => boolean) {
+        timeout_add_seconds(seconds: number, callback: () => boolean) {
+            intervals.push(seconds);
             return add(callback);
         },
     };
@@ -139,6 +143,7 @@ await test('startup schedules one 30-second refresh and reentrant refreshes coal
     const { timerId } = fixture.lifecycle;
     assert.notEqual(timerId, 0);
     assert.equal(fixture.scheduler.callbacks.size, 1);
+    assert.deepEqual(fixture.scheduler.intervals, [30]);
 
     const gate = deferred();
     const running = fixture.lifecycle.exclusive('refresh', () => gate.promise);
@@ -248,13 +253,29 @@ await test('stale source callbacks do not touch a replacement window', async () 
 
     const replacement = makeFixture();
     const gate = deferred();
-    const pending = fixture.lifecycle.exclusive('refresh', () => gate.promise);
-    fixture.operation.requestRefresh();
+    let actionEntered = false;
+    const pending = replacement.lifecycle.exclusive('refresh', () => {
+        actionEntered = true;
+        return gate.promise;
+    });
+    assert.equal(actionEntered, true);
+    assert.ok(replacement.events.includes('busy:true'));
+    assert.equal(replacement.operation.busy, true);
+    replacement.operation.requestRefresh();
+    replacement.operation.requestPop();
+    const eventsBeforeStaleCompletion = replacement.events.length;
+    replacement.state.current = false;
     fixture.state.current = false;
     gate.resolve();
     await pending;
-    assert.equal(fixture.lifecycle.refreshIdleId, 0);
-    assert.equal(replacement.events.length, 0);
+    assert.equal(replacement.operation.busy, false);
+    assert.equal(replacement.lifecycle.refreshIdleId, 0);
+    assert.equal(replacement.scheduler.callbacks.size, 0);
+    assert.equal(replacement.events.length, eventsBeforeStaleCompletion);
+    assert.equal(replacement.events.includes('busy:false'), false);
+    assert.equal(replacement.events.includes('pop'), false);
+    assert.equal(replacement.events.includes('idle-scheduled'), false);
+    assert.equal(replacement.events.includes('refresh'), false);
 });
 
 await test('closed and stale operations return without touching UI or starting actions', async () => {
