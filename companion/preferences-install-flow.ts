@@ -55,7 +55,7 @@ export interface InstallReviewCallbacks<T extends CancellablePort> {
     ) => Promise<void>;
     readonly reviewDetails: (preview: InstallPreview) => string;
 }
-export interface InstallReviewFlow<T extends CancellablePort> {
+export interface InstallReviewFlow {
     readonly reviewed: InstallPreview | null;
     readonly clear: (message: string) => void;
     readonly invalidate: () => void;
@@ -265,7 +265,7 @@ function syncPreviewButton<T extends CancellablePort>(
 export function createInstallReviewFlow<T extends CancellablePort>(
     view: InstallReviewView,
     callbacks: InstallReviewCallbacks<T>,
-): InstallReviewFlow<T> {
+): InstallReviewFlow {
     const state: ReviewState = { reviewed: null };
     function clear(message: string): void {
         clearReview(view, callbacks, state, message);
@@ -276,12 +276,6 @@ export function createInstallReviewFlow<T extends CancellablePort>(
     function apply(): Promise<void> {
         return applyInstall(view, callbacks, state);
     }
-    const syncPreview = (): void => {
-        syncPreviewButton(view, callbacks);
-    };
-    const syncApply = (): void => {
-        syncApplySensitive(view, callbacks, state);
-    };
     return {
         apply,
         clear,
@@ -292,11 +286,15 @@ export function createInstallReviewFlow<T extends CancellablePort>(
         get reviewed() {
             return state.reviewed;
         },
-        syncControls: () => {
-            syncPreview();
-            syncApply();
+        syncApplySensitive: () => {
+            syncApplySensitive(view, callbacks, state);
         },
-        syncApplySensitive: syncApply,
-        syncPreviewButton: syncPreview,
+        syncControls: () => {
+            syncPreviewButton(view, callbacks);
+            syncApplySensitive(view, callbacks, state);
+        },
+        syncPreviewButton: () => {
+            syncPreviewButton(view, callbacks);
+        },
     };
 }

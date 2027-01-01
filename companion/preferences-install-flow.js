@@ -153,23 +153,16 @@ function syncPreviewButton(view, callbacks) {
     view.urlMessage.set_visible(invalid);
 }
 export function createInstallReviewFlow(view, callbacks) {
-    const controls = view;
     const state = { reviewed: null };
     function clear(message) {
-        clearReview(controls, callbacks, state, message);
+        clearReview(view, callbacks, state, message);
     }
     function preview() {
-        return previewInstall(controls, callbacks, state);
+        return previewInstall(view, callbacks, state);
     }
     function apply() {
-        return applyInstall(controls, callbacks, state);
+        return applyInstall(view, callbacks, state);
     }
-    const syncPreview = () => {
-        syncPreviewButton(controls, callbacks);
-    };
-    const syncApply = () => {
-        syncApplySensitive(controls, callbacks, state);
-    };
     return {
         apply,
         clear,
@@ -180,11 +173,15 @@ export function createInstallReviewFlow(view, callbacks) {
         get reviewed() {
             return state.reviewed;
         },
-        setBusy: () => {
-            syncPreview();
-            syncApply();
+        syncApplySensitive: () => {
+            syncApplySensitive(view, callbacks, state);
         },
-        syncApplySensitive: syncApply,
-        syncPreviewButton: syncPreview,
+        syncControls: () => {
+            syncPreviewButton(view, callbacks);
+            syncApplySensitive(view, callbacks, state);
+        },
+        syncPreviewButton: () => {
+            syncPreviewButton(view, callbacks);
+        },
     };
 }
