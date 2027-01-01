@@ -27,6 +27,10 @@ const expectedSources = [
     'install-link-app.ts',
     'install-link.ts',
     'poll.ts',
+    'preferences-add-view.ts',
+    'preferences-overview.ts',
+    'preferences-presentation.ts',
+    'preferences-source-view.ts',
     'preferences-ui.d.ts',
 ];
 const expectedOutputs = [
@@ -46,6 +50,10 @@ const expectedOutputs = [
     'install-link-app.js',
     'install-link.js',
     'poll.js',
+    'preferences-add-view.js',
+    'preferences-overview.js',
+    'preferences-presentation.js',
+    'preferences-source-view.js',
 ];
 const legacyJavaScript = ['prefs.js', 'preferences-ui.js'];
 const companionTestJavaScript = ['test-client.js'];

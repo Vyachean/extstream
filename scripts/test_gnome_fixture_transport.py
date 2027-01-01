@@ -34,6 +34,45 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_preferences_views_have_complete_staged_gjs_import_closure(self):
+        companion = ROOT / "companion"
+        pending = [companion / "prefs.js"]
+        imported = set()
+        import_pattern = re.compile(r"(?:import|export)\b.*?\bfrom\s+['\"](\./[^'\"]+\.js)['\"]", re.DOTALL)
+        while pending:
+            module = pending.pop()
+            if module in imported:
+                continue
+            imported.add(module)
+            for relative in import_pattern.findall(module.read_text()):
+                dependency = (module.parent / relative).resolve()
+                self.assertTrue(dependency.is_relative_to(companion))
+                pending.append(dependency)
+
+        view_modules = {
+            "preferences-presentation.js",
+            "preferences-overview.js",
+            "preferences-add-view.js",
+            "preferences-source-view.js",
+        }
+        imported_names = {module.name for module in imported}
+        self.assertTrue(view_modules <= imported_names,
+                        f"preferences UI import closure omits modules: {sorted(view_modules - imported_names)}")
+        for name in view_modules:
+            self.assertTrue((companion / name).is_file(), f"generated preferences module is missing: {name}")
+
+        staged_scripts = (
+            "scripts/test-fedora-guest.sh",
+            "scripts/test-gnome-registered.sh",
+            "scripts/test-gnome-tty.sh",
+            "companion/render-dev-fixture.sh",
+            "scripts/gnome-scenario-setup.sh",
+        )
+        for relative in staged_scripts:
+            content = (ROOT / relative).read_text()
+            for name in view_modules:
+                self.assertIn(name, content, f"{relative} does not stage {name}")
+
     def test_guest_transports_all_client_runtime_imports(self):
         guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
         transport = re.search(
