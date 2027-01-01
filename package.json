@@ -1,0 +1,27 @@
+{
+    "name": "extstream-companion-tooling",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "toolchain": "node -e \"if (!process.versions.node.startsWith('24.')) process.exit(1)\" && node --version && tsc --version && oxlint --version && oxfmt --version",
+        "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project tests/tsconfig.json --noEmit",
+        "lint": "oxlint --config .oxlintrc.json --type-aware --max-warnings=0 --report-unused-disable-directives-severity error companion/config.ts companion/poll.ts tests",
+        "format:check": "oxfmt --check companion/config.ts companion/poll.ts scripts/check_companion_typescript.mjs tests tsconfig.json tests/tsconfig.json .oxlintrc.json .oxfmtrc.json package.json",
+        "build": "tsc --project tsconfig.json && tsc --project tests/tsconfig.json",
+        "drift": "node scripts/check_companion_typescript.mjs",
+        "test": "node --test .companion-test-build/tests/*.test.js",
+        "check": "npm run toolchain && npm run typecheck && npm run lint && npm run format:check && npm run build && npm run drift && npm run test"
+    },
+    "devDependencies": {
+        "@girs/gjs": "5.6.0",
+        "@girs/gnome-shell": "51.0.1",
+        "@types/node": "24.19.5",
+        "oxfmt": "0.85.0",
+        "oxlint": "1.100.0",
+        "oxlint-tsgolint": "7.1.2000",
+        "typescript": "7.1.2"
+    },
+    "engines": {
+        "node": "24.x"
+    }
+}

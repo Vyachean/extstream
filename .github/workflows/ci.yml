@@ -35,6 +35,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Set up pinned Node 24 for companion tooling
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install locked companion toolchain without package install scripts
+        run: npm ci --ignore-scripts
+      - name: Verify pinned companion toolchain and source output
+        run: npm run check
       - name: Prepare Rust
         run: |
           rustup update stable

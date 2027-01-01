@@ -144,6 +144,15 @@ jobs:
         with:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
+      - name: Set up pinned Node 24 for companion tooling
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Verify pinned companion toolchain and source output
+        run: |
+          npm ci --ignore-scripts
+          npm run check
       # Ubuntu 22.04 ships Python 3.10, but scripts/companion_bundle.py needs
       # tomllib (3.11+). Provision 3.12 so every Python call in this job uses it.
       - name: Provision Python 3.12
