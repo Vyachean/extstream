@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! ten-member canonical layout written by `scripts/companion_bundle.py`, and
+//! thirteen-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,12 +20,15 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 10] = [
+pub const FILES: [&str; 13] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "preferences-ui.js",
     "client.js",
+    "client-json.js",
+    "client-views.js",
+    "client-review.js",
     "poll.js",
     "config.js",
     "install-link.js",
@@ -38,6 +41,9 @@ const EXTENSION_JS: &[u8] = include_bytes!("../companion/extension.js");
 const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js");
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
+const CLIENT_JSON_JS: &[u8] = include_bytes!("../companion/client-json.js");
+const CLIENT_VIEWS_JS: &[u8] = include_bytes!("../companion/client-views.js");
+const CLIENT_REVIEW_JS: &[u8] = include_bytes!("../companion/client-review.js");
 const POLL_JS: &[u8] = include_bytes!("../companion/poll.js");
 const CONFIG_JS: &[u8] = include_bytes!("../companion/config.js");
 const INSTALL_LINK_JS: &[u8] = include_bytes!("../companion/install-link.js");
@@ -240,6 +246,9 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "prefs.js" => PREFS_JS,
         "preferences-ui.js" => PREFERENCES_UI_JS,
         "client.js" => CLIENT_JS,
+        "client-json.js" => CLIENT_JSON_JS,
+        "client-views.js" => CLIENT_VIEWS_JS,
+        "client-review.js" => CLIENT_REVIEW_JS,
         "poll.js" => POLL_JS,
         "config.js" => CONFIG_JS,
         "install-link.js" => INSTALL_LINK_JS,
@@ -408,19 +417,17 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    const VERSION: &str = "1.3.1";
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    /// Canonical archive for the current compiled sources at the test version.
-    fn fixture_bytes() -> &'static [u8] {
-        static FIXTURE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let bundle = synthetic_for_tests(VERSION).unwrap();
-            let entries: Vec<_> = bundle
-                .files()
-                .map(|(name, data)| (name.to_owned(), data.to_vec()))
-                .collect();
-            build(&canonical_entries(&entries), &[])
-        })
+    /// Render the current compiled members into the canonical test archive.
+    /// This stays coupled to source, not to a checked-in current-version ZIP.
+    fn fixture_bytes() -> Vec<u8> {
+        let bundle = synthetic_for_tests(VERSION).unwrap();
+        let entries = bundle
+            .files()
+            .map(|(name, data)| Entry::canonical(name, data.to_vec()))
+            .collect::<Vec<_>>();
+        build(&entries, &[])
     }
 
     /// Read every member of an archive through the zip crate, for test rebuilds.
@@ -538,7 +545,7 @@ mod tests {
     }
 
     fn rebuild_with(mutate: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) -> Vec<u8> {
-        let mut parts = members(fixture_bytes());
+        let mut parts = members(&fixture_bytes());
         mutate(&mut parts);
         build(&canonical_entries(&parts), &[])
     }
@@ -553,14 +560,16 @@ mod tests {
 
     #[test]
     fn canonical_test_encoder_reproduces_the_renderer_layout() {
-        let rebuilt = build(&canonical_entries(&members(fixture_bytes())), &[]);
-        assert_eq!(rebuilt, fixture_bytes());
+        let fixture = fixture_bytes();
+        let rebuilt = build(&canonical_entries(&members(&fixture)), &[]);
+        assert_eq!(rebuilt, fixture);
         assert!(verify_as(&rebuilt, VERSION).is_ok());
     }
 
     #[test]
     fn compiled_test_bundle_verifies_against_source_identity() {
-        let bundle = verify_as(fixture_bytes(), VERSION).unwrap();
+        let fixture = fixture_bytes();
+        let bundle = verify_as(&fixture, VERSION).unwrap();
         assert_eq!(bundle.version(), VERSION);
         let names: Vec<&str> = bundle.files().map(|(name, _)| name).collect();
         assert_eq!(names, FILES);
@@ -572,7 +581,7 @@ mod tests {
         assert_eq!(bundle.file("LICENSE"), Some(LICENSE));
         let metadata: Metadata = serde_json::from_slice(bundle.file(METADATA).unwrap()).unwrap();
         assert_eq!(metadata.version_name, VERSION);
-        assert_eq!(metadata.version, 1_003_001);
+        assert_eq!(metadata.version, numeric_version(VERSION).unwrap());
         assert_eq!(metadata.uuid, "extstream@vyachean.github.io");
         let template: Metadata = serde_json::from_slice(METADATA_TEMPLATE).unwrap();
         assert_eq!(metadata.shell_version, template.shell_version);
@@ -636,7 +645,7 @@ mod tests {
 
     #[test]
     fn metadata_identity_version_and_shape_tampering_is_rejected() {
-        let good = members(fixture_bytes());
+        let good = members(&fixture_bytes());
         let original = String::from_utf8(
             good.iter()
                 .find(|(member, _)| member == METADATA)
@@ -645,9 +654,13 @@ mod tests {
                 .clone(),
         )
         .unwrap();
+        let numeric = numeric_version(VERSION).unwrap().to_string();
         let cases = [
-            ("version-name", original.replace("\"1.3.1\"", "\"1.3.2\"")),
-            ("numeric version", original.replace("1003001", "1003002")),
+            (
+                "version-name",
+                original.replace(&format!("\"{VERSION}\""), "\"0.0.0\""),
+            ),
+            ("numeric version", original.replace(&numeric, "0")),
             (
                 "uuid",
                 original.replace("extstream@vyachean.github.io", "other@example.org"),
@@ -670,7 +683,10 @@ mod tests {
                 "unknown field",
                 original.replacen("{\n", "{\n  \"extra\": true,\n", 1),
             ),
-            ("float version", original.replace("1003001", "1003001.0")),
+            (
+                "float version",
+                original.replace(&numeric, &format!("{numeric}.0")),
+            ),
             ("trailing json", format!("{original}{{}}")),
             ("malformed json", original.replacen("{", "[", 1)),
         ];
@@ -688,9 +704,10 @@ mod tests {
 
     #[test]
     fn metadata_version_must_match_the_running_version() {
-        assert!(verify_as(fixture_bytes(), "1.3.2").is_err());
-        assert!(verify_as(fixture_bytes(), "1.3").is_err());
-        assert!(verify_as(fixture_bytes(), "v1.3.1").is_err());
+        let fixture = fixture_bytes();
+        assert!(verify_as(&fixture, "1.3.2").is_err());
+        assert!(verify_as(&fixture, "1.3").is_err());
+        assert!(verify_as(&fixture, "v1.3.1").is_err());
     }
 
     #[test]
@@ -723,7 +740,7 @@ mod tests {
 
     #[test]
     fn container_anomalies_are_rejected() {
-        let good = members(fixture_bytes());
+        let good = members(&fixture_bytes());
         let mut duplicate = canonical_entries(&good);
         duplicate.insert(1, Entry::canonical(METADATA, good[0].1.clone()));
         let mut extra = canonical_entries(&good);
@@ -767,10 +784,10 @@ mod tests {
                 "trailing archive",
                 [fixture_bytes(), fixture_bytes()].concat(),
             ),
-            (
-                "truncated",
-                fixture_bytes()[..fixture_bytes().len() - 1].to_vec(),
-            ),
+            ("truncated", {
+                let fixture = fixture_bytes();
+                fixture[..fixture.len() - 1].to_vec()
+            }),
             ("empty", Vec::new()),
             ("oversized package", vec![0u8; MAX_BUNDLE_BYTES + 1]),
         ];
@@ -787,14 +804,15 @@ mod tests {
 
     #[test]
     fn member_corruption_and_commented_container_are_rejected() {
-        let mut corrupt = fixture_bytes().to_vec();
-        let at = fixture_bytes()
+        let fixture = fixture_bytes();
+        let mut corrupt = fixture.clone();
+        let at = fixture
             .windows(12)
             .position(|window| window == b"executablePa")
             .unwrap();
         corrupt[at] ^= 0x01;
         assert!(verify_as(&corrupt, VERSION).is_err());
-        let mut commented = fixture_bytes().to_vec();
+        let mut commented = fixture;
         let end = commented.len() - END_LEN;
         commented[end + 20] = 1;
         commented.push(b'x');

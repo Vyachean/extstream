@@ -2251,6 +2251,9 @@ test "$disabled" = "['extstream@vyachean.github.io']"
                  scripts / "gnome-companion-source-scenario.js"),
                 ("companion/install-link.js", companion / "install-link.js"),
                 ("companion/client.js", companion / "client.js"),
+                ("companion/client-json.js", companion / "client-json.js"),
+                ("companion/client-views.js", companion / "client-views.js"),
+                ("companion/client-review.js", companion / "client-review.js"),
                 ("install/bridge.js", install / "bridge.js"),
             ):
                 shutil.copyfile(ROOT / source, target)

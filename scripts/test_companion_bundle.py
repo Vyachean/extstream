@@ -18,7 +18,7 @@ from companion_bundle import (
 from release import ARCHES
 
 REPO = Path(__file__).resolve().parents[1]
-SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
+SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
 
 
 def make_root(directory, version="1.3.1"):
@@ -347,6 +347,26 @@ class CompanionBundleTest(unittest.TestCase):
         metadata.write_text(original, encoding="utf-8")
         self.assertEqual(render_bundle(self.root), self.bundle)
         self.assertRejected(with_metadata(self.bundle, lambda m: m.update({"shell-version": ["51", "51"]})))
+
+    def test_bumped_version_and_authorized_source_render_exact_disposable_identity(self):
+        root = make_root(self.tmp / "bumped-source", version="2.7.4")
+        member = root / "companion" / "client.js"
+        member.write_bytes(member.read_bytes() + b"\n// authorized fixture change\n")
+        first = render_bundle(root)
+        self.assertEqual(first, render_bundle(root))
+        validate_bundle(first, root)
+        validate_bundle_identity(first, "2.7.4")
+
+        with self.assertRaises(BundleError):
+            validate_bundle(first, self.root)
+        entries = entries_of(first)
+        tampered = rebuild([(name, data + b"x" if name == "client.js" else data)
+                            for name, data in entries])
+        missing = rebuild([(name, data) for name, data in entries if name != "client.js"])
+        extra = rebuild([*entries, ("unexpected.js", b"x")])
+        for invalid in (tampered, missing, extra):
+            with self.subTest(invalid=invalid[:32]), self.assertRaises(BundleError):
+                validate_bundle(invalid, root)
 
     def test_historical_1_3_1_fixture_is_preserved(self):
         # This historical 1.3.1 fixture predates the current compiled-source test package.

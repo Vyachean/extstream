@@ -7,13 +7,25 @@ import { fileURLToPath } from 'node:url';
 const scriptDirectory = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const repositoryRoot = resolve(process.argv[2] ?? join(scriptDirectory, '..'));
 const companionDirectory = join(repositoryRoot, 'companion');
-const expectedSources = ['config.ts', 'poll.ts'];
-const expectedOutputs = ['config.js', 'poll.js'];
+const expectedSources = [
+    'client-json.ts',
+    'client-review.ts',
+    'client-views.ts',
+    'config.ts',
+    'poll.ts',
+];
+const expectedOutputs = [
+    'client-json.js',
+    'client-review.js',
+    'client-views.js',
+    'config.js',
+    'poll.js',
+];
 const legacyJavaScript = [
+    'client.js',
     'extension.js',
     'prefs.js',
     'preferences-ui.js',
-    'client.js',
     'install-link.js',
     'install-link-app.js',
 ];
