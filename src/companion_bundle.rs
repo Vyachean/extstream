@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! twenty-five-member canonical layout written by `scripts/companion_bundle.py`, and
+//! twenty-six-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,7 +20,7 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 25] = [
+pub const FILES: [&str; 26] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
@@ -29,6 +29,7 @@ pub const FILES: [&str; 25] = [
     "preferences-presentation.js",
     "preferences-overview.js",
     "preferences-add-view.js",
+    "preferences-install-flow.js",
     "preferences-source-view.js",
     "client.js",
     "client-io.js",
@@ -56,6 +57,8 @@ const PREFERENCES_OPERATION_JS: &[u8] = include_bytes!("../companion/preferences
 const PREFERENCES_PRESENTATION_JS: &[u8] =
     include_bytes!("../companion/preferences-presentation.js");
 const PREFERENCES_OVERVIEW_JS: &[u8] = include_bytes!("../companion/preferences-overview.js");
+const PREFERENCES_INSTALL_FLOW_JS: &[u8] =
+    include_bytes!("../companion/preferences-install-flow.js");
 const PREFERENCES_ADD_VIEW_JS: &[u8] = include_bytes!("../companion/preferences-add-view.js");
 const PREFERENCES_SOURCE_VIEW_JS: &[u8] = include_bytes!("../companion/preferences-source-view.js");
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
@@ -274,6 +277,7 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "preferences-presentation.js" => PREFERENCES_PRESENTATION_JS,
         "preferences-overview.js" => PREFERENCES_OVERVIEW_JS,
         "preferences-add-view.js" => PREFERENCES_ADD_VIEW_JS,
+        "preferences-install-flow.js" => PREFERENCES_INSTALL_FLOW_JS,
         "preferences-source-view.js" => PREFERENCES_SOURCE_VIEW_JS,
         "client.js" => CLIENT_JS,
         "client-io.js" => CLIENT_IO_JS,
