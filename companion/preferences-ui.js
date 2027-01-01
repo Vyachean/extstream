@@ -8,6 +8,7 @@ import {createAddReviewView} from './preferences-add-view.js';
 import {createOverviewView, createSourceRow as createOverviewSourceRow} from './preferences-overview.js';
 import {createSourceDetailsView} from './preferences-source-view.js';
 import {PreferencesOperation} from './preferences-operation.js';
+import {PreferencesWindowLifecycle} from './preferences-window-lifecycle.js';
 import {createInstallReviewFlow} from './preferences-install-flow.js';
 import {createSourceActionFlow} from './preferences-source-flow.js';
 import {createSourceListRow, SourceListState} from './preferences-source-list.js';
@@ -46,7 +47,6 @@ export default class ExtstreamPreferencesUI {
         this._operation = new PreferencesOperation();
         this._selectedSource = null;
         this._sourceList = new SourceListState();
-        this._refreshIdle = 0;
         this._activeSubpage = null;
         this._shownSubpage = null;
         this._activeToast = null;
@@ -197,26 +197,43 @@ export default class ExtstreamPreferencesUI {
             });
         }
 
-        this._refresh();
-        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
-            this._refresh();
-            return this._closed ? GLib.SOURCE_REMOVE : GLib.SOURCE_CONTINUE;
+        const operation = this._operation;
+        const lifecycle = new PreferencesWindowLifecycle(operation, {
+            createCancellable: () => new Gio.Cancellable(),
+            isCurrent: () => this._operation === operation && this._lifecycle === lifecycle,
+            onCloseRefused: () => {
+                this._status.set_label('An operation is still running. Wait for its result before closing this window.');
+            },
+            onDropReview: () => this._sourceFlow.dropReview(),
+            onRefresh: () => this._refresh(),
+            onSetBusy: busy => this._setBusy(busy),
+            onShowApplyStatus: () => {
+                this._reviewStatus.set_label('Installation in progress. Waiting for the result; do not close this window until it finishes.');
+                this._reviewStatus.set_visible(true);
+            },
+            onPop: () => this._popSubpage(),
+            pages: [this._addNavigationPage, this._detailPage],
+            scheduler: {
+                idle_add: callback => GLib.idle_add(GLib.PRIORITY_DEFAULT, callback),
+                remove: sourceId => GLib.Source.remove(sourceId),
+                timeout_add_seconds: (seconds, callback) => GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, callback),
+            },
+            window,
         });
-        window.connect('close-request', () => this._handleCloseRequest());
+        this._lifecycle = lifecycle;
+        lifecycle.start();
+        window.connect('close-request', () => lifecycle.handleCloseRequest());
     }
 
-    _handleCloseRequest() {
-        if (this._operation.close() === 'refused') {
-            this._status.set_label('An operation is still running. Wait for its result before closing this window.');
-            return true;
-        }
-        if (this._timer) GLib.Source.remove(this._timer);
-        this._timer = 0;
-        if (this._refreshIdle) GLib.Source.remove(this._refreshIdle);
-        this._refreshIdle = 0;
-        this._sourceFlow.dropReview();
-        return false;
-    }
+    get _timer() { return this._lifecycle?.timerId ?? 0; }
+
+    get _refreshIdle() { return this._lifecycle?.refreshIdleId ?? 0; }
+
+    _pausePeriodicRefresh() { this._lifecycle?.pausePeriodicRefresh(); }
+
+    _startPeriodicRefresh() { this._lifecycle?.startPeriodicRefresh(); }
+
+    _handleCloseRequest() { return this._lifecycle?.handleCloseRequest() ?? false; }
 
     _showToast(title) {
         const toast = new Adw.Toast({title});
@@ -291,46 +308,7 @@ export default class ExtstreamPreferencesUI {
 
     _syncPreviewButton() { this._installReview?.syncPreviewButton(); }
 
-    async _exclusive(kind, action) {
-        const cancellable = new Gio.Cancellable();
-        const operation = this._operation;
-        const token = operation.begin(kind, cancellable);
-        if (token === null) return;
-        const mutating = token.mutating;
-        // Disable the ordinary native close affordance before a mutation starts.
-        // This is not a host-lifetime guarantee: GNOME can still end the
-        // preferences service independently, so Rust state and recovery remain authoritative.
-        let restoreDeletable = null;
-        if (mutating) {
-            restoreDeletable = this._window.get_deletable();
-            this._window.set_deletable(false);
-            for (const page of [this._addNavigationPage, this._detailPage]) page.set_can_pop(false);
-        }
-        if (kind === 'apply') {
-            this._reviewStatus.set_label('Installation in progress. Waiting for the result; do not close this window until it finishes.');
-            this._reviewStatus.set_visible(true);
-        }
-        this._setBusy(true);
-        try { await action(cancellable); }
-        finally {
-            const requests = operation.finish(token);
-            if (requests !== null && this._operation === operation) {
-                if (restoreDeletable !== null) this._window.set_deletable(restoreDeletable);
-                for (const page of [this._addNavigationPage, this._detailPage]) page.set_can_pop(true);
-                if (!this._closed) {
-                    this._setBusy(false);
-                    if (requests.refresh) {
-                        this._refreshIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                            this._refreshIdle = 0;
-                            if (!this._closed) this._refresh();
-                            return GLib.SOURCE_REMOVE;
-                        });
-                    }
-                    if (requests.pop) this._popSubpage();
-                }
-            }
-        }
-    }
+    _exclusive(kind, action) { return this._lifecycle?.exclusive(kind, action); }
 
     get _rows() { return this._sourceList.rows; }
     get _rowSources() { return this._sourceList.sources; }
