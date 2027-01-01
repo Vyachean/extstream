@@ -3,7 +3,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {executablePath} from './config.js';
 import {applyInstall, applySourceAction, isValidRepositoryUrl, previewInstall, previewSourceAction, readView, sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
-import {installPreviewDetails, normalizeUrl, plain, sourceSnapshot} from './preferences-presentation.js';
+import {installPreviewDetails, normalizeUrl, plain} from './preferences-presentation.js';
 import {createAddReviewView} from './preferences-add-view.js';
 import {createOverviewView, createSourceRow as createOverviewSourceRow} from './preferences-overview.js';
 import {createSourceDetailsView} from './preferences-source-view.js';
@@ -11,6 +11,7 @@ import {PreferencesOperation} from './preferences-operation.js';
 import {createInstallReviewFlow} from './preferences-install-flow.js';
 import {createSourceActionFlow} from './preferences-source-flow.js';
 import {createSourceListRow, SourceListState} from './preferences-source-list.js';
+import {createPreferencesRefreshView, reconcilePreferencesRefresh} from './preferences-refresh.js';
 
 export default class ExtstreamPreferencesUI {
     openInstallReview(repositoryUrl) {
@@ -72,6 +73,7 @@ export default class ExtstreamPreferencesUI {
             },
             onOpen: row => this._openSource(this._sourceRowsByUuid.get(row.uuid) ?? row),
         });
+        this._overviewView = overview;
         this._page = overview.page;
         this._group = overview.group;
         this._status = overview.status;
@@ -141,6 +143,7 @@ export default class ExtstreamPreferencesUI {
             onCancel: () => this._sourceFlow.clear('Source review cancelled. No source action was applied.'),
             onCancelPreview: () => this._cancelRead('Source action preview cancelled. No action was applied.'),
         });
+        this._sourceDetailsView = details;
         this._detailContentPage = details.detailPage;
         this._detailSummary = details.detailSummary;
         this._detailText = details.detailText;
@@ -382,58 +385,26 @@ export default class ExtstreamPreferencesUI {
             try {
                 const rows = await readView(executablePath, 'sources', cancellable);
                 if (this._closed || cancellable.is_cancelled()) return;
-                const previousListSnapshot = this._sourceList.fingerprint();
-                const nextListSnapshot = JSON.stringify(rows.map(sourceSnapshot)
-                    .sort((left, right) => left.localeCompare(right)));
-                this._sourceFlow.completeListRefresh(previousListSnapshot !== nextListSnapshot);
-                // Keep a review only when its exact target still has the snapshot that was reviewed.
-                const reviewed = this._sourceReview;
-                const reviewedIndex = reviewed === null ? -1 : rows.findIndex(row => row.uuid === reviewed.uuid);
-                const keepReview = reviewedIndex >= 0 && sourceSnapshot(rows[reviewedIndex]) === this._sourceFlow.reviewedSnapshot;
-                const selectedUuid = this._selectedSource?.uuid;
-                const previousSelectedSnapshot = selectedUuid === undefined ? undefined : this._snapshots.get(selectedUuid);
-                const focus = this._window.get_focus();
-                const listChange = this._sourceList.reconcile(rows, {
-                    add: row => this._group.add(row),
-                    create: row => this._createSourceRow(row),
-                    isFocused: row => row === focus || focus?.is_ancestor(row) === true,
-                    remove: row => this._group.remove(row),
-                }, sourceTitle, sourceSummary);
-                if (listChange.previousFingerprint !== previousListSnapshot || listChange.nextFingerprint !== nextListSnapshot)
-                    throw new Error('Tracked source list fingerprint changed during refresh.');
-                const removedFocusIndex = listChange.removedFocusIndex;
-                if (this._selectedSource) {
-                    const selected = this._sourceRowsByUuid.get(this._selectedSource.uuid);
-                    if (selected) {
-                        this._selectedSource = selected;
-                        this._detailSummary.set_title(sourceTitle(selected));
-                        this._detailPage.set_title(sourceTitle(selected));
-                        this._detailText.set_label(sourceSummary(selected));
-                        this._technicalText.set_label(sourceTechnicalDetails(selected));
-                        if (reviewed === null && this._sourceFlow.resultMessage === null && previousSelectedSnapshot !== this._snapshots.get(selected.uuid))
-                            this._sourceFlow.clear('');
-                    } else {
-                        this._selectedSource = null;
-                        this._detailText.set_label('This source is no longer tracked. Return to the extension list.');
-                        this._sourceFlow.clear(this._sourceFlow.resultMessage ?? '');
-                        for (const button of [this._detailNotify, this._detailAuto, this._detailRemove]) button.set_sensitive(false);
-                    }
-                }
-                if (reviewed !== null) {
-                    if (keepReview) this._selectedSource = rows[reviewedIndex];
-                    else this._sourceFlow.clear('Source changed or is no longer tracked since review. Review the action again; nothing was applied.');
-                }
-                this._status.set_label(rows.length === 0 ? '' : `${rows.length} tracked ${rows.length === 1 ? 'extension' : 'extensions'}`);
-                this._status.set_visible(rows.length > 0);
-                this._emptyGuidance.set_visible(rows.length === 0);
-                if (this._sourceFlow.resultMessage !== null && this._selectedSource === null) {
-                    this._status.set_label(this._sourceFlow.resultMessage);
-                    this._status.set_visible(true);
-                }
-                if (removedFocusIndex >= 0) {
-                    this._sourceList.focusFallback(removedFocusIndex, this._addButton).grab_focus();
-                }
-                this._sourceFlow.syncControls();
+                const view = createPreferencesRefreshView(
+                    this._overviewView,
+                    this._sourceDetailsView,
+                    {
+                        add: row => this._group.add(row),
+                        create: row => this._createSourceRow(row),
+                        remove: row => this._group.remove(row),
+                    },
+                );
+                reconcilePreferencesRefresh(rows, view, {
+                    captureFocusMatcher: () => {
+                        const focus = this._window.get_focus();
+                        return row => row === focus || focus?.is_ancestor(row) === true;
+                    },
+                    getSelectedSource: () => this._selectedSource,
+                    setSelectedSource: source => { this._selectedSource = source; },
+                }, {
+                    sourceFlow: this._sourceFlow,
+                    sourceList: this._sourceList,
+                });
             } catch (error) {
                 if (!this._closed && !cancellable.is_cancelled()) {
                     this._status.set_label(`Could not refresh tracked sources. ${plain(error.message ?? error)}`);

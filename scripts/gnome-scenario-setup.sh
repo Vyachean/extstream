@@ -221,7 +221,7 @@ PY
         python3 -I - "$companion_dir" "$companion_state" "$HOME/extstream" "$HOME/companion.zip" /var/tmp/extstream-ci/Cargo.toml <<'PY'
 import hashlib, json, os, pathlib, re, stat, sys, zipfile
 tree, state, executable, package, manifest = (pathlib.Path(arg) for arg in sys.argv[1:6])
-names = ["metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-source-list.js", "preferences-source-flow.js", "preferences-source-review.js", "preferences-operation.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-install-flow.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js", "LICENSE"]
+names = ["metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-refresh.js", "preferences-source-list.js", "preferences-source-flow.js", "preferences-source-review.js", "preferences-operation.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-install-flow.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js", "LICENSE"]
 cargo = re.search(r'^version = "([0-9]+)\.([0-9]+)\.([0-9]+)"$', manifest.read_text(), re.M)
 assert cargo, "Cargo version"
 version = ".".join(cargo.groups())
@@ -369,7 +369,7 @@ PY
 import hashlib, json, os, pathlib, re, stat, sys, zipfile
 tree, state, executable, package, version = (pathlib.Path(arg) for arg in sys.argv[1:6])
 version = str(version)
-names = ["metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-source-list.js", "preferences-source-flow.js", "preferences-source-review.js", "preferences-operation.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-install-flow.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js", "LICENSE"]
+names = ["metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "preferences-refresh.js", "preferences-source-list.js", "preferences-source-flow.js", "preferences-source-review.js", "preferences-operation.js", "preferences-presentation.js", "preferences-overview.js", "preferences-add-view.js", "preferences-install-flow.js", "preferences-source-view.js", "client.js", "client-io.js", "client-flags.js", "client-process.js", "client-trust.js", "client-errors.js", "client-operations.js", "client-sources.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js", "LICENSE"]
 match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version)
 assert match, version
 numeric = int(match.group(1)) * 1000000 + int(match.group(2)) * 1000 + int(match.group(3))
