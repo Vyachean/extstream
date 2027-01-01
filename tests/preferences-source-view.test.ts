@@ -37,5 +37,13 @@ await test('source details expose the real remove row to the geometry checkpoint
         nativeDriver,
         /case 'remove': return production\._sourceDetailsView\.detailRemove;/u,
     );
-    assert.doesNotMatch(nativeDriver, /production\s*\[[^\]]*_detail(?:Notify|Auto|Remove)/u);
+    const detailActionEmissions = nativeDriver.match(
+        /detailActionButton\(action\)\.emit\('clicked'\)/gu,
+    );
+    assert.equal(detailActionEmissions?.length, 2);
+
+    const computedLegacyAccess = ['production[`_detail$', '{action}`]'].join('');
+    const noComputedProductionAccess = /production\s*\[/u;
+    assert.match(computedLegacyAccess, noComputedProductionAccess);
+    assert.doesNotMatch(nativeDriver, noComputedProductionAccess);
 });
