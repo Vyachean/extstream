@@ -142,6 +142,7 @@ export default class ExtstreamPreferencesUI {
         this._detailNotify = details.detailNotify;
         this._detailAuto = details.detailAuto;
         this._detailRemove = details.detailRemove;
+        this._detailRemoveRow = details.detailRemoveRow;
         this._detailNotifyRow = details.detailNotifyRow;
         this._detailAutoRow = details.detailAutoRow;
         this._detailDanger = details.detailDanger;

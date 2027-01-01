@@ -136,6 +136,7 @@ function createDetailActions(callbacks) {
         detailNotify,
         detailNotifyRow,
         detailRemove,
+        detailRemoveRow,
     };
 }
 export function createSourceDetailsView(callbacks) {
@@ -183,6 +184,7 @@ export function createSourceDetailsView(callbacks) {
         detailNotifyRow: actions.detailNotifyRow,
         detailPage,
         detailRemove: actions.detailRemove,
+        detailRemoveRow: actions.detailRemoveRow,
         detailSummary,
         detailText,
         headerBar,

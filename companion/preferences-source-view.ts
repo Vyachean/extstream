@@ -29,6 +29,7 @@ interface DetailActionsView {
     readonly detailNotify: Gtk.Button;
     readonly detailNotifyRow: Adw.ActionRow;
     readonly detailRemove: Gtk.Button;
+    readonly detailRemoveRow: Adw.ActionRow;
 }
 
 export interface SourceDetailsView extends SourceReviewView, DetailActionsView {
@@ -182,6 +183,7 @@ function createDetailActions(callbacks: SourceViewCallbacks): DetailActionsView 
         detailNotify,
         detailNotifyRow,
         detailRemove,
+        detailRemoveRow,
     };
 }
 
@@ -230,6 +232,7 @@ export function createSourceDetailsView(callbacks: SourceViewCallbacks): SourceD
         detailNotifyRow: actions.detailNotifyRow,
         detailPage,
         detailRemove: actions.detailRemove,
+        detailRemoveRow: actions.detailRemoveRow,
         detailSummary,
         detailText,
         headerBar,
