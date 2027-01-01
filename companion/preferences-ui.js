@@ -9,6 +9,7 @@ import {createOverviewView, createSourceRow as createOverviewSourceRow} from './
 import {createSourceDetailsView} from './preferences-source-view.js';
 import {PreferencesOperation} from './preferences-operation.js';
 import {createInstallReviewFlow} from './preferences-install-flow.js';
+import {SourceListState} from './preferences-source-list.js';
 
 export default class ExtstreamPreferencesUI {
     openInstallReview(repositoryUrl) {
@@ -48,9 +49,7 @@ export default class ExtstreamPreferencesUI {
         this._sourceActionResult = null;
         this._sourceActionResultKind = null;
         this._sourceActionResultRefreshPending = false;
-        this._snapshots = new Map();
-        this._sourceRowsByUuid = new Map();
-        this._rows = [];
+        this._sourceList = new SourceListState();
         this._refreshIdle = 0;
         this._activeSubpage = null;
         this._shownSubpage = null;
@@ -349,6 +348,11 @@ export default class ExtstreamPreferencesUI {
         }
     }
 
+    get _rows() { return this._sourceList.rows; }
+    get _rowSources() { return this._sourceList.sources; }
+    get _snapshots() { return this._sourceList.sourceSnapshots; }
+    get _sourceRowsByUuid() { return this._sourceList.sourceLookup; }
+
     _createSourceRow(row) {
         return createOverviewSourceRow(row, source => this._openSource(this._sourceRowsByUuid.get(source.uuid) ?? source));
     }
@@ -418,8 +422,7 @@ export default class ExtstreamPreferencesUI {
             try {
                 const rows = await readView(executablePath, 'sources', cancellable);
                 if (this._closed || cancellable.is_cancelled()) return;
-                const previousListSnapshot = JSON.stringify((this._rowSources ?? []).map(sourceSnapshot)
-                    .sort((left, right) => left.localeCompare(right)));
+                const previousListSnapshot = this._sourceList.fingerprint();
                 const nextListSnapshot = JSON.stringify(rows.map(sourceSnapshot)
                     .sort((left, right) => left.localeCompare(right)));
                 if (this._sourceActionResultKind === 'success' && this._sourceActionResult !== null &&
@@ -435,31 +438,16 @@ export default class ExtstreamPreferencesUI {
                 const keepReview = reviewedIndex >= 0 && sourceSnapshot(rows[reviewedIndex]) === this._sourceReviewSnapshot;
                 const selectedUuid = this._selectedSource?.uuid;
                 const previousSelectedSnapshot = selectedUuid === undefined ? undefined : this._snapshots.get(selectedUuid);
-                const oldRows = new Map((this._rowSources ?? []).map((row, index) => [row.uuid, this._rows[index]]));
-                const byUuid = new Map(rows.map(row => [row.uuid, row]));
-                const orderedRows = [
-                    ...(this._rowSources ?? []).map(row => byUuid.get(row.uuid)).filter(Boolean),
-                    ...rows.filter(row => !oldRows.has(row.uuid)),
-                ];
-                const removedRows = (this._rowSources ?? []).filter(row => !byUuid.has(row.uuid));
                 const focus = this._window.get_focus();
-                const removedFocusIndex = this._rows.findIndex(item => removedRows.some(row => oldRows.get(row.uuid) === item) && (item === focus || focus?.is_ancestor(item)));
-                const priorOrder = (this._rowSources ?? []).map(row => row.uuid);
-                const replacements = orderedRows.map(row => {
-                    const item = oldRows.get(row.uuid);
-                    if (item) {
-                        item.set_title(sourceTitle(row));
-                        item.set_subtitle(sourceSummary(row));
-                        return {row: item, source: row};
-                    }
-                    return this._createSourceRow(row);
-                });
-                for (const row of removedRows) this._group.remove(oldRows.get(row.uuid));
-                for (const item of replacements) if (!oldRows.has(item.source.uuid)) this._group.add(item.row);
-                this._rows = replacements.map(item => item.row);
-                this._rowSources = replacements.map(item => item.source);
-                this._snapshots = new Map(rows.map(row => [row.uuid, sourceSnapshot(row)]));
-                this._sourceRowsByUuid = new Map(rows.map(row => [row.uuid, row]));
+                const listChange = this._sourceList.reconcile(rows, {
+                    add: row => this._group.add(row),
+                    create: row => this._createSourceRow(row),
+                    isFocused: row => row === focus || focus?.is_ancestor(row) === true,
+                    remove: row => this._group.remove(row),
+                }, sourceTitle, sourceSummary);
+                if (listChange.previousFingerprint !== previousListSnapshot || listChange.nextFingerprint !== nextListSnapshot)
+                    throw new Error('Tracked source list fingerprint changed during refresh.');
+                const removedFocusIndex = listChange.removedFocusIndex;
                 if (this._selectedSource) {
                     const selected = this._sourceRowsByUuid.get(this._selectedSource.uuid);
                     if (selected) {
@@ -490,12 +478,8 @@ export default class ExtstreamPreferencesUI {
                     this._status.set_visible(true);
                 }
                 if (removedFocusIndex >= 0) {
-                    const fallback = this._rows[Math.min(removedFocusIndex, this._rows.length - 1)] ?? this._addButton;
-                    fallback.grab_focus();
+                    this._sourceList.focusFallback(removedFocusIndex, this._addButton).grab_focus();
                 }
-                const retainedOrder = priorOrder.filter(uuid => byUuid.has(uuid));
-                if (retainedOrder.some((uuid, index) => this._rowSources[index]?.uuid !== uuid))
-                    throw new Error('Tracked source display order changed during refresh.');
                 this._syncSourceControls();
             } catch (error) {
                 if (!this._closed && !cancellable.is_cancelled()) {
