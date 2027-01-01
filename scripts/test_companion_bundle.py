@@ -18,7 +18,7 @@ from companion_bundle import (
 from release import ARCHES
 
 REPO = Path(__file__).resolve().parents[1]
-SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
+SOURCE_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
 
 
 def make_root(directory, version="1.3.1"):
@@ -347,6 +347,11 @@ class CompanionBundleTest(unittest.TestCase):
         metadata.write_text(original, encoding="utf-8")
         self.assertEqual(render_bundle(self.root), self.bundle)
         self.assertRejected(with_metadata(self.bundle, lambda m: m.update({"shell-version": ["51", "51"]})))
+
+    def test_current_fixture_matches_the_exact_python_candidate_render(self):
+        fixture = REPO / "tests" / "fixtures" / "companion-1.4.3-candidate.zip"
+        self.assertEqual(fixture.read_bytes(), render_bundle(REPO))
+        validate_bundle_identity(fixture.read_bytes(), "1.4.3")
 
     def test_historical_1_3_1_fixture_is_preserved(self):
         # This historical 1.3.1 fixture predates the current compiled-source test package.

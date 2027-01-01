@@ -23,7 +23,7 @@ LEGACY_MEMBERS = [
     "metadata.json", "extension.js", "prefs.js", "client.js", "poll.js", "config.js", "LICENSE",
 ]
 CURRENT_MEMBERS = [
-    "metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "install-link.js", "install-link-app.js", "LICENSE",
+    "metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js", "LICENSE",
 ]
 # GNOME Shell extension state values: ENABLED is 1. DISABLED and INITIALIZED are not enabled.
 NOT_ENABLED_STATES = (2, 6)

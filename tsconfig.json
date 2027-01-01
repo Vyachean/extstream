@@ -27,5 +27,11 @@
         "sourceMap": false,
         "declaration": false
     },
-    "include": ["companion/config.ts", "companion/poll.ts"]
+    "include": [
+        "companion/config.ts",
+        "companion/poll.ts",
+        "companion/client-json.ts",
+        "companion/client-views.ts",
+        "companion/client-review.ts"
+    ]
 }

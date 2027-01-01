@@ -22,7 +22,7 @@
 //!
 //! Recognition. A live tree is the companion only when a valid receipt names
 //! the same destination, the tree has exactly the current fixed names or an
-//! explicitly recognized historical seven-name layout, all with safe
+//! explicitly recognized seven-name published or exact ten-name 1.4.3 pre-release layout, all with safe
 //! owner, mode (0644 files) and link count, its fingerprint equals the receipt,
 //! and every member matches the receipt's exact name, length and SHA-256.
 //! Nothing else, including an existing tree without a receipt, is adopted or
@@ -154,6 +154,18 @@ impl Build {
             "config.js",
             "LICENSE",
         ];
+        const PREVIOUS_FILES: [&str; 10] = [
+            "metadata.json",
+            "extension.js",
+            "prefs.js",
+            "preferences-ui.js",
+            "client.js",
+            "poll.js",
+            "config.js",
+            "install-link.js",
+            "install-link-app.js",
+            "LICENSE",
+        ];
         let names: Vec<&str> = self
             .members
             .iter()
@@ -165,7 +177,8 @@ impl Build {
             "1.4.0" | "1.4.1" | "1.4.2" | "1.4.3"
         );
         let legacy = legacy_version && names == LEGACY_FILES;
-        if !current && !legacy {
+        let previous_prerelease = self.package_version == "1.4.3" && names == PREVIOUS_FILES;
+        if !current && !legacy && !previous_prerelease {
             return Err(malformed());
         }
         for member in &self.members {
@@ -1375,7 +1388,21 @@ mod tests {
             "config.js",
             "LICENSE",
         ];
+        const PREVIOUS: [&str; 10] = [
+            "metadata.json",
+            "extension.js",
+            "prefs.js",
+            "preferences-ui.js",
+            "client.js",
+            "poll.js",
+            "config.js",
+            "install-link.js",
+            "install-link-app.js",
+            "LICENSE",
+        ];
         assert!(build("1.4.3", &FILES).check().is_ok());
+        assert!(build("1.4.3", &PREVIOUS).check().is_ok());
+        assert!(build("1.4.2", &PREVIOUS).check().is_err());
         for version in ["1.4.0", "1.4.1", "1.4.2", "1.4.3"] {
             assert!(build(version, &LEGACY).check().is_ok(), "{version}");
         }
@@ -1678,7 +1705,12 @@ mod tests {
             .filter(|(name, _)| {
                 !matches!(
                     *name,
-                    "preferences-ui.js" | "install-link.js" | "install-link-app.js"
+                    "preferences-ui.js"
+                        | "client-json.js"
+                        | "client-views.js"
+                        | "client-review.js"
+                        | "install-link.js"
+                        | "install-link-app.js"
                 )
             })
             .collect();

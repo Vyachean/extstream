@@ -20,7 +20,7 @@ from pathlib import Path
 
 from versioning import version_number
 
-COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
+COMPANION_FILES = ("metadata.json", "extension.js", "prefs.js", "preferences-ui.js", "client.js", "client-json.js", "client-views.js", "client-review.js", "poll.js", "config.js", "install-link.js", "install-link-app.js")
 BUNDLE_FILES = COMPANION_FILES + ("LICENSE",)
 # Exact previously published layout. It is accepted only by identity checks for
 # the named releases; candidates always use BUNDLE_FILES byte-for-byte.
@@ -175,7 +175,7 @@ def _read_entries(data, allowed_layouts=(BUNDLE_FILES,)):
             raise BundleError("Companion bundle entries differ from the fixed allowlist")
         try:
             return [(info.filename, archive.read(info)) for info in infos]
-        except zipfile.BadZipFile as error:
+        except (zipfile.BadZipFile, RuntimeError, EOFError, OSError) as error:
             raise BundleError("Companion bundle entry is corrupt") from error
 
 

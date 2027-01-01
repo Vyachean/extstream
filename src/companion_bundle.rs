@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! ten-member canonical layout written by `scripts/companion_bundle.py`, and
+//! thirteen-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,12 +20,15 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 10] = [
+pub const FILES: [&str; 13] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "preferences-ui.js",
     "client.js",
+    "client-json.js",
+    "client-views.js",
+    "client-review.js",
     "poll.js",
     "config.js",
     "install-link.js",
@@ -38,6 +41,9 @@ const EXTENSION_JS: &[u8] = include_bytes!("../companion/extension.js");
 const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js");
 const CLIENT_JS: &[u8] = include_bytes!("../companion/client.js");
+const CLIENT_JSON_JS: &[u8] = include_bytes!("../companion/client-json.js");
+const CLIENT_VIEWS_JS: &[u8] = include_bytes!("../companion/client-views.js");
+const CLIENT_REVIEW_JS: &[u8] = include_bytes!("../companion/client-review.js");
 const POLL_JS: &[u8] = include_bytes!("../companion/poll.js");
 const CONFIG_JS: &[u8] = include_bytes!("../companion/config.js");
 const INSTALL_LINK_JS: &[u8] = include_bytes!("../companion/install-link.js");
@@ -240,6 +246,9 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "prefs.js" => PREFS_JS,
         "preferences-ui.js" => PREFERENCES_UI_JS,
         "client.js" => CLIENT_JS,
+        "client-json.js" => CLIENT_JSON_JS,
+        "client-views.js" => CLIENT_VIEWS_JS,
+        "client-review.js" => CLIENT_REVIEW_JS,
         "poll.js" => POLL_JS,
         "config.js" => CONFIG_JS,
         "install-link.js" => INSTALL_LINK_JS,
@@ -408,19 +417,11 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    const VERSION: &str = "1.3.1";
+    const VERSION: &str = "1.4.3";
 
-    /// Canonical archive for the current compiled sources at the test version.
+    /// Deterministic current bundle rendered by scripts/companion_bundle.py.
     fn fixture_bytes() -> &'static [u8] {
-        static FIXTURE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let bundle = synthetic_for_tests(VERSION).unwrap();
-            let entries: Vec<_> = bundle
-                .files()
-                .map(|(name, data)| (name.to_owned(), data.to_vec()))
-                .collect();
-            build(&canonical_entries(&entries), &[])
-        })
+        include_bytes!("../tests/fixtures/companion-1.4.3-candidate.zip")
     }
 
     /// Read every member of an archive through the zip crate, for test rebuilds.
@@ -572,7 +573,7 @@ mod tests {
         assert_eq!(bundle.file("LICENSE"), Some(LICENSE));
         let metadata: Metadata = serde_json::from_slice(bundle.file(METADATA).unwrap()).unwrap();
         assert_eq!(metadata.version_name, VERSION);
-        assert_eq!(metadata.version, 1_003_001);
+        assert_eq!(metadata.version, 1_004_003);
         assert_eq!(metadata.uuid, "extstream@vyachean.github.io");
         let template: Metadata = serde_json::from_slice(METADATA_TEMPLATE).unwrap();
         assert_eq!(metadata.shell_version, template.shell_version);
@@ -646,8 +647,8 @@ mod tests {
         )
         .unwrap();
         let cases = [
-            ("version-name", original.replace("\"1.3.1\"", "\"1.3.2\"")),
-            ("numeric version", original.replace("1003001", "1003002")),
+            ("version-name", original.replace("\"1.4.3\"", "\"1.4.4\"")),
+            ("numeric version", original.replace("1004003", "1004004")),
             (
                 "uuid",
                 original.replace("extstream@vyachean.github.io", "other@example.org"),
@@ -670,7 +671,7 @@ mod tests {
                 "unknown field",
                 original.replacen("{\n", "{\n  \"extra\": true,\n", 1),
             ),
-            ("float version", original.replace("1003001", "1003001.0")),
+            ("float version", original.replace("1004003", "1004003.0")),
             ("trailing json", format!("{original}{{}}")),
             ("malformed json", original.replacen("{", "[", 1)),
         ];
