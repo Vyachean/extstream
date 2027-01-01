@@ -1,4 +1,4 @@
-export type OperationKind = string;
+export type OperationKind = 'refresh' | 'preview' | 'source-preview' | 'apply' | 'source-apply';
 
 export interface CancellablePort {
     cancel: () => void;
