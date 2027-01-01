@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SourceRow } from '../companion/client-views.js';
-import { SourceListState } from '../companion/preferences-source-list.js';
+import { createSourceListRow, SourceListState } from '../companion/preferences-source-list.js';
 
 class TestRow {
     public title = '';
@@ -87,6 +87,62 @@ await test('adds rows in incoming order and publishes latest source and snapshot
         ]),
     );
     assert.equal(state.rows[0]?.subtitle, 'v2');
+});
+
+await test('source-list adapter extracts the native row from the overview bundle', () => {
+    const nativeRow = new TestRow();
+    const item = source('adapter');
+    const opened: SourceRow[] = [];
+    const onOpen = (openedSource: SourceRow): void => {
+        opened.push(openedSource);
+    };
+    const result = createSourceListRow(
+        (received, callback) => {
+            assert.equal(received, item);
+            assert.equal(callback, onOpen);
+            callback(received);
+            return { row: nativeRow, source: received };
+        },
+        item,
+        onOpen,
+    );
+    assert.equal(result, nativeRow);
+    assert.deepEqual(opened, [item]);
+});
+
+await test('mixed reconciliation retains order, appends new rows, removes exact rows, and clamps fallback', () => {
+    const { added, focused, reconcile, removed, state } = setup();
+    reconcile([source('one'), source('two'), source('three'), source('four')]);
+    const [one, two, three, four] = state.rows;
+    assert.ok(one);
+    assert.ok(two);
+    assert.ok(three);
+    assert.ok(four);
+    const initialAdds = [...added];
+    added.length = 0;
+    focused.add(four);
+
+    const latestThree = source('three', 'v3');
+    const latestOne = source('one', 'v2');
+    const newSource = source('new');
+    const change = reconcile([latestThree, newSource, latestOne]);
+
+    assert.deepEqual(state.rows, [one, three, added[0]]);
+    assert.deepEqual(
+        state.sources.map((item) => item.uuid),
+        ['one', 'three', 'new'],
+    );
+    assert.equal(added.length, 1);
+    assert.equal(state.rows[2]?.subtitle, 'none');
+    assert.deepEqual(removed, [two, four]);
+    assert.equal(state.sourceLookup.get('one'), latestOne);
+    assert.equal(state.sourceLookup.get('three'), latestThree);
+    assert.equal(state.sourceLookup.has('two'), false);
+    assert.equal(state.sourceLookup.has('four'), false);
+    assert.equal(state.sourceLookup.get('new'), newSource);
+    assert.equal(change.removedFocusIndex, 3);
+    assert.equal(state.focusFallback(change.removedFocusIndex, new TestRow()), state.rows[2]);
+    assert.deepEqual(initialAdds, [one, two, three, four]);
 });
 
 await test('retains row identities and display order when incoming retained rows reorder', () => {

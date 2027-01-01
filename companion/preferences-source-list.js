@@ -1,4 +1,7 @@
 import { sourceSnapshot } from './preferences-presentation.js';
+export function createSourceListRow(createOverviewRow, source, onOpen) {
+    return createOverviewRow(source, onOpen).row;
+}
 export class SourceListState {
     entries = [];
     byUuid = new Map();

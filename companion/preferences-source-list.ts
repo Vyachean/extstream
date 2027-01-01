@@ -1,6 +1,17 @@
 import type { SourceRow } from './client-views.js';
 import { sourceSnapshot } from './preferences-presentation.js';
 
+export function createSourceListRow<Row extends SourceListRow>(
+    createOverviewRow: (
+        source: SourceRow,
+        onOpen: (source: SourceRow) => void,
+    ) => { readonly row: Row; readonly source: SourceRow },
+    source: SourceRow,
+    onOpen: (source: SourceRow) => void,
+): Row {
+    return createOverviewRow(source, onOpen).row;
+}
+
 export interface SourceListFocusable {
     grab_focus: () => boolean;
 }

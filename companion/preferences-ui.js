@@ -9,7 +9,7 @@ import {createOverviewView, createSourceRow as createOverviewSourceRow} from './
 import {createSourceDetailsView} from './preferences-source-view.js';
 import {PreferencesOperation} from './preferences-operation.js';
 import {createInstallReviewFlow} from './preferences-install-flow.js';
-import {SourceListState} from './preferences-source-list.js';
+import {createSourceListRow, SourceListState} from './preferences-source-list.js';
 
 export default class ExtstreamPreferencesUI {
     openInstallReview(repositoryUrl) {
@@ -354,7 +354,7 @@ export default class ExtstreamPreferencesUI {
     get _sourceRowsByUuid() { return this._sourceList.sourceLookup; }
 
     _createSourceRow(row) {
-        return createOverviewSourceRow(row, source => this._openSource(this._sourceRowsByUuid.get(source.uuid) ?? source));
+        return createSourceListRow(createOverviewSourceRow, row, source => this._openSource(this._sourceRowsByUuid.get(source.uuid) ?? source));
     }
 
     _openSource(row) {
