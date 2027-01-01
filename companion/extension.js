@@ -6,7 +6,7 @@ import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { executablePath } from './config.js';
 import { readView } from './client.js';
-import { clearNotificationError, clearPollError, eligibleNotifications, shouldReportNotificationError, shouldReportPollError, } from './poll.js';
+import { clearNotificationError, clearPollError, clearResolvedNotificationErrors, eligibleNotifications, shouldReportNotificationError, shouldReportPollError, } from './poll.js';
 const POLL_INTERVAL_SECONDS = 60;
 function errorForLogging(error) {
     if (error instanceof Error) {
@@ -81,7 +81,7 @@ export default class ExtstreamExtension extends Extension {
             }
             clearPollError(session.reportedErrors, 'read:pending');
             const pendingUuids = new Set(pending.map((item) => item.uuid));
-            ExtstreamExtension.clearResolvedNotificationErrors(session.reportedErrors, pendingUuids);
+            clearResolvedNotificationErrors(session.reportedErrors, pendingUuids);
             operation = 'read:sources';
             const sources = await readView(executablePath, 'sources', cancellable);
             if (!this.isCurrent(session, cancellable)) {
@@ -102,17 +102,6 @@ export default class ExtstreamExtension extends Extension {
             }
             this.polling = false;
             this.scheduleReplacementPoll(session);
-        }
-    }
-    static clearResolvedNotificationErrors(reportedErrors, pendingUuids) {
-        for (const operationKey of reportedErrors) {
-            if (!operationKey.startsWith('notify:')) {
-                continue;
-            }
-            const [, uuid] = operationKey.slice('notify:'.length).split(':', 1);
-            if (uuid !== undefined && !pendingUuids.has(uuid)) {
-                reportedErrors.delete(operationKey);
-            }
         }
     }
     notifyPending(session, cancellable, pending, sources) {

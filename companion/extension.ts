@@ -10,6 +10,7 @@ import type { PendingRow, SourceRow } from './client-views.js';
 import {
     clearNotificationError,
     clearPollError,
+    clearResolvedNotificationErrors,
     eligibleNotifications,
     shouldReportNotificationError,
     shouldReportPollError,
@@ -107,10 +108,7 @@ export default class ExtstreamExtension extends Extension {
             }
             clearPollError(session.reportedErrors, 'read:pending');
             const pendingUuids = new Set<string>(pending.map((item) => item.uuid));
-            ExtstreamExtension.clearResolvedNotificationErrors(
-                session.reportedErrors,
-                pendingUuids,
-            );
+            clearResolvedNotificationErrors(session.reportedErrors, pendingUuids);
             operation = 'read:sources';
             const sources = await readView(executablePath, 'sources', cancellable);
             if (!this.isCurrent(session, cancellable)) {
@@ -131,21 +129,6 @@ export default class ExtstreamExtension extends Extension {
             }
             this.polling = false;
             this.scheduleReplacementPoll(session);
-        }
-    }
-
-    private static clearResolvedNotificationErrors(
-        reportedErrors: Set<string>,
-        pendingUuids: ReadonlySet<string>,
-    ): void {
-        for (const operationKey of reportedErrors) {
-            if (!operationKey.startsWith('notify:')) {
-                continue;
-            }
-            const [, uuid] = operationKey.slice('notify:'.length).split(':', 1);
-            if (uuid !== undefined && !pendingUuids.has(uuid)) {
-                reportedErrors.delete(operationKey);
-            }
         }
     }
 

@@ -1,7 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {createClient, validatePreview, validateResponse, validateSourceActionPreview} from './client.js';
-import {clearNotificationError, clearPollError, eligibleNotifications, shouldReportNotificationError, shouldReportPollError} from './poll.js';
+import {clearNotificationError, clearPollError, clearResolvedNotificationErrors, eligibleNotifications, shouldReportNotificationError, shouldReportPollError} from './poll.js';
 import {sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
 import {hasAnyExecutePermission, hasUnsafeWritePermissions, subprocessPipeFlags} from './client-flags.js';
 
@@ -58,10 +58,25 @@ assert(notificationErrors.has('notify:pending-79@example.org: Shell rejected upd
 clearNotificationError(notificationErrors, 'sample@example.org');
 assert(shouldReportNotificationError(notificationErrors, 'sample@example.org', new Error('Shell rejected update')),
     'notification failure was not reported after successful notification recovery/removal');
+const resolvedNotificationErrors = new Set();
+shouldReportNotificationError(resolvedNotificationErrors, 'vanished@example.org', new Error('Shell rejected update'));
+shouldReportNotificationError(resolvedNotificationErrors, 'live@example.org', new Error('Shell rejected update'));
+shouldReportPollError(resolvedNotificationErrors, new Error('CLI unavailable'), 'read:sources');
+clearResolvedNotificationErrors(resolvedNotificationErrors, new Set(['live@example.org']));
+assert(!resolvedNotificationErrors.has('notify:vanished@example.org: Shell rejected update') &&
+    resolvedNotificationErrors.has('notify:live@example.org: Shell rejected update') &&
+    resolvedNotificationErrors.has('read:sources: CLI unavailable'),
+    'resolved notification cleanup did not preserve live UUID and read diagnostics');
+assert(shouldReportNotificationError(resolvedNotificationErrors, 'vanished@example.org', new Error('Shell rejected update')) &&
+    !shouldReportNotificationError(resolvedNotificationErrors, 'vanished@example.org', new Error('Shell rejected update')),
+    'returned UUID failure did not report once and deduplicate again');
 
 const valid = JSON.stringify({format: 'extstream-companion-sources', version: 1, sources: [
     {uuid: 'sample@example.org', url: 'https://github.com/owner/repo', mode: 'notify', installed_version: null, available_version: 'v2', state: 'pending'},
 ]});
+for (const raw of [undefined, null, 42, {}]) {
+    rejected(() => validateResponse(raw, 'sources'), '');
+}
 const rows = validateResponse(valid, 'sources');
 assert(rows.length === 1 && rows[0].installed_version === null, 'nullable version did not survive');
 assert(sourceTitle(rows[0]) === 'sample' && sourceSummary(rows[0]).includes('Update ready · v2'), 'legacy source presentation is wrong');

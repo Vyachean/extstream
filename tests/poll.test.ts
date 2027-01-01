@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
     clearNotificationError,
     clearPollError,
+    clearResolvedNotificationErrors,
     eligibleNotifications,
     shouldReportNotificationError,
     shouldReportPollError,
@@ -78,4 +79,25 @@ await test('notification diagnostics are bounded per pending UUID and cleared on
         false,
     );
     assert.equal(errors.has('notify:other-uuid: independent'), true);
+});
+
+await test('resolved UUID notification diagnostics clear and can report again if UUID returns', () => {
+    const errors = new Set<string>();
+    shouldReportNotificationError(errors, 'vanished-uuid', new Error('Shell rejected update'));
+    shouldReportNotificationError(errors, 'live-uuid', new Error('Shell rejected update'));
+    shouldReportPollError(errors, new Error('CLI unavailable'), 'read:sources');
+
+    clearResolvedNotificationErrors(errors, new Set(['live-uuid']));
+
+    assert.equal(errors.has('notify:vanished-uuid: Shell rejected update'), false);
+    assert.equal(errors.has('notify:live-uuid: Shell rejected update'), true);
+    assert.equal(errors.has('read:sources: CLI unavailable'), true);
+    assert.equal(
+        shouldReportNotificationError(errors, 'vanished-uuid', new Error('Shell rejected update')),
+        true,
+    );
+    assert.equal(
+        shouldReportNotificationError(errors, 'vanished-uuid', new Error('Shell rejected update')),
+        false,
+    );
 });
