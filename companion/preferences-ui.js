@@ -25,17 +25,17 @@ export default class ExtstreamPreferencesUI {
             return false;
         }
         this._sourceFlow.resetResult();
-        this._status.set_label('');
-        this._status.set_visible(false);
+        this._overviewView.status.set_label('');
+        this._overviewView.status.set_visible(false);
         this._clearReview('');
-        this._url.set_text(repositoryUrl);
-        this._window.push_subpage(this._addNavigationPage);
+        this._addView.url.set_text(repositoryUrl);
+        this._window.push_subpage(this._addView.navigationPage);
         return true;
     }
 
     showInstallLinkRefusal(message) {
-        const target = this._activeSubpage === this._addNavigationPage ? this._reviewStatus
-            : this._activeSubpage === this._detailPage ? this._sourceReviewStatus : this._status;
+        const target = this._activeSubpage === this._addView.navigationPage ? this._addView.reviewStatus
+            : this._activeSubpage === this._sourceDetailsView.navigationPage ? this._sourceDetailsView.sourceReviewStatus : this._overviewView.status;
         target.set_label(message);
         target.set_visible(true);
     }
@@ -56,31 +56,24 @@ export default class ExtstreamPreferencesUI {
             onAdd: () => {
                 if (this._activeSubpage === null && !this._applying) {
                     this._sourceFlow.resetResult();
-                    this._status.set_label('');
-                    this._status.set_visible(false);
+                    this._overviewView.status.set_label('');
+                    this._overviewView.status.set_visible(false);
                     this._clearReview('');
-                    this._window.push_subpage(this._addNavigationPage);
+                    this._window.push_subpage(this._addView.navigationPage);
                 }
             },
             onCancel: () => {
                 this._cancellable?.cancel();
-                if (this._operationKind === 'preview') this._reviewLabel.set_label('Preview cancelled. No source was added.');
-                else if (this._operationKind === 'source-preview') this._sourceReviewLabel.set_label('Source preview cancelled. No source action was applied.');
+                if (this._operationKind === 'preview') this._addView.reviewLabel.set_label('Preview cancelled. No source was added.');
+                else if (this._operationKind === 'source-preview') this._sourceDetailsView.sourceReviewLabel.set_label('Source preview cancelled. No source action was applied.');
                 else if (this._operationKind === 'refresh') {
-                    this._status.set_label('Refresh cancelled. Existing source rows are unchanged.');
-                    this._status.set_visible(true);
+                    this._overviewView.status.set_label('Refresh cancelled. Existing source rows are unchanged.');
+                    this._overviewView.status.set_visible(true);
                 }
             },
             onOpen: row => this._openSource(this._sourceRowsByUuid.get(row.uuid) ?? row),
         });
         this._overviewView = overview;
-        this._page = overview.page;
-        this._group = overview.group;
-        this._status = overview.status;
-        this._retry = overview.retry;
-        this._addButton = overview.addButton;
-        this._emptyGuidance = overview.emptyGuidance;
-        this._cancelButton = overview.cancelButton;
 
         const add = createAddReviewView({
             onUrlChanged: () => {
@@ -95,21 +88,7 @@ export default class ExtstreamPreferencesUI {
             onApply: () => this._applyInstall(),
             onCancelReview: () => this._clearReview('Review cancelled. No source was added.'),
         });
-        this._addGroup = add.group;
-        this._url = add.url;
-        this._urlMessage = add.urlMessage;
-        this._previewButton = add.previewButton;
-        this._addCancelButton = add.addCancelButton;
-        this._reviewLabel = add.reviewLabel;
-        this._reviewTechnical = add.reviewTechnical;
-        this._reviewTechnicalText = add.reviewTechnicalText;
-        this._notifyChoice = add.notifyChoice;
-        this._autoChoice = add.autoChoice;
-        this._notifyRow = add.notifyRow;
-        this._autoRow = add.autoRow;
-        this._applyButton = add.applyButton;
-        this._cancelReviewButton = add.cancelReviewButton;
-        this._reviewStatus = add.reviewStatus;
+        this._addView = add;
         this._installReview = createInstallReviewFlow(add, {
             applyInstall: (reviewed, mode, cancellable) => applyInstall(executablePath, reviewed, mode, cancellable),
             clearSourceReview: message => this._sourceFlow.clear(message),
@@ -123,7 +102,7 @@ export default class ExtstreamPreferencesUI {
                 this._operation.requestRefresh();
             },
             onApplyError: error => {
-                this._reviewStatus.set_label(`Could not confirm installation. Do not retry automatically. ${plain(error?.message ?? error)} Inspect with extstream list and extstream doctor.`);
+                this._addView.reviewStatus.set_label(`Could not confirm installation. Do not retry automatically. ${plain(error?.message ?? error)} Inspect with extstream list and extstream doctor.`);
                 this._operation.requestRefresh();
             },
             onPreview: (url, cancellable) => previewInstall(executablePath, url, cancellable),
@@ -131,10 +110,6 @@ export default class ExtstreamPreferencesUI {
             runExclusive: (kind, action) => this._exclusive(kind, action),
             reviewDetails: installPreviewDetails,
         });
-        this._addContentPage = add.page;
-        this._addToolbarView = add.toolbarView;
-        this._addHeaderBar = add.headerBar;
-        this._addNavigationPage = add.navigationPage;
         this._installReview.syncPreviewButton();
 
         const details = createSourceDetailsView({
@@ -144,31 +119,6 @@ export default class ExtstreamPreferencesUI {
             onCancelPreview: () => this._cancelRead('Source action preview cancelled. No action was applied.'),
         });
         this._sourceDetailsView = details;
-        this._detailContentPage = details.detailPage;
-        this._detailSummary = details.detailSummary;
-        this._detailText = details.detailText;
-        this._technicalExpander = details.technicalExpander;
-        this._technicalText = details.technicalText;
-        this._technicalRow = details.technicalRow;
-        this._detailActions = details.detailActions;
-        this._detailNotify = details.detailNotify;
-        this._detailAuto = details.detailAuto;
-        this._detailRemove = details.detailRemove;
-        this._detailRemoveRow = details.detailRemoveRow;
-        this._detailNotifyRow = details.detailNotifyRow;
-        this._detailAutoRow = details.detailAutoRow;
-        this._detailDanger = details.detailDanger;
-        this._sourceGroup = details.sourceGroup;
-        this._sourceReviewLabel = details.sourceReviewLabel;
-        this._sourceReviewStatus = details.sourceReviewStatus;
-        this._sourceTechnical = details.sourceTechnical;
-        this._sourceTechnicalText = details.sourceTechnicalText;
-        this._sourceConfirm = details.sourceConfirm;
-        this._sourceCancel = details.sourceCancel;
-        this._sourcePreviewCancel = details.sourcePreviewCancel;
-        this._detailToolbarView = details.toolbarView;
-        this._detailHeaderBar = details.headerBar;
-        this._detailPage = details.navigationPage;
         this._sourceFlow = createSourceActionFlow(details, {
             applyAction: (reviewed, cancellable) => applySourceAction(executablePath, reviewed, cancellable),
             clearInstallReview: message => this._clearReview(message),
@@ -184,8 +134,8 @@ export default class ExtstreamPreferencesUI {
             showToast: title => this._showToast(title),
             snapshotFor: uuid => this._snapshots.get(uuid),
         });
-        this._window.add(this._page);
-        for (const page of [this._addNavigationPage, this._detailPage]) {
+        this._window.add(this._overviewView.page);
+        for (const page of [this._addView.navigationPage, this._sourceDetailsView.navigationPage]) {
             page.connect('showing', () => { this._activeSubpage = page; });
             page.connect('shown', () => { this._shownSubpage = page; });
             page.connect('hiding', () => {
@@ -202,17 +152,17 @@ export default class ExtstreamPreferencesUI {
             createCancellable: () => new Gio.Cancellable(),
             isCurrent: () => this._operation === operation && this._lifecycle === lifecycle,
             onCloseRefused: () => {
-                this._status.set_label('An operation is still running. Wait for its result before closing this window.');
+                this._overviewView.status.set_label('An operation is still running. Wait for its result before closing this window.');
             },
             onDropReview: () => this._sourceFlow.dropReview(),
             onRefresh: () => this._refresh(),
             onSetBusy: busy => this._setBusy(busy),
             onShowApplyStatus: () => {
-                this._reviewStatus.set_label('Installation in progress. Waiting for the result; do not close this window until it finishes.');
-                this._reviewStatus.set_visible(true);
+                this._addView.reviewStatus.set_label('Installation in progress. Waiting for the result; do not close this window until it finishes.');
+                this._addView.reviewStatus.set_visible(true);
             },
             onPop: () => this._popSubpage(),
-            pages: [this._addNavigationPage, this._detailPage],
+            pages: [this._addView.navigationPage, this._sourceDetailsView.navigationPage],
             scheduler: {
                 idle_add: callback => GLib.idle_add(GLib.PRIORITY_DEFAULT, callback),
                 remove: sourceId => GLib.Source.remove(sourceId),
@@ -273,15 +223,15 @@ export default class ExtstreamPreferencesUI {
     get _popAfterApply() { return this._operation?.hasQueuedPop ?? false; }
 
     _setBusy(busy) {
-        for (const widget of [this._retry, this._addButton, this._url, this._notifyChoice, this._autoChoice]) widget.set_sensitive(!busy);
+        for (const widget of [this._overviewView.retry, this._overviewView.addButton, this._addView.url, this._addView.notifyChoice, this._addView.autoChoice]) widget.set_sensitive(!busy);
         this._installReview.syncControls();
         const cancellableRead = busy && !this._applying;
-        this._cancelButton.set_sensitive(cancellableRead && this._operationKind === 'refresh');
-        this._cancelButton.set_visible(cancellableRead && this._operationKind === 'refresh');
-        this._addCancelButton.set_sensitive(cancellableRead && this._operationKind === 'preview');
-        this._addCancelButton.set_visible(cancellableRead && this._operationKind === 'preview');
-        this._sourcePreviewCancel.set_sensitive(cancellableRead && this._operationKind === 'source-preview');
-        this._sourcePreviewCancel.set_visible(cancellableRead && this._operationKind === 'source-preview');
+        this._overviewView.cancelButton.set_sensitive(cancellableRead && this._operationKind === 'refresh');
+        this._overviewView.cancelButton.set_visible(cancellableRead && this._operationKind === 'refresh');
+        this._addView.addCancelButton.set_sensitive(cancellableRead && this._operationKind === 'preview');
+        this._addView.addCancelButton.set_visible(cancellableRead && this._operationKind === 'preview');
+        this._sourceDetailsView.sourcePreviewCancel.set_sensitive(cancellableRead && this._operationKind === 'source-preview');
+        this._sourceDetailsView.sourcePreviewCancel.set_visible(cancellableRead && this._operationKind === 'source-preview');
         this._sourceFlow.syncControls();
     }
 
@@ -289,20 +239,20 @@ export default class ExtstreamPreferencesUI {
         if (!this._busy || this._applying) return;
         this._cancellable?.cancel();
         if (this._operationKind === 'refresh') {
-            this._status.set_label('Refresh cancelled. Existing source rows are unchanged.');
-            this._status.set_visible(true);
+            this._overviewView.status.set_label('Refresh cancelled. Existing source rows are unchanged.');
+            this._overviewView.status.set_visible(true);
         }
         else if (this._operationKind === 'preview') {
-            this._reviewLabel.set_label(message);
-            this._reviewLabel.set_visible(true);
-            this._reviewStatus.set_label('');
-            this._reviewStatus.set_visible(false);
+            this._addView.reviewLabel.set_label(message);
+            this._addView.reviewLabel.set_visible(true);
+            this._addView.reviewStatus.set_label('');
+            this._addView.reviewStatus.set_visible(false);
         }
         else if (this._operationKind === 'source-preview') {
-            this._sourceReviewLabel.set_label('');
-            this._sourceReviewStatus.set_label(message);
-            this._sourceReviewStatus.set_visible(true);
-            this._sourceTechnical.set_visible(false);
+            this._sourceDetailsView.sourceReviewLabel.set_label('');
+            this._sourceDetailsView.sourceReviewStatus.set_label(message);
+            this._sourceDetailsView.sourceReviewStatus.set_visible(true);
+            this._sourceDetailsView.sourceTechnical.set_visible(false);
         }
     }
 
@@ -320,22 +270,22 @@ export default class ExtstreamPreferencesUI {
     }
 
     _openSource(row) {
-        if (this._activeSubpage === this._detailPage && this._selectedSource?.uuid === row.uuid) return;
-        if (this._activeSubpage === this._addNavigationPage) return;
+        if (this._activeSubpage === this._sourceDetailsView.navigationPage && this._selectedSource?.uuid === row.uuid) return;
+        if (this._activeSubpage === this._addView.navigationPage) return;
         // Row activation is only available from the list page. Callers must finish
         // the native Back transition before activating another source row.
         if (this._activeSubpage !== null) return;
         this._selectedSource = row;
         this._sourceFlow.prepareSelection();
-        this._status.set_label('');
-        this._status.set_visible(false);
-        this._technicalExpander.set_expanded(false);
-        this._detailPage.set_title(sourceTitle(row));
-        this._detailSummary.set_title(sourceTitle(row));
-        this._detailText.set_label(sourceSummary(row));
-        this._technicalText.set_label(sourceTechnicalDetails(row));
+        this._overviewView.status.set_label('');
+        this._overviewView.status.set_visible(false);
+        this._sourceDetailsView.technicalExpander.set_expanded(false);
+        this._sourceDetailsView.navigationPage.set_title(sourceTitle(row));
+        this._sourceDetailsView.detailSummary.set_title(sourceTitle(row));
+        this._sourceDetailsView.detailText.set_label(sourceSummary(row));
+        this._sourceDetailsView.technicalText.set_label(sourceTechnicalDetails(row));
         this._sourceFlow.syncControls();
-        this._window.push_subpage(this._detailPage);
+        this._window.push_subpage(this._sourceDetailsView.navigationPage);
     }
 
     _popSubpage() {
@@ -346,11 +296,11 @@ export default class ExtstreamPreferencesUI {
 
     _leaveSubpage(page) {
         if (this._applying) return;
-        if (page === this._addNavigationPage && (this._review !== null || this._operationKind === 'preview')) {
+        if (page === this._addView.navigationPage && (this._review !== null || this._operationKind === 'preview')) {
             if (this._operationKind === 'preview') this._cancellable?.cancel();
             this._clearReview('Review closed. No source was added.');
         }
-        if (page === this._detailPage) {
+        if (page === this._sourceDetailsView.navigationPage) {
             if (this._operationKind === 'source-preview') this._cancellable?.cancel();
             if (this._sourceReview !== null || this._operationKind === 'source-preview')
                 this._sourceFlow.clear('Source review closed. No source action was applied.');
@@ -367,9 +317,9 @@ export default class ExtstreamPreferencesUI {
                     this._overviewView,
                     this._sourceDetailsView,
                     {
-                        add: row => this._group.add(row),
+                        add: row => this._overviewView.group.add(row),
                         create: row => this._createSourceRow(row),
-                        remove: row => this._group.remove(row),
+                        remove: row => this._overviewView.group.remove(row),
                     },
                 );
                 reconcilePreferencesRefresh(rows, view, {
@@ -385,8 +335,8 @@ export default class ExtstreamPreferencesUI {
                 });
             } catch (error) {
                 if (!this._closed && !cancellable.is_cancelled()) {
-                    this._status.set_label(`Could not refresh tracked sources. ${plain(error.message ?? error)}`);
-                    this._status.set_visible(true);
+                    this._overviewView.status.set_label(`Could not refresh tracked sources. ${plain(error.message ?? error)}`);
+                    this._overviewView.status.set_visible(true);
                 }
             }
         });

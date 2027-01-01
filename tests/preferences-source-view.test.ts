@@ -19,5 +19,5 @@ await test('source details expose the real remove row to the geometry checkpoint
         /detailDanger,\s*detailNotify,\s*detailNotifyRow,\s*detailRemove,\s*detailRemoveRow,/u,
     );
     assert.match(view, /detailRemoveRow: actions\.detailRemoveRow/u);
-    assert.match(controller, /this\._detailRemoveRow = details\.detailRemoveRow;/u);
+    assert.match(controller, /this\._sourceDetailsView = details;/u);
 });

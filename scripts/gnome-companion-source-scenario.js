@@ -109,7 +109,7 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
         const started = GLib.get_monotonic_time();
         while (!predicate()) {
             if (GLib.get_monotonic_time() - started > TIMEOUT_MS * 1000)
-                throw new Error(`timed out waiting for ${description}; busy=${production._busy}; review=${JSON.stringify(production._review)}; status=${JSON.stringify(production._reviewStatus?.get_label?.() ?? '')}; visible=${production._reviewStatus?.get_visible?.()}`);
+                throw new Error(`timed out waiting for ${description}; busy=${production._busy}; review=${JSON.stringify(production._review)}; status=${JSON.stringify(production._addView.reviewStatus?.get_label?.() ?? '')}; visible=${production._addView.reviewStatus?.get_visible?.()}`);
             await sleep(50);
         }
     };
@@ -131,14 +131,14 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
         await until('root list page', () => production._activeSubpage === null);
     };
     const open = async uuid => {
-        if (production._activeSubpage === production._detailPage && production._selectedSource?.uuid === uuid) return;
+        if (production._activeSubpage === production._sourceDetailsView.navigationPage && production._selectedSource?.uuid === uuid) return;
         await goRoot();
         rowFor(uuid).emit('activated');
-        await until(`details for ${uuid}`, () => production._activeSubpage === production._detailPage &&
+        await until(`details for ${uuid}`, () => production._activeSubpage === production._sourceDetailsView.navigationPage &&
             production._selectedSource?.uuid === uuid);
     };
-    const actionButton = action => action === 'notify' ? production._detailNotify
-        : action === 'auto' ? production._detailAuto : production._detailRemove;
+    const actionButton = action => action === 'notify' ? production._sourceDetailsView.detailNotify
+        : action === 'auto' ? production._sourceDetailsView.detailAuto : production._sourceDetailsView.detailRemove;
     const choose = async (uuid, action) => {
         const before = callCount();
         await open(uuid);
@@ -155,45 +155,45 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
         actionButton(action).emit('clicked');
         await sleep(50);
         check(callCount() === before, `choosing already active ${action} for ${uuid} issued a CLI call`);
-        check(production._sourceReview === null && production._sourceReviewStatus.get_visible() &&
-            !production._sourceConfirm.get_sensitive() && production._sourceReviewStatus.get_label().includes('Already using'),
+        check(production._sourceReview === null && production._sourceDetailsView.sourceReviewStatus.get_visible() &&
+            !production._sourceDetailsView.sourceConfirm.get_sensitive() && production._sourceDetailsView.sourceReviewStatus.get_label().includes('Already using'),
             `choosing already active ${action} for ${uuid} did not show no-op feedback`);
     };
     const cancelReview = async () => {
-        production._sourceCancel.emit('clicked');
+        production._sourceDetailsView.sourceCancel.emit('clicked');
         await until('review cleared', () => idle() && production._sourceReview === null);
     };
     const refresh = async () => {
         // Periodic refresh runs while a detail page is open. Invoke that same
         // production refresh path to exercise stale review invalidation without
         // navigating away and cancelling the review first.
-        if (production._activeSubpage === production._detailPage && production._sourceReview !== null) {
+        if (production._activeSubpage === production._sourceDetailsView.navigationPage && production._sourceReview !== null) {
             production._refresh();
             await until('detail source refresh', refreshDone);
             return;
         }
         await goRoot();
-        production._retry.emit('clicked');
+        production._overviewView.retry.emit('clicked');
         await until('source refresh', refreshDone);
     };
     const confirm = async (uuid, action, fragments) => {
         const before = applyCount();
-        production._sourceConfirm.emit('clicked');
+        production._sourceDetailsView.sourceConfirm.emit('clicked');
         await until(`${action} apply for ${uuid}`, () => applyCount() === before + 1 && refreshDone());
         check(production._sourceReview === null, `${action} apply left review active`);
-        const status = production._sourceReviewStatus.get_label();
+        const status = production._sourceDetailsView.sourceReviewStatus.get_label();
         for (const fragment of fragments)
             check(status.includes(fragment), `${uuid} ${action} status lacked ${fragment}; actual status: ${JSON.stringify(status)}`);
     };
     const verifyUncertainPersists = async (uuid, scenario, fragments) => {
         const applyCountBeforeRefresh = applyCount();
-        const statusBeforeRefresh = production._sourceReviewStatus.get_label();
+        const statusBeforeRefresh = production._sourceDetailsView.sourceReviewStatus.get_label();
         for (const fragment of fragments)
             check(statusBeforeRefresh.includes(fragment), `${uuid} ${scenario} status missing ${fragment}; actual status: ${JSON.stringify(statusBeforeRefresh)}`);
         for (let refreshNumber = 1; refreshNumber <= 2; refreshNumber++) {
             await refresh();
-            const statusAfterRefresh = production._sourceReviewStatus.get_label();
-            check(production._sourceReviewStatus.get_visible(),
+            const statusAfterRefresh = production._sourceDetailsView.sourceReviewStatus.get_label();
+            check(production._sourceDetailsView.sourceReviewStatus.get_visible(),
                 `${uuid} ${scenario} warning hidden after background refresh ${refreshNumber}; actual status: ${JSON.stringify(statusAfterRefresh)}`);
             for (const fragment of fragments)
                 check(statusAfterRefresh.includes(fragment),
@@ -203,8 +203,8 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
             `${uuid} ${scenario} background refresh retried apply: before=${applyCountBeforeRefresh}, after=${applyCount()}`);
     };
     const invalidated = label => {
-        check(production._sourceReview === null && !production._sourceConfirm.get_sensitive(), `${label} kept review`);
-        check(production._sourceReviewStatus.get_label().includes('Review the action again'), `${label} lacks review-again status`);
+        check(production._sourceReview === null && !production._sourceDetailsView.sourceConfirm.get_sensitive(), `${label} kept review`);
+        check(production._sourceDetailsView.sourceReviewStatus.get_label().includes('Review the action again'), `${label} lacks review-again status`);
     };
     const rowsChanged = (uuid, changes) => {
         const value = JSON.parse(JSON.stringify(originalRows));
@@ -218,7 +218,7 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     GLib.file_set_contents(statePath, 'populated\n');
     await refresh();
     check(JSON.stringify(rowTitles()) === JSON.stringify(INITIAL_ROWS), `unexpected initial rows ${rowTitles().join('|')}`);
-    check(/^5 tracked extensions?$/.test(production._status.get_label()), `populated status: ${production._status.get_label()}`);
+    check(/^5 tracked extensions?$/.test(production._overviewView.status.get_label()), `populated status: ${production._overviewView.status.get_label()}`);
 
     // The list stays concise; UUID, URL and versions are only in the source detail expander.
     check(summary(REGISTERED) === 'Registered · Notify me', 'registered summary mismatch');
@@ -231,47 +231,47 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
         check(!summary(uuid).includes('https://') && !summary(uuid).includes('Mode:') && !summary(uuid).includes('State:'),
             `${uuid} summary exposes technical details`);
     await open(PENDING);
-    check(production._detailPage.get_title() === 'pending', `unexpected detail title: ${production._detailPage.get_title()}`);
-    check(!production._technicalExpander.get_expanded(), 'technical identity is expanded by default');
-    production._technicalExpander.set_expanded(true);
-    check(production._technicalText.get_label().includes(`UUID: ${PENDING}`) &&
-        production._technicalText.get_label().includes('https://github.com/test/pending') &&
-        production._technicalText.get_label().includes('Mode: Notify me') &&
-        production._technicalText.get_label().includes('Available version: <b>&opaque</b>'), 'technical identity or pending mode/version is missing from detail');
-    production._technicalExpander.set_expanded(false);
+    check(production._sourceDetailsView.navigationPage.get_title() === 'pending', `unexpected detail title: ${production._sourceDetailsView.navigationPage.get_title()}`);
+    check(!production._sourceDetailsView.technicalExpander.get_expanded(), 'technical identity is expanded by default');
+    production._sourceDetailsView.technicalExpander.set_expanded(true);
+    check(production._sourceDetailsView.technicalText.get_label().includes(`UUID: ${PENDING}`) &&
+        production._sourceDetailsView.technicalText.get_label().includes('https://github.com/test/pending') &&
+        production._sourceDetailsView.technicalText.get_label().includes('Mode: Notify me') &&
+        production._sourceDetailsView.technicalText.get_label().includes('Available version: <b>&opaque</b>'), 'technical identity or pending mode/version is missing from detail');
+    production._sourceDetailsView.technicalExpander.set_expanded(false);
 
     await open(PENDING);
-    production._technicalExpander.set_expanded(true);
+    production._sourceDetailsView.technicalExpander.set_expanded(true);
     await goRoot();
     await open(PENDING);
-    check(!production._technicalExpander.get_expanded(), 'fresh source navigation retained expanded technical identity');
+    check(!production._sourceDetailsView.technicalExpander.get_expanded(), 'fresh source navigation retained expanded technical identity');
     await goRoot();
 
     await chooseNoop(INSTALLED, 'auto');
     await setMode(INSTALLED, 'notify');
 
     await choose(INSTALLED, 'auto');
-    check(production._sourceConfirm.get_sensitive(), 'verified installed action was unexpectedly restricted');
-    check(production._sourceReviewLabel.get_label().length < 180 &&
-        production._sourceReviewLabel.get_label().includes('future compatible verified releases'), 'source review summary is not concise');
-    production._sourceTechnical.set_expanded(true);
-    const reviewText = production._sourceTechnicalText.get_label();
+    check(production._sourceDetailsView.sourceConfirm.get_sensitive(), 'verified installed action was unexpectedly restricted');
+    check(production._sourceDetailsView.sourceReviewLabel.get_label().length < 180 &&
+        production._sourceDetailsView.sourceReviewLabel.get_label().includes('future compatible verified releases'), 'source review summary is not concise');
+    production._sourceDetailsView.sourceTechnical.set_expanded(true);
+    const reviewText = production._sourceDetailsView.sourceTechnicalText.get_label();
     check(reviewText.includes('Accepted release: <v1>& (ID 791)') && reviewText.includes('Asset ID: 792'),
         'technical review omitted literal release identity');
     check(applyCount() === 0, 'preview mutated the source');
     await cancelReview();
-    production._sourceConfirm.emit('clicked');
+    production._sourceDetailsView.sourceConfirm.emit('clicked');
     await sleep(100);
     check(applyCount() === 0, 'inert confirm after cancellation mutated source');
     await choose(INSTALLED, 'auto');
     await refresh();
-    check(production._sourceReview?.uuid === INSTALLED && production._sourceConfirm.get_sensitive(), 'refresh lost valid review');
+    check(production._sourceReview?.uuid === INSTALLED && production._sourceDetailsView.sourceConfirm.get_sensitive(), 'refresh lost valid review');
     check(callCount() === 2, 'refresh issued a new preview');
 
     writeRows(rowsChanged(INSTALLED, {available_version: '9.9'}));
     await refresh();
     invalidated('changed version');
-    check(production._technicalText.get_label().includes('Available version: 9.9'), 'changed row details not refreshed');
+    check(production._sourceDetailsView.technicalText.get_label().includes('Available version: 9.9'), 'changed row details not refreshed');
     check(callCount() === 2, 'changed version caused a preview on refresh');
     writeRows(originalRows);
     await refresh();
@@ -291,7 +291,7 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     writeRows(rowsChanged(INSTALLED, {url: 'https://github.com/test/installed-moved'}));
     await refresh();
     invalidated('changed repository URL');
-    check(production._technicalText.get_label().includes('installed-moved'), 'changed URL not shown in technical details');
+    check(production._sourceDetailsView.technicalText.get_label().includes('installed-moved'), 'changed URL not shown in technical details');
     check(callCount() === 4, 'changed URL caused a preview on refresh');
     writeRows(originalRows);
     await refresh();
@@ -302,37 +302,37 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     check(production._sourceReview.uuid === REGISTERED, 'opening another detail retained the prior review');
     await cancelReview();
     await choose(PENDING, 'auto');
-    check(!production._sourceConfirm.get_sensitive() && production._sourceReviewLabel.get_label().length < 180,
+    check(!production._sourceDetailsView.sourceConfirm.get_sensitive() && production._sourceDetailsView.sourceReviewLabel.get_label().length < 180,
         'pending automatic mode was not explicitly restricted');
-    check(production._sourceReviewStatus.get_visible() &&
-        JSON.stringify(production._sourceReviewStatus.get_label().split('\n')) === JSON.stringify([
+    check(production._sourceDetailsView.sourceReviewStatus.get_visible() &&
+        JSON.stringify(production._sourceDetailsView.sourceReviewStatus.get_label().split('\n')) === JSON.stringify([
             'Pending delivery must finish before this change can be made.',
             'A verified installed baseline is required before automatic delivery can be enabled.',
         ]), 'pending restrictions were not explained before technical details');
-    check(production._sourceTechnicalText.get_label().includes(
+    check(production._sourceDetailsView.sourceTechnicalText.get_label().includes(
         'Restrictions: - pending delivery blocks automatic mode\n- automatic mode requires a verified installed baseline'),
         'pending restriction reasons missing from technical review');
     const beforeRestricted = applyCount();
-    production._sourceConfirm.emit('clicked');
+    production._sourceDetailsView.sourceConfirm.emit('clicked');
     await sleep(50);
     check(applyCount() === beforeRestricted, 'restricted confirm mutated pending source');
     await choose(PENDING, 'remove');
-    check(!production._sourceConfirm.get_sensitive(), 'pending remove was not restricted');
+    check(!production._sourceDetailsView.sourceConfirm.get_sensitive(), 'pending remove was not restricted');
     await chooseNoop(PENDING, 'notify');
     await setMode(PENDING, 'auto');
     await choose(PENDING, 'notify');
-    check(production._sourceConfirm.get_sensitive(), 'pending notify was restricted');
+    check(production._sourceDetailsView.sourceConfirm.get_sensitive(), 'pending notify was restricted');
     await confirm(PENDING, 'notify', ['Notify mode set']);
     check(summary(PENDING).includes('Update ready'), 'pending notify lost its concise status');
-    check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('Notify mode set'),
+    check(production._sourceDetailsView.sourceReviewStatus.get_visible() && production._sourceDetailsView.sourceReviewStatus.get_label().includes('Notify mode set'),
         'pending action feedback disappeared after refresh');
     await chooseNoop(PENDING, 'notify');
 
     await choose(REGISTERED, 'auto');
-    check(!production._sourceConfirm.get_sensitive() && production._sourceTechnicalText.get_label().includes('verified installed baseline'),
+    check(!production._sourceDetailsView.sourceConfirm.get_sensitive() && production._sourceDetailsView.sourceTechnicalText.get_label().includes('verified installed baseline'),
         'registered automatic mode was not restricted by missing baseline');
     const beforeBaseline = applyCount();
-    production._sourceConfirm.emit('clicked');
+    production._sourceDetailsView.sourceConfirm.emit('clicked');
     await sleep(50);
     check(applyCount() === beforeBaseline, 'restricted baseline confirm mutated source');
     await cancelReview();
@@ -341,10 +341,10 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     await choose(INSTALLED, 'notify');
     await confirm(INSTALLED, 'notify', ['Notify mode set']);
     check(summary(INSTALLED).includes('Notify me'), 'notify confirm did not refresh target');
-    check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('Notify mode set'),
+    check(production._sourceDetailsView.sourceReviewStatus.get_visible() && production._sourceDetailsView.sourceReviewStatus.get_label().includes('Notify mode set'),
         'successful mode feedback disappeared after refresh');
-    check(production._sourceReviewStatus.get_label().includes('for installed.') &&
-        !production._sourceReviewStatus.get_label().includes(INSTALLED),
+    check(production._sourceDetailsView.sourceReviewStatus.get_label().includes('for installed.') &&
+        !production._sourceDetailsView.sourceReviewStatus.get_label().includes(INSTALLED),
         'successful mode feedback did not use the compact source title');
     await choose(INSTALLED, 'auto');
     await confirm(INSTALLED, 'auto', ['Automatic mode set']);
@@ -355,16 +355,16 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     await refresh();
     await choose(CONFLICT, 'remove');
     await confirm(CONFLICT, 'remove', ['Tracking stopped; installed files kept']);
-    check(rowTitles().length === 0 && production._emptyGuidance.get_visible() &&
-        production._emptyGuidance.get_label().includes('No tracked extensions yet'), 'final removal did not show empty guidance');
-    check(production._status.get_visible() && production._status.get_label().includes('Tracking stopped; installed files kept'),
+    check(rowTitles().length === 0 && production._overviewView.emptyGuidance.get_visible() &&
+        production._overviewView.emptyGuidance.get_label().includes('No tracked extensions yet'), 'final removal did not show empty guidance');
+    check(production._overviewView.status.get_visible() && production._overviewView.status.get_label().includes('Tracking stopped; installed files kept'),
         'remove confirmation disappeared beside the empty guidance');
-    check(production._status.get_label().includes('for conflict.') && !production._status.get_label().includes(CONFLICT),
+    check(production._overviewView.status.get_label().includes('for conflict.') && !production._overviewView.status.get_label().includes(CONFLICT),
         'overview action feedback did not use the compact source title');
     writeRows(rowsWithout(CONFLICT));
     await refresh();
-    check(rowTitles().length === 4 && !production._emptyGuidance.get_visible(), 'repopulated list retained empty guidance');
-    check(!production._status.get_label().includes('Tracking stopped; installed files kept'),
+    check(rowTitles().length === 4 && !production._overviewView.emptyGuidance.get_visible(), 'repopulated list retained empty guidance');
+    check(!production._overviewView.status.get_label().includes('Tracking stopped; installed files kept'),
         'unrelated list change retained stale removal feedback');
 
     await chooseNoop(UNKNOWN, 'notify');
@@ -372,8 +372,8 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     await choose(UNKNOWN, 'notify');
     setScenario('identity-refused');
     await confirm(UNKNOWN, 'notify', ['Do not retry automatically', 'fixture changed identity refusal']);
-    check(production._sourceReviewStatus.get_visible() &&
-        production._sourceReviewStatus.get_label().includes('fixture changed identity refusal'),
+    check(production._sourceDetailsView.sourceReviewStatus.get_visible() &&
+        production._sourceDetailsView.sourceReviewStatus.get_label().includes('fixture changed identity refusal'),
         'identity refusal feedback disappeared after refresh');
     check(rowTitles().includes(UNKNOWN), 'identity refusal removed source');
     await verifyUncertainPersists(UNKNOWN, 'identity-refused', ['Do not retry automatically', 'fixture changed identity refusal']);
@@ -381,15 +381,15 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     await choose(PENDING, 'notify');
     setScenario('malformed-result');
     await confirm(PENDING, 'notify', ['Do not retry automatically', 'malformed JSON']);
-    check(production._sourceReviewStatus.get_visible() && production._sourceReviewStatus.get_label().includes('malformed JSON'),
+    check(production._sourceDetailsView.sourceReviewStatus.get_visible() && production._sourceDetailsView.sourceReviewStatus.get_label().includes('malformed JSON'),
         'malformed result feedback disappeared after refresh');
     check(rowTitles().length === 4, 'malformed result changed retained row count');
     await verifyUncertainPersists(PENDING, 'malformed-result', ['Do not retry automatically', 'malformed JSON']);
     await choose(INSTALLED, 'notify');
     setScenario('misidentified-result');
     await confirm(INSTALLED, 'notify', ['mismatched source action result', 'Do not retry automatically']);
-    check(production._sourceReviewStatus.get_visible() &&
-        production._sourceReviewStatus.get_label().includes('mismatched source action result'),
+    check(production._sourceDetailsView.sourceReviewStatus.get_visible() &&
+        production._sourceDetailsView.sourceReviewStatus.get_label().includes('mismatched source action result'),
         'misidentified result feedback disappeared after refresh');
     check(summary(INSTALLED).includes('Notify me'), 'misidentified result changed actual state');
     await verifyUncertainPersists(INSTALLED, 'misidentified-result', ['mismatched source action result', 'Do not retry automatically']);
@@ -397,10 +397,10 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     await choose(INSTALLED, 'auto');
     setScenario('slow-apply');
     const slowBefore = applyCount();
-    production._sourceConfirm.emit('clicked');
+    production._sourceDetailsView.sourceConfirm.emit('clicked');
     check(production._busy && window.get_deletable() === false, 'slow apply left native close enabled');
-    check(!production._sourceCancel.get_sensitive() && !production._sourceConfirm.get_sensitive(), 'slow apply controls remained active');
-    production._sourceConfirm.emit('clicked');
+    check(!production._sourceDetailsView.sourceCancel.get_sensitive() && !production._sourceDetailsView.sourceConfirm.get_sensitive(), 'slow apply controls remained active');
+    production._sourceDetailsView.sourceConfirm.emit('clicked');
     await until('slow apply to settle', refreshDone);
     check(applyCount() === slowBefore + 1 && window.get_deletable() === true, 'slow apply duplicated or did not restore close');
     check(summary(INSTALLED).includes('Automatic updates'), 'slow apply did not refresh target');
@@ -444,13 +444,13 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     GLib.file_set_contents(`${home}/extstream-companion-preview.json`, JSON.stringify(linkPreview));
     check(dispatchInstallUri(LINK_URI, production) === LINK_URL,
         'valid link did not dispatch its canonical GitHub repository');
-    check(production._url.get_text() === LINK_URL &&
-        production._activeSubpage === production._addNavigationPage && callCount() === beforeLink,
+    check(production._addView.url.get_text() === LINK_URL &&
+        production._activeSubpage === production._addView.navigationPage && callCount() === beforeLink,
         'link did not prefill the Add page or started network/state work');
     const canceledState = readText(statePath);
-    production._cancelButton.emit('clicked');
+    production._overviewView.cancelButton.emit('clicked');
     await goRoot();
-    check(readText(statePath) === canceledState && production._url.get_text() === LINK_URL && callCount() === beforeLink &&
+    check(readText(statePath) === canceledState && production._addView.url.get_text() === LINK_URL && callCount() === beforeLink &&
         installApplyCount() === applyBeforeLink &&
         JSON.stringify(optionalSnapshot(`${home}/extstream-companion-ui-argv`)) === JSON.stringify(argvBeforeLink) &&
         JSON.stringify(optionalSnapshot(`${home}/extstream-companion-ui-stdin`)) === JSON.stringify(stdinBeforeLink),
@@ -459,24 +459,24 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     await dispatchInstallUri('extstream://install/github/link-prototype/first', production);
     const refusedSecond = dispatchInstallUri('extstream://install/github/link-prototype/second', production);
     check(refusedSecond === 'https://github.com/link-prototype/second' &&
-        production._url.get_text() === 'https://github.com/link-prototype/first' &&
-        production._reviewStatus.get_label().includes('Another Extstream review is active') && callCount() === beforeLink,
+        production._addView.url.get_text() === 'https://github.com/link-prototype/first' &&
+        production._addView.reviewStatus.get_label().includes('Another Extstream review is active') && callCount() === beforeLink,
         'second link overwrote an active preview target or started CLI work');
-    production._cancelReviewButton.emit('clicked');
+    production._addView.cancelReviewButton.emit('clicked');
     await goRoot();
 
     await dispatchInstallUri(LINK_URI, production);
     check(installApplyCount() === applyBeforeLink, 'link dispatch applied a source before user review');
-    production._previewButton.emit('clicked');
+    production._addView.previewButton.emit('clicked');
     await until('link-prefilled release preview', () => !production._busy && production._review !== null);
     const previewArgv = readText(`${home}/extstream-companion-ui-argv`);
     check(previewArgv === `install\n${LINK_URL}\n--preview-json\n`, `link preview argv mismatch: ${JSON.stringify(previewArgv)}`);
     check(production._review.repository_url === LINK_URL &&
-        !production._applyButton.get_sensitive() && installApplyCount() === applyBeforeLink,
+        !production._addView.applyButton.get_sensitive() && installApplyCount() === applyBeforeLink,
         'link preview changed source identity or enabled apply without an explicit mode');
-    production._notifyChoice.set_active(true);
+    production._addView.notifyChoice.set_active(true);
     const reviewedLinkPreview = JSON.stringify(production._review);
-    production._applyButton.emit('clicked');
+    production._addView.applyButton.emit('clicked');
     await until('link install apply to finish', () => installApplyCount() === applyBeforeLink + 1 && !production._busy);
     const applyArgv = readText(`${home}/extstream-companion-ui-argv`);
     const applyStdin = readText(`${home}/extstream-companion-ui-stdin`);
