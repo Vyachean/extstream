@@ -47,6 +47,7 @@
         "companion/preferences-presentation.ts",
         "companion/preferences-overview.ts",
         "companion/preferences-operation.ts",
+        "companion/preferences-window-lifecycle.ts",
         "companion/preferences-add-view.ts",
         "companion/preferences-install-flow.ts",
         "companion/preferences-source-view.ts",

@@ -56,6 +56,7 @@ class GnomeFixtureTransportTests(unittest.TestCase):
             "preferences-install-flow.js",
             "preferences-source-view.js",
             "preferences-source-list.js",
+            "preferences-window-lifecycle.js",
             "preferences-refresh.js",
             "preferences-source-flow.js",
             "preferences-source-review.js",

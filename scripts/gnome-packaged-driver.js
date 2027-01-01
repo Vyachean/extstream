@@ -198,16 +198,13 @@ async function runScenario(production, window, expected) {
     const pausePeriodicRefresh = async () => {
         await until('periodic refresh to settle before stale handoff', refreshed);
         check(production._timer !== 0, 'periodic refresh timer was already stopped');
-        GLib.Source.remove(production._timer);
-        production._timer = 0;
+        production._pausePeriodicRefresh();
         trace('stale-periodic-refresh-paused');
     };
     const resumePeriodicRefresh = () => {
         check(production._timer === 0, 'periodic refresh timer was not paused');
-        production._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
-            production._refresh();
-            return production._closed ? GLib.SOURCE_REMOVE : GLib.SOURCE_CONTINUE;
-        });
+        production._startPeriodicRefresh();
+        check(production._timer !== 0, 'periodic refresh timer was not resumed');
         trace('stale-periodic-refresh-resumed');
     };
     const rowTitles = () => production._rowSources.map(row => row.uuid);

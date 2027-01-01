@@ -38,6 +38,7 @@ const expectedSources = [
     'preferences-source-review.ts',
     'preferences-source-view.ts',
     'preferences-ui.d.ts',
+    'preferences-window-lifecycle.ts',
 ];
 const expectedOutputs = [
     'client-errors.js',
@@ -66,6 +67,7 @@ const expectedOutputs = [
     'preferences-source-list.js',
     'preferences-source-review.js',
     'preferences-source-view.js',
+    'preferences-window-lifecycle.js',
 ];
 const legacyJavaScript = ['prefs.js', 'preferences-ui.js'];
 const companionTestJavaScript = ['test-client.js'];
