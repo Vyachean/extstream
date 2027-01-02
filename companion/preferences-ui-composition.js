@@ -52,7 +52,7 @@ function cancelActiveRead(callbacks) {
         callbacks.onCancelRead('Refresh cancelled. Existing source rows are unchanged.');
     }
 }
-export function createPreferencesUIComposition(callbacks, executable) {
+function createPreferencesUIComposition(callbacks, executable) {
     const overviewView = createOverviewView({
         onAdd: callbacks.onAdd,
         onCancel: () => {

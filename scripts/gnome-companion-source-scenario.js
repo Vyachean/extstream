@@ -52,7 +52,7 @@ export function optionalSnapshot(path) {
         ? {exists: true, value: readText(path)} : {exists: false, value: ''};
 }
 
-/** @knipruntime Called by the GNOME integration shell through its native driver. */
+/** @knipruntime Imported by generated GJS drivers in scripts/test-gnome-registered.sh. */
 export async function runSourceScenario(options) {
     const {home} = options;
     const rowsPath = `${home}/extstream-companion-fixture-populated.json`;

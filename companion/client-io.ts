@@ -75,7 +75,7 @@ async function readChunks(
     }
 }
 
-export async function readBounded(
+async function readBounded(
     stream: Gio.InputStream,
     cancellable: Gio.Cancellable | null,
 ): Promise<string> {
@@ -93,7 +93,7 @@ export async function readBounded(
     return new TextDecoder('utf-8', { fatal: true }).decode(merged);
 }
 
-export async function writeInput(stream: Gio.OutputStream, input: Uint8Array): Promise<void> {
+async function writeInput(stream: Gio.OutputStream, input: Uint8Array): Promise<void> {
     try {
         await new Promise<void>((resolve, rejectPromise) => {
             stream.write_all_async(input, GLib.PRIORITY_DEFAULT, null, (source, result) => {
@@ -117,7 +117,7 @@ export async function writeInput(stream: Gio.OutputStream, input: Uint8Array): P
     }
 }
 
-export function waitForChild(child: Gio.Subprocess): Promise<void> {
+function waitForChild(child: Gio.Subprocess): Promise<void> {
     return new Promise((resolve, rejectPromise) => {
         child.wait_async(null, (source, result) => {
             try {

@@ -48,7 +48,7 @@ async function readChunks(stream, cancellable) {
         }
     }
 }
-export async function readBounded(stream, cancellable) {
+async function readBounded(stream, cancellable) {
     const result = await readChunks(stream, cancellable);
     if (result.overflow) {
         reject('Extstream output exceeded the 256 KiB limit.');
@@ -62,7 +62,7 @@ export async function readBounded(stream, cancellable) {
     }
     return new TextDecoder('utf-8', { fatal: true }).decode(merged);
 }
-export async function writeInput(stream, input) {
+async function writeInput(stream, input) {
     try {
         await new Promise((resolve, rejectPromise) => {
             stream.write_all_async(input, GLib.PRIORITY_DEFAULT, null, (source, result) => {
@@ -88,7 +88,7 @@ export async function writeInput(stream, input) {
         }
     }
 }
-export function waitForChild(child) {
+function waitForChild(child) {
     return new Promise((resolve, rejectPromise) => {
         child.wait_async(null, (source, result) => {
             try {

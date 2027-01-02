@@ -3,7 +3,7 @@ import { isReadKind, MAX_BYTES } from './client-io.js';
 import { ClientFailureError, cleanError } from './client-errors.js';
 import { isReviewedInstall, isReviewedSourceAction, isSourceAction, validateInstallResult, validatePreview, validateSourceActionPreview, validateSourceActionResult, } from './client-review.js';
 import { validateResponse } from './client-views.js';
-export async function readViewWith(process, executablePath, kind, cancellable) {
+async function readViewWith(process, executablePath, kind, cancellable) {
     if (!isReadKind(kind)) {
         reject('Unsupported Extstream read kind.');
     }

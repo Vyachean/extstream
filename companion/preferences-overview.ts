@@ -42,6 +42,7 @@ type ExtractedOverviewRow = ReturnType<
     typeof createSourceListRow<ReturnType<typeof createSourceRow>['row']>
 >;
 
+/** @kniptypecheck Compile-time relationship check; no runtime consumer exists. */
 export type OverviewSourceListCompositionCheck = [
     Assert<IsAssignable<ReturnType<typeof createSourceRow>['row'], Adw.ActionRow>>,
     Assert<IsAssignable<ExtractedOverviewRow, Adw.ActionRow>>,

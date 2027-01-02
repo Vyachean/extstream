@@ -19,20 +19,13 @@ import {
     previewSourceActionWith,
     type ReadView,
 } from './client-operations.js';
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
 export {
     sourceTitle,
     sourceSummary,
     sourceTechnicalDetails,
     validateResponse,
 } from './client-views.js';
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
-export {
-    validatePreview,
-    validateInstallResult,
-    validateSourceActionPreview,
-} from './client-review.js';
-/** @knipruntime Consumed by the typed companion authorities and emitted modules. */
+export { validatePreview, validateSourceActionPreview } from './client-review.js';
 export type {
     InstallPreview,
     InstallResult,
@@ -42,7 +35,6 @@ export type {
     UpdateMode,
 } from './client-review.js';
 
-/** @knipruntime Public internal contract consumed by the companion authorities. */
 export interface CompanionClient {
     readonly isValidRepositoryUrl: (value: unknown) => value is string;
     readonly validateExecutable: (
@@ -74,7 +66,6 @@ export interface CompanionClient {
     ) => Promise<SourceActionResult>;
 }
 
-/** @knipruntime Consumed by the test-only client driver and preferences authorities. */
 export function createClient(dependencies: ClientDependencies = {}): CompanionClient {
     const process = new ClientProcess(dependencies);
     return {
@@ -94,14 +85,8 @@ export function createClient(dependencies: ClientDependencies = {}): CompanionCl
 }
 
 const defaultClient = createClient();
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
 export const isValidRepositoryUrl = (value: unknown): value is string =>
     defaultClient.isValidRepositoryUrl(value);
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
-export const validateExecutable = (
-    path: string,
-    cancellable: Gio.Cancellable | null = null,
-): Promise<string> => defaultClient.validateExecutable(path, cancellable);
 export function readView(
     path: string,
     kind: 'sources',
@@ -125,20 +110,17 @@ export function readView(
     }
     return defaultClient.readView(path, 'pending', cancellable);
 }
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
 export const previewInstall = (
     path: string,
     url: string,
     cancellable: Gio.Cancellable | null = null,
 ): Promise<InstallPreview> => defaultClient.previewInstall(path, url, cancellable);
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
 export const applyInstall = (
     path: string,
     preview: InstallPreview,
     mode: UpdateMode,
     cancellable: Gio.Cancellable | null = null,
 ): Promise<InstallResult> => defaultClient.applyInstall(path, preview, mode, cancellable);
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
 export const previewSourceAction = (
     path: string,
     uuid: string,
@@ -146,7 +128,6 @@ export const previewSourceAction = (
     cancellable: Gio.Cancellable | null = null,
 ): Promise<SourceActionPreview> =>
     defaultClient.previewSourceAction(path, uuid, action, cancellable);
-/** @knipruntime Consumed through the checked-in sibling JavaScript modules. */
 export const applySourceAction = (
     path: string,
     preview: SourceActionPreview,

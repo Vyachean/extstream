@@ -22,7 +22,7 @@ import {
 } from './preferences-ui-controls.js';
 import { ignoreCompletion, type PreferencesUIRootPort } from './preferences-ui-lifecycle.js';
 
-export interface PreferencesUICompositionCallbacks {
+interface PreferencesUICompositionCallbacks {
     readonly operation: PreferencesOperation<Gio.Cancellable>;
     readonly isBusy: () => boolean;
     readonly isClosed: () => boolean;
@@ -119,7 +119,7 @@ function cancelActiveRead(callbacks: PreferencesUICompositionCallbacks): void {
     }
 }
 
-export function createPreferencesUIComposition(
+function createPreferencesUIComposition(
     callbacks: PreferencesUICompositionCallbacks,
     executable: string,
 ): PreferencesUIComposition {
