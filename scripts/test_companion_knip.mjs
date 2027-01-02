@@ -23,8 +23,13 @@ try {
     await writeFile(
         path.join(fixture, 'knip.json'),
         JSON.stringify({
-            entry: ['src/native-entry.ts'],
+            entry: ['src/native-entry.ts', 'src/native-driver.js'],
             project: ['src/**/*.ts'],
+            includeEntryExports: true,
+            tags: ['-gjsentry'],
+            paths: {
+                __CANONICAL_CLIENT_URI__: ['./src/library.ts'],
+            },
         }),
     );
     await writeFile(
@@ -33,12 +38,17 @@ try {
     );
     await writeFile(
         path.join(fixture, 'src/native-entry.ts'),
-        "import { usedByNativeEntry } from '../.companion-build/library.js';\nusedByNativeEntry();\nexport default class NativeEntry {}\n",
+        "import { usedByNativeEntry } from '../.companion-build/library.js';\nusedByNativeEntry();\n/** @gjsentry */ export default class NativeEntry {}\nexport function deadEntryExport(): void {}\n",
+    );
+    await writeFile(
+        path.join(fixture, 'src/native-driver.js'),
+        "import { usedByCanonicalDriver } from '__CANONICAL_CLIENT_URI__';\nusedByCanonicalDriver();\n",
     );
     await writeFile(
         path.join(fixture, 'src/library.ts'),
         [
             'export function usedByNativeEntry(): void {}',
+            'export function usedByCanonicalDriver(): void {}',
             'export function deadExportedFunction(): void {}',
             'export type DeadExportedType = { unused: true };',
             '',
@@ -46,7 +56,7 @@ try {
     );
     await writeFile(
         path.join(fixture, '.companion-build/library.js'),
-        'export function usedByNativeEntry() {}\nexport function deadExportedFunction() {}\n',
+        'export function usedByNativeEntry() {}\nexport function usedByCanonicalDriver() {}\nexport function deadExportedFunction() {}\n',
     );
 
     const result = spawnSync(
@@ -76,7 +86,8 @@ try {
     assert.equal([...output.matchAll(/deadExportedFunction/gu)].length, 1);
     assert.equal([...output.matchAll(/DeadExportedType/gu)].length, 1);
     assert.doesNotMatch(output, /usedByNativeEntry/u);
-    assert.doesNotMatch(output, /native-entry\.ts/u);
+    assert.match(output, /deadEntryExport/u);
+    assert.doesNotMatch(output, /NativeEntry/u);
     assert.match(
         await readFile(path.join(fixture, '.companion-build/library.js'), 'utf8'),
         /deadExportedFunction/u,

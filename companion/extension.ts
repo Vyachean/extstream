@@ -36,6 +36,7 @@ function errorForLogging(error: unknown): Error {
     return new Error(typeof error === 'string' ? error : 'Unknown Shell polling error');
 }
 
+/** @gjsentry Loaded by GNOME Shell from the extension package metadata. */
 export default class ExtstreamExtension extends Extension {
     private session: PollSession | null = null;
     private cancellable: Gio.Cancellable | null = null;

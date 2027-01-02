@@ -9,6 +9,7 @@ import {
     type PreferencesWindowLifecyclePorts,
 } from '../../companion/preferences-window-lifecycle.js';
 
+/** @kniptypecheck Compile-only GNOME 51 type composition fixture. */
 export function composeNativeWindowLifecycle(
     window: Gtk.Window,
     pages: readonly Adw.NavigationPage[],

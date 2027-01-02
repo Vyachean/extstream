@@ -12,7 +12,7 @@
         "generate": "node scripts/check_companion_typescript.mjs --write",
         "drift": "node scripts/check_companion_typescript.mjs",
         "test": "node --test .companion-test-build/tests/*.test.js",
-        "knip": "knip --include dependencies,exports,types && node scripts/test_companion_knip.mjs",
+        "knip": "knip --include files,dependencies,exports,types && node scripts/test_companion_knip.mjs",
         "check": "npm run toolchain && npm run typecheck && npm run typescript-policy && npm run companion-graph && npm run knip && npm run lint && npm run format:check && npm run build && npm run drift && npm run test",
         "companion-graph": "node scripts/check_companion_graph.mjs"
     },

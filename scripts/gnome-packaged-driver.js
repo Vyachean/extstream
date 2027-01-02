@@ -626,6 +626,7 @@ async function drive(window, production, expected) {
     }
 }
 
+/** @gjsentry GNOME loads this test extension preferences class from metadata. */
 export default class PackagedDriverPreferences extends ExtensionPreferences {
     async fillPreferencesWindow(window) {
         let production;

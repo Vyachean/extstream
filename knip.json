@@ -1,13 +1,51 @@
 {
     "$schema": "https://unpkg.com/knip@6/schema.json",
     "entry": [
+        "companion/test-client.js",
         "companion/extension.ts",
         "companion/prefs.ts",
         "companion/install-link-app.ts",
+        "scripts/gnome-packaged-driver.js",
         "scripts/gnome-companion-installed-client.js",
         "scripts/gnome-companion-source-scenario.js",
         "tests/**/*.test.ts",
         "tests/gjs-composition/**/*.ts"
     ],
-    "project": ["companion/**/*.ts", "install/**/*.js", "tests/**/*.ts"]
+    "project": ["companion/**/*.ts", "install/**/*.js", "scripts/gnome-*.js", "tests/**/*.ts"],
+    "ignoreFiles": [
+        "companion/client-errors.ts",
+        "companion/client-flags.ts",
+        "companion/client-io.ts",
+        "companion/client-json.ts",
+        "companion/client-operations.ts",
+        "companion/client-process.ts",
+        "companion/client-review.ts",
+        "companion/client-sources.ts",
+        "companion/client-trust.ts",
+        "companion/client-views.ts",
+        "companion/install-link.ts",
+        "companion/poll.ts",
+        "companion/preferences-add-view.ts",
+        "companion/preferences-install-flow.ts",
+        "companion/preferences-operation.ts",
+        "companion/preferences-overview.ts",
+        "companion/preferences-presentation.ts",
+        "companion/preferences-refresh.ts",
+        "companion/preferences-source-flow.ts",
+        "companion/preferences-source-list.ts",
+        "companion/preferences-source-review.ts",
+        "companion/preferences-source-view.ts",
+        "companion/preferences-ui-composition.ts",
+        "companion/preferences-ui-controls.ts",
+        "companion/preferences-ui-lifecycle.ts",
+        "companion/preferences-ui.ts",
+        "companion/preferences-window-lifecycle.ts"
+    ],
+    "paths": {
+        "__CANONICAL_PREFS_URI__": ["./companion/prefs.ts"],
+        "__CANONICAL_CONFIG_URI__": ["./companion/config.ts"],
+        "__CANONICAL_CLIENT_URI__": ["./companion/client.ts"]
+    },
+    "includeEntryExports": true,
+    "tags": ["-gjsentry", "-knipruntime", "-kniptypecheck"]
 }

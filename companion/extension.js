@@ -18,6 +18,7 @@ function errorForLogging(error) {
     }
     return new Error(typeof error === 'string' ? error : 'Unknown Shell polling error');
 }
+/** @gjsentry Loaded by GNOME Shell from the extension package metadata. */
 export default class ExtstreamExtension extends Extension {
     session = null;
     cancellable = null;

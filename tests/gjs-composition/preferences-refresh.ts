@@ -20,6 +20,7 @@ import {
     type SourceListPort,
 } from '../../companion/preferences-source-list.js';
 
+/** @kniptypecheck Compile-only GNOME 51 type composition fixture. */
 export function composeProductionRefresh(
     rows: readonly SourceRow[],
     overviewCallbacks: OverviewCallbacks,
