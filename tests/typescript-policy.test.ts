@@ -139,7 +139,22 @@ await test('suppression policy requires explicit rules and meaningful reasons', 
         [
             'blanket disable',
             '// oxlint-disable -- intentional blanket suppression\nvoid 1;',
-            /explicit rule IDs/u,
+            /explicit rule IDs|line- or next-line-scoped/u,
+        ],
+        [
+            'reasoned file-wide rule disable',
+            '/* oxlint-disable typescript/consistent-type-assertions -- deliberate reason provided */\nvoid 1;',
+            /line- or next-line-scoped/u,
+        ],
+        [
+            'reasoned region rule disable',
+            '/* eslint-disable typescript/consistent-type-assertions -- deliberate reason provided */\nvoid 1;\n/* eslint-enable typescript/consistent-type-assertions */',
+            /line- or next-line-scoped/u,
+        ],
+        [
+            'policy-critical rule bypass',
+            '// oxlint-disable-next-line typescript/ban-ts-comment -- intentional suppression reason\n// @ts-ignore -- this must remain prohibited\nconst value: string = "ok";',
+            /policy-critical TypeScript rules/u,
         ],
         [
             'all-rules disable',
@@ -181,13 +196,6 @@ await test('parser-backed policy ignores directive lookalikes and finds template
     const policy = await runPolicy(source);
     assert.equal(policy.status, 1);
     assert.equal([...policy.output.matchAll(/meaningful reason/gu)].length, 1, policy.output);
-    const templateStart = source.indexOf('`', source.indexOf('const expression'));
-    const templateEnd = source.indexOf('`', templateStart + 1);
-    const interpolationDirective = source.indexOf('eslint-disable-next-line');
-    assert.ok(interpolationDirective > templateStart && interpolationDirective < templateEnd);
-    const oldOxlintOnlyPattern = /\boxlint-disable(?:-next-line|-line)?\b/u;
-    assert.equal(oldOxlintOnlyPattern.test(source.slice(interpolationDirective)), false);
-
     const legacyTemplate = [
         'const expression = `${(',
         '    // oxlint-disable-next-line eslint/no-void -- intentional handled promise',
@@ -197,12 +205,8 @@ await test('parser-backed policy ignores directive lookalikes and finds template
     ].join('\n');
     const legacyAlias =
         '// eslint-disable-next-line eslint/no-void -- intentional handled promise\nvoid Promise.resolve();';
-    assert.equal(legacyTemplate.includes('`'), true);
-    assert.equal(/\boxlint-disable(?:-next-line|-line)?\b/u.test(legacyAlias), false);
     const interpolation = await runOxlint(legacyTemplate);
     assert.equal(interpolation.status, 0, interpolation.output);
-    assert.equal(source.includes('eslint-disable-next-line'), true);
-    assert.equal(source.slice(source.indexOf('const expression')).includes('`'), true);
     const alias = await runOxlint(legacyAlias);
     assert.equal(alias.status, 0, alias.output);
 });
@@ -294,4 +298,16 @@ await test('Oxlint rejects ts-ignore and ts-nocheck separately', async (context)
             }),
         ),
     );
+});
+
+await test('parser-backed policy independently rejects ts-ignore and ts-nocheck prefixes', async () => {
+    const result = await runPolicy(
+        '// @ts-ignore -- deliberate reason\n// @ts-nocheck -- deliberate reason',
+    );
+    assert.equal(result.status, 1);
+    assert.equal([...result.output.matchAll(/is prohibited/gu)].length, 2, result.output);
+    const prose = await runPolicy(
+        '// Prose mentions @ts-ignore and oxlint-disable as examples.\nvoid 1;',
+    );
+    assert.equal(prose.status, 0, prose.output);
 });

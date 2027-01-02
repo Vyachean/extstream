@@ -3,8 +3,15 @@ import path from 'node:path';
 import { parse } from '@babel/parser';
 
 const minimumReasonLength = 12;
-const suppressionPattern = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b/gu;
-const tsExpectationPattern = /@ts-expect-error\b/gu;
+const suppressionPrefix = /^(?:oxlint|eslint)-disable(?:(-next-line|-line))?(?:\s|$)(.*)$/u;
+const tsExpectationPrefix = /^@ts-expect-error\b(.*)$/u;
+const prohibitedTsDirective = /^@(ts-ignore|ts-nocheck)\b/u;
+const protectedRules = new Set([
+    'typescript/consistent-type-assertions',
+    'typescript/no-non-null-assertion',
+    'typescript/switch-exhaustiveness-check',
+    'typescript/ban-ts-comment',
+]);
 
 function commentsIn(source) {
     return parse(source, { sourceType: 'unambiguous', plugins: ['typescript'] }).comments.map(
@@ -14,19 +21,28 @@ function commentsIn(source) {
 
 function checkComment(pathName, comment) {
     const diagnostics = [];
-    const text = comment.text;
-    for (const match of text.matchAll(tsExpectationPattern)) {
-        const explanation = text.slice((match.index ?? 0) + match[0].length).trim();
-        const reason = explanation.startsWith('--') ? explanation.slice(2).trim() : explanation;
-        if (reason.length < minimumReasonLength) {
+    const lines = comment.text.split(/\r?\n/u);
+    for (const [index, rawLine] of lines.entries()) {
+        const line = rawLine.replace(/^\s*\*\s?/u, '').trim();
+        const expectation = tsExpectationPrefix.exec(line);
+        if (expectation) {
+            const explanation = expectation[1].trim();
+            const reason = explanation.startsWith('--') ? explanation.slice(2).trim() : explanation;
+            if (reason.length < minimumReasonLength) {
+                diagnostics.push(
+                    `${pathName}:${comment.line + index}: @ts-expect-error requires a meaningful reason (at least ${minimumReasonLength} characters)`,
+                );
+            }
+        }
+        if (prohibitedTsDirective.test(line)) {
             diagnostics.push(
-                `${pathName}:${comment.line}: @ts-expect-error requires a meaningful reason (at least ${minimumReasonLength} characters)`,
+                `${pathName}:${comment.line + index}: ${line.match(prohibitedTsDirective)?.[1]} is prohibited`,
             );
         }
-    }
-    for (const match of text.matchAll(suppressionPattern)) {
-        const directiveStart = (match.index ?? 0) + match[0].length;
-        const rest = text.slice(directiveStart).split(/\r?\n/u, 1)[0].trim();
+        const directive = suppressionPrefix.exec(line);
+        if (!directive) continue;
+        const scope = directive[1];
+        const rest = directive[2].trim();
         const separator = rest.indexOf('--');
         const ruleText = (separator < 0 ? rest : rest.slice(0, separator)).trim();
         const reason = separator < 0 ? '' : rest.slice(separator + 2).trim();
@@ -41,12 +57,22 @@ function checkComment(pathName, comment) {
             );
         if (!validRules) {
             diagnostics.push(
-                `${pathName}:${comment.line}: Oxlint suppression requires explicit rule IDs`,
+                `${pathName}:${comment.line + index}: Oxlint suppression requires explicit rule IDs`,
+            );
+        }
+        if (!scope) {
+            diagnostics.push(
+                `${pathName}:${comment.line + index}: Oxlint suppression must be line- or next-line-scoped`,
+            );
+        }
+        if (rules.some((rule) => protectedRules.has(rule.toLowerCase()))) {
+            diagnostics.push(
+                `${pathName}:${comment.line + index}: Oxlint suppression cannot disable policy-critical TypeScript rules`,
             );
         }
         if (reason.length < minimumReasonLength) {
             diagnostics.push(
-                `${pathName}:${comment.line}: Oxlint suppression requires a meaningful reason (at least ${minimumReasonLength} characters)`,
+                `${pathName}:${comment.line + index}: Oxlint suppression requires a meaningful reason (at least ${minimumReasonLength} characters)`,
             );
         }
     }
