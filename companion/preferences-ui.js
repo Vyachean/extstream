@@ -1,4 +1,4 @@
-import { configuredExecutablePath } from './config.js';
+import { executablePath } from './config.js';
 import { isValidRepositoryUrl, sourceTitle } from './client.js';
 import { errorMessage } from './preferences-presentation.js';
 import { createSourceRow as createOverviewSourceRow, } from './preferences-overview.js';
@@ -89,7 +89,7 @@ export default class ExtstreamPreferencesUI {
         const { window } = this;
         window.set_title('Extstream');
         window.set_default_size(PREFERENCES_WIDTH, PREFERENCES_HEIGHT);
-        const composition = composePreferencesUIRoot(this, configuredExecutablePath());
+        const composition = composePreferencesUIRoot(this, executablePath ?? '');
         this.overviewView = composition.overviewView;
         this.addView = composition.addView;
         this.sourceDetailsView = composition.sourceDetailsView;
@@ -217,7 +217,7 @@ export default class ExtstreamPreferencesUI {
     }
     async refresh() {
         await this.exclusive('refresh', async (cancellable) => {
-            await refreshPreferencesSources(createPreferencesUIControlPorts(this), configuredExecutablePath(), cancellable, this.isCurrentOwner, (row) => this.createSourceRow(row));
+            await refreshPreferencesSources(createPreferencesUIControlPorts(this), executablePath ?? '', cancellable, this.isCurrentOwner, (row) => this.createSourceRow(row));
         });
     }
     previewInstall() {

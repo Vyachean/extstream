@@ -28,6 +28,16 @@ def emit(code, stdout, stderr, record):
 
 args = sys.argv[1:]
 if args == ['sources', '--json']:
+    scenario = scenario_path.read_text().strip() if scenario_path.exists() else 'ok'
+    if scenario == 'delayed-sources':
+        reached_path = home / 'extstream-companion-delayed-sources-reached'
+        release_path = home / 'extstream-companion-delayed-sources-release'
+        reached_path.write_text('reached\n')
+        deadline = time.monotonic() + 20
+        while not release_path.exists():
+            if time.monotonic() >= deadline:
+                raise SystemExit('timed out waiting to release delayed sources response')
+            time.sleep(0.02)
     sys.stdout.write(rows_path.read_text())
     raise SystemExit(0)
 if len(args) != 4 or args[0] != 'source-action' or args[3] not in ('--preview-json', '--apply-json'):

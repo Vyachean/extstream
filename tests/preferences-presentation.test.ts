@@ -12,7 +12,7 @@ import {
 } from '../companion/preferences-presentation.js';
 import type { InstallPreview, SourceActionPreview } from '../companion/client-review.js';
 import type { SourceRow } from '../companion/client-views.js';
-import { configuredExecutablePath } from '../companion/config.js';
+import { executablePath } from '../companion/config.js';
 
 await test('repository URL normalization and configured error feedback stay stable', () => {
     assert.equal(
@@ -27,7 +27,7 @@ await test('repository URL normalization and configured error feedback stay stab
     ]) {
         assert.throws(() => normalizeUrl(input), /Enter a GitHub repository URL/u);
     }
-    assert.equal(configuredExecutablePath(), '');
+    assert.equal(executablePath ?? '', '');
     assert.equal(errorMessage(new Error('read failed')), 'read failed');
     assert.equal(
         errorMessage({ code: 7, message: 'backend refused request' }),

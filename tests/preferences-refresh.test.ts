@@ -232,16 +232,6 @@ await test('refresh retains selection identity and updates detail widgets from t
     assert.equal(h.details.detailText.label, '1.0 · Automatic updates');
     assert.match(h.details.technicalText.label, /Mode: Automatic updates/u);
 });
-await test('delayed refresh uses selection current at completion', async () => {
-    const h = setup();
-    const pendingRows = Promise.resolve([
-        Object.assign(source('new@example.test', 'auto'), { display_name: 'New' }),
-    ]);
-    h.select(source('new@example.test'));
-    h.refresh(await pendingRows);
-    assert.equal(h.selected()?.uuid, 'new@example.test');
-    assert.equal(h.details.detailSummary.title, 'New');
-});
 await test('changed or deleted review is cleared before controls synchronize', async () => {
     const h = setup();
     await h.flow.begin(h.selected(), 'auto');

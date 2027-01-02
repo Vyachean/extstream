@@ -1,7 +1,7 @@
 import type Adw from 'gi://Adw';
 import type Gio from 'gi://Gio';
 import type { SourceRow } from './client-views.js';
-import { configuredExecutablePath } from './config.js';
+import { executablePath } from './config.js';
 import { isValidRepositoryUrl, sourceTitle } from './client.js';
 import { errorMessage } from './preferences-presentation.js';
 import type { createAddReviewView } from './preferences-add-view.js';
@@ -116,7 +116,7 @@ export default class ExtstreamPreferencesUI {
         const { window } = this;
         window.set_title('Extstream');
         window.set_default_size(PREFERENCES_WIDTH, PREFERENCES_HEIGHT);
-        const composition = composePreferencesUIRoot(this, configuredExecutablePath());
+        const composition = composePreferencesUIRoot(this, executablePath ?? '');
         this.overviewView = composition.overviewView;
         this.addView = composition.addView;
         this.sourceDetailsView = composition.sourceDetailsView;
@@ -298,7 +298,7 @@ export default class ExtstreamPreferencesUI {
         await this.exclusive('refresh', async (cancellable) => {
             await refreshPreferencesSources(
                 createPreferencesUIControlPorts(this),
-                configuredExecutablePath(),
+                executablePath ?? '',
                 cancellable,
                 this.isCurrentOwner,
                 (row) => this.createSourceRow(row),

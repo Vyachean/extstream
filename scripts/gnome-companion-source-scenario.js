@@ -69,6 +69,8 @@ export async function runSourceScenario(options) {
     const originalInstallArgv = optionalSnapshot(installArgvPath);
     const originalInstallStdin = optionalSnapshot(installStdinPath);
     const originalSourceCalls = optionalSnapshot(`${home}/extstream-companion-source-calls.jsonl`);
+    const delayedReached = optionalSnapshot(`${home}/extstream-companion-delayed-sources-reached`);
+    const delayedRelease = optionalSnapshot(`${home}/extstream-companion-delayed-sources-release`);
     const hadScenario = GLib.file_test(scenarioPath, GLib.FileTest.EXISTS);
     const originalScenario = hadScenario ? readText(scenarioPath) : '';
     const originalPreview = readText(previewPath);
@@ -82,6 +84,8 @@ export async function runSourceScenario(options) {
             [fixtureScenarioPath, originalFixtureScenario], [applyCountPath, originalApplyCount],
             [installArgvPath, originalInstallArgv], [installStdinPath, originalInstallStdin],
             [`${home}/extstream-companion-source-calls.jsonl`, originalSourceCalls],
+            [`${home}/extstream-companion-delayed-sources-reached`, delayedReached],
+            [`${home}/extstream-companion-delayed-sources-release`, delayedRelease],
         ]) {
             if (snapshot.exists) GLib.file_set_contents(path, snapshot.value);
             else GLib.unlink(path);
@@ -218,6 +222,37 @@ async function runSourceScenarioBody({production, window, home, originalRows}) {
     GLib.file_set_contents(statePath, 'populated\n');
     await refresh();
     check(JSON.stringify(rowTitles()) === JSON.stringify(INITIAL_ROWS), `unexpected initial rows ${rowTitles().join('|')}`);
+
+    // Exercise the production root while a real CLI sources request is pending.
+    // The refresh starts with A selected, but the user navigates to B before the
+    // response arrives. Reconciliation must observe B through the live root port.
+    const rowA = {uuid: 'refresh-a@example.org', url: 'https://github.com/test/refresh-a', mode: 'notify', installed_version: '1.0', available_version: null, state: 'installed', display_name: 'Refresh A'};
+    const rowB = {uuid: 'refresh-b@example.org', url: 'https://github.com/test/refresh-b', mode: 'notify', installed_version: '2.0', available_version: null, state: 'installed', display_name: 'Refresh B'};
+    writeRows({...originalRows, sources: [rowA, rowB]});
+    await refresh();
+    await open(rowA.uuid);
+    setScenario('delayed-sources');
+    const reachedPath = `${home}/extstream-companion-delayed-sources-reached`;
+    const releasePath = `${home}/extstream-companion-delayed-sources-release`;
+    GLib.unlink(reachedPath);
+    GLib.unlink(releasePath);
+    const delayedRefresh = production.refresh();
+    await until('delayed source rows read', () => GLib.file_test(reachedPath, GLib.FileTest.EXISTS) && production.busy);
+    await goRoot();
+    await open(rowB.uuid);
+    writeRows({...originalRows, sources: [{...rowA}, {...rowB, display_name: 'Refresh B Updated', mode: 'auto', installed_version: '3.0'}]});
+    GLib.file_set_contents(releasePath, 'release\n');
+    await delayedRefresh;
+    check(production.selectedSource?.uuid === rowB.uuid,
+        `delayed refresh changed selection from B: ${production.selectedSource?.uuid ?? 'null'}`);
+    check(production.sourceDetailsView.navigationPage.get_title() === 'Refresh B Updated' &&
+        production.sourceDetailsView.detailSummary.get_title() === 'Refresh B Updated' &&
+        production.sourceDetailsView.detailText.get_label() === '3.0 · Automatic updates',
+        `delayed refresh did not update B details: ${JSON.stringify({title: production.sourceDetailsView.navigationPage.get_title(), summary: production.sourceDetailsView.detailSummary.get_title(), text: production.sourceDetailsView.detailText.get_label()})}`);
+    setScenario('ok');
+    await goRoot();
+    writeRows(originalRows);
+    await refresh();
     check(/^5 tracked extensions?$/.test(production.overviewView.status.get_label()), `populated status: ${production.overviewView.status.get_label()}`);
 
     // The list stays concise; UUID, URL and versions are only in the source detail expander.
