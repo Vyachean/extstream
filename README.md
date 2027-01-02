@@ -6,6 +6,8 @@ Extstream helps you install and update GNOME Shell extensions that their publish
 
 The product includes a command-line tool and a native GNOME companion with preferences for reviewing sources and pending updates. There is no resident daemon, root access, automatic activation, or promise that an extension is safe because its archive checksum matches. GNOME 51 Wayland on Linux is the tested target; see [compatibility and evidence](docs/compatibility.md) for limits and unverified environments.
 
+![Demo fixture: GNOME 51 add-extension review screen before the user confirms adding the source.](assets/demo-add-review.png)
+
 ## Install
 
 Choose Homebrew or the [verified manual install](#without-homebrew). Both install for your user and verify release assets; the manual option also supports a separately downloaded archive and checksum for offline transfer.
@@ -34,7 +36,8 @@ After delivery, GNOME applies queued packages at a later supported Shell startup
 
 ## Without Homebrew
 
-Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This procedure downloads one explicitly selected published stable release over HTTPS, verifies it before extraction, and installs to `$HOME/.local/bin/extstream`. The pinned `version` marker below can be ahead of publication: choose an already published version on the [Releases page](https://github.com/Vyachean/extstream/releases) and set `version` to that exact release. Set `operation=upgrade` to replace an existing manual installation in place.
+<details>
+<summary>Verified Bash installer and offline instructions</summary>
 
 Prerequisites: Linux, Bash, `curl`, `tar`, `sha256sum`, and `install`. This procedure downloads one explicitly selected published stable release over HTTPS, verifies it before extraction, and installs to `$HOME/.local/bin/extstream`. The pinned `version` marker below can be ahead of publication: choose an already published version on the [Releases page](https://github.com/Vyachean/extstream/releases) and set `version` to that exact release. Set `operation=upgrade` to replace an existing manual installation in place.
 
@@ -136,6 +139,7 @@ The command prints the installed version. If it cannot find the executable after
 
 For a browser-only or offline transfer, download `extstream-$version-linux-ARCH.tar.gz` and `SHA256SUMS` from the same exact [published release](https://github.com/Vyachean/extstream/releases) into a new private directory, where `ARCH` is `x86_64` or `aarch64` and the tag is `v` followed by the `version` shown above. In the procedure above, replace the two `curl` lines with `cp ./"$archive" "$work/$archive"` and `cp ./SHA256SUMS "$work/SHA256SUMS"`. Keep the exact-entry check and `sha256sum --check --strict`; do not extract until verification succeeds. This works without network access in the installation shell. The [user guide](docs/user-guide.md#9-upgrade-or-remove-extstream-itself) covers upgrades at the same path.
 
+</details>
 
 ## Everyday commands
 
@@ -162,6 +166,8 @@ Extstream requires a compatible publisher-provided release ZIP and published SHA
 </details>
 
 ## Documentation
+
+Questions and bug reports: [GitHub Issues](https://github.com/Vyachean/extstream/issues). For a security concern, follow the private reporting guidance in [SECURITY.md](SECURITY.md).
 
 - [User guide](docs/user-guide.md) — install, routine updates, troubleshooting and advanced recovery.
 - [Compatibility and evidence](docs/compatibility.md) — tested environments and explicit limits.
