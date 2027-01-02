@@ -7,10 +7,10 @@ const suppressionPrefix = /^(?:oxlint|eslint)-disable(?:(-next-line|-line))?(?:\
 const tsExpectationPrefix = /^@ts-expect-error\b(.*)$/u;
 const prohibitedTsDirective = /^@(ts-ignore|ts-nocheck)\b/u;
 const protectedRules = new Set([
-    'typescript/consistent-type-assertions',
-    'typescript/no-non-null-assertion',
-    'typescript/switch-exhaustiveness-check',
-    'typescript/ban-ts-comment',
+    'consistent-type-assertions',
+    'no-non-null-assertion',
+    'switch-exhaustiveness-check',
+    'ban-ts-comment',
 ]);
 
 function commentsIn(source) {
@@ -65,7 +65,7 @@ function checkComment(pathName, comment) {
                 `${pathName}:${comment.line + index}: Oxlint suppression must be line- or next-line-scoped`,
             );
         }
-        if (rules.some((rule) => protectedRules.has(rule.toLowerCase()))) {
+        if (rules.some((rule) => protectedRules.has(rule.toLowerCase().split('/').at(-1)))) {
             diagnostics.push(
                 `${pathName}:${comment.line + index}: Oxlint suppression cannot disable policy-critical TypeScript rules`,
             );
