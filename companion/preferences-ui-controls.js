@@ -1,7 +1,7 @@
 import Adw from 'gi://Adw';
 import { readView } from './client.js';
 import { sourceSummary, sourceTechnicalDetails, sourceTitle, } from './client-views.js';
-import { plain } from './preferences-presentation.js';
+import { errorMessage } from './preferences-presentation.js';
 import { createPreferencesRefreshView, reconcilePreferencesRefresh, } from './preferences-refresh.js';
 export function createPreferencesUIControlPorts(root) {
     return {
@@ -13,7 +13,9 @@ export function createPreferencesUIControlPorts(root) {
         installReview: root.installReview,
         operationKind: root.operationKind,
         overview: root.overviewView,
-        selectedSource: root.selectedSource,
+        get selectedSource() {
+            return root.selectedSource;
+        },
         setSelectedSource: (source) => {
             root.selectedSource = source;
         },
@@ -204,7 +206,7 @@ export async function refreshPreferencesSources(ports, executable, cancellable, 
     }
     catch (error) {
         if (isCurrentOwner() && !cancellable.is_cancelled()) {
-            ports.overview.status.set_label(`Could not refresh tracked sources. ${plain(error)}`);
+            ports.overview.status.set_label(`Could not refresh tracked sources. ${errorMessage(error)}`);
             ports.overview.status.set_visible(true);
         }
     }

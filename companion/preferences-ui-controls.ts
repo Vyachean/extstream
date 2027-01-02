@@ -7,7 +7,7 @@ import {
     sourceTitle,
     type SourceRow,
 } from './client-views.js';
-import { plain } from './preferences-presentation.js';
+import { errorMessage } from './preferences-presentation.js';
 import type { AddReviewView } from './preferences-add-view.js';
 import type { createOverviewView } from './preferences-overview.js';
 import type { SourceDetailsView } from './preferences-source-view.js';
@@ -35,7 +35,9 @@ export function createPreferencesUIControlPorts(
         installReview: root.installReview,
         operationKind: root.operationKind,
         overview: root.overviewView,
-        selectedSource: root.selectedSource,
+        get selectedSource() {
+            return root.selectedSource;
+        },
         setSelectedSource: (source) => {
             root.selectedSource = source;
         },
@@ -311,7 +313,9 @@ export async function refreshPreferencesSources(
         );
     } catch (error: unknown) {
         if (isCurrentOwner() && !cancellable.is_cancelled()) {
-            ports.overview.status.set_label(`Could not refresh tracked sources. ${plain(error)}`);
+            ports.overview.status.set_label(
+                `Could not refresh tracked sources. ${errorMessage(error)}`,
+            );
             ports.overview.status.set_visible(true);
         }
     }

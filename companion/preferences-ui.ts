@@ -1,9 +1,9 @@
 import type Adw from 'gi://Adw';
 import type Gio from 'gi://Gio';
 import type { SourceRow } from './client-views.js';
-import { executablePath } from './config.js';
+import { configuredExecutablePath } from './config.js';
 import { isValidRepositoryUrl, sourceTitle } from './client.js';
-import { plain } from './preferences-presentation.js';
+import { errorMessage } from './preferences-presentation.js';
 import type { createAddReviewView } from './preferences-add-view.js';
 import {
     createSourceRow as createOverviewSourceRow,
@@ -32,13 +32,6 @@ import {
 
 const PREFERENCES_WIDTH = 620;
 const PREFERENCES_HEIGHT = 680;
-
-function currentExecutablePath(): string {
-    if (executablePath === null) {
-        throw new Error('Extstream executable path is not configured.');
-    }
-    return executablePath;
-}
 
 export default class ExtstreamPreferencesUI {
     // oxlint-disable-next-line typescript/no-deprecated -- GNOME 51 preferences require this concrete window.
@@ -123,7 +116,7 @@ export default class ExtstreamPreferencesUI {
         const { window } = this;
         window.set_title('Extstream');
         window.set_default_size(PREFERENCES_WIDTH, PREFERENCES_HEIGHT);
-        const composition = composePreferencesUIRoot(this, currentExecutablePath());
+        const composition = composePreferencesUIRoot(this, configuredExecutablePath());
         this.overviewView = composition.overviewView;
         this.addView = composition.addView;
         this.sourceDetailsView = composition.sourceDetailsView;
@@ -192,7 +185,7 @@ export default class ExtstreamPreferencesUI {
 
     public handleApplyError(error: unknown): void {
         this.addView.reviewStatus.set_label(
-            `Could not confirm installation. Do not retry automatically. ${plain(error)} Inspect with extstream list and extstream doctor.`,
+            `Could not confirm installation. Do not retry automatically. ${errorMessage(error)} Inspect with extstream list and extstream doctor.`,
         );
         this.operation.requestRefresh();
     }
@@ -305,7 +298,7 @@ export default class ExtstreamPreferencesUI {
         await this.exclusive('refresh', async (cancellable) => {
             await refreshPreferencesSources(
                 createPreferencesUIControlPorts(this),
-                currentExecutablePath(),
+                configuredExecutablePath(),
                 cancellable,
                 this.isCurrentOwner,
                 (row) => this.createSourceRow(row),

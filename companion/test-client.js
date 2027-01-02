@@ -221,6 +221,7 @@ try {
     assert(!GLib.file_test(validationSpawn, GLib.FileTest.EXISTS), 'cancelled metadata validation spawned the executable');
     configureClient();
     await rejectedAsync(() => client.validateExecutable('/'), 'not a regular executable');
+    await rejectedAsync(() => client.validateExecutable(''), 'Extstream setup has not selected a trusted executable.');
     try { await client.validateExecutable(`${dir}/absent`); throw new Error('missing executable was accepted'); }
     catch (error) {
         assert(String(error).includes('refresh-companion'), 'missing executable did not explain refresh-only repair');
