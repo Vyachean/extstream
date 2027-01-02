@@ -1,6 +1,6 @@
 # Contributing
 
-Extstream 1.0 is stable. Discuss substantial changes in an issue before implementing them, especially changes to source trust, installation, or recovery.
+Extstream is a maintained 1.x project. Check [GitHub Releases](https://github.com/Vyachean/extstream/releases) for the current published version and read the [user guide](docs/user-guide.md) for product behavior. Discuss substantial changes in an issue before implementing them, especially changes to source trust, installation, or recovery.
 
 ## Development principles
 

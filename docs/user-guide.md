@@ -15,7 +15,7 @@ extstream --version
 extstream doctor
 ```
 
-The published 1.2.0 includes guided installation, lifecycle commands and native pending delivery; changes in the source tree may be unreleased. Version 1.0.0 supports legacy offline mutation, and the earlier 0.1.0 preview cannot modify extension files. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. The manual procedure uses a stable user-owned executable path and preserves the supplied notices. Do not run an unverified archive or upstream installer.
+The available commands depend on the installed release. Check `extstream --version` and [GitHub Releases](https://github.com/Vyachean/extstream/releases) before following version-specific guidance. Current packages include guided installation, lifecycle commands, native pending delivery and the bundled GNOME companion; older releases may not. See [compatibility](compatibility.md) for tested GNOME, Linux, filesystem and architecture requirements. No root privileges are needed. The manual procedure uses a stable user-owned executable path and preserves the supplied notices. Do not run an unverified archive or upstream installer.
 
 ## 2. Install directly
 
