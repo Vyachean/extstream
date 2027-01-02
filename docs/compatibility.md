@@ -1,6 +1,6 @@
 # Compatibility and evidence
 
-This page separates current compatibility guidance from version-specific historical evidence. The published v1.2.0 is the current stable release; later source revisions are not release evidence. Consult [GitHub Releases](https://github.com/Vyachean/extstream/releases) to confirm publication. This is not a blanket runtime guarantee; each revision requires its own acceptance evidence. The v0.1.0 preview remains read-only. Compatibility follows actual host prerequisites, not a list of named distributions.
+This page separates current compatibility guidance from version-specific historical evidence. Consult [GitHub Releases](https://github.com/Vyachean/extstream/releases) for the current published version; later source revisions are not release evidence until published. This is not a blanket runtime guarantee; each revision requires its own acceptance evidence. The v0.1.0 preview remains read-only. Compatibility follows actual host prerequisites, not a list of named distributions.
 
 ## Current guidance
 
@@ -10,9 +10,9 @@ Companion auto-refresh additionally requires a private trusted executable and pa
 
 ## Historical release and development evidence
 
-The records below preserve the tested revisions, exact results and limitations. They are evidence for those releases or development stages, not additional certification of v1.2.0 or unreleased main.
+The records below preserve the tested revisions, exact results and limitations. They are evidence for those releases or development stages, not additional certification of later releases or source revisions.
 
-Published v1.2.0 is the current stable release. Its formula-only [#110](https://github.com/Vyachean/extstream/pull/110) exact-head CI and native preparation passed, including published HTTPS formula install/upgrade coverage; final main CI passed on merge `62029c34386a75ffe7ada407a094821f1d57dad1`. The original Release gate had an unexplained first-attempt observation failure before recovery succeeded. See the detailed [release record](releasing.md#release-automation-70). These release and package checks do not extend the older GNOME runtime evidence below to later source revisions.
+Published v1.2.0 historical evidence: its formula-only [#110](https://github.com/Vyachean/extstream/pull/110) exact-head CI and native preparation passed, including published HTTPS formula install/upgrade coverage; final main CI passed on merge `62029c34386a75ffe7ada407a094821f1d57dad1`. The original Release gate had an unexplained first-attempt observation failure before recovery succeeded. See the detailed [release record](releasing.md#release-automation-70). These release and package checks do not extend the older GNOME runtime evidence below to later source revisions.
 
 | Area | Evidence / limitations |
 | --- | --- |
