@@ -7,6 +7,39 @@ import { createInstallReviewFlow } from './preferences-install-flow.js';
 import { createSourceActionFlow } from './preferences-source-flow.js';
 import { createPreferencesUIControlPorts, handlePreferencesUrlChanged, openAddReview, } from './preferences-ui-controls.js';
 import { ignoreCompletion } from './preferences-ui-lifecycle.js';
+function createInstallReview(addView, callbacks, executable) {
+    return createInstallReviewFlow(addView, {
+        applyInstall: (reviewed, mode, cancellable) => applyInstall(executable, reviewed, mode, cancellable),
+        clearSourceReview: callbacks.onClearSourceReview,
+        isBusy: callbacks.isBusy,
+        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
+        isValidRepositoryUrl,
+        normalizeUrl,
+        onAdded: callbacks.onAdded,
+        onApplyError: callbacks.onApplyError,
+        onPreview: (url, cancellable) => previewInstall(executable, url, cancellable),
+        plain,
+        reviewDetails: installPreviewDetails,
+        runExclusive: callbacks.runExclusive,
+    });
+}
+function createSourceFlow(view, callbacks, executable) {
+    return createSourceActionFlow(view, {
+        applyAction: (reviewed, cancellable) => applySourceAction(executable, reviewed, cancellable),
+        clearInstallReview: callbacks.onClearInstallReview,
+        isBusy: callbacks.isBusy,
+        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
+        latestListRow: callbacks.latestListRow,
+        operationKind: callbacks.operationKind,
+        previewAction: (uuid, action, cancellable) => previewSourceAction(executable, uuid, action, cancellable),
+        requestPop: callbacks.operation.requestPop.bind(callbacks.operation),
+        requestRefresh: callbacks.operation.requestRefresh.bind(callbacks.operation),
+        resultTitle: callbacks.onSourceResult,
+        runExclusive: callbacks.runExclusive,
+        showToast: callbacks.onSourceToast,
+        snapshotFor: callbacks.onSourceSnapshot,
+    });
+}
 function cancelActiveRead(callbacks) {
     const kind = callbacks.operationKind();
     if (kind === 'preview') {
@@ -38,45 +71,14 @@ export function createPreferencesUIComposition(callbacks, executable) {
         onPreview: callbacks.onPreviewInstall,
         onUrlChanged: callbacks.onUrlChanged,
     });
-    const installReview = createInstallReviewFlow(addView, {
-        applyInstall: (reviewed, mode, cancellable) => applyInstall(executable, reviewed, mode, cancellable),
-        clearSourceReview: callbacks.onClearSourceReview,
-        isBusy: callbacks.isBusy,
-        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
-        isValidRepositoryUrl,
-        normalizeUrl,
-        onAdded: callbacks.onAdded,
-        onApplyError: callbacks.onApplyError,
-        onPreview: (url, cancellable) => previewInstall(executable, url, cancellable),
-        plain,
-        reviewDetails: installPreviewDetails,
-        runExclusive: callbacks.runExclusive,
-    });
+    const installReview = createInstallReview(addView, callbacks, executable);
     const sourceDetailsView = createSourceDetailsView({
         onAction: callbacks.onBeginSourceAction,
         onCancel: callbacks.onCancelSourceAction,
         onCancelPreview: callbacks.onPreviewSourceCancel,
         onConfirm: callbacks.onConfirmSourceAction,
     });
-    const sourceFlow = createSourceActionFlow(sourceDetailsView, {
-        applyAction: (reviewed, cancellable) => applySourceAction(executable, reviewed, cancellable),
-        clearInstallReview: callbacks.onClearInstallReview,
-        isBusy: callbacks.isBusy,
-        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
-        latestListRow: callbacks.latestListRow,
-        operationKind: callbacks.operationKind,
-        previewAction: (uuid, action, cancellable) => previewSourceAction(executable, uuid, action, cancellable),
-        requestPop: () => {
-            callbacks.operation.requestPop();
-        },
-        requestRefresh: () => {
-            callbacks.operation.requestRefresh();
-        },
-        resultTitle: callbacks.onSourceResult,
-        runExclusive: callbacks.runExclusive,
-        showToast: callbacks.onSourceToast,
-        snapshotFor: callbacks.onSourceSnapshot,
-    });
+    const sourceFlow = createSourceFlow(sourceDetailsView, callbacks, executable);
     installReview.syncPreviewButton();
     return { addView, installReview, overviewView, sourceDetailsView, sourceFlow };
 }

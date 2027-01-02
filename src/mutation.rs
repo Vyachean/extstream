@@ -1343,10 +1343,10 @@ pub(super) fn rollback_source(
     let paths = gnome::ExtensionPaths::resolve(&uuid)?;
     let layout = paths.installation_layout(&uuid)?;
     layout.check_workspace(&uuid)?;
-    if !source
+    if source
         .installed
         .as_ref()
-        .is_some_and(|installed| installed.path == layout.destination)
+        .is_none_or(|installed| installed.path != layout.destination)
     {
         return Err("Recorded destination differs from authorized layout".into());
     }

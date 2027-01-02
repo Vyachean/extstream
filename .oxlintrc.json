@@ -75,13 +75,75 @@
         "eslint/max-lines-per-function": [
             "error",
             {
-                "max": 70,
+                "max": 50,
                 "skipBlankLines": true,
                 "skipComments": true
+            }
+        ],
+        "eslint/max-lines": [
+            "error",
+            {
+                "max": 300,
+                "skipBlankLines": true,
+                "skipComments": true
+            }
+        ],
+        "eslint/complexity": [
+            "error",
+            {
+                "max": 20
+            }
+        ],
+        "eslint/max-depth": [
+            "error",
+            {
+                "max": 4
             }
         ]
     },
     "overrides": [
+        {
+            "files": [
+                "companion/config.ts",
+                "companion/poll.ts",
+                "companion/client-json.ts",
+                "companion/client-views.ts",
+                "companion/client-review.ts",
+                "companion/client-flags.ts",
+                "companion/client-trust.ts",
+                "companion/client-io.ts",
+                "companion/client-process.ts",
+                "companion/client-errors.ts",
+                "companion/client-operations.ts",
+                "companion/client-sources.ts",
+                "companion/client.ts",
+                "companion/extension.ts",
+                "companion/install-link.ts",
+                "companion/install-link-app.ts",
+                "companion/preferences-presentation.ts",
+                "companion/preferences-overview.ts",
+                "companion/preferences-operation.ts",
+                "companion/preferences-window-lifecycle.ts",
+                "companion/preferences-add-view.ts",
+                "companion/preferences-install-flow.ts",
+                "companion/preferences-source-view.ts",
+                "companion/preferences-source-flow.ts",
+                "companion/preferences-source-review.ts",
+                "companion/preferences-source-list.ts",
+                "companion/preferences-refresh.ts",
+                "companion/preferences-ui-composition.ts",
+                "companion/preferences-ui-controls.ts",
+                "companion/preferences-ui-lifecycle.ts",
+                "companion/preferences-ui.ts",
+                "companion/prefs.ts"
+            ],
+            "rules": {
+                "eslint/max-lines-per-function": [
+                    "error",
+                    { "max": 50, "skipBlankLines": true, "skipComments": true }
+                ]
+            }
+        },
         {
             "files": ["companion/client-flags.ts"],
             "rules": {
@@ -95,21 +157,12 @@
             }
         },
         {
-            "files": ["companion/preferences-ui.ts", "companion/preferences-ui-controls.ts"],
-            "rules": {
-                "eslint/max-lines": [
-                    "error",
-                    {
-                        "max": 300,
-                        "skipBlankLines": true,
-                        "skipComments": true
-                    }
-                ]
-            }
-        },
-        {
             "files": ["tests/**/*.ts"],
             "rules": {
+                "eslint/max-lines-per-function": [
+                    "error",
+                    { "max": 70, "skipBlankLines": true, "skipComments": true }
+                ],
                 "eslint/no-restricted-imports": "off",
                 "eslint/no-magic-numbers": "off",
                 "eslint/no-console": "off"

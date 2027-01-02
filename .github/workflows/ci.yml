@@ -42,6 +42,8 @@ jobs:
           cache: npm
       - name: Install locked companion toolchain without package install scripts
         run: npm ci --ignore-scripts
+      - name: Audit companion tooling dependencies
+        run: npm audit --audit-level=high
       - name: Verify pinned companion toolchain and source output
         run: npm run check
       - name: Prepare Rust

@@ -23,6 +23,19 @@ interface ProcessState {
     timedOut: boolean;
 }
 
+function disconnectCancellation(
+    externalCancellable: Gio.Cancellable | null,
+    cancelHandler: number,
+): void {
+    if (cancelHandler !== 0 && externalCancellable !== null) {
+        try {
+            externalCancellable.disconnect(cancelHandler);
+        } catch {
+            // Cancellation handler cleanup is best effort.
+        }
+    }
+}
+
 export class ClientProcess {
     private activeOwner: object | null = null;
     private readonly metadata: MetadataQuery;
@@ -108,13 +121,7 @@ export class ClientProcess {
             this.startCleanup(owner, state, ioCancellable, mutation);
             throw mapProcessFailure(error, state, mutation);
         } finally {
-            if (cancelHandler !== 0 && externalCancellable !== null) {
-                try {
-                    externalCancellable.disconnect(cancelHandler);
-                } catch {
-                    // Cancellation handler cleanup is best effort.
-                }
-            }
+            disconnectCancellation(externalCancellable, cancelHandler);
             this.trackedSources.removeAll(state.sources);
             await this.finishSettlement(owner, state, mutation);
         }

@@ -6,6 +6,16 @@ import { TrackedSources } from './client-sources.js';
 import { queryMetadata, validateExecutable } from './client-trust.js';
 import { subprocessPipeFlags } from './client-flags.js';
 const DEFAULT_DEADLINE_MS = 30_000;
+function disconnectCancellation(externalCancellable, cancelHandler) {
+    if (cancelHandler !== 0 && externalCancellable !== null) {
+        try {
+            externalCancellable.disconnect(cancelHandler);
+        }
+        catch {
+            // Cancellation handler cleanup is best effort.
+        }
+    }
+}
 export class ClientProcess {
     activeOwner = null;
     metadata;
@@ -62,14 +72,7 @@ export class ClientProcess {
             throw mapProcessFailure(error, state, mutation);
         }
         finally {
-            if (cancelHandler !== 0 && externalCancellable !== null) {
-                try {
-                    externalCancellable.disconnect(cancelHandler);
-                }
-                catch {
-                    // Cancellation handler cleanup is best effort.
-                }
-            }
+            disconnectCancellation(externalCancellable, cancelHandler);
             this.trackedSources.removeAll(state.sources);
             await this.finishSettlement(owner, state, mutation);
         }
