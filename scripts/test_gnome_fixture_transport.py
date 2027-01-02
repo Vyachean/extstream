@@ -34,6 +34,98 @@ LINK_ARTIFACTS = {
 
 
 class GnomeFixtureTransportTests(unittest.TestCase):
+    def test_companion_render_and_guest_staging_match_runtime_inventories(self):
+        companion = ROOT / "companion"
+        authorities = {path.stem for path in companion.glob("*.ts")}
+        self.assertEqual(len(authorities), 32)
+        generated = {f"{name}.js" for name in authorities}
+        self.assertEqual(
+            {path.name for path in companion.glob("*.js")} - {"test-client.js"},
+            generated,
+            "checked-in JavaScript must match the 32 TypeScript runtime authorities",
+        )
+
+        bundle = importlib.import_module("companion_bundle")
+        package_files = set(bundle.COMPANION_FILES)
+        self.assertEqual(package_files, generated | {"metadata.json"})
+        self.assertEqual(len(bundle.BUNDLE_FILES), 34)
+
+        renderer = (companion / "render-dev-fixture.sh").read_text()
+        render_loop = re.search(r"for file in (.*?); do", renderer, re.DOTALL)
+        self.assertIsNotNone(render_loop, "render-dev fixture source inventory was not found")
+        render_sources = set(render_loop.group(1).split())
+        self.assertIn("preferences-ui-composition.js", render_sources)
+        self.assertIn("preferences-ui-controls.js", render_sources)
+        self.assertIn("preferences-ui-lifecycle.js", render_sources)
+        # Development fixtures generate config.js for their selected executable.
+        self.assertNotIn("config.js", render_sources)
+        pending = [companion / "prefs.js", companion / "extension.js"]
+        entrypoint_imports = set()
+        import_pattern = re.compile(r"(?:import|export)\b.*?\bfrom\s+['\"](\./[^'\"]+\.js)['\"]", re.DOTALL)
+        while pending:
+            module = pending.pop()
+            if module in entrypoint_imports:
+                continue
+            entrypoint_imports.add(module)
+            pending.extend((module.parent / path).resolve()
+                           for path in import_pattern.findall(module.read_text()))
+        required_render = {module.name for module in entrypoint_imports} - {"config.js"}
+        self.assertEqual(render_sources, required_render | {"metadata.json", "extension.js"},
+                         "render-dev inventory must be the preferences import closure plus its metadata and entrypoint")
+
+        host = (ROOT / "scripts/test-fedora-gnome.sh").read_text()
+        self.assertIn('cp -R companion "$root/seed/companion"', host,
+                      "Fedora host must seed the checked-in companion tree")
+        guest = (ROOT / "scripts/test-fedora-guest.sh").read_text()
+        transport = re.search(
+            r'install -m 0644 (?P<sources>.*?)"\$RUNNER_TEMP/companion/"', guest, re.DOTALL
+        )
+        self.assertIsNotNone(transport, "guest companion transport command was not found")
+        transported = set(re.findall(r'"\$seed/companion/([^" ]+\.(?:js|json|sh))"', transport.group("sources")))
+        expected_guest = generated - {"config.js"}
+        self.assertTrue(expected_guest <= transported,
+                        f"guest staging omits generated runtime modules: {sorted(expected_guest - transported)}")
+        self.assertTrue({"install-link.js", "install-link-app.js", "test-client.js"} <= transported)
+
+        tty = (ROOT / "scripts/test-gnome-tty.sh").read_text()
+        readability = re.search(r"for input in (.*?); do", tty, re.DOTALL)
+        self.assertIsNotNone(readability, "TTY guest readability inventory was not found")
+        readable = set(re.findall(r"companion/([^\s]+)", readability.group(1)))
+        expected_readable = (transported - {"metadata.json"}) | {"metadata.json"}
+        self.assertEqual(readable, expected_readable,
+                         f"TTY readability inventory differs from guest companion staging: "
+                         f"missing={sorted(expected_readable - readable)} extra={sorted(readable - expected_readable)}")
+
+        # Exercise the actual selective install command and renderer with disposable files.
+        with tempfile.TemporaryDirectory(prefix="extstream-companion-stage-") as temporary:
+            root = pathlib.Path(temporary)
+            seed_companion = root / "seed/companion"
+            seed_companion.mkdir(parents=True)
+            for name in transported:
+                shutil.copyfile(companion / name, seed_companion / name)
+            staged = root / "runner/companion"
+            staged.parent.mkdir()
+            command = transport.group("sources") + '"$RUNNER_TEMP/companion/"'
+            result = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail\nseed="$1" RUNNER_TEMP="$2"\ninstall -d "$RUNNER_TEMP/companion"\ninstall -m 0644 ' + command,
+                 "guest-stage", str(root / "seed"), str(root / "runner")],
+                cwd=ROOT, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({path.name for path in staged.iterdir()}, transported)
+
+            executable = root / "extstream"
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+            shutil.copyfile(ROOT / "Cargo.toml", root / "runner/Cargo.toml")
+            render_output = root / "rendered"
+            result = subprocess.run(
+                ["bash", str(staged / "render-dev-fixture.sh"), str(executable), str(render_output)],
+                cwd=ROOT, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({path.name for path in render_output.iterdir()}, render_sources | {"config.js"})
+
     def test_preferences_views_have_complete_staged_gjs_import_closure(self):
         companion = ROOT / "companion"
         pending = [companion / "prefs.js"]
