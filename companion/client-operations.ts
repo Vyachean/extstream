@@ -19,7 +19,6 @@ import {
     type UpdateMode,
 } from './client-review.js';
 import { validateResponse, type PendingRow, type SourceRow } from './client-views.js';
-import type { CompanionClient } from './client.js';
 
 declare class TextEncoder {
     public encode(input?: string): Uint8Array;
@@ -67,7 +66,12 @@ function readClientView(
     return readViewWith(process, path, 'pending', cancellable);
 }
 
-export function createReadView(process: ClientProcess): CompanionClient['readView'] {
+export interface ReadView {
+    (path: string, kind: 'sources', cancellable?: Gio.Cancellable | null): Promise<SourceRow[]>;
+    (path: string, kind: 'pending', cancellable?: Gio.Cancellable | null): Promise<PendingRow[]>;
+}
+
+export function createReadView(process: ClientProcess): ReadView {
     function read(
         path: string,
         kind: 'sources',

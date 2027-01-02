@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { expectedOutputs, expectedSources } from './companion-typescript-map.mjs';
 
 const scriptDirectory = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const writeOutputs = process.argv[2] === '--write';
@@ -10,74 +11,6 @@ const repositoryRoot = resolve(
     (writeOutputs ? process.argv[3] : process.argv[2]) ?? join(scriptDirectory, '..'),
 );
 const companionDirectory = join(repositoryRoot, 'companion');
-const expectedSources = [
-    'client-errors.ts',
-    'client-flags.ts',
-    'client-io.ts',
-    'client-json.ts',
-    'client-operations.ts',
-    'client-process.ts',
-    'client-review.ts',
-    'client-sources.ts',
-    'client-trust.ts',
-    'client-views.ts',
-    'client.ts',
-    'config.ts',
-    'extension.ts',
-    'install-link-app.ts',
-    'install-link.ts',
-    'poll.ts',
-    'preferences-add-view.ts',
-    'preferences-install-flow.ts',
-    'preferences-operation.ts',
-    'preferences-overview.ts',
-    'preferences-presentation.ts',
-    'preferences-refresh.ts',
-    'preferences-source-flow.ts',
-    'preferences-source-list.ts',
-    'preferences-source-review.ts',
-    'preferences-source-view.ts',
-    'preferences-ui-composition.ts',
-    'preferences-ui-controls.ts',
-    'preferences-ui-lifecycle.ts',
-    'preferences-ui.ts',
-    'preferences-window-lifecycle.ts',
-    'prefs.ts',
-];
-const expectedOutputs = [
-    'client-errors.js',
-    'client-flags.js',
-    'client-io.js',
-    'client-json.js',
-    'client-operations.js',
-    'client-process.js',
-    'client-review.js',
-    'client-sources.js',
-    'client-trust.js',
-    'client-views.js',
-    'client.js',
-    'config.js',
-    'extension.js',
-    'install-link-app.js',
-    'install-link.js',
-    'poll.js',
-    'preferences-add-view.js',
-    'preferences-install-flow.js',
-    'preferences-operation.js',
-    'preferences-overview.js',
-    'preferences-presentation.js',
-    'preferences-refresh.js',
-    'preferences-source-flow.js',
-    'preferences-source-list.js',
-    'preferences-source-review.js',
-    'preferences-source-view.js',
-    'preferences-ui-composition.js',
-    'preferences-ui-controls.js',
-    'preferences-ui-lifecycle.js',
-    'preferences-ui.js',
-    'preferences-window-lifecycle.js',
-    'prefs.js',
-];
 const companionTestJavaScript = ['test-client.js'];
 const expectedJavaScript = [...expectedOutputs, ...companionTestJavaScript].sort();
 

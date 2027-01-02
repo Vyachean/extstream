@@ -17,6 +17,7 @@ import {
     applySourceActionWith,
     previewInstallWith,
     previewSourceActionWith,
+    type ReadView,
 } from './client-operations.js';
 export {
     sourceTitle,
@@ -44,14 +45,7 @@ export interface CompanionClient {
         path: string,
         cancellable?: Gio.Cancellable | null,
     ) => Promise<string>;
-    readonly readView: {
-        (path: string, kind: 'sources', cancellable?: Gio.Cancellable | null): Promise<SourceRow[]>;
-        (
-            path: string,
-            kind: 'pending',
-            cancellable?: Gio.Cancellable | null,
-        ): Promise<PendingRow[]>;
-    };
+    readonly readView: ReadView;
     readonly previewInstall: (
         path: string,
         url: string,
