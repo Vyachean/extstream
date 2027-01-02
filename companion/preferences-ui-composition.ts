@@ -64,6 +64,52 @@ export interface PreferencesUIComposition {
     readonly sourceFlow: SourceActionFlow;
 }
 
+function createInstallReview(
+    addView: ReturnType<typeof createAddReviewView>,
+    callbacks: PreferencesUICompositionCallbacks,
+    executable: string,
+): InstallReviewFlow {
+    return createInstallReviewFlow<Gio.Cancellable>(addView, {
+        applyInstall: (reviewed, mode, cancellable) =>
+            applyInstall(executable, reviewed, mode, cancellable),
+        clearSourceReview: callbacks.onClearSourceReview,
+        isBusy: callbacks.isBusy,
+        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
+        isValidRepositoryUrl,
+        normalizeUrl,
+        onAdded: callbacks.onAdded,
+        onApplyError: callbacks.onApplyError,
+        onPreview: (url, cancellable) => previewInstall(executable, url, cancellable),
+        plain,
+        reviewDetails: installPreviewDetails,
+        runExclusive: callbacks.runExclusive,
+    });
+}
+
+function createSourceFlow(
+    view: ReturnType<typeof createSourceDetailsView>,
+    callbacks: PreferencesUICompositionCallbacks,
+    executable: string,
+): SourceActionFlow {
+    return createSourceActionFlow<Gio.Cancellable>(view, {
+        applyAction: (reviewed, cancellable) =>
+            applySourceAction(executable, reviewed, cancellable),
+        clearInstallReview: callbacks.onClearInstallReview,
+        isBusy: callbacks.isBusy,
+        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
+        latestListRow: callbacks.latestListRow,
+        operationKind: callbacks.operationKind,
+        previewAction: (uuid, action, cancellable) =>
+            previewSourceAction(executable, uuid, action, cancellable),
+        requestPop: callbacks.operation.requestPop.bind(callbacks.operation),
+        requestRefresh: callbacks.operation.requestRefresh.bind(callbacks.operation),
+        resultTitle: callbacks.onSourceResult,
+        runExclusive: callbacks.runExclusive,
+        showToast: callbacks.onSourceToast,
+        snapshotFor: callbacks.onSourceSnapshot,
+    });
+}
+
 function cancelActiveRead(callbacks: PreferencesUICompositionCallbacks): void {
     const kind = callbacks.operationKind();
     if (kind === 'preview') {
@@ -97,48 +143,14 @@ export function createPreferencesUIComposition(
         onPreview: callbacks.onPreviewInstall,
         onUrlChanged: callbacks.onUrlChanged,
     });
-    const installReview = createInstallReviewFlow<Gio.Cancellable>(addView, {
-        applyInstall: (reviewed, mode, cancellable) =>
-            applyInstall(executable, reviewed, mode, cancellable),
-        clearSourceReview: callbacks.onClearSourceReview,
-        isBusy: callbacks.isBusy,
-        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
-        isValidRepositoryUrl,
-        normalizeUrl,
-        onAdded: callbacks.onAdded,
-        onApplyError: callbacks.onApplyError,
-        onPreview: (url, cancellable) => previewInstall(executable, url, cancellable),
-        plain,
-        reviewDetails: installPreviewDetails,
-        runExclusive: callbacks.runExclusive,
-    });
+    const installReview = createInstallReview(addView, callbacks, executable);
     const sourceDetailsView = createSourceDetailsView({
         onAction: callbacks.onBeginSourceAction,
         onCancel: callbacks.onCancelSourceAction,
         onCancelPreview: callbacks.onPreviewSourceCancel,
         onConfirm: callbacks.onConfirmSourceAction,
     });
-    const sourceFlow = createSourceActionFlow<Gio.Cancellable>(sourceDetailsView, {
-        applyAction: (reviewed, cancellable) =>
-            applySourceAction(executable, reviewed, cancellable),
-        clearInstallReview: callbacks.onClearInstallReview,
-        isBusy: callbacks.isBusy,
-        isClosed: () => callbacks.isClosed() || !callbacks.isCurrentOwner(),
-        latestListRow: callbacks.latestListRow,
-        operationKind: callbacks.operationKind,
-        previewAction: (uuid, action, cancellable) =>
-            previewSourceAction(executable, uuid, action, cancellable),
-        requestPop: () => {
-            callbacks.operation.requestPop();
-        },
-        requestRefresh: () => {
-            callbacks.operation.requestRefresh();
-        },
-        resultTitle: callbacks.onSourceResult,
-        runExclusive: callbacks.runExclusive,
-        showToast: callbacks.onSourceToast,
-        snapshotFor: callbacks.onSourceSnapshot,
-    });
+    const sourceFlow = createSourceFlow(sourceDetailsView, callbacks, executable);
     installReview.syncPreviewButton();
     return { addView, installReview, overviewView, sourceDetailsView, sourceFlow };
 }

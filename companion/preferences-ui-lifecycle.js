@@ -26,8 +26,8 @@ export function connectRootNavigation(root) {
         });
     }
 }
-export function connectRootLifecycle(root) {
-    const callbacks = {
+function lifecycleCallbacks(root) {
+    return {
         createCancellable: () => new Gio.Cancellable(),
         isCurrent: root.isCurrentOwner,
         onCloseRefused: () => {
@@ -50,6 +50,18 @@ export function connectRootLifecycle(root) {
             root.addView.reviewStatus.set_visible(true);
         },
     };
+}
+function lifecycleScheduler() {
+    return {
+        idle_add: (callback) => GLib.idle_add(GLib.PRIORITY_DEFAULT, callback),
+        remove: (sourceId) => {
+            GLib.Source.remove(sourceId);
+        },
+        timeout_add_seconds: (seconds, callback) => GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, callback),
+    };
+}
+export function connectRootLifecycle(root) {
+    const callbacks = lifecycleCallbacks(root);
     const lifecycle = new PreferencesWindowLifecycle(root.operation, {
         createCancellable: callbacks.createCancellable,
         isCurrent: callbacks.isCurrent,
@@ -60,13 +72,7 @@ export function connectRootLifecycle(root) {
         onSetBusy: callbacks.onSetBusy,
         onShowApplyStatus: callbacks.onShowApplyStatus,
         pages: [root.addView.navigationPage, root.sourceDetailsView.navigationPage],
-        scheduler: {
-            idle_add: (callback) => GLib.idle_add(GLib.PRIORITY_DEFAULT, callback),
-            remove: (sourceId) => {
-                GLib.Source.remove(sourceId);
-            },
-            timeout_add_seconds: (seconds, callback) => GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, callback),
-        },
+        scheduler: lifecycleScheduler(),
         window: root.window,
     });
     root.window.connect('close-request', () => lifecycle.handleCloseRequest());

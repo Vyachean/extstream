@@ -43,4 +43,6 @@ The companion's 32 TypeScript runtime authorities are `companion/config.ts`, `co
 
 The Oxlint sequential-await override in `client-io.ts` preserves bounded-memory pipe draining; the bitwise override in `client-flags.ts` is for composing exact native `Gio.SubprocessFlags` values.
 
+Companion production authorities use shared strict limits: at most 300 nonblank, noncomment lines per file; at most 50 per function; cyclomatic complexity at most 20; nesting depth at most 4; and `noUncheckedSideEffectImports`. `npm audit --audit-level=high` runs after the locked, script-free install in CI and fails on high or critical advisories or audit errors.
+
 All shipped companion JavaScript now has a TypeScript runtime authority. Keep `companion/test-client.js` explicitly test-only and outside the package; update the exact source/output mapping and every package inventory together when adding a runtime module.

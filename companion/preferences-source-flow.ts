@@ -224,6 +224,19 @@ async function apply<T extends CancellablePort>(
     });
 }
 
+function completeListRefresh(state: FlowState, listChanged: boolean): void {
+    // A successful result survives the first refresh that follows it and expires on a later list change.
+    if (
+        state.resultKind === 'success' &&
+        state.result !== null &&
+        !state.refreshPending &&
+        listChanged
+    ) {
+        resetResult(state);
+    }
+    state.refreshPending = false;
+}
+
 export function createSourceActionFlow<T extends CancellablePort>(
     view: SourceFlowView,
     callbacks: SourceFlowCallbacks<T>,
@@ -243,16 +256,7 @@ export function createSourceActionFlow<T extends CancellablePort>(
             clear(view, callbacks, state, message);
         },
         completeListRefresh: (listChanged: boolean) => {
-            // A successful result survives the first refresh that follows it and expires on a later list change.
-            if (
-                state.resultKind === 'success' &&
-                state.result !== null &&
-                !state.refreshPending &&
-                listChanged
-            ) {
-                resetResult(state);
-            }
-            state.refreshPending = false;
+            completeListRefresh(state, listChanged);
         },
         dropReview: () => {
             dropReview(state);

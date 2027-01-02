@@ -75,9 +75,29 @@
         "eslint/max-lines-per-function": [
             "error",
             {
-                "max": 70,
+                "max": 50,
                 "skipBlankLines": true,
                 "skipComments": true
+            }
+        ],
+        "eslint/max-lines": [
+            "error",
+            {
+                "max": 300,
+                "skipBlankLines": true,
+                "skipComments": true
+            }
+        ],
+        "eslint/complexity": [
+            "error",
+            {
+                "max": 20
+            }
+        ],
+        "eslint/max-depth": [
+            "error",
+            {
+                "max": 4
             }
         ]
     },
@@ -95,21 +115,12 @@
             }
         },
         {
-            "files": ["companion/preferences-ui.ts", "companion/preferences-ui-controls.ts"],
-            "rules": {
-                "eslint/max-lines": [
-                    "error",
-                    {
-                        "max": 300,
-                        "skipBlankLines": true,
-                        "skipComments": true
-                    }
-                ]
-            }
-        },
-        {
             "files": ["tests/**/*.ts"],
             "rules": {
+                "eslint/max-lines-per-function": [
+                    "error",
+                    { "max": 70, "skipBlankLines": true, "skipComments": true }
+                ],
                 "eslint/no-restricted-imports": "off",
                 "eslint/no-magic-numbers": "off",
                 "eslint/no-console": "off"

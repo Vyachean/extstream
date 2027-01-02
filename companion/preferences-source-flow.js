@@ -121,6 +121,16 @@ async function apply(view, callbacks, state) {
         }
     });
 }
+function completeListRefresh(state, listChanged) {
+    // A successful result survives the first refresh that follows it and expires on a later list change.
+    if (state.resultKind === 'success' &&
+        state.result !== null &&
+        !state.refreshPending &&
+        listChanged) {
+        resetResult(state);
+    }
+    state.refreshPending = false;
+}
 export function createSourceActionFlow(view, callbacks) {
     const state = {
         refreshPending: false,
@@ -136,14 +146,7 @@ export function createSourceActionFlow(view, callbacks) {
             clear(view, callbacks, state, message);
         },
         completeListRefresh: (listChanged) => {
-            // A successful result survives the first refresh that follows it and expires on a later list change.
-            if (state.resultKind === 'success' &&
-                state.result !== null &&
-                !state.refreshPending &&
-                listChanged) {
-                resetResult(state);
-            }
-            state.refreshPending = false;
+            completeListRefresh(state, listChanged);
         },
         dropReview: () => {
             dropReview(state);

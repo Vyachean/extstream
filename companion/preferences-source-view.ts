@@ -21,6 +21,10 @@ interface SourceReviewView {
     readonly sourceTechnicalText: Gtk.Label;
 }
 
+interface ReviewWidgets extends Omit<SourceReviewView, 'sourceGroup'> {
+    readonly sourceActions: Gtk.Box;
+}
+
 interface DetailActionsView {
     readonly detailActions: Adw.PreferencesGroup;
     readonly detailAuto: Gtk.Button;
@@ -60,8 +64,30 @@ function createReviewGroup(): Adw.PreferencesGroup {
     });
 }
 
-function createSourceReview(callbacks: SourceViewCallbacks): SourceReviewView {
-    const sourceGroup = createReviewGroup();
+function createReviewActions(callbacks: SourceViewCallbacks): {
+    sourceActions: Gtk.Box;
+    sourceCancel: Gtk.Button;
+    sourceConfirm: Gtk.Button;
+} {
+    const sourceConfirm = new Gtk.Button({
+        label: 'Confirm change',
+        sensitive: false,
+        visible: false,
+    });
+    sourceConfirm.connect('clicked', callbacks.onConfirm);
+    const sourceCancel = new Gtk.Button({ label: 'Cancel', sensitive: false, visible: false });
+    sourceCancel.connect('clicked', callbacks.onCancel);
+    const sourceActions = new Gtk.Box({
+        halign: Gtk.Align.END,
+        orientation: Gtk.Orientation.HORIZONTAL,
+        spacing: ACTION_SPACING,
+    });
+    sourceActions.append(sourceCancel);
+    sourceActions.append(sourceConfirm);
+    return { sourceActions, sourceCancel, sourceConfirm };
+}
+
+function createReviewWidgets(callbacks: SourceViewCallbacks): ReviewWidgets {
     const sourceReviewLabel = new Gtk.Label({
         label: '',
         margin_bottom: REVIEW_MARGIN,
@@ -89,45 +115,70 @@ function createSourceReview(callbacks: SourceViewCallbacks): SourceReviewView {
         xalign: 0,
     });
     sourceTechnical.add_row(new Adw.PreferencesRow({ child: sourceTechnicalText }));
-    const sourceConfirm = new Gtk.Button({
-        label: 'Confirm change',
-        sensitive: false,
-        visible: false,
-    });
-    sourceConfirm.connect('clicked', callbacks.onConfirm);
-    const sourceCancel = new Gtk.Button({ label: 'Cancel', sensitive: false, visible: false });
-    sourceCancel.connect('clicked', callbacks.onCancel);
-    const sourceActions = new Gtk.Box({
-        halign: Gtk.Align.END,
-        orientation: Gtk.Orientation.HORIZONTAL,
-        spacing: ACTION_SPACING,
-    });
-    sourceActions.append(sourceCancel);
-    sourceActions.append(sourceConfirm);
+    const { sourceActions, sourceCancel, sourceConfirm } = createReviewActions(callbacks);
     const sourcePreviewCancel = new Gtk.Button({
         halign: Gtk.Align.START,
         label: 'Cancel preview',
         visible: false,
     });
     sourcePreviewCancel.connect('clicked', callbacks.onCancelPreview);
-    appendReviewWidgets(sourceGroup, [
-        sourceReviewLabel,
-        sourceReviewStatus,
-        sourceTechnical,
-        sourceActions,
-        sourcePreviewCancel,
-    ]);
-    sourceGroup.set_visible(false);
     return {
+        sourceActions,
         sourceCancel,
         sourceConfirm,
-        sourceGroup,
         sourcePreviewCancel,
         sourceReviewLabel,
         sourceReviewStatus,
         sourceTechnical,
         sourceTechnicalText,
     };
+}
+
+function createSourceReview(callbacks: SourceViewCallbacks): SourceReviewView {
+    const sourceGroup = createReviewGroup();
+    const widgets = createReviewWidgets(callbacks);
+    appendReviewWidgets(sourceGroup, [
+        widgets.sourceReviewLabel,
+        widgets.sourceReviewStatus,
+        widgets.sourceTechnical,
+        widgets.sourceActions,
+        widgets.sourcePreviewCancel,
+    ]);
+    sourceGroup.set_visible(false);
+    return {
+        sourceCancel: widgets.sourceCancel,
+        sourceConfirm: widgets.sourceConfirm,
+        sourceGroup,
+        sourcePreviewCancel: widgets.sourcePreviewCancel,
+        sourceReviewLabel: widgets.sourceReviewLabel,
+        sourceReviewStatus: widgets.sourceReviewStatus,
+        sourceTechnical: widgets.sourceTechnical,
+        sourceTechnicalText: widgets.sourceTechnicalText,
+    };
+}
+
+function createStopTrackingAction(callbacks: SourceViewCallbacks): {
+    detailDanger: Adw.PreferencesGroup;
+    detailRemove: Gtk.Button;
+    detailRemoveRow: Adw.ActionRow;
+} {
+    const detailDanger = new Adw.PreferencesGroup({ title: 'Stop tracking' });
+    const detailRemove = new Gtk.Button({
+        css_classes: ['destructive-action'],
+        label: 'Stop tracking…',
+    });
+    const detailRemoveRow = new Adw.ActionRow({
+        subtitle: 'Keeps the installed extension files and settings.',
+        title: 'Remove this source',
+        use_markup: false,
+    });
+    detailRemoveRow.add_suffix(detailRemove);
+    detailRemoveRow.set_activatable_widget(detailRemove);
+    detailRemove.connect('clicked', () => {
+        callbacks.onAction('remove');
+    });
+    detailDanger.add(detailRemoveRow);
+    return { detailDanger, detailRemove, detailRemoveRow };
 }
 
 function createDetailActions(callbacks: SourceViewCallbacks): DetailActionsView {
@@ -159,22 +210,7 @@ function createDetailActions(callbacks: SourceViewCallbacks): DetailActionsView 
     });
     detailActions.add(detailNotifyRow);
     detailActions.add(detailAutoRow);
-    const detailDanger = new Adw.PreferencesGroup({ title: 'Stop tracking' });
-    const detailRemove = new Gtk.Button({
-        css_classes: ['destructive-action'],
-        label: 'Stop tracking…',
-    });
-    const detailRemoveRow = new Adw.ActionRow({
-        subtitle: 'Keeps the installed extension files and settings.',
-        title: 'Remove this source',
-        use_markup: false,
-    });
-    detailRemoveRow.add_suffix(detailRemove);
-    detailRemoveRow.set_activatable_widget(detailRemove);
-    detailRemove.connect('clicked', () => {
-        callbacks.onAction('remove');
-    });
-    detailDanger.add(detailRemoveRow);
+    const { detailDanger, detailRemove, detailRemoveRow } = createStopTrackingAction(callbacks);
     return {
         detailActions,
         detailAuto,
@@ -187,8 +223,13 @@ function createDetailActions(callbacks: SourceViewCallbacks): DetailActionsView 
     };
 }
 
-export function createSourceDetailsView(callbacks: SourceViewCallbacks): SourceDetailsView {
-    const detailPage = new Adw.PreferencesPage({ title: 'Extension details' });
+function createDetailSummary(): {
+    detailSummary: Adw.PreferencesGroup;
+    detailText: Gtk.Label;
+    technicalExpander: Adw.ExpanderRow;
+    technicalRow: Adw.PreferencesRow;
+    technicalText: Gtk.Label;
+} {
     const detailSummary = new Adw.PreferencesGroup({ title: 'Extension' });
     const detailText = new Gtk.Label({
         selectable: true,
@@ -209,6 +250,13 @@ export function createSourceDetailsView(callbacks: SourceViewCallbacks): SourceD
     technicalExpander.add_row(technicalRow);
     detailSummary.add(detailText);
     detailSummary.add(technicalExpander);
+    return { detailSummary, detailText, technicalExpander, technicalRow, technicalText };
+}
+
+export function createSourceDetailsView(callbacks: SourceViewCallbacks): SourceDetailsView {
+    const detailPage = new Adw.PreferencesPage({ title: 'Extension details' });
+    const { detailSummary, detailText, technicalExpander, technicalRow, technicalText } =
+        createDetailSummary();
     const actions = createDetailActions(callbacks);
     detailPage.add(detailSummary);
     detailPage.add(actions.detailActions);

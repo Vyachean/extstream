@@ -12,6 +12,7 @@ import type { SourceListState } from './preferences-source-list.js';
 import {
     PreferencesWindowLifecycle,
     type PreferencesLifecycleCallbacks,
+    type WindowLifecycleScheduler,
 } from './preferences-window-lifecycle.js';
 
 export interface PreferencesUIRootPort {
@@ -82,10 +83,10 @@ export function connectRootNavigation(root: PreferencesUIRootPort): void {
     }
 }
 
-export function connectRootLifecycle(
+function lifecycleCallbacks(
     root: PreferencesUIRootPort,
-): PreferencesWindowLifecycle<Gio.Cancellable> {
-    const callbacks: PreferencesLifecycleCallbacks<Gio.Cancellable> = {
+): PreferencesLifecycleCallbacks<Gio.Cancellable> {
+    return {
         createCancellable: () => new Gio.Cancellable(),
         isCurrent: root.isCurrentOwner,
         onCloseRefused: () => {
@@ -112,6 +113,23 @@ export function connectRootLifecycle(
             root.addView.reviewStatus.set_visible(true);
         },
     };
+}
+
+function lifecycleScheduler(): WindowLifecycleScheduler {
+    return {
+        idle_add: (callback) => GLib.idle_add(GLib.PRIORITY_DEFAULT, callback),
+        remove: (sourceId) => {
+            GLib.Source.remove(sourceId);
+        },
+        timeout_add_seconds: (seconds, callback) =>
+            GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, callback),
+    };
+}
+
+export function connectRootLifecycle(
+    root: PreferencesUIRootPort,
+): PreferencesWindowLifecycle<Gio.Cancellable> {
+    const callbacks = lifecycleCallbacks(root);
     const lifecycle = new PreferencesWindowLifecycle<Gio.Cancellable>(root.operation, {
         createCancellable: callbacks.createCancellable,
         isCurrent: callbacks.isCurrent,
@@ -122,14 +140,7 @@ export function connectRootLifecycle(
         onSetBusy: callbacks.onSetBusy,
         onShowApplyStatus: callbacks.onShowApplyStatus,
         pages: [root.addView.navigationPage, root.sourceDetailsView.navigationPage],
-        scheduler: {
-            idle_add: (callback) => GLib.idle_add(GLib.PRIORITY_DEFAULT, callback),
-            remove: (sourceId) => {
-                GLib.Source.remove(sourceId);
-            },
-            timeout_add_seconds: (seconds, callback) =>
-                GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, callback),
-        },
+        scheduler: lifecycleScheduler(),
         window: root.window,
     });
     root.window.connect('close-request', () => lifecycle.handleCloseRequest());
