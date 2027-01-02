@@ -75,17 +75,38 @@ await test('Oxlint accepts const assertions, aliases, annotations, narrowing and
     assert.equal(result.status, 0, result.output);
 });
 
-await test('Oxlint rejects arbitrary, double, angle and non-null assertions', async () => {
-    const result = await runOxlint(`
-        const a = value as string;
-        const b = value as unknown as string;
-        const c = <string>value;
-        declare const maybe: string | undefined;
-        const d = maybe!;
-        void [a, b, c, d];
-    `);
-    assert.notEqual(result.status, 0);
-    assert.match(result.output, /type assertion|assertion/u);
+await test('Oxlint rejects each assertion form with its exact rule', async (context) => {
+    const cases = [
+        [
+            'arbitrary assertion',
+            'declare const value: unknown; const _result = value as string;',
+            1,
+        ],
+        [
+            'double assertion',
+            'declare const value: unknown; const _result = value as unknown as string;',
+            1,
+        ],
+        ['angle assertion', 'declare const value: unknown; const _result = <string>value;', 1],
+        [
+            'non-null assertion',
+            'declare const value: string | undefined; const _result = value!;',
+            1,
+        ],
+    ] as const;
+    await Promise.all(
+        cases.map(([name, source]) =>
+            context.test(name, async () => {
+                const result = await runOxlint(source);
+                assert.notEqual(result.status, 0);
+                const rule =
+                    name === 'non-null assertion'
+                        ? 'no-non-null-assertion'
+                        : 'consistent-type-assertions';
+                assert.match(result.output, new RegExp(`error typescript\\(${rule}\\)`, 'u'));
+            }),
+        ),
+    );
 });
 
 await test('Oxlint rejects missing union cases despite a default branch', async () => {
@@ -100,18 +121,96 @@ await test('Oxlint rejects missing union cases despite a default branch', async 
         void render;
     `);
     assert.notEqual(result.status, 0);
-    assert.match(result.output, /done|switch/iu);
+    assert.match(result.output, /error typescript\(switch-exhaustiveness-check\)/u);
 });
 
-await test('suppression policy rejects missing or empty Oxlint reasons and accepts a meaningful one', async () => {
-    const missing = await runPolicy('// oxlint-disable-next-line eslint/no-void\nvoid 1;');
-    assert.notEqual(missing.status, 0);
-    const empty = await runPolicy('// oxlint-disable-next-line eslint/no-void --   \nvoid 1;');
-    assert.notEqual(empty.status, 0);
-    const reasoned = await runPolicy(
-        '// oxlint-disable-next-line eslint/no-void -- intentional handled promise\nvoid 1;',
+await test('suppression policy requires explicit rules and meaningful reasons', async (context) => {
+    const cases = [
+        [
+            'missing reason',
+            '// oxlint-disable-next-line eslint/no-void\nvoid 1;',
+            /meaningful reason/u,
+        ],
+        [
+            'empty reason',
+            '// oxlint-disable-next-line eslint/no-void --   \nvoid 1;',
+            /meaningful reason/u,
+        ],
+        [
+            'blanket disable',
+            '// oxlint-disable -- intentional blanket suppression\nvoid 1;',
+            /explicit rule IDs/u,
+        ],
+        [
+            'all-rules disable',
+            '// eslint-disable * -- intentional blanket suppression\nvoid 1;',
+            /explicit rule IDs/u,
+        ],
+        [
+            'meaningful scoped reason',
+            '// oxlint-disable-next-line eslint/no-void -- intentional handled promise\nvoid 1;',
+            null,
+        ],
+    ] as const;
+    await Promise.all(
+        cases.map(([name, source, expected]) =>
+            context.test(name, async () => {
+                const result = await runPolicy(source);
+                if (expected === null) {
+                    assert.equal(result.status, 0, result.output);
+                } else {
+                    assert.equal(result.status, 1);
+                    assert.match(result.output, expected);
+                }
+            }),
+        ),
     );
-    assert.equal(reasoned.status, 0, reasoned.output);
+});
+
+await test('parser-backed policy ignores directive lookalikes and finds template interpolation comments', async () => {
+    const source = [
+        'const text = "// oxlint-disable eslint/no-void";',
+        String.raw`const pattern = /\/\/ eslint-disable eslint\/no-void/;`,
+        'const template = `// oxlint-disable eslint/no-void`;',
+        'const expression = `${(',
+        '    // eslint-disable-next-line eslint/no-void',
+        '    void Promise.resolve()',
+        ')}`;',
+        'export { expression };',
+    ].join('\n');
+    const policy = await runPolicy(source);
+    assert.equal(policy.status, 1);
+    assert.equal([...policy.output.matchAll(/meaningful reason/gu)].length, 1, policy.output);
+    const templateStart = source.indexOf('`', source.indexOf('const expression'));
+    const templateEnd = source.indexOf('`', templateStart + 1);
+    const interpolationDirective = source.indexOf('eslint-disable-next-line');
+    assert.ok(interpolationDirective > templateStart && interpolationDirective < templateEnd);
+    const oldOxlintOnlyPattern = /\boxlint-disable(?:-next-line|-line)?\b/u;
+    assert.equal(oldOxlintOnlyPattern.test(source.slice(interpolationDirective)), false);
+
+    const legacyTemplate = [
+        'const expression = `${(',
+        '    // oxlint-disable-next-line eslint/no-void -- intentional handled promise',
+        '    void Promise.resolve()',
+        ')}`;',
+        'export { expression };',
+    ].join('\n');
+    const legacyAlias =
+        '// eslint-disable-next-line eslint/no-void -- intentional handled promise\nvoid Promise.resolve();';
+    assert.equal(legacyTemplate.includes('`'), true);
+    assert.equal(/\boxlint-disable(?:-next-line|-line)?\b/u.test(legacyAlias), false);
+    const interpolation = await runOxlint(legacyTemplate);
+    assert.equal(interpolation.status, 0, interpolation.output);
+    assert.equal(source.includes('eslint-disable-next-line'), true);
+    assert.equal(source.slice(source.indexOf('const expression')).includes('`'), true);
+    const alias = await runOxlint(legacyAlias);
+    assert.equal(alias.status, 0, alias.output);
+});
+
+await test('multiline block suppression without a reason is rejected', async () => {
+    const result = await runPolicy('/* eslint-disable-next-line eslint/no-void\n */\nvoid 1;');
+    assert.equal(result.status, 1);
+    assert.match(result.output, /meaningful reason/u);
 });
 
 await test('Oxlint accepts used reasoned directives and rejects missing reasons and unused directives', async () => {
@@ -125,13 +224,13 @@ await test('Oxlint accepts used reasoned directives and rejects missing reasons 
         void Promise.resolve();
     `);
     assert.notEqual(missingReason.status, 0);
+    assert.match(missingReason.output, /meaningful reason|description/u);
     const unused = await runOxlint(`
         // oxlint-disable-next-line eslint/no-void -- intentional handled promise
-        const value = 1;
-        void value;
+        export const value = 1;
     `);
-    assert.notEqual(unused.status, 0);
-    assert.match(unused.output, /unused|disable/iu);
+    assert.equal(unused.status, 1);
+    assert.match(unused.output, /unused.*disable|disable.*unused/isu);
 });
 
 await test('TypeScript requires a reasoned used ts-expect-error and reports unused directives', async () => {
@@ -176,13 +275,23 @@ await test('TypeScript requires a reasoned used ts-expect-error and reports unus
     }
 });
 
-await test('Oxlint rejects ts-ignore and ts-nocheck', async () => {
-    const result = await runOxlint(`
-        // @ts-ignore -- prohibited even with a reason
-        // @ts-nocheck
-        const value: string = 'ok';
-        void value;
-    `);
-    assert.notEqual(result.status, 0);
-    assert.match(result.output, /@ts-ignore|@ts-nocheck|directive/u);
+await test('policy rejects a reasonless used ts-expect-error with its exact diagnostic', async () => {
+    const result = await runPolicy('// @ts-expect-error\nconst bad: string = 1;');
+    assert.equal(result.status, 1);
+    assert.match(result.output, /@ts-expect-error requires a meaningful reason/u);
+    const oxlint = await runOxlint('// @ts-expect-error\nconst bad: string = 1;');
+    assert.notEqual(oxlint.status, 0);
+    assert.match(oxlint.output, /error typescript\(ban-ts-comment\).*description/u);
+});
+
+await test('Oxlint rejects ts-ignore and ts-nocheck separately', async (context) => {
+    await Promise.all(
+        ['@ts-ignore -- prohibited despite reason', '@ts-nocheck'].map((directive) =>
+            context.test(directive, async () => {
+                const result = await runOxlint(`// ${directive}\nconst value: string = 'ok';`);
+                assert.notEqual(result.status, 0);
+                assert.match(result.output, /error typescript\(ban-ts-comment\)/u);
+            }),
+        ),
+    );
 });
