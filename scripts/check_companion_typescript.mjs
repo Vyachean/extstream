@@ -37,8 +37,12 @@ const expectedSources = [
     'preferences-source-list.ts',
     'preferences-source-review.ts',
     'preferences-source-view.ts',
-    'preferences-ui.d.ts',
+    'preferences-ui-composition.ts',
+    'preferences-ui-controls.ts',
+    'preferences-ui-lifecycle.ts',
+    'preferences-ui.ts',
     'preferences-window-lifecycle.ts',
+    'prefs.ts',
 ];
 const expectedOutputs = [
     'client-errors.js',
@@ -67,15 +71,15 @@ const expectedOutputs = [
     'preferences-source-list.js',
     'preferences-source-review.js',
     'preferences-source-view.js',
+    'preferences-ui-composition.js',
+    'preferences-ui-controls.js',
+    'preferences-ui-lifecycle.js',
+    'preferences-ui.js',
     'preferences-window-lifecycle.js',
+    'prefs.js',
 ];
-const legacyJavaScript = ['prefs.js', 'preferences-ui.js'];
 const companionTestJavaScript = ['test-client.js'];
-const expectedJavaScript = [
-    ...expectedOutputs,
-    ...legacyJavaScript,
-    ...companionTestJavaScript,
-].sort();
+const expectedJavaScript = [...expectedOutputs, ...companionTestJavaScript].sort();
 
 function fail(message) {
     console.error(`Companion TypeScript drift: ${message}`);
@@ -132,9 +136,6 @@ try {
                 }
                 if (!emitted.equals(checkedIn))
                     fail(`companion/${name} differs from clean TypeScript output`);
-            }
-            if (expectedOutputs.some((name) => legacyJavaScript.includes(name))) {
-                fail('generated outputs overlap the explicit legacy JavaScript allowlist');
             }
             const companionJavaScript = (await readdir(companionDirectory))
                 .filter((name) => name.endsWith('.js'))

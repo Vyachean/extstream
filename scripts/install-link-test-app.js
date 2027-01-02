@@ -14,9 +14,9 @@ function sleep(ms) {
     }));
 }
 async function waitForPreview(preferences) {
-    preferences._addView.previewButton.emit('clicked');
-    for (let i = 0; i < 200 && preferences._review === null && preferences._busy; i++) await sleep(25);
-    if (preferences._review === null) throw new Error(`Preview failed: ${preferences._addView.reviewStatus.get_label()}`);
+    preferences.addView.previewButton.emit('clicked');
+    for (let i = 0; i < 200 && preferences.review === null && preferences.busy; i++) await sleep(25);
+    if (preferences.review === null) throw new Error(`Preview failed: ${preferences.addView.reviewStatus.get_label()}`);
 }
 async function capture(window, name, directory, review) {
     await sleep(200);
@@ -57,8 +57,8 @@ const pendingUris = [];
 function makeReviewWindow(app, repositoryUrl) {
     const window = new Adw.PreferencesWindow({title: 'Extstream', default_width: 430, default_height: 600});
     app.add_window(window);
-    const preferences = new ExtstreamPreferencesUI();
-    preferences.fillPreferencesWindow(window);
+    const preferences = new ExtstreamPreferencesUI(window);
+    preferences.start();
     window.set_default_size(430, 600);
     preferences.openInstallReview(repositoryUrl);
     window.connect('close-request', () => { current = null; return false; });
@@ -68,22 +68,22 @@ function makeReviewWindow(app, repositoryUrl) {
         window, present: () => window.present(),
         showInstallLinkRefusal: message => preferences.showInstallLinkRefusal(message),
         captureReview: async () => {
-            if (preferences._review === null) await waitForPreview(preferences);
-            await captureVariants(window, GLib.getenv('EXTSTREAM_LINK_CAPTURE_DIR'), preferences._review);
+            if (preferences.review === null) await waitForPreview(preferences);
+            await captureVariants(window, GLib.getenv('EXTSTREAM_LINK_CAPTURE_DIR'), preferences.review);
             print('EXTSTREAM_INSTALL_LINK_REVIEW_CAPTURE_COMPLETE');
         },
         testCancelReview: async () => {
             await waitForPreview(preferences);
-            preferences._addView.cancelReviewButton.emit('clicked');
+            preferences.addView.cancelReviewButton.emit('clicked');
             print('EXTSTREAM_INSTALL_LINK_REVIEW_CANCELLED');
         },
         testApplyNotify: async () => {
             await waitForPreview(preferences);
-            preferences._addView.notifyChoice.set_active(true);
-            preferences._addView.applyButton.emit('clicked');
-            for (let i = 0; i < 400 && preferences._busy; i++) await sleep(25);
-            if (preferences._busy || preferences._review !== null || !preferences._addView.reviewStatus.get_label().includes('Added '))
-                throw new Error(`Apply failed: ${preferences._addView.reviewStatus.get_label()}`);
+            preferences.addView.notifyChoice.set_active(true);
+            preferences.addView.applyButton.emit('clicked');
+            for (let i = 0; i < 400 && preferences.busy; i++) await sleep(25);
+            if (preferences.busy || preferences.review !== null || !preferences.addView.reviewStatus.get_label().includes('Added '))
+                throw new Error(`Apply failed: ${preferences.addView.reviewStatus.get_label()}`);
             print('EXTSTREAM_INSTALL_LINK_APPLY_COMPLETE');
         },
     };

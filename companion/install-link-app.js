@@ -19,8 +19,8 @@ function createReviewWindow(app, repositoryUrl) {
         title: 'Extstream',
     });
     app.add_window(window);
-    const preferences = new ExtstreamPreferencesUI();
-    preferences.fillPreferencesWindow(window);
+    const preferences = new ExtstreamPreferencesUI(window);
+    preferences.start();
     window.set_default_size(REVIEW_WIDTH, REVIEW_HEIGHT);
     preferences.openInstallReview(repositoryUrl);
     return {

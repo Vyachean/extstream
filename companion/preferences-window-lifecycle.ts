@@ -21,6 +21,17 @@ export interface WindowLifecycleScheduler {
     timeout_add_seconds: (seconds: number, callback: () => boolean) => number;
 }
 
+export interface PreferencesLifecycleCallbacks<T extends CancellablePort = CancellablePort> {
+    readonly createCancellable: () => T;
+    readonly isCurrent: () => boolean;
+    readonly onCloseRefused: () => void;
+    readonly onDropReview: () => void;
+    readonly onRefresh: () => void;
+    readonly onSetBusy: (busy: boolean) => void;
+    readonly onShowApplyStatus: () => void;
+    readonly onPop: () => void;
+}
+
 export interface PreferencesWindowLifecyclePorts<T extends CancellablePort> {
     readonly createCancellable: () => T;
     readonly isCurrent: () => boolean;

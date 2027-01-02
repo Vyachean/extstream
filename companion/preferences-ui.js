@@ -1,348 +1,235 @@
-import Adw from 'gi://Adw';
-import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
-import {executablePath} from './config.js';
-import {applyInstall, applySourceAction, isValidRepositoryUrl, previewInstall, previewSourceAction, readView, sourceSummary, sourceTechnicalDetails, sourceTitle} from './client.js';
-import {installPreviewDetails, normalizeUrl, plain} from './preferences-presentation.js';
-import {createAddReviewView} from './preferences-add-view.js';
-import {createOverviewView, createSourceRow as createOverviewSourceRow} from './preferences-overview.js';
-import {createSourceDetailsView} from './preferences-source-view.js';
-import {PreferencesOperation} from './preferences-operation.js';
-import {PreferencesWindowLifecycle} from './preferences-window-lifecycle.js';
-import {createInstallReviewFlow} from './preferences-install-flow.js';
-import {createSourceActionFlow} from './preferences-source-flow.js';
-import {createSourceListRow, SourceListState} from './preferences-source-list.js';
-import {createPreferencesRefreshView, reconcilePreferencesRefresh} from './preferences-refresh.js';
-
+import { executablePath } from './config.js';
+import { isValidRepositoryUrl, sourceTitle } from './client.js';
+import { plain } from './preferences-presentation.js';
+import { createSourceRow as createOverviewSourceRow, } from './preferences-overview.js';
+import { composePreferencesUIRoot } from './preferences-ui-composition.js';
+import { connectRootLifecycle, connectRootNavigation } from './preferences-ui-lifecycle.js';
+import { PreferencesOperation } from './preferences-operation.js';
+import { createSourceListRow, SourceListState } from './preferences-source-list.js';
+import { cancelPreferencesRead, createPreferencesUIControlPorts, leavePreferencesSubpage, openInstallReview as openInstallReviewControl, openSourceDetails, popPreferencesSubpage, refreshPreferencesSources, setPreferencesBusy, showInstallLinkRefusal as showInstallLinkRefusalControl, showPreferencesToast, } from './preferences-ui-controls.js';
+const PREFERENCES_WIDTH = 620;
+const PREFERENCES_HEIGHT = 680;
+function currentExecutablePath() {
+    if (executablePath === null) {
+        throw new Error('Extstream executable path is not configured.');
+    }
+    return executablePath;
+}
 export default class ExtstreamPreferencesUI {
-    openInstallReview(repositoryUrl) {
-        if (!isValidRepositoryUrl(repositoryUrl)) {
-            this.showInstallLinkRefusal('This link does not name a canonical GitHub repository. No source was added.');
-            return false;
+    // oxlint-disable-next-line typescript/no-deprecated -- GNOME 51 preferences require this concrete window.
+    window;
+    isCurrentOwner;
+    operation = new PreferencesOperation();
+    sourceList = new SourceListState();
+    overview = null;
+    add = null;
+    details = null;
+    installFlow = null;
+    sourceActionFlow = null;
+    windowLifecycle = null;
+    selectedSource = null;
+    activeSubpage = null;
+    shownSubpage = null;
+    activeToast = null;
+    get overviewView() {
+        if (this.overview === null) {
+            throw new Error('Preferences overview is not initialized.');
         }
-        if (this._activeSubpage !== null || this._applying || this._review !== null || this._sourceReview !== null) {
-            this.showInstallLinkRefusal('Another Extstream review is active. Finish or close it before opening this link.');
-            return false;
+        return this.overview;
+    }
+    set overviewView(view) {
+        this.overview = view;
+    }
+    get addView() {
+        if (this.add === null) {
+            throw new Error('Preferences add view is not initialized.');
         }
-        this._sourceFlow.resetResult();
-        this._overviewView.status.set_label('');
-        this._overviewView.status.set_visible(false);
-        this._clearReview('');
-        this._addView.url.set_text(repositoryUrl);
-        this._window.push_subpage(this._addView.navigationPage);
-        return true;
+        return this.add;
     }
-
-    showInstallLinkRefusal(message) {
-        const target = this._activeSubpage === this._addView.navigationPage ? this._addView.reviewStatus
-            : this._activeSubpage === this._sourceDetailsView.navigationPage ? this._sourceDetailsView.sourceReviewStatus : this._overviewView.status;
-        target.set_label(message);
-        target.set_visible(true);
+    set addView(view) {
+        this.add = view;
     }
-
-    fillPreferencesWindow(window) {
+    get sourceDetailsView() {
+        if (this.details === null) {
+            throw new Error('Preferences source view is not initialized.');
+        }
+        return this.details;
+    }
+    set sourceDetailsView(view) {
+        this.details = view;
+    }
+    get installReview() {
+        if (this.installFlow === null) {
+            throw new Error('Preferences install flow is not initialized.');
+        }
+        return this.installFlow;
+    }
+    set installReview(flow) {
+        this.installFlow = flow;
+    }
+    get sourceFlow() {
+        if (this.sourceActionFlow === null) {
+            throw new Error('Preferences source flow is not initialized.');
+        }
+        return this.sourceActionFlow;
+    }
+    set sourceFlow(flow) {
+        this.sourceActionFlow = flow;
+    }
+    get lifecycle() {
+        if (this.windowLifecycle === null) {
+            throw new Error('Preferences lifecycle is not initialized.');
+        }
+        return this.windowLifecycle;
+    }
+    set lifecycle(lifecycle) {
+        this.windowLifecycle = lifecycle;
+    }
+    // oxlint-disable-next-line typescript/no-deprecated -- GNOME 51 preferences use Adw.PreferencesWindow.
+    constructor(window, isCurrentOwner = () => true) {
+        this.window = window;
+        this.isCurrentOwner = isCurrentOwner;
+        this.initialize();
+    }
+    initialize() {
+        const { window } = this;
         window.set_title('Extstream');
-        window.set_default_size(620, 680);
-        this._window = window;
-        this._operation = new PreferencesOperation();
-        this._selectedSource = null;
-        this._sourceList = new SourceListState();
-        this._activeSubpage = null;
-        this._shownSubpage = null;
-        this._activeToast = null;
-
-        const overview = createOverviewView({
-            onRefresh: () => this._refresh(),
-            onAdd: () => {
-                if (this._activeSubpage === null && !this._applying) {
-                    this._sourceFlow.resetResult();
-                    this._overviewView.status.set_label('');
-                    this._overviewView.status.set_visible(false);
-                    this._clearReview('');
-                    this._window.push_subpage(this._addView.navigationPage);
-                }
-            },
-            onCancel: () => {
-                this._cancellable?.cancel();
-                if (this._operationKind === 'preview') this._addView.reviewLabel.set_label('Preview cancelled. No source was added.');
-                else if (this._operationKind === 'source-preview') this._sourceDetailsView.sourceReviewLabel.set_label('Source preview cancelled. No source action was applied.');
-                else if (this._operationKind === 'refresh') {
-                    this._overviewView.status.set_label('Refresh cancelled. Existing source rows are unchanged.');
-                    this._overviewView.status.set_visible(true);
-                }
-            },
-            onOpen: row => this._openSource(this._sourceRowsByUuid.get(row.uuid) ?? row),
+        window.set_default_size(PREFERENCES_WIDTH, PREFERENCES_HEIGHT);
+        const composition = composePreferencesUIRoot(this, currentExecutablePath());
+        this.overviewView = composition.overviewView;
+        this.addView = composition.addView;
+        this.sourceDetailsView = composition.sourceDetailsView;
+        this.installReview = composition.installReview;
+        this.sourceFlow = composition.sourceFlow;
+        // oxlint-disable-next-line typescript/no-deprecated -- GNOME 51 preferences pages are added through this API.
+        window.add(this.overviewView.page);
+        connectRootNavigation(this);
+        this.lifecycle = connectRootLifecycle(this);
+    }
+    openInstallReview(repositoryUrl) {
+        return openInstallReviewControl(createPreferencesUIControlPorts(this), this.activeSubpage, repositoryUrl, isValidRepositoryUrl, (message) => {
+            this.clearReview(message);
         });
-        this._overviewView = overview;
-
-        const add = createAddReviewView({
-            onUrlChanged: () => {
-                // A changed add target must not leave a source review on screen that no longer matches the add flow.
-                if (this._sourceReview !== null) this._sourceFlow.clear('Repository URL changed. Choose the source action again to review it.');
-                this._invalidateReview();
-                this._syncPreviewButton();
-            },
-            onPreview: () => this._previewInstall(),
-            onCancelPreview: () => this._cancelRead('Preview cancelled. No source was added.'),
-            onChoiceChanged: () => this._syncApplySensitive(),
-            onApply: () => this._applyInstall(),
-            onCancelReview: () => this._clearReview('Review cancelled. No source was added.'),
-        });
-        this._addView = add;
-        this._installReview = createInstallReviewFlow(add, {
-            applyInstall: (reviewed, mode, cancellable) => applyInstall(executablePath, reviewed, mode, cancellable),
-            clearSourceReview: message => this._sourceFlow.clear(message),
-            isClosed: () => this._closed,
-            isBusy: () => this._busy,
-            isValidRepositoryUrl,
-            normalizeUrl,
-            onAdded: () => {
-                this._operation.requestPop();
-                this._showToast('Extension added');
-                this._operation.requestRefresh();
-            },
-            onApplyError: error => {
-                this._addView.reviewStatus.set_label(`Could not confirm installation. Do not retry automatically. ${plain(error?.message ?? error)} Inspect with extstream list and extstream doctor.`);
-                this._operation.requestRefresh();
-            },
-            onPreview: (url, cancellable) => previewInstall(executablePath, url, cancellable),
-            plain,
-            runExclusive: (kind, action) => this._exclusive(kind, action),
-            reviewDetails: installPreviewDetails,
-        });
-        this._installReview.syncPreviewButton();
-
-        const details = createSourceDetailsView({
-            onAction: action => this._sourceFlow.begin(this._selectedSource, action),
-            onConfirm: () => this._sourceFlow.apply(),
-            onCancel: () => this._sourceFlow.clear('Source review cancelled. No source action was applied.'),
-            onCancelPreview: () => this._cancelRead('Source action preview cancelled. No action was applied.'),
-        });
-        this._sourceDetailsView = details;
-        this._sourceFlow = createSourceActionFlow(details, {
-            applyAction: (reviewed, cancellable) => applySourceAction(executablePath, reviewed, cancellable),
-            clearInstallReview: message => this._clearReview(message),
-            isBusy: () => this._busy,
-            isClosed: () => this._closed,
-            latestListRow: () => this._selectedListRow(),
-            operationKind: () => this._operationKind,
-            previewAction: (uuid, action, cancellable) => previewSourceAction(executablePath, uuid, action, cancellable),
-            requestPop: () => this._operation.requestPop(),
-            requestRefresh: () => this._operation.requestRefresh(),
-            resultTitle: uuid => this._sourceTitleFor(uuid),
-            runExclusive: (kind, action) => this._exclusive(kind, action),
-            showToast: title => this._showToast(title),
-            snapshotFor: uuid => this._snapshots.get(uuid),
-        });
-        this._window.add(this._overviewView.page);
-        for (const page of [this._addView.navigationPage, this._sourceDetailsView.navigationPage]) {
-            page.connect('showing', () => { this._activeSubpage = page; });
-            page.connect('shown', () => { this._shownSubpage = page; });
-            page.connect('hiding', () => {
-                if (this._activeSubpage === page) this._activeSubpage = null;
-                this._leaveSubpage(page);
-            });
-            page.connect('hidden', () => {
-                if (this._shownSubpage === page) this._shownSubpage = null;
-            });
+    }
+    showInstallLinkRefusal(message) {
+        showInstallLinkRefusalControl(createPreferencesUIControlPorts(this), this.activeSubpage, message);
+    }
+    start() {
+        this.lifecycle.start();
+    }
+    get timer() {
+        return this.lifecycle.timerId;
+    }
+    get refreshIdle() {
+        return this.lifecycle.refreshIdleId;
+    }
+    pausePeriodicRefresh() {
+        this.lifecycle.pausePeriodicRefresh();
+    }
+    startPeriodicRefresh() {
+        this.lifecycle.startPeriodicRefresh();
+    }
+    handleCloseRequest() {
+        return this.lifecycle.handleCloseRequest();
+    }
+    showToast(title) {
+        showPreferencesToast(this.window, () => this.activeToast, (toast) => {
+            this.activeToast = toast;
+        }, title);
+    }
+    handleApplyError(error) {
+        this.addView.reviewStatus.set_label(`Could not confirm installation. Do not retry automatically. ${plain(error)} Inspect with extstream list and extstream doctor.`);
+        this.operation.requestRefresh();
+    }
+    get review() {
+        return this.installReview.reviewed;
+    }
+    get sourceReview() {
+        return this.sourceFlow.reviewed;
+    }
+    syncApplySensitive() {
+        this.installReview.syncApplySensitive();
+    }
+    clearReview(message) {
+        this.installReview.clear(message);
+    }
+    get busy() {
+        return this.operation.busy;
+    }
+    get applying() {
+        return this.operation.applying;
+    }
+    get closed() {
+        return this.operation.isClosed;
+    }
+    get operationKind() {
+        return this.operation.kind;
+    }
+    get cancellable() {
+        return this.operation.cancellable;
+    }
+    get refreshQueued() {
+        return this.operation.hasQueuedRefresh;
+    }
+    get popAfterApply() {
+        return this.operation.hasQueuedPop;
+    }
+    setBusy(busy) {
+        setPreferencesBusy(createPreferencesUIControlPorts(this), busy);
+    }
+    cancelRead(message) {
+        cancelPreferencesRead(createPreferencesUIControlPorts(this), message);
+    }
+    exclusive(kind, action) {
+        return this.lifecycle.exclusive(kind, action);
+    }
+    get rows() {
+        return this.sourceList.rows;
+    }
+    get rowSources() {
+        return this.sourceList.sources;
+    }
+    get snapshots() {
+        return this.sourceList.sourceSnapshots;
+    }
+    get sourceRowsByUuid() {
+        return this.sourceList.sourceLookup;
+    }
+    sourceResultTitle(uuid) {
+        const row = this.selectedSource?.uuid === uuid
+            ? this.selectedSource
+            : this.sourceRowsByUuid.get(uuid);
+        if (row !== undefined) {
+            return sourceTitle(row);
         }
-
-        const operation = this._operation;
-        const lifecycle = new PreferencesWindowLifecycle(operation, {
-            createCancellable: () => new Gio.Cancellable(),
-            isCurrent: () => this._operation === operation && this._lifecycle === lifecycle,
-            onCloseRefused: () => {
-                this._overviewView.status.set_label('An operation is still running. Wait for its result before closing this window.');
-            },
-            onDropReview: () => this._sourceFlow.dropReview(),
-            onRefresh: () => this._refresh(),
-            onSetBusy: busy => this._setBusy(busy),
-            onShowApplyStatus: () => {
-                this._addView.reviewStatus.set_label('Installation in progress. Waiting for the result; do not close this window until it finishes.');
-                this._addView.reviewStatus.set_visible(true);
-            },
-            onPop: () => this._popSubpage(),
-            pages: [this._addView.navigationPage, this._sourceDetailsView.navigationPage],
-            scheduler: {
-                idle_add: callback => GLib.idle_add(GLib.PRIORITY_DEFAULT, callback),
-                remove: sourceId => GLib.Source.remove(sourceId),
-                timeout_add_seconds: (seconds, callback) => GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, callback),
-            },
-            window,
-        });
-        this._lifecycle = lifecycle;
-        lifecycle.start();
-        window.connect('close-request', () => lifecycle.handleCloseRequest());
+        const [local] = uuid.split('@', 1);
+        return local === undefined || local.length === 0 ? uuid : local;
     }
-
-    get _timer() { return this._lifecycle?.timerId ?? 0; }
-
-    get _refreshIdle() { return this._lifecycle?.refreshIdleId ?? 0; }
-
-    _pausePeriodicRefresh() { this._lifecycle?.pausePeriodicRefresh(); }
-
-    _startPeriodicRefresh() { this._lifecycle?.startPeriodicRefresh(); }
-
-    _handleCloseRequest() { return this._lifecycle?.handleCloseRequest() ?? false; }
-
-    _showToast(title) {
-        const toast = new Adw.Toast({title});
-        this._activeToast = toast;
-        toast.connect('dismissed', () => {
-            if (this._activeToast === toast) this._activeToast = null;
-        });
-        this._window.add_toast(toast);
-    }
-
-    get _review() { return this._installReview?.reviewed ?? null; }
-
-    get _sourceReview() { return this._sourceFlow?.reviewed ?? null; }
-
-    _invalidateReview() { this._installReview?.invalidate(); }
-
-    _syncApplySensitive() { this._installReview?.syncApplySensitive(); }
-
-    _clearReview(message) { this._installReview.clear(message); }
-
-    _selectedListRow() {
-        const uuid = this._selectedSource?.uuid;
-        return uuid === undefined ? null : this._sourceRowsByUuid.get(uuid) ?? null;
-    }
-
-    _sourceTitleFor(uuid) {
-        const source = this._selectedSource?.uuid === uuid ? this._selectedSource : this._sourceRowsByUuid.get(uuid) ?? {uuid};
-        return sourceTitle(source);
-    }
-
-    get _busy() { return this._operation?.busy ?? false; }
-    get _applying() { return this._operation?.applying ?? false; }
-    get _closed() { return this._operation?.isClosed ?? true; }
-    get _operationKind() { return this._operation?.kind ?? null; }
-    get _cancellable() { return this._operation?.cancellable ?? null; }
-    get _refreshQueued() { return this._operation?.hasQueuedRefresh ?? false; }
-    get _popAfterApply() { return this._operation?.hasQueuedPop ?? false; }
-
-    _setBusy(busy) {
-        for (const widget of [this._overviewView.retry, this._overviewView.addButton, this._addView.url, this._addView.notifyChoice, this._addView.autoChoice]) widget.set_sensitive(!busy);
-        this._installReview.syncControls();
-        const cancellableRead = busy && !this._applying;
-        this._overviewView.cancelButton.set_sensitive(cancellableRead && this._operationKind === 'refresh');
-        this._overviewView.cancelButton.set_visible(cancellableRead && this._operationKind === 'refresh');
-        this._addView.addCancelButton.set_sensitive(cancellableRead && this._operationKind === 'preview');
-        this._addView.addCancelButton.set_visible(cancellableRead && this._operationKind === 'preview');
-        this._sourceDetailsView.sourcePreviewCancel.set_sensitive(cancellableRead && this._operationKind === 'source-preview');
-        this._sourceDetailsView.sourcePreviewCancel.set_visible(cancellableRead && this._operationKind === 'source-preview');
-        this._sourceFlow.syncControls();
-    }
-
-    _cancelRead(message) {
-        if (!this._busy || this._applying) return;
-        this._cancellable?.cancel();
-        if (this._operationKind === 'refresh') {
-            this._overviewView.status.set_label('Refresh cancelled. Existing source rows are unchanged.');
-            this._overviewView.status.set_visible(true);
-        }
-        else if (this._operationKind === 'preview') {
-            this._addView.reviewLabel.set_label(message);
-            this._addView.reviewLabel.set_visible(true);
-            this._addView.reviewStatus.set_label('');
-            this._addView.reviewStatus.set_visible(false);
-        }
-        else if (this._operationKind === 'source-preview') {
-            this._sourceDetailsView.sourceReviewLabel.set_label('');
-            this._sourceDetailsView.sourceReviewStatus.set_label(message);
-            this._sourceDetailsView.sourceReviewStatus.set_visible(true);
-            this._sourceDetailsView.sourceTechnical.set_visible(false);
-        }
-    }
-
-    _syncPreviewButton() { this._installReview?.syncPreviewButton(); }
-
-    _exclusive(kind, action) { return this._lifecycle?.exclusive(kind, action); }
-
-    get _rows() { return this._sourceList.rows; }
-    get _rowSources() { return this._sourceList.sources; }
-    get _snapshots() { return this._sourceList.sourceSnapshots; }
-    get _sourceRowsByUuid() { return this._sourceList.sourceLookup; }
-
-    _createSourceRow(row) {
-        return createSourceListRow(createOverviewSourceRow, row, source => this._openSource(this._sourceRowsByUuid.get(source.uuid) ?? source));
-    }
-
-    _openSource(row) {
-        if (this._activeSubpage === this._sourceDetailsView.navigationPage && this._selectedSource?.uuid === row.uuid) return;
-        if (this._activeSubpage === this._addView.navigationPage) return;
-        // Row activation is only available from the list page. Callers must finish
-        // the native Back transition before activating another source row.
-        if (this._activeSubpage !== null) return;
-        this._selectedSource = row;
-        this._sourceFlow.prepareSelection();
-        this._overviewView.status.set_label('');
-        this._overviewView.status.set_visible(false);
-        this._sourceDetailsView.technicalExpander.set_expanded(false);
-        this._sourceDetailsView.navigationPage.set_title(sourceTitle(row));
-        this._sourceDetailsView.detailSummary.set_title(sourceTitle(row));
-        this._sourceDetailsView.detailText.set_label(sourceSummary(row));
-        this._sourceDetailsView.technicalText.set_label(sourceTechnicalDetails(row));
-        this._sourceFlow.syncControls();
-        this._window.push_subpage(this._sourceDetailsView.navigationPage);
-    }
-
-    _popSubpage() {
-        if (this._applying) return false;
-        this._window.pop_subpage();
-        return true;
-    }
-
-    _leaveSubpage(page) {
-        if (this._applying) return;
-        if (page === this._addView.navigationPage && (this._review !== null || this._operationKind === 'preview')) {
-            if (this._operationKind === 'preview') this._cancellable?.cancel();
-            this._clearReview('Review closed. No source was added.');
-        }
-        if (page === this._sourceDetailsView.navigationPage) {
-            if (this._operationKind === 'source-preview') this._cancellable?.cancel();
-            if (this._sourceReview !== null || this._operationKind === 'source-preview')
-                this._sourceFlow.clear('Source review closed. No source action was applied.');
-            this._selectedSource = null;
-        }
-    }
-
-    async _refresh() {
-        await this._exclusive('refresh', async cancellable => {
-            try {
-                const rows = await readView(executablePath, 'sources', cancellable);
-                if (this._closed || cancellable.is_cancelled()) return;
-                const view = createPreferencesRefreshView(
-                    this._overviewView,
-                    this._sourceDetailsView,
-                    {
-                        add: row => this._overviewView.group.add(row),
-                        create: row => this._createSourceRow(row),
-                        remove: row => this._overviewView.group.remove(row),
-                    },
-                );
-                reconcilePreferencesRefresh(rows, view, {
-                    captureFocusMatcher: () => {
-                        const focus = this._window.get_focus();
-                        return row => row === focus || focus?.is_ancestor(row) === true;
-                    },
-                    getSelectedSource: () => this._selectedSource,
-                    setSelectedSource: source => { this._selectedSource = source; },
-                }, {
-                    sourceFlow: this._sourceFlow,
-                    sourceList: this._sourceList,
-                });
-            } catch (error) {
-                if (!this._closed && !cancellable.is_cancelled()) {
-                    this._overviewView.status.set_label(`Could not refresh tracked sources. ${plain(error.message ?? error)}`);
-                    this._overviewView.status.set_visible(true);
-                }
-            }
+    createSourceRow(row) {
+        return createSourceListRow(createOverviewSourceRow, row, (source) => {
+            this.openSource(this.sourceRowsByUuid.get(source.uuid) ?? source);
         });
     }
-
-    _previewInstall() { return this._installReview.preview(); }
-
-    _applyInstall() { return this._installReview.apply(); }
+    openSource(row) {
+        openSourceDetails(createPreferencesUIControlPorts(this), this.activeSubpage, row);
+    }
+    popSubpage() {
+        return popPreferencesSubpage(this.window, this.applying);
+    }
+    leaveSubpage(page) {
+        leavePreferencesSubpage(createPreferencesUIControlPorts(this), page, this.review, this.sourceReview, (message) => {
+            this.clearReview(message);
+        });
+    }
+    async refresh() {
+        await this.exclusive('refresh', async (cancellable) => {
+            await refreshPreferencesSources(createPreferencesUIControlPorts(this), currentExecutablePath(), cancellable, this.isCurrentOwner, (row) => this.createSourceRow(row));
+        });
+    }
+    previewInstall() {
+        return this.installReview.preview();
+    }
+    applyInstall() {
+        return this.installReview.apply();
+    }
 }
