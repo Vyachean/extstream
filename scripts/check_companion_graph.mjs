@@ -56,13 +56,9 @@ function visit(node, callback) {
 }
 
 function typeOnlyDeclaration(node) {
-    if (node.importKind === 'type' || node.exportKind === 'type') return true;
-    return (
-        (node.specifiers ?? []).length > 0 &&
-        node.specifiers.every(
-            (specifier) => specifier.importKind === 'type' || specifier.exportKind === 'type',
-        )
-    );
+    // verbatimModuleSyntax erases whole `import type` / `export type`
+    // declarations, but keeps an empty runtime import for inline type specifiers.
+    return node.importKind === 'type' || node.exportKind === 'type';
 }
 
 function resolveLocal(file, specifier) {
@@ -108,7 +104,7 @@ async function collect(file) {
         ) {
             if (node.source) add(literalValue(node.source), 'static', typeOnlyDeclaration(node));
         } else if (node.type === 'TSImportType') {
-            add(literalValue(node.argument), 'type', true);
+            add(literalValue(node.source), 'type', true);
         } else if (
             node.type === 'TSImportEqualsDeclaration' &&
             node.moduleReference?.type === 'TSExternalModuleReference'

@@ -52,8 +52,8 @@ const failures = [
     ],
     [
         'Shell through shared prefs module',
-        "import './preferences-ui.js';\n",
-        /shell process rejects external import gi:\/\/Adw/u,
+        "import './preferences-window-lifecycle.js';\n",
+        /Shell entrypoint reaches GTK\/preferences module from extension\.ts/u,
     ],
     [
         'prefs to Shell',
@@ -69,6 +69,11 @@ const failures = [
         'unresolved type import',
         "import type { Missing } from './missing.js';\nvoid (0 as const);\n",
         /unresolved or non-production local import/u,
+    ],
+    [
+        'unresolved inline type import',
+        "type Missing = import('./missing.js').Missing;\n",
+        /unresolved or non-production local import: \.\/missing\.js/u,
     ],
     ['relative traversal', "import '../companion/client.js';\n", /exact sibling \.js specifier/u],
     ['test module', "import './test-client.js';\n", /unresolved or non-production local import/u],
@@ -96,15 +101,17 @@ await Promise.all(
     failures.map(([name, source, diagnostic]) =>
         test(`${name} is rejected by the graph gate`, async () => {
             await withFixture(async ({ companion, root }) => {
+                let file = 'extension.ts';
+                if (name === 'prefs to Shell') {
+                    file = 'prefs.ts';
+                } else if (name === 'Shell through shared prefs module') {
+                    file = 'client.ts';
+                } else if (name === 'unresolved inline type import') {
+                    file = 'client-errors.ts';
+                }
                 await (source === null
                     ? writeFile(path.join(companion, 'orphan.ts'), 'export {};\n')
-                    : appendFile(
-                          path.join(
-                              companion,
-                              name === 'prefs to Shell' ? 'prefs.ts' : 'extension.ts',
-                          ),
-                          `\n${source}`,
-                      ));
+                    : appendFile(path.join(companion, file), `\n${source}`));
                 const result = run(root);
                 assert.notEqual(result.status, 0, result.output);
                 assert.match(result.output, diagnostic);
@@ -149,6 +156,28 @@ await test('type-only backedge is diagnosed as an architecture cycle', async () 
     });
 });
 
+await test('inline type import cycles are diagnosed with the resolved source', async () => {
+    await withFixture(async ({ companion, root }) => {
+        await appendFile(
+            path.join(companion, 'client-errors.ts'),
+            "\ntype FixtureReview = import('./client-review.js').ClientReview;\n",
+        );
+        await appendFile(
+            path.join(companion, 'client-review.ts'),
+            "\ntype FixtureError = import('./client-errors.js').ClientError;\n",
+        );
+        const result = run(root);
+        assert.notEqual(result.status, 0, result.output);
+        assert.ok(
+            result.output.includes(
+                'Companion graph: client-review.ts: architecture import cycle: client-errors.ts -> client-review.ts -> client-errors.ts',
+            ),
+            result.output,
+        );
+        assert.doesNotMatch(result.output, /computed runtime import is forbidden/u);
+    });
+});
+
 await test('legal type-only dependencies remain accepted', async () => {
     await withFixture(async ({ companion, root }) => {
         await appendFile(
@@ -157,5 +186,64 @@ await test('legal type-only dependencies remain accepted', async () => {
         );
         const result = run(root);
         assert.equal(result.status, 0, result.output);
+        await appendFile(
+            path.join(companion, 'client-errors.ts'),
+            "\ntype InlineSourceRow = import('./client-views.js').SourceRow;\n",
+        );
+        const inlineResult = run(root);
+        assert.equal(inlineResult.status, 0, inlineResult.output);
     });
+});
+
+await test('inline type import and export specifiers retain runtime edges', async (context) => {
+    const sources = [
+        "import { type ClientError } from './client-errors.js';\nvoid (0 as ClientError | 0);\n",
+        "import {} from './client-errors.js';\n",
+        "import { type ClientError, value } from './client-errors.js';\nvoid (0 as ClientError | typeof value);\n",
+        "export { type ClientError } from './client-errors.js';\n",
+    ] as const;
+    await Promise.all(
+        sources.map((source) =>
+            context.test(source.trim(), async () => {
+                await withFixture(async ({ companion, root }) => {
+                    await appendFile(path.join(companion, 'client-review.ts'), `\n${source}`);
+                    await appendFile(
+                        path.join(companion, 'client-errors.ts'),
+                        "\nimport './client-review.js';\n",
+                    );
+                    const result = run(root);
+                    assert.notEqual(result.status, 0, result.output);
+                    assert.ok(
+                        result.output.includes(
+                            'Companion graph: client-review.ts: runtime import cycle: client-errors.ts -> client-review.ts -> client-errors.ts',
+                        ),
+                        result.output,
+                    );
+                });
+            }),
+        ),
+    );
+});
+
+await test('whole type import and export declarations have no runtime edge', async (context) => {
+    const sources = [
+        "import type { ClientError } from './client-errors.js';\nvoid (0 as ClientError | 0);\n",
+        "export type { ClientError } from './client-errors.js';\n",
+    ] as const;
+    await Promise.all(
+        sources.map((source) =>
+            context.test(source.trim(), async () => {
+                await withFixture(async ({ companion, root }) => {
+                    await appendFile(path.join(companion, 'client-review.ts'), `\n${source}`);
+                    await appendFile(
+                        path.join(companion, 'client-errors.ts'),
+                        "\nimport './client-review.js';\n",
+                    );
+                    const result = run(root);
+                    assert.match(result.output, /architecture import cycle/u);
+                    assert.doesNotMatch(result.output, /runtime import cycle/u);
+                });
+            }),
+        ),
+    );
 });
