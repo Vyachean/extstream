@@ -11,7 +11,7 @@ import {
 
 const TEXT_LIMIT = 80;
 
-export type SourceState = 'installed' | 'registered' | 'pending' | 'conflict' | 'unknown';
+type SourceState = 'installed' | 'registered' | 'pending' | 'conflict' | 'unknown';
 export interface SourceRow extends Record<string, unknown> {
     readonly uuid: string;
     readonly url: string;

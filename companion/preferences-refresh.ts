@@ -13,16 +13,16 @@ import type {
     SourceListState,
 } from './preferences-source-list.js';
 
-export interface RefreshLabelPort {
+interface RefreshLabelPort {
     readonly set_label: (value: string) => void;
     readonly set_visible: (value: boolean) => void;
 }
 
-export interface RefreshTitlePort {
+interface RefreshTitlePort {
     readonly set_title: (value: string) => void;
 }
 
-export interface RefreshSensitivePort {
+interface RefreshSensitivePort {
     readonly set_sensitive: (value: boolean) => void;
 }
 

@@ -8,11 +8,13 @@ import {
 } from '../../companion/preferences-source-flow.js';
 import type { SourceDetailsView } from '../../companion/preferences-source-view.js';
 
+/** @kniptypecheck Compile-only GNOME 51 type composition fixture. */
 export interface ComposedHost {
     readonly clearInstallReview: (message: string) => void;
     readonly showToast: (title: string) => void;
 }
 
+/** @kniptypecheck Compile-only GNOME 51 type composition fixture. */
 export function composeProduction(
     details: SourceDetailsView,
     client: {

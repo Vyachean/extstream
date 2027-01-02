@@ -9,7 +9,7 @@ export interface SourceObservation {
     readonly available_version: string | null;
 }
 
-export interface ExtensionObservation {
+interface ExtensionObservation {
     readonly hasUpdate: boolean;
 }
 

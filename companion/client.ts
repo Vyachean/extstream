@@ -25,11 +25,7 @@ export {
     sourceTechnicalDetails,
     validateResponse,
 } from './client-views.js';
-export {
-    validatePreview,
-    validateInstallResult,
-    validateSourceActionPreview,
-} from './client-review.js';
+export { validatePreview, validateSourceActionPreview } from './client-review.js';
 export type {
     InstallPreview,
     InstallResult,
@@ -91,10 +87,6 @@ export function createClient(dependencies: ClientDependencies = {}): CompanionCl
 const defaultClient = createClient();
 export const isValidRepositoryUrl = (value: unknown): value is string =>
     defaultClient.isValidRepositoryUrl(value);
-export const validateExecutable = (
-    path: string,
-    cancellable: Gio.Cancellable | null = null,
-): Promise<string> => defaultClient.validateExecutable(path, cancellable);
 export function readView(
     path: string,
     kind: 'sources',

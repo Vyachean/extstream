@@ -6,11 +6,11 @@ import type {
 
 const PERIODIC_REFRESH_SECONDS = 30;
 
-export interface WindowLifecyclePagePort {
+interface WindowLifecyclePagePort {
     set_can_pop: (canPop: boolean) => void;
 }
 
-export interface WindowLifecycleWindowPort {
+interface WindowLifecycleWindowPort {
     get_deletable: () => boolean;
     set_deletable: (deletable: boolean) => void;
 }

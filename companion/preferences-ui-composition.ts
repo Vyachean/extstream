@@ -22,21 +22,19 @@ import {
 } from './preferences-ui-controls.js';
 import { ignoreCompletion, type PreferencesUIRootPort } from './preferences-ui-lifecycle.js';
 
-export interface PreferencesUICompositionCallbacks {
+interface PreferencesUICompositionCallbacks {
     readonly operation: PreferencesOperation<Gio.Cancellable>;
     readonly isBusy: () => boolean;
     readonly isClosed: () => boolean;
     readonly isCurrentOwner: () => boolean;
     readonly latestListRow: () => SourceRow | null;
     readonly operationKind: () => OperationKind | null;
-    readonly selectedSource: () => SourceRow | null;
     readonly runExclusive: (
         kind: OperationKind,
         action: (cancellable: Gio.Cancellable) => Promise<void>,
     ) => Promise<void>;
     readonly onAdd: () => void;
     readonly onCancelRead: (message: string) => void;
-    readonly onOpen: (row: SourceRow) => void;
     readonly onRefresh: () => void;
     readonly onUrlChanged: () => void;
     readonly onApply: () => void;
@@ -121,7 +119,7 @@ function cancelActiveRead(callbacks: PreferencesUICompositionCallbacks): void {
     }
 }
 
-export function createPreferencesUIComposition(
+function createPreferencesUIComposition(
     callbacks: PreferencesUICompositionCallbacks,
     executable: string,
 ): PreferencesUIComposition {
@@ -130,7 +128,6 @@ export function createPreferencesUIComposition(
         onCancel: () => {
             cancelActiveRead(callbacks);
         },
-        onOpen: callbacks.onOpen,
         onRefresh: callbacks.onRefresh,
     });
     const addView = createAddReviewView({
@@ -164,7 +161,6 @@ type RootStateCallbacks = Pick<
     | 'latestListRow'
     | 'operationKind'
     | 'runExclusive'
-    | 'selectedSource'
 >;
 
 type RootInstallCallbacks = Pick<
@@ -184,7 +180,6 @@ type RootSourceCallbacks = Pick<
     | 'onChoiceChanged'
     | 'onClearSourceReview'
     | 'onConfirmSourceAction'
-    | 'onOpen'
     | 'onPreviewSourceCancel'
     | 'onSourceResult'
     | 'onSourceSnapshot'
@@ -206,7 +201,6 @@ function rootStateCallbacks(root: PreferencesUIRootPort): RootStateCallbacks {
             kind: OperationKind,
             action: (cancellable: Gio.Cancellable) => Promise<void>,
         ) => root.exclusive(kind, action),
-        selectedSource: () => root.selectedSource,
     };
 }
 
@@ -251,9 +245,6 @@ function rootSourceCallbacks(root: PreferencesUIRootPort): RootSourceCallbacks {
         },
         onConfirmSourceAction: () => {
             ignoreCompletion(root.sourceFlow.apply());
-        },
-        onOpen: (row: SourceRow) => {
-            root.openSource(row);
         },
         onPreviewSourceCancel: () => {
             root.cancelRead('Source action preview cancelled. No action was applied.');

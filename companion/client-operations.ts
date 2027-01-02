@@ -24,7 +24,7 @@ declare class TextEncoder {
     public encode(input?: string): Uint8Array;
 }
 
-export async function readViewWith(
+async function readViewWith(
     process: ClientProcess,
     executablePath: string,
     kind: 'sources' | 'pending',
