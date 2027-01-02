@@ -35,6 +35,7 @@ async function check(
                       '--config',
                       path.join(root, '.oxlintrc.json'),
                       '--type-aware',
+                      '--format=unix',
                       '--max-warnings=0',
                       '--report-unused-disable-directives-severity',
                       'error',
@@ -55,11 +56,14 @@ await test('policy rejects protected rule names Oxlint natively matches by base 
                 context.test(`${namespace}${rule}`, async () => {
                     const source = `// oxlint-disable-next-line ${namespace}${rule} -- intentional test reason\n${violation}`;
                     const baseline = await check(violation, 'oxlint');
-                    assert.match(baseline.output, new RegExp(`error typescript\\(${rule}\\)`, 'u'));
+                    assert.match(
+                        baseline.output,
+                        new RegExp(`\\[Error/typescript\\(${rule}\\)\\]`, 'u'),
+                    );
                     const native = await check(source, 'oxlint');
                     assert.doesNotMatch(
                         native.output,
-                        new RegExp(`error typescript\\(${rule}\\)`, 'u'),
+                        new RegExp(`\\[Error/typescript\\(${rule}\\)\\]`, 'u'),
                     );
                     const policy = await check(source, 'policy');
                     assert.equal(policy.status, 1, policy.output);

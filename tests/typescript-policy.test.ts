@@ -18,6 +18,7 @@ async function runOxlint(source: string): Promise<{ status: number | null; outpu
                 '--config',
                 path.join(root, '.oxlintrc.json'),
                 '--type-aware',
+                '--format=unix',
                 '--max-warnings=0',
                 '--report-unused-disable-directives-severity',
                 'error',
@@ -103,7 +104,7 @@ await test('Oxlint rejects each assertion form with its exact rule', async (cont
                     name === 'non-null assertion'
                         ? 'no-non-null-assertion'
                         : 'consistent-type-assertions';
-                assert.match(result.output, new RegExp(`error typescript\\(${rule}\\)`, 'u'));
+                assert.match(result.output, new RegExp(`\\[Error/typescript\\(${rule}\\)\\]`, 'u'));
             }),
         ),
     );
@@ -121,7 +122,7 @@ await test('Oxlint rejects missing union cases despite a default branch', async 
         void render;
     `);
     assert.notEqual(result.status, 0);
-    assert.match(result.output, /error typescript\(switch-exhaustiveness-check\)/u);
+    assert.match(result.output, /\[Error\/typescript\(switch-exhaustiveness-check\)\]/u);
 });
 
 await test('suppression policy requires explicit rules and meaningful reasons', async (context) => {
@@ -285,7 +286,7 @@ await test('policy rejects a reasonless used ts-expect-error with its exact diag
     assert.match(result.output, /@ts-expect-error requires a meaningful reason/u);
     const oxlint = await runOxlint('// @ts-expect-error\nconst bad: string = 1;');
     assert.notEqual(oxlint.status, 0);
-    assert.match(oxlint.output, /error typescript\(ban-ts-comment\).*description/u);
+    assert.match(oxlint.output, /description.*\[Error\/typescript\(ban-ts-comment\)\]/u);
 });
 
 await test('Oxlint rejects ts-ignore and ts-nocheck separately', async (context) => {
@@ -294,7 +295,7 @@ await test('Oxlint rejects ts-ignore and ts-nocheck separately', async (context)
             context.test(directive, async () => {
                 const result = await runOxlint(`// ${directive}\nconst value: string = 'ok';`);
                 assert.notEqual(result.status, 0);
-                assert.match(result.output, /error typescript\(ban-ts-comment\)/u);
+                assert.match(result.output, /\[Error\/typescript\(ban-ts-comment\)\]/u);
             }),
         ),
     );
