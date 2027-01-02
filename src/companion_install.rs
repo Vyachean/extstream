@@ -1706,6 +1706,9 @@ mod tests {
                 !matches!(
                     *name,
                     "preferences-ui.js"
+                        | "preferences-ui-composition.js"
+                        | "preferences-ui-controls.js"
+                        | "preferences-ui-lifecycle.js"
                         | "preferences-window-lifecycle.js"
                         | "preferences-refresh.js"
                         | "preferences-source-list.js"

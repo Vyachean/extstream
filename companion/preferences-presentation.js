@@ -14,6 +14,13 @@ const SOURCE_ACTION_DONE = {
     remove: 'Tracking stopped; installed files kept',
 };
 export const plain = String;
+export function errorMessage(value) {
+    if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+        const message = 'message' in value ? value.message : undefined;
+        return plain(message ?? value);
+    }
+    return plain(value);
+}
 export function normalizeUrl(value) {
     const input = value.trim();
     const match = /^https:\/\/github\.com\/(?<owner>[^/?#]+)\/(?<repository>[^/?#]+)\/?$/iu.exec(input);

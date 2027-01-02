@@ -8,11 +8,13 @@ import {
     sourceActionEffect,
     sourceActionLabel,
     sourceSnapshot,
+    errorMessage,
 } from '../companion/preferences-presentation.js';
 import type { InstallPreview, SourceActionPreview } from '../companion/client-review.js';
 import type { SourceRow } from '../companion/client-views.js';
+import { executablePath } from '../companion/config.js';
 
-await test('repository URL normalization preserves validation and canonical identity', () => {
+await test('repository URL normalization and configured error feedback stay stable', () => {
     assert.equal(
         normalizeUrl(' HTTPS://GitHub.com/Vyachean/Extstream/ '),
         'https://github.com/vyachean/extstream',
@@ -25,6 +27,14 @@ await test('repository URL normalization preserves validation and canonical iden
     ]) {
         assert.throws(() => normalizeUrl(input), /Enter a GitHub repository URL/u);
     }
+    assert.equal(executablePath ?? '', '');
+    assert.equal(errorMessage(new Error('read failed')), 'read failed');
+    assert.equal(
+        errorMessage({ code: 7, message: 'backend refused request' }),
+        'backend refused request',
+    );
+    assert.equal(errorMessage('unstructured failure'), 'unstructured failure');
+    assert.equal(errorMessage({ code: 7 }), '[object Object]');
 });
 
 await test('source snapshots retain exact row order and opaque identifiers', () => {

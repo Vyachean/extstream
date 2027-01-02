@@ -131,15 +131,19 @@ function updateSelectedSource<Row extends SourceListRow>(
         return;
     }
     callbacks.setSelectedSource(selected);
-    const title = sourceTitle(selected);
+    const currentSelection = callbacks.getSelectedSource();
+    if (currentSelection?.uuid !== selected.uuid) {
+        return;
+    }
+    const title = sourceTitle(currentSelection);
     view.detailSummary.set_title(title);
     view.detailPage.set_title(title);
-    view.detailText.set_label(sourceSummary(selected));
-    view.technicalText.set_label(sourceTechnicalDetails(selected));
+    view.detailText.set_label(sourceSummary(currentSelection));
+    view.technicalText.set_label(sourceTechnicalDetails(currentSelection));
     if (
         reviewed === null &&
         state.sourceFlow.resultMessage === null &&
-        previousSelectedSnapshot !== state.sourceList.sourceSnapshots.get(selected.uuid)
+        previousSelectedSnapshot !== state.sourceList.sourceSnapshots.get(currentSelection.uuid)
     ) {
         state.sourceFlow.clear('');
     }

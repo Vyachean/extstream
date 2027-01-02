@@ -19,6 +19,14 @@ const SOURCE_ACTION_DONE: Readonly<Record<SourceAction, string>> = {
 
 export const plain: (value: unknown) => string = String;
 
+export function errorMessage(value: unknown): string {
+    if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+        const message = 'message' in value ? value.message : undefined;
+        return plain(message ?? value);
+    }
+    return plain(value);
+}
+
 export function normalizeUrl(value: string): string {
     const input = value.trim();
     const match = /^https:\/\/github\.com\/(?<owner>[^/?#]+)\/(?<repository>[^/?#]+)\/?$/iu.exec(

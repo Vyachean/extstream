@@ -2,7 +2,7 @@
 //!
 //! Trust is anchored in the companion sources compiled into this binary, not in
 //! a checksum or copy beside the archive. A candidate must have the fixed
-//! thirty-one-member canonical layout written by `scripts/companion_bundle.py`, and
+//! thirty-four-member canonical layout written by `scripts/companion_bundle.py`, and
 //! every member must equal the compiled bytes. `metadata.json` is compared as
 //! strict typed JSON with only the version fields taken from this crate's
 //! version. Nothing here writes files, runs GNOME code or touches the network.
@@ -20,11 +20,14 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Largest accepted member, matching the renderer's per-source limit.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The exact member names, in the order the renderer writes them.
-pub const FILES: [&str; 31] = [
+pub const FILES: [&str; 34] = [
     "metadata.json",
     "extension.js",
     "prefs.js",
     "preferences-ui.js",
+    "preferences-ui-composition.js",
+    "preferences-ui-controls.js",
+    "preferences-ui-lifecycle.js",
     "preferences-window-lifecycle.js",
     "preferences-refresh.js",
     "preferences-source-list.js",
@@ -58,6 +61,11 @@ const METADATA: &str = "metadata.json";
 const EXTENSION_JS: &[u8] = include_bytes!("../companion/extension.js");
 const PREFS_JS: &[u8] = include_bytes!("../companion/prefs.js");
 const PREFERENCES_UI_JS: &[u8] = include_bytes!("../companion/preferences-ui.js");
+const PREFERENCES_UI_COMPOSITION_JS: &[u8] =
+    include_bytes!("../companion/preferences-ui-composition.js");
+const PREFERENCES_UI_CONTROLS_JS: &[u8] = include_bytes!("../companion/preferences-ui-controls.js");
+const PREFERENCES_UI_LIFECYCLE_JS: &[u8] =
+    include_bytes!("../companion/preferences-ui-lifecycle.js");
 const PREFERENCES_WINDOW_LIFECYCLE_JS: &[u8] =
     include_bytes!("../companion/preferences-window-lifecycle.js");
 const PREFERENCES_REFRESH_JS: &[u8] = include_bytes!("../companion/preferences-refresh.js");
@@ -285,6 +293,9 @@ fn compiled(name: &str) -> Option<&'static [u8]> {
         "extension.js" => EXTENSION_JS,
         "prefs.js" => PREFS_JS,
         "preferences-ui.js" => PREFERENCES_UI_JS,
+        "preferences-ui-composition.js" => PREFERENCES_UI_COMPOSITION_JS,
+        "preferences-ui-controls.js" => PREFERENCES_UI_CONTROLS_JS,
+        "preferences-ui-lifecycle.js" => PREFERENCES_UI_LIFECYCLE_JS,
         "preferences-window-lifecycle.js" => PREFERENCES_WINDOW_LIFECYCLE_JS,
         "preferences-refresh.js" => PREFERENCES_REFRESH_JS,
         "preferences-source-list.js" => PREFERENCES_SOURCE_LIST_JS,

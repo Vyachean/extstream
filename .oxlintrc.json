@@ -95,6 +95,19 @@
             }
         },
         {
+            "files": ["companion/preferences-ui.ts", "companion/preferences-ui-controls.ts"],
+            "rules": {
+                "eslint/max-lines": [
+                    "error",
+                    {
+                        "max": 300,
+                        "skipBlankLines": true,
+                        "skipComments": true
+                    }
+                ]
+            }
+        },
+        {
             "files": ["tests/**/*.ts"],
             "rules": {
                 "eslint/no-restricted-imports": "off",

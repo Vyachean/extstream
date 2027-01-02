@@ -188,6 +188,9 @@ PY
 set -eu
 if test "${1:-}" = source-action; then exec python3 "$HOME/gnome-companion-source-fixture.py" "$@"; fi
 if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
+  if test -f "$HOME/extstream-companion-source-scenario" && test "$(cat "$HOME/extstream-companion-source-scenario")" = delayed-sources; then
+    exec python3 "$HOME/gnome-companion-source-fixture.py" "$@"
+  fi
   state=$(cat "$HOME/extstream-companion-fixture-state")
   case "$state" in
     populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
@@ -251,7 +254,7 @@ SH
     test -r "$HOME/gnome-companion-source-scenario.js"
     mkdir -p "$fixture_dir/scripts" "$fixture_dir/companion"
     cp "$HOME/gnome-companion-source-scenario.js" "$fixture_dir/scripts/gnome-companion-source-scenario.js"
-    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/preferences-window-lifecycle.js" "$seed_dir/companion/preferences-refresh.js" "$seed_dir/companion/preferences-source-list.js" "$seed_dir/companion/preferences-source-flow.js" "$seed_dir/companion/preferences-source-review.js" "$seed_dir/companion/preferences-operation.js" "$seed_dir/companion/preferences-presentation.js" "$seed_dir/companion/preferences-overview.js" "$seed_dir/companion/preferences-add-view.js" "$seed_dir/companion/preferences-install-flow.js" "$seed_dir/companion/preferences-source-view.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-io.js" "$seed_dir/companion/client-flags.js" "$seed_dir/companion/client-process.js" "$seed_dir/companion/client-trust.js" "$seed_dir/companion/client-errors.js" "$seed_dir/companion/client-operations.js" "$seed_dir/companion/client-sources.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$fixture_dir/companion/"
+    cp "$seed_dir/companion/install-link.js" "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/preferences-ui-composition.js" "$seed_dir/companion/preferences-ui-controls.js" "$seed_dir/companion/preferences-ui-lifecycle.js" "$seed_dir/companion/preferences-window-lifecycle.js" "$seed_dir/companion/preferences-refresh.js" "$seed_dir/companion/preferences-source-list.js" "$seed_dir/companion/preferences-source-flow.js" "$seed_dir/companion/preferences-source-review.js" "$seed_dir/companion/preferences-operation.js" "$seed_dir/companion/preferences-presentation.js" "$seed_dir/companion/preferences-overview.js" "$seed_dir/companion/preferences-add-view.js" "$seed_dir/companion/preferences-install-flow.js" "$seed_dir/companion/preferences-source-view.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-io.js" "$seed_dir/companion/client-flags.js" "$seed_dir/companion/client-process.js" "$seed_dir/companion/client-trust.js" "$seed_dir/companion/client-errors.js" "$seed_dir/companion/client-operations.js" "$seed_dir/companion/client-sources.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$fixture_dir/companion/"
     chmod 0644 "$fixture_dir/scripts/gnome-companion-source-scenario.js" "$fixture_dir/companion/"*.js
     python3 - "$fixture_dir/metadata.json" "$fixture_uuid" <<'PYMETA'
 import json, pathlib, sys
@@ -361,17 +364,17 @@ const state = GLib.build_filenamev([home, 'extstream-companion-fixture-state']);
 function writeState(value) { GLib.file_set_contents(state, value + '\n'); }
 function contains(row, text) { return row.get_subtitle().includes(text); }
 export default class FixturePreferences extends ExtensionPreferences {
-    fillPreferencesWindow(window) {
+    async fillPreferencesWindow(window) {
         const adapter = new ProductionPreferences(this.metadata);
-        const production = adapter._ui;
-        production.fillPreferencesWindow(window);
+        await adapter.fillPreferencesWindow(window);
+        const production = adapter.ui;
         GLib.file_set_contents(startedMarker, 'populated-fixture-started\n');
         window.connect('map', () => GLib.file_set_contents(mappedMarker, 'populated-fixture-mapped\n'));
         let phase = 'starting';
         const fail = error => {
             GLib.file_set_contents(marker + '.failed', `phase ${phase}: ${String(error)}\n`);
             GLib.file_set_contents(phaseMarker, `failed phase ${phase}\n`);
-            if (!production._applying) window.close();
+            if (!production.applying) window.close();
         };
         window.connect('unmap', () => {
             if (GLib.file_test(marker + '.failed', GLib.FileTest.EXISTS)) return;
@@ -388,23 +391,23 @@ export default class FixturePreferences extends ExtensionPreferences {
                 await sleep(50);
             }
         };
-        const rows = () => production._rowSources.map(source => source.uuid);
+        const rows = () => production.rowSources.map(source => source.uuid);
         const row = uuid => {
             const index = rows().indexOf(uuid);
             if (index < 0) throw new Error(`missing row ${uuid}; current rows: ${rows().join('|')}`);
-            return production._rows[index];
+            return production.rows[index];
         };
         const root = async () => {
-            if (production._activeSubpage !== null) production._popSubpage();
-            await until('root page', () => production._activeSubpage === null);
+            if (production.activeSubpage !== null) production.popSubpage();
+            await until('root page', () => production.activeSubpage === null);
         };
         const beginAdd = async () => {
-            await root(); production._overviewView.addButton.emit('clicked');
-            await until('add page', () => production._activeSubpage === production._addView.navigationPage);
+            await root(); production.overviewView.addButton.emit('clicked');
+            await until('add page', () => production.activeSubpage === production.addView.navigationPage);
         };
         const preview = async url => {
-            await beginAdd(); production._addView.url.set_text(url); production._addView.previewButton.emit('clicked');
-            await until('release preview', () => !production._busy && production._review !== null);
+            await beginAdd(); production.addView.url.set_text(url); production.addView.previewButton.emit('clicked');
+            await until('release preview', () => !production.busy && production.review !== null);
         };
         const count = () => {
             const path = home + '/extstream-companion-apply-count';
@@ -414,59 +417,59 @@ export default class FixturePreferences extends ExtensionPreferences {
             return new TextDecoder().decode(bytes).trim();
         };
         const apply = async mode => {
-            (mode === 'auto' ? production._addView.autoChoice : production._addView.notifyChoice).set_active(true);
-            if (!production._addView.applyButton.get_sensitive()) throw new Error(`explicit ${mode} choice did not enable apply`);
-            production._addView.applyButton.emit('clicked');
-            await until('applied source row', () => !production._busy && rows().includes('literal@example.org'));
+            (mode === 'auto' ? production.addView.autoChoice : production.addView.notifyChoice).set_active(true);
+            if (!production.addView.applyButton.get_sensitive()) throw new Error(`explicit ${mode} choice did not enable apply`);
+            production.addView.applyButton.emit('clicked');
+            await until('applied source row', () => !production.busy && rows().includes('literal@example.org'));
         };
         const assertLiteralInstallReview = () => {
             const technical = 'UUID: literal@example.org\nRepository URL: https://github.com/owner/repo\nRepository ID: 123\nOwner ID: 456\nRelease tag: <v1>&\nRelease ID: 789\nAsset: asset.zip\nAsset ID: 790\nPublished digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nGNOME major: 51';
-            if (production._addView.reviewLabel.get_label() !== '<name>& · <v1>&. New source.' || production._addView.reviewLabel.get_use_markup() ||
-                production._addView.reviewTechnicalText.get_label() !== technical || production._addView.reviewTechnicalText.get_use_markup())
+            if (production.addView.reviewLabel.get_label() !== '<name>& · <v1>&. New source.' || production.addView.reviewLabel.get_use_markup() ||
+                production.addView.reviewTechnicalText.get_label() !== technical || production.addView.reviewTechnicalText.get_use_markup())
                 throw new Error('install review summary or literal technical identity mismatch');
         };
         (async () => {
             try {
                 phase = 'mapped-populated-list';
                 await until('mapped populated preferences', () => window.get_visible() && window.get_mapped());
-                await until('populated list', () => !production._busy && rows().length === 5);
+                await until('populated list', () => !production.busy && rows().length === 5);
                 if (rows().join('|') !== 'registered@example.org|installed@example.org|pending@example.org|conflict@example.org|unknown@example.org')
                     throw new Error('populated UUID/order mismatch: ' + rows().join('|'));
-                if (!/^5 tracked extensions?$/.test(production._overviewView.status.get_label())) throw new Error('populated status mismatch: ' + production._overviewView.status.get_label());
+                if (!/^5 tracked extensions?$/.test(production.overviewView.status.get_label())) throw new Error('populated status mismatch: ' + production.overviewView.status.get_label());
                 if (row('pending@example.org').get_subtitle() !== 'Update ready · <b>&opaque</b> · restart to apply')
                     throw new Error('pending row summary is not concise literal text: ' + row('pending@example.org').get_subtitle());
                 await root(); row('pending@example.org').emit('activated');
-                await until('pending detail page', () => production._activeSubpage === production._sourceDetailsView.navigationPage && production._selectedSource?.uuid === 'pending@example.org');
-                if (production._sourceDetailsView.navigationPage.get_title() !== 'pending' || production._sourceDetailsView.technicalExpander.get_expanded())
+                await until('pending detail page', () => production.activeSubpage === production.sourceDetailsView.navigationPage && production.selectedSource?.uuid === 'pending@example.org');
+                if (production.sourceDetailsView.navigationPage.get_title() !== 'pending' || production.sourceDetailsView.technicalExpander.get_expanded())
                     throw new Error('source detail title or collapsed technical expander mismatch');
-                production._sourceDetailsView.technicalExpander.set_expanded(true);
-                if (!production._sourceDetailsView.technicalText.get_label().includes('UUID: pending@example.org') || !production._sourceDetailsView.technicalText.get_label().includes('https://github.com/test/pending'))
+                production.sourceDetailsView.technicalExpander.set_expanded(true);
+                if (!production.sourceDetailsView.technicalText.get_label().includes('UUID: pending@example.org') || !production.sourceDetailsView.technicalText.get_label().includes('https://github.com/test/pending'))
                     throw new Error('detail technical identity missing from expander');
 
                 phase = 'cancel-edit-no-apply';
                 await preview('https://github.com/owner/repo');
-                if (production._addView.applyButton.get_sensitive()) throw new Error('review unexpectedly enabled apply before explicit choice');
-                production._addView.reviewTechnical.set_expanded(true);
+                if (production.addView.applyButton.get_sensitive()) throw new Error('review unexpectedly enabled apply before explicit choice');
+                production.addView.reviewTechnical.set_expanded(true);
                 assertLiteralInstallReview();
-                production._addView.notifyChoice.set_active(true); production._addView.cancelReviewButton.emit('clicked'); production._addView.applyButton.emit('clicked');
-                if (production._review !== null || production._addView.applyButton.get_sensitive() || count() !== '0') throw new Error('cancelled review invoked apply or retained state');
-                await preview('https://github.com/owner/repo'); production._addView.autoChoice.set_active(true);
-                production._addView.url.set_text('https://github.com/changed/repository');
-                if (production._review !== null || production._addView.applyButton.get_sensitive() || count() !== '0') throw new Error('URL edit retained review or invoked apply');
+                production.addView.notifyChoice.set_active(true); production.addView.cancelReviewButton.emit('clicked'); production.addView.applyButton.emit('clicked');
+                if (production.review !== null || production.addView.applyButton.get_sensitive() || count() !== '0') throw new Error('cancelled review invoked apply or retained state');
+                await preview('https://github.com/owner/repo'); production.addView.autoChoice.set_active(true);
+                production.addView.url.set_text('https://github.com/changed/repository');
+                if (production.review !== null || production.addView.applyButton.get_sensitive() || count() !== '0') throw new Error('URL edit retained review or invoked apply');
 
                 phase = 'refresh-error-retains-list';
-                writeState('failed'); await root(); production._overviewView.retry.emit('clicked');
-                await until('failed refresh', () => !production._busy && production._overviewView.status.get_label().includes('command failed'));
+                writeState('failed'); await root(); production.overviewView.retry.emit('clicked');
+                await until('failed refresh', () => !production.busy && production.overviewView.status.get_label().includes('command failed'));
                 if (rows().length !== 5 || rows()[0] !== 'registered@example.org') throw new Error('failed refresh did not retain previous snapshot');
                 phase = 'refresh-replaces-list';
-                writeState('changed'); production._overviewView.retry.emit('clicked');
-                await until('replacement list', () => !production._busy && rows().join('|') === 'replacement@example.org');
-                if (production._overviewView.status.get_label() !== '1 tracked extension') throw new Error('replacement status mismatch');
+                writeState('changed'); production.overviewView.retry.emit('clicked');
+                await until('replacement list', () => !production.busy && rows().join('|') === 'replacement@example.org');
+                if (production.overviewView.status.get_label() !== '1 tracked extension') throw new Error('replacement status mismatch');
 
                 phase = 'canonical-preview-notify';
                 await preview(' HTTPS://GITHUB.COM/Owner/Repo/ ');
-                if (production._addView.url.get_text() !== 'https://github.com/owner/repo') throw new Error('preview URL was not canonicalized');
-                production._addView.reviewTechnical.set_expanded(true);
+                if (production.addView.url.get_text() !== 'https://github.com/owner/repo') throw new Error('preview URL was not canonicalized');
+                production.addView.reviewTechnical.set_expanded(true);
                 assertLiteralInstallReview();
                 const [argvOk, argv] = GLib.file_get_contents(home + '/extstream-companion-ui-argv');
                 if (!argvOk || new TextDecoder().decode(argv) !== 'install\nhttps://github.com/owner/repo\n--preview-json\n') throw new Error('preview argv mismatch');
@@ -486,9 +489,9 @@ export default class FixturePreferences extends ExtensionPreferences {
                 phase = 'refused-and-malformed-preview';
                 for (const [scenario, text] of [['preview-refused', 'fixture preview refused'], ['preview-malformed', 'malformed JSON']]) {
                     GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', scenario);
-                    await beginAdd(); production._addView.url.set_text('https://github.com/owner/repo'); production._addView.previewButton.emit('clicked');
-                    await until(scenario, () => !production._busy && production._review === null && production._addView.reviewStatus.get_label().includes(text));
-                    if (!rows().includes('literal@example.org') || production._addView.applyButton.get_sensitive()) throw new Error(scenario + ' altered rows or retained action');
+                    await beginAdd(); production.addView.url.set_text('https://github.com/owner/repo'); production.addView.previewButton.emit('clicked');
+                    await until(scenario, () => !production.busy && production.review === null && production.addView.reviewStatus.get_label().includes(text));
+                    if (!rows().includes('literal@example.org') || production.addView.applyButton.get_sensitive()) throw new Error(scenario + ' altered rows or retained action');
                 }
                 phase = 'identity-partial-mismatch-refusals';
                 for (const [scenario, text, mode, expected] of [
@@ -498,26 +501,26 @@ export default class FixturePreferences extends ExtensionPreferences {
                 ]) {
                     GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', scenario);
                     await preview('https://github.com/owner/repo');
-                    (mode === 'auto' ? production._addView.autoChoice : production._addView.notifyChoice).set_active(true);
-                    production._addView.applyButton.emit('clicked');
-                    await until(scenario + ' result', () => !production._busy && production._review === null && production._addView.reviewStatus.get_label().includes(text));
-                    if (count() !== String(expected) || !rows().includes('literal@example.org') || !production._addView.reviewStatus.get_label().includes('Do not retry automatically'))
+                    (mode === 'auto' ? production.addView.autoChoice : production.addView.notifyChoice).set_active(true);
+                    production.addView.applyButton.emit('clicked');
+                    await until(scenario + ' result', () => !production.busy && production.review === null && production.addView.reviewStatus.get_label().includes(text));
+                    if (count() !== String(expected) || !rows().includes('literal@example.org') || !production.addView.reviewStatus.get_label().includes('Do not retry automatically'))
                         throw new Error(scenario + ' failed to retain prior row or suppress retry');
                 }
                 phase = 'slow-preview-cancel';
                 GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-preview');
-                await beginAdd(); production._addView.url.set_text('https://github.com/owner/repo'); production._addView.previewButton.emit('clicked');
-                await until('cancellable slow preview', () => production._busy && production._addView.addCancelButton.get_visible() && production._addView.addCancelButton.get_sensitive() && GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS));
-                production._addView.addCancelButton.emit('clicked');
-                await until('cancelled slow preview', () => !production._busy && production._review === null && production._addView.reviewLabel.get_label().includes('Preview cancelled'));
+                await beginAdd(); production.addView.url.set_text('https://github.com/owner/repo'); production.addView.previewButton.emit('clicked');
+                await until('cancellable slow preview', () => production.busy && production.addView.addCancelButton.get_visible() && production.addView.addCancelButton.get_sensitive() && GLib.file_test(home + '/extstream-companion-slow-preview-reached', GLib.FileTest.EXISTS));
+                production.addView.addCancelButton.emit('clicked');
+                await until('cancelled slow preview', () => !production.busy && production.review === null && production.addView.reviewLabel.get_label().includes('Preview cancelled'));
                 if (count() !== '5') throw new Error('cancelled slow preview invoked apply');
 
                 phase = 'slow-apply-single-invocation';
                 GLib.file_set_contents(home + '/extstream-companion-fixture-scenario', 'slow-apply');
-                await preview('https://github.com/owner/repo'); production._addView.autoChoice.set_active(true); production._addView.applyButton.emit('clicked');
-                if (window.get_deletable() !== false || production._overviewView.cancelButton.get_sensitive() || production._addView.addCancelButton.get_visible() || production._addView.addCancelButton.get_sensitive() || production._addView.applyButton.get_sensitive() || production._popSubpage() !== false) throw new Error('slow apply left controls active or navigation unguarded');
-                production._addView.applyButton.emit('clicked');
-                await until('slow apply completion', () => !production._busy && rows().includes('literal@example.org') && row('literal@example.org').get_subtitle().includes('Automatic updates'));
+                await preview('https://github.com/owner/repo'); production.addView.autoChoice.set_active(true); production.addView.applyButton.emit('clicked');
+                if (window.get_deletable() !== false || production.overviewView.cancelButton.get_sensitive() || production.addView.addCancelButton.get_visible() || production.addView.addCancelButton.get_sensitive() || production.addView.applyButton.get_sensitive() || production.popSubpage() !== false) throw new Error('slow apply left controls active or navigation unguarded');
+                production.addView.applyButton.emit('clicked');
+                await until('slow apply completion', () => !production.busy && rows().includes('literal@example.org') && row('literal@example.org').get_subtitle().includes('Automatic updates'));
                 if (count() !== '6' || window.get_deletable() !== true) throw new Error('slow apply duplicated or did not restore close');
                 GLib.file_set_contents(marker, 'populated-rows\nrefresh-error-retained\nretry-replaced-rows\nui-cancel-edit-no-apply\nui-preview-canonical\nui-notify-exact\nui-auto-exact\nui-preview-refused-retained\nui-preview-malformed-retained\nui-identity-refused-no-retry\nui-partial-failure-no-retry\nui-mismatched-result-no-retry\nui-slow-preview-cancel\nui-slow-apply-single-invocation\n');
                 phase = 'source-actions';
@@ -548,7 +551,7 @@ const mappedBase = GLib.build_filenamev([config, 'extstream-companion-prefs-mapp
 const closedBase = GLib.build_filenamev([config, 'extstream-companion-prefs-closed-']);
 
 export default class FixturePreferences extends ExtensionPreferences {
-    fillPreferencesWindow(window) {
+    async fillPreferencesWindow(window) {
         let count = 0;
         try { count = Number(new TextDecoder().decode(GLib.file_get_contents(countPath)[1])); } catch (_) {}
         count++;
@@ -557,8 +560,8 @@ export default class FixturePreferences extends ExtensionPreferences {
         window.connect('map', () => GLib.file_set_contents(mappedBase + count, 'mapped\n'));
         window.connect('unmap', () => GLib.file_set_contents(closedBase + count, 'unmapped-after-close\n'));
         const adapter = new ProductionPreferences(this.metadata);
-        const production = adapter._ui;
-        production.fillPreferencesWindow(window);
+        await adapter.fillPreferencesWindow(window);
+        const production = adapter.ui;
         const started = GLib.get_monotonic_time();
         let pollTimer = 0;
         window.connect('close-request', () => {
@@ -567,11 +570,11 @@ export default class FixturePreferences extends ExtensionPreferences {
             return false;
         });
         const poll = () => {
-            const guidance = production._overviewView.emptyGuidance;
+            const guidance = production.overviewView.emptyGuidance;
             const emptyText = 'No tracked extensions yet. Choose “Add extension…” to review a GitHub release.';
             if (window.get_visible() && window.get_mapped() &&
-                production._overviewView.status?.get_label() === '' &&
-                production._rows?.length === 0 && production._rowSources?.length === 0 &&
+                production.overviewView.status?.get_label() === '' &&
+                production.rows?.length === 0 && production.rowSources?.length === 0 &&
                 guidance?.get_visible() && guidance.get_mapped() && guidance.get_label() === emptyText) {
                 GLib.file_set_contents(marker + '-' + count, 'visible-empty-state-' + count + '\n');
                 pollTimer = 0;
@@ -1334,7 +1337,7 @@ PYMIMESEED
     test ! -e "$HOME/extstream-link-captures"
     mkdir -p "$link_app_dir" "$(dirname "$link_launcher")" "$XDG_DATA_HOME/applications"
     cp "$seed_dir/companion/install-link-app.js" "$seed_dir/companion/install-link.js" \
-        "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/preferences-window-lifecycle.js" "$seed_dir/companion/preferences-refresh.js" "$seed_dir/companion/preferences-source-list.js" "$seed_dir/companion/preferences-source-flow.js" "$seed_dir/companion/preferences-source-review.js" "$seed_dir/companion/preferences-operation.js" "$seed_dir/companion/preferences-presentation.js" "$seed_dir/companion/preferences-overview.js" "$seed_dir/companion/preferences-add-view.js" "$seed_dir/companion/preferences-install-flow.js" "$seed_dir/companion/preferences-source-view.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-io.js" "$seed_dir/companion/client-flags.js" "$seed_dir/companion/client-process.js" "$seed_dir/companion/client-trust.js" "$seed_dir/companion/client-errors.js" "$seed_dir/companion/client-operations.js" "$seed_dir/companion/client-sources.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$link_app_dir/"
+        "$seed_dir/companion/preferences-ui.js" "$seed_dir/companion/preferences-ui-composition.js" "$seed_dir/companion/preferences-ui-controls.js" "$seed_dir/companion/preferences-ui-lifecycle.js" "$seed_dir/companion/preferences-window-lifecycle.js" "$seed_dir/companion/preferences-refresh.js" "$seed_dir/companion/preferences-source-list.js" "$seed_dir/companion/preferences-source-flow.js" "$seed_dir/companion/preferences-source-review.js" "$seed_dir/companion/preferences-operation.js" "$seed_dir/companion/preferences-presentation.js" "$seed_dir/companion/preferences-overview.js" "$seed_dir/companion/preferences-add-view.js" "$seed_dir/companion/preferences-install-flow.js" "$seed_dir/companion/preferences-source-view.js" "$seed_dir/companion/client.js" "$seed_dir/companion/client-io.js" "$seed_dir/companion/client-flags.js" "$seed_dir/companion/client-process.js" "$seed_dir/companion/client-trust.js" "$seed_dir/companion/client-errors.js" "$seed_dir/companion/client-operations.js" "$seed_dir/companion/client-sources.js" "$seed_dir/companion/client-json.js" "$seed_dir/companion/client-views.js" "$seed_dir/companion/client-review.js" "$link_app_dir/"
     cp "$seed_dir/scripts/install-link-test-app.js" "$link_app_dir/install-link-test-app.js"
     printf 'export const executablePath = %s;\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$test_binary")" > "$link_app_dir/config.js"
     cat > "$link_launcher" <<'SHLAUNCH'

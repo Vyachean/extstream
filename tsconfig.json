@@ -54,6 +54,11 @@
         "companion/preferences-source-flow.ts",
         "companion/preferences-source-review.ts",
         "companion/preferences-source-list.ts",
-        "companion/preferences-refresh.ts"
+        "companion/preferences-refresh.ts",
+        "companion/preferences-ui-composition.ts",
+        "companion/preferences-ui-controls.ts",
+        "companion/preferences-ui-lifecycle.ts",
+        "companion/preferences-ui.ts",
+        "companion/prefs.ts"
     ]
 }

@@ -66,6 +66,7 @@ class Widget implements SourceListRow {
 }
 
 type TestRow = Widget;
+const noOperation = (): void => undefined;
 
 interface TestWidgets extends SourceFlowView {
     readonly detailNotify: SourceFlowView['detailNotify'] & Widget;
@@ -86,6 +87,7 @@ interface Harness {
     readonly flow: ReturnType<typeof createSourceActionFlow<TestCancellable>>;
     readonly list: SourceListState<TestRow>;
     readonly refresh: (rows: readonly SourceRow[]) => void;
+    readonly select: (row: SourceRow | null) => void;
     readonly selected: () => SourceRow | null;
     readonly status: Widget;
     readonly toasts: string[];
@@ -115,10 +117,6 @@ function createWidgets(): TestWidgets {
     };
 }
 
-function createFlowView(widgets: TestWidgets): SourceFlowView {
-    return widgets;
-}
-
 function createFlowCallbacks(
     list: SourceListState<TestRow>,
     getSelected: () => SourceRow | null,
@@ -126,7 +124,6 @@ function createFlowCallbacks(
     applied: SourceActionPreview[],
     failures: Error[],
 ): SourceFlowCallbacks<TestCancellable> {
-    const callbacksObserved: string[] = [];
     return {
         applyAction: (reviewed) => {
             applied.push(reviewed);
@@ -136,20 +133,14 @@ function createFlowCallbacks(
             }
             return Promise.resolve(result(reviewed.action));
         },
-        clearInstallReview: (message) => {
-            callbacksObserved.push(message);
-        },
+        clearInstallReview: noOperation,
         isBusy: () => false,
         isClosed: () => false,
         latestListRow: getSelected,
         operationKind: () => null,
         previewAction: (_uuid, action) => Promise.resolve(preview({ action })),
-        requestPop: () => {
-            callbacksObserved.push('pop');
-        },
-        requestRefresh: () => {
-            callbacksObserved.push('refresh');
-        },
+        requestPop: noOperation,
+        requestRefresh: noOperation,
         resultTitle: (uuid) => uuid,
         runExclusive: (_kind, action) => action(testCancellable()),
         showToast: (title) => {
@@ -173,7 +164,7 @@ function setup(initial: readonly SourceRow[] = [source('example@example.test')])
     const failures: Error[] = [];
     let selected: SourceRow | null = initial[0] ?? null;
     const flow = createSourceActionFlow(
-        createFlowView(details),
+        details,
         createFlowCallbacks(list, () => selected, toasts, applied, failures),
     );
     const listPort: Omit<SourceListPort<TestRow>, 'isFocused'> = {
@@ -183,6 +174,13 @@ function setup(initial: readonly SourceRow[] = [source('example@example.test')])
         create: () => new Widget(),
         remove: (row) => {
             row.set_visible(false);
+        },
+    };
+    const callbacks = {
+        captureFocusMatcher: () => (row: TestRow) => focused.has(row),
+        getSelectedSource: () => selected,
+        setSelectedSource: (value: SourceRow | null) => {
+            selected = value;
         },
     };
     const refresh = (rows: readonly SourceRow[]): void => {
@@ -201,13 +199,7 @@ function setup(initial: readonly SourceRow[] = [source('example@example.test')])
                 status,
                 technicalText: details.technicalText,
             },
-            {
-                captureFocusMatcher: () => (row) => focused.has(row),
-                getSelectedSource: () => selected,
-                setSelectedSource: (value) => {
-                    selected = value;
-                },
-            },
+            callbacks,
             { sourceFlow: flow, sourceList: list },
         );
     };
@@ -223,12 +215,14 @@ function setup(initial: readonly SourceRow[] = [source('example@example.test')])
         focused,
         list,
         refresh,
+        select: (row) => {
+            selected = row;
+        },
         selected: () => selected,
         status,
         toasts,
     };
 }
-
 await test('refresh retains selection identity and updates detail widgets from the latest row', () => {
     const h = setup();
     const updated = source('example@example.test', 'auto');
@@ -238,7 +232,6 @@ await test('refresh retains selection identity and updates detail widgets from t
     assert.equal(h.details.detailText.label, '1.0 · Automatic updates');
     assert.match(h.details.technicalText.label, /Mode: Automatic updates/u);
 });
-
 await test('changed or deleted review is cleared before controls synchronize', async () => {
     const h = setup();
     await h.flow.begin(h.selected(), 'auto');

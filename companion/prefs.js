@@ -1,21 +1,19 @@
-import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+/// <reference types="@girs/gnome-shell/extensions/prefs/ambient" />
+import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import ExtstreamPreferencesUI from './preferences-ui.js';
-
 export default class ExtstreamPreferences extends ExtensionPreferences {
-    constructor(metadata) {
-        super(metadata);
-        this._ui = new ExtstreamPreferencesUI();
-    }
-
+    ui = null;
+    // oxlint-disable-next-line typescript/no-deprecated -- GNOME 51 calls this with Adw.PreferencesWindow.
     fillPreferencesWindow(window) {
-        return this._ui.fillPreferencesWindow(window);
+        const ui = new ExtstreamPreferencesUI(window, () => this.ui === ui);
+        this.ui = ui;
+        ui.start();
+        return Promise.resolve();
     }
-
     openInstallReview(repositoryUrl) {
-        return this._ui.openInstallReview(repositoryUrl);
+        return this.ui?.openInstallReview(repositoryUrl) ?? false;
     }
-
     showInstallLinkRefusal(message) {
-        return this._ui.showInstallLinkRefusal(message);
+        this.ui?.showInstallLinkRefusal(message);
     }
 }
