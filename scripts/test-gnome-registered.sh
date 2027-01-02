@@ -188,6 +188,9 @@ PY
 set -eu
 if test "${1:-}" = source-action; then exec python3 "$HOME/gnome-companion-source-fixture.py" "$@"; fi
 if test "$#" = 2 && test "$1" = sources && test "$2" = --json; then
+  if test -f "$HOME/extstream-companion-source-scenario" && test "$(cat "$HOME/extstream-companion-source-scenario")" = delayed-sources; then
+    exec python3 "$HOME/gnome-companion-source-fixture.py" "$@"
+  fi
   state=$(cat "$HOME/extstream-companion-fixture-state")
   case "$state" in
     populated) cat "$HOME/extstream-companion-fixture-populated.json" ;;
