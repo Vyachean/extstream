@@ -58,7 +58,6 @@ export function createPreferencesUIComposition(callbacks, executable) {
         onCancel: () => {
             cancelActiveRead(callbacks);
         },
-        onOpen: callbacks.onOpen,
         onRefresh: callbacks.onRefresh,
     });
     const addView = createAddReviewView({
@@ -94,7 +93,6 @@ function rootStateCallbacks(root) {
         operation: root.operation,
         operationKind: () => root.operationKind,
         runExclusive: (kind, action) => root.exclusive(kind, action),
-        selectedSource: () => root.selectedSource,
     };
 }
 function rootInstallCallbacks(root) {
@@ -137,9 +135,6 @@ function rootSourceCallbacks(root) {
         },
         onConfirmSourceAction: () => {
             ignoreCompletion(root.sourceFlow.apply());
-        },
-        onOpen: (row) => {
-            root.openSource(row);
         },
         onPreviewSourceCancel: () => {
             root.cancelRead('Source action preview cancelled. No action was applied.');

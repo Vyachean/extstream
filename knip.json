@@ -1,0 +1,13 @@
+{
+    "$schema": "https://unpkg.com/knip@6/schema.json",
+    "entry": [
+        "companion/extension.ts",
+        "companion/prefs.ts",
+        "companion/install-link-app.ts",
+        "scripts/gnome-companion-installed-client.js",
+        "scripts/gnome-companion-source-scenario.js",
+        "tests/**/*.test.ts",
+        "tests/gjs-composition/**/*.ts"
+    ],
+    "project": ["companion/**/*.ts", "install/**/*.js", "tests/**/*.ts"]
+}

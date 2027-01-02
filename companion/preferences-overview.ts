@@ -15,7 +15,6 @@ export interface OverviewCallbacks {
     readonly onRefresh: () => void;
     readonly onAdd: () => void;
     readonly onCancel: () => void;
-    readonly onOpen: (row: SourceRow) => void;
 }
 
 const OVERVIEW_MARGIN = 8;

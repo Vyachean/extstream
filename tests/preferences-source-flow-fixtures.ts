@@ -13,10 +13,10 @@ import {
 } from '../companion/preferences-source-flow.js';
 import type { SourceFlowView } from '../companion/preferences-source-review.js';
 
-export const UUID = 'example@example.test';
+const UUID = 'example@example.test';
 export const SNAPSHOT = 'snapshot-1';
 
-export class Control {
+class Control {
     public classes = new Set<string>();
     public expanded = false;
     public label = '';
